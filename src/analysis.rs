@@ -79,6 +79,12 @@ pub fn percentile_reportable(samples: u64, p: f64) -> bool {
     samples as f64 * (1.0 - p) >= 10.0 - 1e-6
 }
 
+/// Paper rule: p99.9 and above need an expected 10 000 tail samples per run
+/// (p99.9 -> 10M samples); lower percentiles are always reported.
+pub fn tail_supported(samples: u64, p: f64) -> bool {
+    p < 0.999 - 1e-12 || samples as f64 * (1.0 - p) >= 10_000.0 - 1e-6
+}
+
 /// Max reported raw only: per-run values plus min/max range. No test exists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaxReport {
