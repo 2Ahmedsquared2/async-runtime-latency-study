@@ -14,9 +14,12 @@ OUT="$DATA_DIR/${HOST_LABEL}/$( [ -n "$PIN" ] && echo pinned || echo unpinned )"
 mkdir -p "$OUT"
 # Latency item 6: ours pins to the first PIN core (never 0), same as the baselines.
 # Refuse before measuring: PIN on core 0, or an OURS_CORE override that differs from PIN.
-first=$(echo "$PIN" | sed -n 's/.*-c[ ]*\([0-9]*\).*/\1/p')
-if [ "$first" = 0 ]; then echo "run_matrix: PIN uses core 0 (IRQ core); pick another core" >&2; exit 2; fi
-[ -z "$first" ] && first=1
+# PIN must be empty or exactly "taskset -c N" (one core); lists, ranges, masks and other tools are refused
+# so baselines and ours always share the same single core.
+if [ -z "$PIN" ]; then first=1
+elif [[ "$PIN" =~ ^taskset\ -c\ ([0-9]+)$ ]]; then first=${BASH_REMATCH[1]}
+else echo "run_matrix: PIN must be empty or 'taskset -c N' with one core, got: $PIN" >&2; exit 2; fi
+if [ "$first" -eq 0 ]; then echo "run_matrix: PIN uses core 0 (IRQ core); pick another core" >&2; exit 2; fi
 if [ -n "${OURS_CORE:-}" ] && [ "$OURS_CORE" != "$first" ]; then echo "run_matrix: OURS_CORE=$OURS_CORE differs from PIN core $first" >&2; exit 2; fi
 export OURS_CORE=$first
 if [ ! -f "$OUT/order.txt" ]; then

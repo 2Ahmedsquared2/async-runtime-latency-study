@@ -40,3 +40,10 @@ fn matrix_refuses_pin_core_zero_and_mismatched_ours_core() {
     assert_eq!(matrix("taskset -c 0", None).status.code(), Some(2));
     assert_eq!(matrix("taskset -c 1", Some("3")).status.code(), Some(2));
 }
+#[test]
+fn matrix_refuses_cpu_lists_ranges_and_masks() {
+    for pin in ["taskset -c 1,0", "taskset -c 1-3", "taskset 0x2", "taskset -c 2,3", "numactl -C 1"] {
+        assert_eq!(matrix(pin, None).status.code(), Some(2), "PIN={pin} must be refused");
+    }
+    assert_eq!(matrix("taskset -c 1", Some("1")).status.code(), Some(0));
+}
