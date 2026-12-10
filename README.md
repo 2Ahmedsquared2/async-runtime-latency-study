@@ -27,7 +27,8 @@ Knobs are environment variables: `RUNS`, `WARMUP_S`, `MEASURE_S`, `HOST_LABEL`, 
 
 - `aws_run.sh` doesn't bring results back yet. They sit in `/tmp/results.tgz` on the instance until it shuts down. This needs an S3 upload or an SSM pull before any AWS run is worth paying for.
 - The pinned variant only pins the whole process to a CPU set. Runtime worker threads aren't pinned one by one.
-- The `wake` workload spawns an OS thread per sample, so thread creation cost is in the loop (not in the measured interval, but it limits the sample rate).
+- On Tokio, `timer100us` measures Tokio's timer granularity (about 1 ms), not a 100 us timer: Tokio rounds sleeps up to its 1 ms wheel tick, so read that cell as granularity overshoot, not runtime quality.
+- On smol, `spawn` and `fanout` cross threads: tasks go to the global executor's worker threads, so those cells include a cross-thread handoff that the single-threaded runtimes don't pay.
 - The echo workload hands the buffer to the future through a raw pointer to get around the `FnMut` closure. It's sound because `measure` awaits each future before making the next one, but it's ugly.
 - Timer overshoot is clamped at 0, so a timer that fires early shows up as 0 ns.
 
