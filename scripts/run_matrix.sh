@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every (runtime, workload) cell RUNS times in a shuffled order and writes
+# Runs every (runtime, workload) cell RUNS times in randomised complete blocks and writes
 # data/<host_label>/<pinned|unpinned>/. Re-running with the same output dir
 # resumes: the saved order is reused and finished runs are skipped.
 # Cells: tokio-mt/tokio-ct/smol x 8 workloads, ours x wake/spawn/timers (no I/O driver yet),
@@ -34,10 +34,15 @@ cells = [f"{r} {w} {i}" for r in ("tokio-mt", "tokio-ct", "smol")
          for i in range(1, runs + 1)]
 cells += [f"ours {w} {i}" for w in ("wake", "spawn", "timer100us", "timer1ms") for i in range(1, runs + 1)]
 cells += [f"hl-replay {w} {i}" for w in ("hl1x", "hl10x") for i in range(1, runs + 1)]
-random.Random(seed).shuffle(cells)
-print("\n".join(cells))
+# Randomised complete blocks: block i runs every cell once (run index i), shuffled per block.
+rng = random.Random(seed)
+for i in range(1, runs + 1):
+    blk = [c for c in cells if c.endswith(f" {i}")]
+    rng.shuffle(blk)
+    print("\n".join(blk))
 PY
   echo "runtime,workload,run,steal_fraction" > "$OUT/steal.csv"
+  echo "runtime,workload,run,binary_sha256,count,tail_ok" > "$OUT/runs.csv"
 fi
 cpu() { awk '/^cpu /{s=0; for(k=2;k<=NF;k++) s+=$k; print $9, s}' /proc/stat; }
 while read -r r w i; do
@@ -47,5 +52,11 @@ while read -r r w i; do
   if [ "$r" = hl-replay ]; then $PIN "$REPLAY_BIN" "$HL_RECORDING" "$(echo "${w#hl}" | tr -d x)" > "$f.tmp" && mv "$f.tmp" "$f"
   else $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" && mv "$f.tmp" "$f"; fi
   read -r s1 t1 < <(cpu)
+  b=$BIN; [ "$r" = hl-replay ] && b=$REPLAY_BIN
+  n=$(python3 -c 'import json,sys
+try: print(int(json.load(open(sys.argv[1])).get("count",0)))
+except Exception: print(0)' "$f")
+  # Data Science rule: interval claims need >= 100 samples above p99 per run.
+  echo "$r,$w,$i,$(sha256sum "$b" | cut -d' ' -f1),$n,$(( n / 100 >= 100 ? 1 : 0 ))" >> "$OUT/runs.csv"
   echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" >> "$OUT/steal.csv"
 done < "$OUT/order.txt"
