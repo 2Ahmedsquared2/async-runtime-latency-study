@@ -191,18 +191,23 @@ pub fn spawn<F: Future + 'static>(f: F) -> JoinHandle<F::Output> {
     JoinHandle { st }
 }
 
-pub struct Sleep { dl: Instant, reg: bool }
-pub fn sleep(d: Duration) -> Sleep { Sleep { dl: Instant::now() + d, reg: false } }
+pub struct Sleep { dl: Instant, reg: Option<u64> }
+pub fn sleep(d: Duration) -> Sleep { Sleep { dl: Instant::now() + d, reg: None } }
 impl Future for Sleep {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if Instant::now() >= self.dl { return Poll::Ready(()); }
         let c = cur();
-        if !self.reg {
-            let s = c.tseq.get(); c.tseq.set(s + 1);
-            c.timers.borrow_mut().push(std::cmp::Reverse((self.dl, s)));
-            c.twakers.borrow_mut().insert(s, cx.waker().clone());
-            self.reg = true;
+        match self.reg {
+            // Re-polled: refresh the stored waker so the latest task context is the one woken.
+            Some(s) => { let mut tw = c.twakers.borrow_mut();
+                if let Some(w) = tw.get_mut(&s) { if !w.will_wake(cx.waker()) { *w = cx.waker().clone() } } }
+            None => {
+                let s = c.tseq.get(); c.tseq.set(s + 1);
+                c.timers.borrow_mut().push(std::cmp::Reverse((self.dl, s)));
+                c.twakers.borrow_mut().insert(s, cx.waker().clone());
+                self.reg = Some(s);
+            }
         }
         Poll::Pending
     }

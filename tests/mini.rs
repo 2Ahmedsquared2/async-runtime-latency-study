@@ -1,5 +1,6 @@
 //! TDD tests for the staged `mini` runtime (docs/mini-runtime.md).
 use async_runtime_latency::mini::{self, Config};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 fn rt(step: u8) -> mini::Runtime { mini::Runtime::new(Config::step(step, 1)) }
@@ -88,4 +89,40 @@ fn s4_caches_one_waker_per_task() {
     assert!(s3.waker_allocs >= s3.polls, "step 3 allocates a waker per poll");
     assert!(s4.waker_allocs <= 101 + 1, "step 4: one waker per task slot + main, got {}", s4.waker_allocs);
     assert!(rt(4).config().cached_wakers);
+}
+
+/// Runs `f` on its own thread and fails the test if it takes longer than `secs` (a hung runtime cannot hang CI).
+fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(f()); });
+    rx.recv_timeout(Duration::from_secs(secs)).expect("test timed out")
+}
+
+#[test]
+fn sleep_refreshes_waker_when_repolled() {
+    use std::task::{Context, Waker};
+    with_timeout(10, || for step in 1..=4 { rt(step).block_on(async {
+        let mut s = Box::pin(mini::sleep(Duration::from_millis(2)));
+        // First poll registers a no-op waker; the second poll's (real) waker must be the one woken.
+        let mut first = true;
+        std::future::poll_fn(|cx| {
+            if first { first = false; let mut c = Context::from_waker(Waker::noop()); assert!(s.as_mut().poll(&mut c).is_pending()); }
+            s.as_mut().poll(cx)
+        }).await;
+    }) });
+}
+
+#[test]
+fn timers_fire_in_deadline_order() {
+    let order = with_timeout(10, for_steps_order);
+    for o in order { assert_eq!(o, vec![1, 2, 3]); }
+}
+fn for_steps_order() -> Vec<Vec<u32>> {
+    (1..=4).map(|step| rt(step).block_on(async {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hs: Vec<_> = [3u32, 1, 2].into_iter().map(|ms| { let l = log.clone();
+            mini::spawn(async move { mini::sleep(Duration::from_millis(ms as u64)).await; l.borrow_mut().push(ms) }) }).collect();
+        for h in hs { h.await }
+        let v = log.borrow().clone(); v
+    })).collect()
 }
