@@ -43,6 +43,7 @@ fi
 # result and its steal row gets the row back on resume (the result is redone).
 cpu() { awk '/^cpu /{s=0; for(k=2;k<=NF;k++) s+=$k; print $9, s}' /proc/stat; }
 while read -r r w i; do
+  [ -z "$r" ] && continue   # RUNS=0 dry run: empty order
   f="$OUT/${r}_${w}_run${i}.json"
   [ -f "$f" ] && [ -f "$f.steal" ] && continue
   read -r s0 t0 < <(cpu)
@@ -55,5 +56,5 @@ while read -r r w i; do
   mv "$f.steal.tmp" "$f.steal" || exit 1
 done < "$OUT/order.txt"
 { echo "runtime,workload,run,steal_fraction"
-  while read -r r w i; do cat "$OUT/${r}_${w}_run${i}.json.steal"; done < "$OUT/order.txt"; } > "$OUT/steal.csv.tmp"
+  while read -r r w i; do [ -z "$r" ] && continue; cat "$OUT/${r}_${w}_run${i}.json.steal"; done < "$OUT/order.txt"; } > "$OUT/steal.csv.tmp"
 mv "$OUT/steal.csv.tmp" "$OUT/steal.csv"
