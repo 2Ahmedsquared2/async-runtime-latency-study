@@ -99,7 +99,7 @@ fn test_pair(cells: &Cells, wl: &str, m: &str, a: &str, b: &str, id: &'static st
         boot: (d.len() >= MIN_N_FOR_CI).then(|| paired_bootstrap_ci(&d, 0.95, 10_000, seed_of(id))) }
 }
 
-fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>, planned: u32) {
+fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>, planned: u32, delta: f64) {
     let cells = load(dir);
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let wa: Vec<&String> = cells.keys().filter(|(r, _)| r == a).map(|(_, w)| w).collect();
@@ -148,6 +148,46 @@ fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>, planned: u32) {
             f4(r.hl.map(|h| h.estimate.exp())), f4(ci.map(|c| c.0.exp())), f4(ci.map(|c| c.1.exp())), f6(r.wil),
             f4(r.boot.map(|c| c.0.exp())), f4(r.boot.map(|c| c.1.exp())));
     }
+    confirm(&cells, &prereg, planned, delta);
+}
+
+/// Confirmatory table (Math fixes): margin-shifted one-sided test (paired Wilcoxon,
+/// or exact Mann-Whitney when runs are unpaired), Holm over the pre-registered family,
+/// exact Walsh / HL intervals at each Holm level, three-way verdict. Incomplete or
+/// missing primaries stay in the family as inconclusive.
+fn confirm(cells: &Cells, prereg: &[String], planned: u32, delta: f64) {
+    if prereg.is_empty() { return; }
+    let mut designs = Vec::new();
+    let mut slots = Vec::new();
+    for id in prereg {
+        let parts: Vec<&str> = id.split('/').collect();
+        let (wl, m, (x, y)) = (parts[0], parts[1], parts[2].split_once("-vs-").unwrap());
+        let get = |r: &str| cells.get(&(r.to_string(), wl.to_string()));
+        let d = match (get(x), get(y)) {
+            (Some(ra), Some(rb)) if ra.len() as u32 == planned && rb.len() as u32 == planned => {
+                match (column(ra, m), column(rb, m)) {
+                    (Some(xa), Some(xb)) if xa.iter().chain(&xb).all(|v| *v > 0.0) => {
+                        let paired = ra.iter().map(|r| r.idx).eq(rb.iter().map(|r| r.idx));
+                        Some(if paired { Design::Paired(xa, xb) } else { Design::Unpaired(xa, xb) })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        slots.push(d.as_ref().map(|_| designs.len()));
+        // An unavailable primary keeps its family slot: a null design with p = 1.
+        designs.push(d.unwrap_or_else(|| Design::Paired(vec![1.0; 2], vec![1.0; 2])));
+    }
+    let out = evaluate_family(&designs, delta, ALPHA);
+    println!();
+    println!("confirmatory,design,delta,p_shifted,p_holm,level,ratio,lo,hi,verdict");
+    for ((id, slot), (o, d)) in prereg.iter().zip(&slots).zip(out.iter().zip(&designs)) {
+        let kind = if slot.is_none() { "unavailable" } else if matches!(d, Design::Paired(..)) { "paired" } else { "unpaired" };
+        let (lo, hi) = o.interval.map_or(("unattainable".into(), "unattainable".into()), |(l, h)| (format!("{l:.4}"), format!("{h:.4}")));
+        let v = if slot.is_none() { Verdict::Inconclusive } else { o.verdict };
+        println!("confirm:{id},{kind},{delta},{:.6},{:.6},{:.6},{:.4},{lo},{hi},{v:?}", o.p_shifted, o.p_holm, o.level, o.ratio);
+    }
 }
 
 fn main() {
@@ -156,17 +196,18 @@ fn main() {
         [_, m, d] if m == "--pilot" => summary(Mode::Pilot, d),
         [_, m, d] if m == "--full" => summary(Mode::Full, d),
         [_, c, d, ra, rb, rest @ ..] if c == "--compare" => {
-            let (mut prereg, mut planned) = (vec![], FULL_RUNS_PER_CELL as u32);
+            let (mut prereg, mut planned, mut delta) = (vec![], FULL_RUNS_PER_CELL as u32, 0.10);
             let mut it = rest.iter();
             while let Some(f) = it.next() {
                 match (f.as_str(), it.next()) {
                     ("--prereg", Some(p)) => prereg = std::fs::read_to_string(p).expect("read prereg").lines()
                         .map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
                     ("--planned", Some(n)) => planned = n.parse().expect("--planned <n>"),
-                    _ => { eprintln!("usage: analyze --compare <dir> <A> <B> [--prereg <file>] [--planned <n>]"); std::process::exit(2) }
+                    ("--delta", Some(x)) => delta = x.parse().expect("--delta <fraction>"),
+                    _ => { eprintln!("usage: analyze --compare <dir> <A> <B> [--prereg <file>] [--planned <n>] [--delta <x>]"); std::process::exit(2) }
                 }
             }
-            compare(d, ra, rb, prereg, planned)
+            compare(d, ra, rb, prereg, planned, delta)
         }
         _ => { eprintln!("usage: analyze [--pilot|--full] <dir> | --compare <dir> <A> <B> [--prereg <file>]"); std::process::exit(2); }
     }

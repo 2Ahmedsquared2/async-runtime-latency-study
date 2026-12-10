@@ -215,3 +215,28 @@ fn p99_cv_and_rerun_flag_respect_sample_floor() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[test]
+fn compare_prints_confirmatory_verdicts_from_math_fixes() {
+    let d = std::env::temp_dir().join(format!("analyze_conf_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for i in 1..=10u32 {
+        write(&d, "smol", "wake", i, 1000 + 13 * i as u64);
+        write(&d, "tokio-mt", "wake", i, ((1000 + 13 * i) as f64 * (0.60 + 0.004 * i as f64)) as u64);
+        write(&d, "smol", "spawn", i, 1000 + 13 * i as u64);
+        write(&d, "tokio-mt", "spawn", i, ((1000 + 13 * i) as f64 * (1.00 + 0.004 * i as f64)) as u64);
+    }
+    // unpaired: tokio-ct uses run ids 11..=20, so the exact Mann-Whitney path is taken
+    for i in 1..=10u32 { write(&d, "tokio-ct", "wake", i + 10, ((1000 + 13 * i) as f64 * 0.6) as u64); }
+    let pre = d.join("pre.txt");
+    std::fs::write(&pre, "wake/p99/tokio-mt-vs-smol\nspawn/p99/tokio-mt-vs-smol\nwake/p99/tokio-ct-vs-smol\nwake/p99/ours-vs-smol\n").unwrap();
+    let (ok, s, err) = run_analyze(&["--compare", d.to_str().unwrap(), "tokio-mt", "smol", "--prereg", pre.to_str().unwrap(), "--planned", "10"]);
+    assert!(ok, "{s}{err}");
+    assert!(s.contains("confirmatory,design,delta,p_shifted,p_holm,level,ratio,lo,hi,verdict"), "{s}");
+    let line = |p: &str| s.lines().find(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {s}"));
+    assert!(line("confirm:wake/p99/tokio-mt-vs-smol,paired,0.1,").ends_with(",Supported"));
+    assert!(line("confirm:spawn/p99/tokio-mt-vs-smol,paired,").ends_with(",Refuted"));
+    assert!(line("confirm:wake/p99/tokio-ct-vs-smol,unpaired,").ends_with(",Supported"));
+    assert!(line("confirm:wake/p99/ours-vs-smol,unavailable,").ends_with(",Inconclusive"));
+    let _ = std::fs::remove_dir_all(&d);
+}
