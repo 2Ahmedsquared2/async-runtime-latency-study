@@ -169,6 +169,24 @@ fn main() {
                 _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
             }
         }
+        ("tokio-knob", _) => {
+            // Knob-sweep pilot (docs/knob-sweep-plan.md): one knob at a time on a fixed baseline.
+            // Not a frozen tier: settings come from ARL_KNOBS (same keys as configs/tuned) and are recorded.
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| { eprintln!("tokio-knob needs ARL_KNOBS"); std::process::exit(2) });
+            let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
+            let c = async_runtime_latency::tuned_config::TunedConfig { runtime: "tokio".into(), use_case: "knob".into(), tier: "knob".into(),
+                allocator: async_runtime_latency::tuned_rt::linked_allocator().into(), settings: settings.clone(), rationale: "knob sweep".into() };
+            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
+            tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            match wl {
+                "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
+                "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
+                "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
+                    r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
+                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+            }
+        }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
