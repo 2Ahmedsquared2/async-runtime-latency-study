@@ -22,3 +22,20 @@ fn pilot_summary_flags_noisy_cells_and_reports_max_raw() {
     assert!(!s.contains("hl-replay"), "replay output has a different schema: {s}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn full_summary_reports_median_cis_iqr_robust_cv_and_sample_counts() {
+    let d = std::env::temp_dir().join(format!("analyze_full_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for i in 1..=10u32 { write(&d, "smol", "wake", i, 100 + i as u64); }
+    let out = Command::new(env!("CARGO_BIN_EXE_analyze")).args(["--full", d.to_str().unwrap()]).output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    let header = s.lines().next().unwrap();
+    for col in ["n_runs", "samples_min", "p99_median", "p99_ci_exact_lo", "p99_ci_exact_hi", "p99_ci_boot_lo",
+                "p99_ci_boot_hi", "p99_iqr", "p99_robust_cv"] {
+        assert!(header.split(',').any(|c| c == col), "missing {col}: {header}");
+    }
+    let row = s.lines().find(|l| l.starts_with("smol,wake,10,1000000,105.5,102,109,")).unwrap_or_else(|| panic!("{s}"));
+    assert!(!row.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
