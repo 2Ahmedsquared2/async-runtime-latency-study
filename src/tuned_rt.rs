@@ -52,10 +52,11 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
         // one worker per core, round robin over the cores this process may use
         let ids = core_affinity::get_core_ids().unwrap_or_default();
         if ids.is_empty() { return Err("pinned=true but no core ids are available".into()); }
+        let force_fail = forced_pin_fail("worker");
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         b.on_thread_start(move || {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if !core_affinity::set_for_current(ids[i % ids.len()]) {
+            if force_fail || !core_affinity::set_for_current(ids[i % ids.len()]) {
                 eprintln!("tuned config refused: could not pin worker {i}");
                 std::process::exit(2);
             }
@@ -84,4 +85,10 @@ pub fn check_allocator(c: &TunedConfig) -> Result<(), String> {
     if c.allocator == have { Ok(()) } else {
         Err(format!("config requests allocator {} but this binary links {have}; build with --features {}", c.allocator, c.allocator))
     }
+}
+
+/// Test hook: `ARL_FORCE_PIN_FAIL=worker|block_on` makes that pin attempt fail,
+/// so the refusal path can be tested on machines where pinning always works.
+pub fn forced_pin_fail(which: &str) -> bool {
+    std::env::var("ARL_FORCE_PIN_FAIL").map(|v| v == which).unwrap_or(false)
 }

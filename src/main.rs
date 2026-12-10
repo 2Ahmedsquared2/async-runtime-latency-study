@@ -135,7 +135,7 @@ fn main() {
             let pin = async_runtime_latency::tuned_rt::pin_mode(&c);
             if pin == "block_on_thread" {
                 let ok = core_affinity::get_core_ids().and_then(|v| v.first().copied()).map(core_affinity::set_for_current).unwrap_or(false);
-                if !ok { eprintln!("tuned config refused: could not pin the block_on thread"); std::process::exit(2); }
+                if !ok || async_runtime_latency::tuned_rt::forced_pin_fail("block_on") { eprintln!("tuned config refused: could not pin the block_on thread"); std::process::exit(2); }
             }
             let sha = async_runtime_latency::freeze::lock_line(&root.join("tuned"), &format!("tokio/{uc}.json")).unwrap();
             tuned_meta = Some(serde_json::json!({ "tuned_uc": uc, "config_sha256": &sha[..64], "pinned": pin,

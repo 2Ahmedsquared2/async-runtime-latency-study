@@ -68,3 +68,33 @@ fn tokio_tuned_allocator_mismatch_is_refused_or_matches() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
 }
+
+// Pin failures cannot be forced on a normal machine, so the harness honours
+// ARL_FORCE_PIN_FAIL=worker|block_on to take the real refusal path.
+#[cfg(feature = "mimalloc")]
+fn run_pin_fail(uc: &str, which: &str) -> (std::process::Output, std::path::PathBuf) {
+    let out = std::env::temp_dir().join(format!("tuned-pinfail-{uc}-{which}-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args(["tokio-tuned", "spawn", "0.02", "0.05", out.to_str().unwrap()])
+        .env("TUNED_UC", uc).env("ARL_FORCE_PIN_FAIL", which).output().unwrap();
+    (o, out)
+}
+
+#[test]
+#[cfg(feature = "mimalloc")]
+fn worker_pin_failure_exits_2_without_result() {
+    let (o, out) = run_pin_fail("u6", "worker");
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("could not pin worker"));
+    assert!(!out.exists());
+}
+
+#[test]
+#[cfg(feature = "mimalloc")]
+fn block_on_pin_failure_exits_2_without_result() {
+    let (o, out) = run_pin_fail("u1", "block_on");
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("could not pin the block_on thread"));
+    assert!(!out.exists());
+}
