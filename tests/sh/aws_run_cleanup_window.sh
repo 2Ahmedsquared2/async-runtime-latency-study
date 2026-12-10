@@ -47,3 +47,20 @@ set +e; err=$(PATH="$t:$PATH" AWS_LOG="$t/log" LOOKUP_FAIL=1 RETRY_S=0 POLL_S=0 
 [ "$rc" -ne 0 ] || { echo "unconfirmed lookup exited 0"; exit 1; }
 echo "$err" | grep -q 'CLEANUP UNCONFIRMED' || { echo "lookup failure not reported"; echo "$err"; exit 1; }
 echo ok2
+# round 3: an empty lookup followed by lookup errors is NOT confirmation that no instance exists
+cat > "$t/aws" <<'A'
+#!/bin/sh
+echo "$*" >> "$AWS_LOG"
+case "$*" in
+  *get-parameter*) echo ami-00000000 ;;
+  *run-instances*) exit 255 ;;
+  *describe-instances*tag:run-id*)
+    n=$(grep -c tag:run-id "$AWS_LOG"); [ "$n" = 1 ] && { echo ""; exit 0; }; exit 255 ;;
+  *terminate-instances*) exit 0 ;;
+esac
+A
+: > "$t/log"
+set +e; err=$(PATH="$t:$PATH" AWS_LOG="$t/log" RETRY_S=0 POLL_S=0 MAX_WAIT_S=1 AWS_REGION=x INSTANCE_PROFILE=p bash scripts/aws_run.sh 2>&1 >/dev/null); rc=$?; set -e
+[ "$rc" -ne 0 ] || { echo "empty-then-errors exited 0"; exit 1; }
+echo "$err" | grep -q 'CLEANUP UNCONFIRMED' || { echo "empty-then-errors not reported"; echo "$err"; exit 1; }
+echo ok3
