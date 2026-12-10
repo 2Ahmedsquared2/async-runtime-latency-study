@@ -4,9 +4,10 @@
 //! - Full study: n = 10 runs per cell; pilot mode: 3 runs.
 //! - Cells whose run-level p99 coefficient of variation exceeds 10% are flagged
 //!   so n can be raised.
-//! - Tail statistics (p99 and above) are compared with an exact paired Wilcoxon
-//!   signed-rank test on log ratios, with a Hodges–Lehmann median ratio, and
-//!   Holm correction for the confirmatory family.
+//! - Tail statistics (p99 and above) are compared with a paired permutation test
+//!   on log ratios (primary), with a Hodges–Lehmann median ratio and exact CI;
+//!   Wilcoxon signed-rank and paired bootstrap are cross-checks. Holm correction
+//!   runs over the confirmatory family.
 //! - Max is reported raw only (per-run values and range); it is never tested.
 
 pub const FULL_RUNS_PER_CELL: usize = 10;
@@ -77,6 +78,12 @@ pub fn needs_more_runs(runs: &[RunSummary]) -> bool {
 /// Percentile suppression rule: a tail percentile needs n(1-p) >= 10.
 pub fn percentile_reportable(samples: u64, p: f64) -> bool {
     samples as f64 * (1.0 - p) >= 10.0 - 1e-6
+}
+
+/// Paper rule: every percentile needs n(1-p) >= 10; p99.9 and above need an expected 10 000 tail samples per run
+/// (p99.9 -> 10M samples); lower percentiles are always reported.
+pub fn tail_supported(samples: u64, p: f64) -> bool {
+    percentile_reportable(samples, p) && (p < 0.999 - 1e-12 || samples as f64 * (1.0 - p) >= 10_000.0 - 1e-6)
 }
 
 /// Max reported raw only: per-run values plus min/max range. No test exists.
@@ -287,6 +294,235 @@ pub fn compare(a: &[RunSummary], b: &[RunSummary], stat: TailStat) -> PairedResu
         hl_ratio: hodges_lehmann_ratio(&d),
         hl_upper: hl_ratio_upper_bound(&d),
     }
+}
+
+
+// ---- Paper-grade per-cell and paired statistics (Researcher requirements 6-8) ----
+// Percentiles are never averaged across runs: a cell is summarized by the
+// median of its run-level values, with exact and bootstrap CIs.
+
+/// Pre-registered confirmatory tests; anything not pre-registered is exploratory.
+pub const PRIMARY_TEST_BUDGET: usize = 12;
+/// Smallest gap that counts as a win, as a ratio (5%).
+pub const MIN_WIN_GAP: f64 = 0.05;
+pub const ALPHA: f64 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ci { pub lo: f64, pub hi: f64, pub coverage: f64 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellSummary {
+    pub n: usize,
+    pub median: f64,
+    /// None when n is too small for a 95% interval (n < 6).
+    pub ci_exact: Option<Ci>,
+    pub ci_bootstrap: Option<Ci>,
+    pub iqr: f64,
+    /// None when undefined (median zero).
+    pub robust_cv: Option<f64>,
+}
+
+fn sorted(xs: &[f64]) -> Vec<f64> {
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
+/// Type-7 (linear) sample quantile of sorted data.
+fn quantile_sorted(v: &[f64], q: f64) -> f64 {
+    let h = (v.len() - 1) as f64 * q;
+    let (lo, hi) = (h.floor() as usize, h.ceil() as usize);
+    v[lo] + (h - lo as f64) * (v[hi] - v[lo])
+}
+
+pub fn iqr(xs: &[f64]) -> f64 {
+    let v = sorted(xs);
+    quantile_sorted(&v, 0.75) - quantile_sorted(&v, 0.25)
+}
+
+/// Sample CV, None when the mean is zero or n < 2.
+pub fn cv(xs: &[f64]) -> Option<f64> {
+    let c = coefficient_of_variation(xs);
+    (xs.len() >= 2 && c.is_finite()).then_some(c)
+}
+
+/// 1.4826 * MAD / median: a CV that one outlier run cannot blow up.
+pub fn robust_cv(xs: &[f64]) -> Option<f64> {
+    let m = median(&mut xs.to_vec());
+    let mad = median(&mut xs.iter().map(|x| (x - m).abs()).collect::<Vec<_>>());
+    let c = 1.4826 * mad / m;
+    c.is_finite().then_some(c)
+}
+
+fn binom_cdf_half(n: usize, k: usize) -> f64 {
+    let mut c = 1.0f64;
+    let mut sum = 0.0;
+    for i in 0..=k {
+        if i > 0 { c = c * (n - i + 1) as f64 / i as f64; }
+        sum += c;
+    }
+    sum / 2f64.powi(n as i32)
+}
+
+/// Distribution-free CI for the median from order statistics: the narrowest
+/// symmetric [x_(k), x_(n+1-k)] whose binomial coverage is >= `conf`.
+/// None when even the full range falls short (n < 6 at 95%).
+pub fn median_ci_exact(xs: &[f64], conf: f64) -> Option<Ci> {
+    let v = sorted(xs);
+    let n = v.len();
+    let mut best = None;
+    for k in 1..=n.div_ceil(2) {
+        let cov = 1.0 - 2.0 * binom_cdf_half(n, k - 1);
+        if cov < conf { break; }
+        best = Some(Ci { lo: v[k - 1], hi: v[n - k], coverage: cov });
+    }
+    best
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
+}
+
+fn bootstrap_medians(xs: &[f64], reps: usize, seed: u64) -> Vec<f64> {
+    let mut rng = Rng(seed.max(1));
+    let mut out: Vec<f64> = (0..reps)
+        .map(|_| median(&mut (0..xs.len()).map(|_| xs[rng.below(xs.len())]).collect::<Vec<_>>()))
+        .collect();
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+fn percentile_interval(sorted_stats: &[f64], conf: f64) -> (f64, f64) {
+    let a = (1.0 - conf) / 2.0;
+    (quantile_sorted(sorted_stats, a), quantile_sorted(sorted_stats, 1.0 - a))
+}
+
+/// Percentile bootstrap CI for the median; deterministic for a given seed.
+pub fn median_ci_bootstrap(xs: &[f64], conf: f64, reps: usize, seed: u64) -> Ci {
+    let (lo, hi) = percentile_interval(&bootstrap_medians(xs, reps, seed), conf);
+    Ci { lo, hi, coverage: conf }
+}
+
+/// Smallest n for which we report intervals; below it they print as NA.
+pub const MIN_N_FOR_CI: usize = 6;
+
+pub fn cell_summary(xs: &[f64], seed: u64) -> CellSummary {
+    CellSummary {
+        n: xs.len(),
+        median: median(&mut xs.to_vec()),
+        ci_exact: median_ci_exact(xs, 0.95),
+        ci_bootstrap: (xs.len() >= MIN_N_FOR_CI).then(|| median_ci_bootstrap(xs, 0.95, 10_000, seed)),
+        iqr: iqr(xs),
+        robust_cv: robust_cv(xs),
+    }
+}
+
+/// Paired log ratios, None if any value is zero or not finite (the comparison
+/// is then unavailable rather than silently dropping pairs).
+pub fn log_ratios_checked(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    if a.len() != b.len() || a.iter().chain(b).any(|x| !(x.is_finite() && *x > 0.0)) {
+        return None;
+    }
+    Some(log_ratios(a, b))
+}
+
+/// Exact two-sided paired permutation (sign-flip) test on the mean of `d`.
+pub fn paired_permutation_p(d: &[f64]) -> f64 {
+    let n = d.len();
+    assert!(n <= 20, "exact enumeration limited to n <= 20");
+    let obs = d.iter().sum::<f64>().abs();
+    let eps = 1e-12 * (1.0 + obs);
+    let mut hits = 0u64;
+    for mask in 0u64..(1u64 << n) {
+        let s: f64 = (0..n).map(|k| if mask >> k & 1 == 1 { -d[k] } else { d[k] }).sum();
+        if s.abs() >= obs - eps { hits += 1; }
+    }
+    hits as f64 / (1u64 << n) as f64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HlResult { pub estimate: f64, pub ci: Option<(f64, f64)> }
+
+/// Hodges-Lehmann shift on paired log ratios with the exact two-sided 95%
+/// Walsh-average interval [W_(c+1), W_(N-c)], c from the Wilcoxon table.
+/// No interval for n < 6 or n > 20.
+pub fn hl_estimate(d: &[f64]) -> HlResult {
+    let mut walsh = Vec::new();
+    for i in 0..d.len() {
+        for j in i..d.len() { walsh.push((d[i] + d[j]) / 2.0); }
+    }
+    let w = sorted(&walsh);
+    // two-sided alpha = 0.05 lower critical values of T, n = 6..=20
+    const CRIT: [usize; 15] = [0, 2, 3, 5, 8, 10, 13, 17, 21, 25, 29, 34, 40, 46, 52];
+    let ci = (6..=20).contains(&d.len()).then(|| {
+        let c = CRIT[d.len() - 6];
+        (w[c], w[w.len() - 1 - c])
+    });
+    HlResult { estimate: median(&mut walsh), ci }
+}
+
+/// Percentile paired bootstrap CI for the median of paired differences.
+pub fn paired_bootstrap_ci(d: &[f64], conf: f64, reps: usize, seed: u64) -> (f64, f64) {
+    percentile_interval(&bootstrap_medians(d, reps, seed), conf)
+}
+
+/// Holm step-down within each family label, returned in input order.
+pub fn holm_by_family(tests: &[(&str, f64)]) -> Vec<f64> {
+    let mut out = vec![0.0; tests.len()];
+    let mut fams: Vec<&str> = tests.iter().map(|t| t.0).collect();
+    fams.sort();
+    fams.dedup();
+    for f in fams {
+        let idx: Vec<usize> = (0..tests.len()).filter(|&i| tests[i].0 == f).collect();
+        let adj = holm_adjust(&idx.iter().map(|&i| tests[i].1).collect::<Vec<_>>());
+        for (k, &i) in idx.iter().enumerate() { out[i] = adj[k]; }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role { Primary, Exploratory }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestInput { pub id: &'static str, pub family: &'static str, pub p: f64 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adjusted { pub id: &'static str, pub role: Role, pub adjusted_p: f64 }
+
+/// Primary = pre-registered id (at most 12). Holm runs within each metric
+/// family over primary tests only; exploratory tests get their own per-family
+/// Holm and are never used for a winner call.
+pub fn adjust(tests: &[TestInput], prereg: &[&str]) -> Vec<Adjusted> {
+    assert!(prereg.len() <= PRIMARY_TEST_BUDGET, "at most 12 pre-registered primary tests");
+    let role = |t: &TestInput| if prereg.contains(&t.id) { Role::Primary } else { Role::Exploratory };
+    let mut out: Vec<Adjusted> = tests.iter().map(|t| Adjusted { id: t.id, role: role(t), adjusted_p: 1.0 }).collect();
+    for r in [Role::Primary, Role::Exploratory] {
+        let idx: Vec<usize> = (0..tests.len()).filter(|&i| out[i].role == r).collect();
+        let adj = holm_by_family(&idx.iter().map(|&i| (tests[i].family, tests[i].p)).collect::<Vec<_>>());
+        for (k, &i) in idx.iter().enumerate() { out[i].adjusted_p = adj[k]; }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Winner { A, B, None }
+
+/// A wins only if the adjusted p < alpha and the whole log(A/B) CI lies below
+/// log(0.95) (excludes zero and a gap over 5%); symmetric for B. No CI, no call.
+pub fn winner(adjusted_p: f64, log_ci: Option<(f64, f64)>) -> Winner {
+    let Some(ci) = log_ci else { return Winner::None };
+    let g = -(1.0 - MIN_WIN_GAP).ln();
+    if adjusted_p >= ALPHA { Winner::None }
+    else if ci.1 < -g { Winner::A }
+    else if ci.0 > g { Winner::B }
+    else { Winner::None }
 }
 
 #[cfg(test)]
