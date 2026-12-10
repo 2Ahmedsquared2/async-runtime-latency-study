@@ -4,13 +4,7 @@
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::workloads as wl_lib;
 use hdrhistogram::Histogram;
-use serde::Serialize;
 use std::time::{Duration, Instant};
-
-#[derive(Serialize)]
-struct Out { runtime: String, workload: String, unit: &'static str, count: u64,
-    mean: f64, p50: u64, p90: u64, p99: u64, p999: u64, p9999: u64, max: u64,
-    hist_base64_v2: String }
 
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
 
@@ -120,21 +114,8 @@ fn main() {
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         (other, _) => panic!("unknown runtime {other}"),
     };
-    let mut buf = Vec::new();
-    use hdrhistogram::serialization::Serializer as _;
-    hdrhistogram::serialization::V2Serializer::new().serialize(&h, &mut buf).unwrap();
+    let o = async_runtime_latency::summarize(rt, wl, &h);
     use std::io::Write as _;
-    let enc = base64(&buf);
-    let o = Out { runtime: rt.into(), workload: wl.into(), unit: "ns", count: h.len(), mean: h.mean(),
-        p50: h.value_at_quantile(0.5), p90: h.value_at_quantile(0.9), p99: h.value_at_quantile(0.99),
-        p999: h.value_at_quantile(0.999), p9999: h.value_at_quantile(0.9999), max: h.max(), hist_base64_v2: enc };
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }
 
-fn base64(d: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for c in d.chunks(3) { let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 { if i <= c.len() { s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char) } else { s.push('=') } } }
-    s
-}

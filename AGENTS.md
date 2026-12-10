@@ -10,10 +10,12 @@ Public benchmark repo for an async Rust runtime latency study (tokio multi-threa
 - Every AWS launch must terminate its instance (`aws_run.sh` uses an EXIT trap and shutdown-terminates).
 
 ## Layout
-- `src/main.rs` one binary: `<runtime> <workload> <warmup_s> <measure_s> <out.json>`, writes percentiles + base64 HdrHistogram V2.
+- `src/lib.rs` histogram summary + base64; `src/main.rs` one binary: `<runtime> <workload> <warmup_s> <measure_s> <out.json>`, writes percentiles + base64 HdrHistogram V2.
 - `scripts/run_matrix.sh` randomized-order matrix, records CPU steal per run.
 - `scripts/env_capture.sh` environment metadata.
 - `scripts/aws_run.sh`, `scripts/user_data.sh` one-instance AWS run.
 
 ## Checks
-`cargo build --release --locked && gitleaks detect --config .gitleaks.toml`
+`cargo clippy --release --all-targets --locked -- -D warnings && cargo test --release --locked && gitleaks detect --config .gitleaks.toml --redact`
+
+Tests: `tests/summary.rs` (percentiles, base64), `tests/scripts.rs` runs `tests/sh/*.sh` (run order, env recorder never emits IDs, AWS terminate-on-exit). Write the failing test first.

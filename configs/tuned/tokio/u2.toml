@@ -1,0 +1,3 @@
+# U2 echo: one current_thread runtime per pinned core, SO_REUSEPORT listener each.
+flavor = "per_core_current_thread"
+reuseport = true

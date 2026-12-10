@@ -1,0 +1,3 @@
+# U6 wake/spawn: multi_thread, N pinned workers, LIFO slot on, 1 blocking thread.
+flavor = "multi_thread"
+max_blocking_threads = 1
