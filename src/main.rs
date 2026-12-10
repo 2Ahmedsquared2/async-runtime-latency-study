@@ -111,6 +111,18 @@ fn main() {
                 wl_lib::uneven_tokio(m).await
             })
         }
+        ("tokio-mt" | "tokio-ct", "echo64" | "echo4k") => {
+            let size = if wl == "echo64" { 64 } else { 4096 };
+            let mut builder = if rt == "tokio-mt" { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
+            builder.enable_all().build().unwrap().block_on(async {
+                let _ = wl_lib::echo_tokio(size, w).await;
+                wl_lib::echo_tokio(size, m).await
+            })
+        }
+        ("smol", "echo64" | "echo4k") => {
+            let size = if wl == "echo64" { 64 } else { 4096 };
+            smol::block_on(async { let _ = wl_lib::echo_smol(size, w).await; wl_lib::echo_smol(size, m).await })
+        }
         ("smol", "fanout64") => smol::block_on(async {
             let _ = wl_lib::fanout_smol(64, w).await;
             wl_lib::fanout_smol(64, m).await
@@ -144,6 +156,8 @@ fn main() {
             match wl {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
                 "uneven" => r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }),
+                "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
+                    r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
                 _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
             }
         }

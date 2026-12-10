@@ -182,3 +182,37 @@ pub async fn echo_tokio(size: usize, dur: Duration) -> Histogram<u64> {
     }
     h
 }
+
+/// Echo round trips of `size` bytes over loopback TCP on the current smol executor.
+pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
+    use futures_lite::{AsyncReadExt, AsyncWriteExt};
+    let l = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    smol::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = vec![0u8; size];
+        while s.read_exact(&mut b).await.is_ok() {
+            if s.write_all(&b).await.is_err() { break; }
+        }
+    })
+    .detach();
+    let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
+    let _ = c.set_nodelay(true);
+    let mut b = vec![1u8; size];
+    let mut h = hist();
+    let start = Instant::now();
+    // Fixed schedule, latency from due time (see echo_tokio).
+    let mut k: u32 = 0;
+    loop {
+        let due = start + PROBE_PERIOD * k;
+        if due >= start + dur { break; }
+        if Instant::now() < due {
+            smol::Timer::at(due).await;
+        }
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        k += 1;
+    }
+    h
+}

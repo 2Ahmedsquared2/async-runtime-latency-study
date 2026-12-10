@@ -32,3 +32,12 @@ fn echo_tokio_runs_on_a_fixed_schedule() {
     // One sample per due slot: a closed loop records as many as it can finish instead.
     assert!(h.len() >= expected * 9 / 10 && h.len() <= expected * 11 / 10, "{} samples, expected ~{expected}", h.len());
 }
+
+#[test]
+fn echo_smol_runs_on_a_fixed_schedule() {
+    let dur = Duration::from_millis(300);
+    let ex = std::sync::Arc::new(smol::Executor::new());
+    let h = smol::block_on(ex.run(workloads::echo_smol(64, dur)));
+    let expected = dur.as_micros() as u64 / 100;
+    assert!(h.len() >= expected * 9 / 10 && h.len() <= expected * 11 / 10, "{} samples, expected ~{expected}", h.len());
+}
