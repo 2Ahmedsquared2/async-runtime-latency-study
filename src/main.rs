@@ -3,6 +3,7 @@
 //! runtimes: tokio-mt, tokio-ct, smol
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::workloads as wl_lib;
+mod tuned_config;
 use hdrhistogram::Histogram;
 use std::time::{Duration, Instant};
 

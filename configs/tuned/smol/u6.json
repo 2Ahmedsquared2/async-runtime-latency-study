@@ -1,0 +1,12 @@
+{
+  "runtime": "smol",
+  "use_case": "u6",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "executor": "LocalExecutor_per_core",
+    "pinned": true,
+    "reactor_on_executor_thread": true
+  },
+  "rationale": "One LocalExecutor per pinned core with the reactor driven on the same thread, not the shared helper thread."
+}
