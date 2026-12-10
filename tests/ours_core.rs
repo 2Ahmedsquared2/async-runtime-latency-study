@@ -14,7 +14,7 @@ fn ours_core_zero_refused() {
 #[test]
 fn env_capture_records_ours_core() {
     let out = Command::new("bash").arg("scripts/env_capture.sh")
-        .env("OURS_CORE", "3").env("ENV_LABEL", "test").output().unwrap();
+        .env("OURS_CORE", "3").env("ENV_LABEL", "pilot/local, not AWS").output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("\"ours_core\": \"3\""), "{s}");
 }
