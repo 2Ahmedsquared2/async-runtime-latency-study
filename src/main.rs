@@ -3,9 +3,6 @@
 //! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
-#[allow(dead_code)]
-mod analysis;
-
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
