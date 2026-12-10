@@ -3,8 +3,6 @@
 //! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
-#[allow(dead_code)]
-mod analysis;
 use async_runtime_latency::workloads as wl_lib;
 
 use hdrhistogram::Histogram;

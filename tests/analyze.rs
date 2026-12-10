@@ -15,8 +15,8 @@ fn pilot_summary_flags_noisy_cells_and_reports_max_raw() {
     let out = Command::new(env!("CARGO_BIN_EXE_analyze")).args(["--pilot", d.to_str().unwrap()]).output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{s}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(s.starts_with("runtime,workload,runs,median_p99,p99_cv,needs_more_runs,max_min,max_max"), "{s}");
-    assert!(s.contains("tokio-mt,wake,3,101,"), "{s}");
+    assert!(s.starts_with("runtime,workload,n_runs,samples_min,p99_median,"), "{s}");
+    assert!(s.contains("tokio-mt,wake,3,1000000,101,"), "{s}");
     let ours = s.lines().find(|l| l.starts_with("ours,wake")).unwrap();
     assert!(ours.contains(",true,701,"), "{ours}");
     assert!(!s.contains("hl-replay"), "replay output has a different schema: {s}");
