@@ -10,5 +10,5 @@ if [ "${DRY_RUN:-0}" != 1 ]; then
 fi
 for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -e "$g" ] || [ "${DRY_RUN:-0}" = 1 ] || continue; run sh -c "echo performance > $g"; done
 run sh -c 'echo 1 > /sys/devices/system/cpu/cpu0/cpuidle/state1/disable' || true   # C-states off (best effort; Nitro may not expose)
-run sysctl -w net.core.busy_poll=50 net.core.busy_read=50
+# busy_poll sysctls intentionally NOT set here: they belong only to a wired nic-busypoll trial (one change per comparison).
 run systemctl stop irqbalance || true

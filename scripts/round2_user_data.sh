@@ -1,13 +1,13 @@
 #!/bin/bash
 # Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION.
 # Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
-set -ux
+set -eux
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
 upload() {
   tar czf /tmp/results.tgz -C /opt/b results/round2 2>/dev/null
-  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/results.tgz" && return 0; sleep 5; done
+  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
@@ -29,11 +29,11 @@ if [ ! -f "$MARK" ]; then
   dnf install -y git gcc python3 util-linux grubby
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.83.0}"
   source /root/.cargo/env
-  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA"
+  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA" && [ "$(git rev-parse HEAD)" = "$GIT_SHA" ]
   cargo build --release --locked
   cargo build --release --locked --features mimalloc --target-dir target/mm-build && mkdir -p target/release-mimalloc && cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   mkdir -p results/round2; { echo "sha=$GIT_SHA"; rustc -V; uname -r; } > results/round2/env.txt
-  TRIALS=configs/round2/trials LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  TRIALS=configs/round2/trials MEASURE_S=${MEASURE_S:-10} LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
   grubby --update-kernel=ALL --args="isolcpus=2-5"
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
 [Unit]
@@ -47,11 +47,12 @@ ExecStart=/bin/bash /opt/round2_user_data.sh
 WantedBy=multi-user.target
 UNIT
   systemctl enable round2-phase2.service
-  touch "$MARK"; trap - EXIT; upload; reboot; exit 0
+  touch "$MARK"; trap - EXIT; PHASE_KEY=phase1 upload; reboot; exit 0
 fi
 cd /opt/b
 if scripts/round2_host_tune.sh; then
-  PIN_CPUS=2-5 TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  MEASURE_S=${MEASURE_S:-10} PIN_CPUS=2-5 TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
 else
   echo "host tune failed; pinned pass skipped" >&2
 fi
+PHASE_KEY=phase2 upload && echo done > /tmp/DONE && aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/DONE"

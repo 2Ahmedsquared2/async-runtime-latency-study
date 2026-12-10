@@ -33,5 +33,5 @@ while :; do
   scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" || { echo "budget hit: terminating"; break; }
   sleep "${POLL_S:-60}"
 done
-aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/results.tgz" >/dev/null || { echo "RESULTS NOT UPLOADED for $RUN_ID" >&2; exit 2; }
+aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/DONE" >/dev/null || { echo "PHASE 2 DONE MARKER MISSING for $RUN_ID" >&2; exit 2; }
 echo "results at s3://$RESULTS_BUCKET/$RUN_ID/"
