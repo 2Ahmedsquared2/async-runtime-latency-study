@@ -62,7 +62,7 @@ def svg(s):
     return f'<svg xmlns="http://www.w3.org/2000/svg" width="{40+70*len(v)}" height="220">{"".join(b)}<text x="2" y="215">p99 {"log" if lg else "linear"} scale</text></svg>\n'
 def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
-    reps = int(opt(a, "--reps", 5)); wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
+    reps = int(opt(a, "--reps", 10)); wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     base = opt(a, "--baseline", "tokio-base"); skip = {a[i+1] for i, x in enumerate(a) if x.startswith("--")}
     idx = [x for x in a if x.endswith(".csv") and x not in skip]
     rows, seen = [], set()
