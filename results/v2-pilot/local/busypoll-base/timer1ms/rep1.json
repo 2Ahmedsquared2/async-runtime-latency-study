@@ -1,0 +1,1 @@
+{"allocator":"system","count":1500,"hist_base64_v2":"HISTEwAAADgAAAAAAAAAAwAAAAAAAAABAAAADfhHWAA/8AAAAAAAAEkkKihCOChGRlhQRE44RDhIPEBYUlJMTlhKUkIySFBKTjpKSjRIPCw8Rko+IhAiFAIGAgACAAIC","knobs":{},"max":91,"mean":59.45866666666668,"p50":59,"p90":77,"p99":83,"p999":90,"p9999":91,"runtime":"busypoll","unit":"ns","workload":"timer1ms"}

@@ -33,6 +33,7 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
     for (k, v) in s {
         match k.as_str() {
             "flavor" | "pinned" | "pinned_cores" | "cfg" => {}
+            "nodelay" if v.is_boolean() => {} // applied by the echo workload (workloads::NODELAY)
             "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }
             "event_interval" => { b.event_interval(num(v, n, k)? as u32); }

@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -178,6 +178,7 @@ fn main() {
                 allocator: async_runtime_latency::tuned_rt::linked_allocator().into(), settings: settings.clone(), rationale: "knob sweep".into() };
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
+            if let Some(nd) = settings.get("nodelay").and_then(serde_json::Value::as_bool) { wl_lib::NODELAY.store(nd, std::sync::atomic::Ordering::Relaxed); }
             tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             match wl {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
@@ -199,6 +200,14 @@ fn main() {
             eprintln!("runtime ours: pin = {:?}", r.pin());
             if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
+        }
+        ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll", _) => {
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
+            let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
+            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, _ => async_runtime_latency::adapters::busypoll };
+            let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(2) });
+            tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            h
         }
         (other, _) => panic!("unknown runtime {other}"),
     };

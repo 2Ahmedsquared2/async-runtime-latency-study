@@ -9,6 +9,8 @@ pub struct Uneven { pub measured: Histogram<u64>, pub censored: Histogram<u64> }
 
 /// Probe period for `uneven`.
 const PROBE_PERIOD: Duration = Duration::from_micros(100);
+/// TCP_NODELAY for echo_tokio (knob "nodelay"; default true = harness baseline).
+pub static NODELAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Histogram helper: 1 ns .. 60 s, 3 significant figures.
 pub fn hist() -> Histogram<u64> {
@@ -190,7 +192,7 @@ pub async fn echo_tokio(size: usize, dur: Duration) -> Histogram<u64> {
         }
     });
     let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let _ = c.set_nodelay(true);
+    let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
     let mut b = vec![1u8; size];
     let mut h = hist();
     let start = Instant::now();

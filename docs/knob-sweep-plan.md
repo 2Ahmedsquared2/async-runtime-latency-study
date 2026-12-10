@@ -129,3 +129,7 @@ Assumptions: 5 runtimes (tokio, smol, compio, glommio, monoio) + busy-poll contr
 | EBS gp3 + data transfer | - | ~$0.50 |
 | **Total** | **~23-46 h wall** | **~$11.0-20.6** |
 The paired setup exceeds the approved $15 cap; recommended: split mode (~$11.0), or paired only for echo64 (~$13). Placeholders: per-cell time and trial count are estimates, not AWS measurements. All AWS work goes through the AWS Reason, after Ahmed's approval.
+
+## Adapters and v2 LOCAL pilot (all five runtimes + no-runtime control)
+New runners: `glommio-knob` (pin_core, spin_before_park_us, nodelay), `monoio-knob` (pin_core, driver=uring|legacy, entries, nodelay), `compio-knob` (pin_core, event_interval, nodelay), `busypoll` (pin_core, busy_poll_us = SO_BUSY_POLL, nodelay); `tokio-knob` gains `nodelay`. Unknown keys are refused. Trials: `configs/knob-sweep/pilot2-local.trials`; data: `results/v2-pilot/` (LOCAL, 2-vCPU cloud VM, 3 runs/cell, direction only); table: `results/v2-pilot/summary.md`.
+TCP_NODELAY check: tokio echo64 p50 is 1131 µs with nodelay on and 1154 µs with it off, so nodelay is not the cause. The likely cause is `echo_tokio`'s paced `sleep_until` hitting tokio's 1 ms timer wheel (tokio timer1ms also overshoots by about 73 µs). The tokio echo comparison should use an unpaced loop before it is published.
