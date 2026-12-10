@@ -13,6 +13,6 @@ description = "AWS instance/volume/ami/sg/subnet ids"
 regex = '''\b((?:i|vol|ami|sg|subnet|vpc|eni)-[0-9a-f]{8,17})\b'''
 secretGroup = 1
 
-# tests/sh feeds fake ID-shaped strings to the scripts on purpose
+# tests/sh feeds fake ID-shaped strings on purpose; data/*.json holds base64 HdrHistogram blobs that trip the aws-access-token rule
 [allowlist]
-paths = ['''^tests/sh/''']
+paths = ['''^tests/sh/''', '''^data/.*\.json$''']

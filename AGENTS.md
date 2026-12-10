@@ -22,7 +22,7 @@ Layout:
 
 ## 4. gitleaks before every commit
 - Install the hook before committing: `pre-commit install`. Run `gitleaks git --staged` before every commit.
-- CI runs gitleaks on the full history (`.github/workflows/secret-scan.yml`); a finding blocks merge.
+- GitHub Actions is disabled (billing); there is no CI. `scripts/local-checks.sh` runs gitleaks on the full history (gitleaks must be installed or the script fails); a finding blocks merge.
 - On any hit: stop, do not push, report to CTO. Rotate first, then purge history.
 
 ## 5. Change only what you were asked to
@@ -37,13 +37,13 @@ Layout:
 - Every AWS launch must terminate its instance (`aws_run.sh` uses an EXIT trap and shutdown-terminates). Never log secrets or personal data.
 
 ## 8. Dependencies
-- Add a crate only if needed; check maintenance, licence, advisories. Commit `Cargo.lock` and build with `--locked`. Pin GitHub Actions to full commit SHAs.
+- Add a crate only if needed; check maintenance, licence, advisories. Commit `Cargo.lock` and build with `--locked`. If GitHub Actions is re-enabled, pin actions to full commit SHAs.
 
 ## 9. Git workflow
 - Never push to main. One small focused PR per change. Run the local checks (section 13) before every push.
 
 ## 10. Review before merge
-- Every PR is reviewed by CI/CD and passes its gate (gitleaks on diff + history, AGENTS.md from template, .gitignore, hook, CI secret-scan). No self-merge without that verdict.
+- Every PR is reviewed by CI/CD and passes its gate (gitleaks on diff + history, AGENTS.md from template, .gitignore, hook, local checks). No self-merge without that verdict.
 
 ## 11. Forbidden repos
 - Never touch any strat-xyz repo (clone, push, PR, review, merge, close) without Ahmed's explicit OK for that task.
@@ -52,12 +52,14 @@ Layout:
 - Leaks and blockers: report to CTO immediately. AWS resources are created or changed only by the AWS Reason.
 
 ## 13. Done means verified
-Local checks (same as CI):
+Local checks (there is no CI): run `scripts/local-checks.sh` before every PR. It runs:
 
 ```sh
 cargo clippy --release --all-targets --locked -- -D warnings
+cargo build --release --locked
 cargo test --release --locked
-gitleaks detect --config .gitleaks.toml --redact
+./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 <tmpfile>   # smoke test
+gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
 ```
 
 Never claim done without running these and quoting command + result. Say what was not verified.
