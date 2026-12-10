@@ -26,12 +26,14 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
     let s = &c.settings;
     let mut b = match s.get("flavor").and_then(Value::as_str) {
         Some("multi_thread") => tokio::runtime::Builder::new_multi_thread(),
-        Some("current_thread" | "current_thread_per_core") => tokio::runtime::Builder::new_current_thread(),
+        Some("current_thread_per_core") => return Err("current_thread_per_core (one runtime per core) is not applied by this harness yet".into()),
+        Some("current_thread") => tokio::runtime::Builder::new_current_thread(),
         f => return Err(format!("unknown flavor {f:?}")),
     };
     for (k, v) in s {
         match k.as_str() {
-            "flavor" | "pinned" | "pinned_cores" | "runtimes" | "so_reuseport" | "cfg" => {}
+            "flavor" | "pinned" | "pinned_cores" | "cfg" => {}
+            "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }
             "event_interval" => { b.event_interval(num(v, n, k)? as u32); }
             "global_queue_interval" => { b.global_queue_interval(num(v, n, k)? as u32); }
@@ -46,5 +48,47 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
             _ => return Err(format!("unsupported tokio setting {k}={v}")),
         }
     }
+    if s.get("pinned") == Some(&Value::Bool(true)) {
+        // one worker per core, round robin over the cores this process may use
+        let ids = core_affinity::get_core_ids().unwrap_or_default();
+        if ids.is_empty() { return Err("pinned=true but no core ids are available".into()); }
+        let force_fail = forced_pin_fail("worker");
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        b.on_thread_start(move || {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if force_fail || !core_affinity::set_for_current(ids[i % ids.len()]) {
+                eprintln!("tuned config refused: could not pin worker {i}");
+                std::process::exit(2);
+            }
+        });
+    }
     b.enable_all().build().map_err(|e| e.to_string())
+}
+
+/// How the config pins threads, for the output record. For `pinned_cores: 1`
+/// (current_thread) the caller pins the thread that calls `block_on`.
+pub fn pin_mode(c: &TunedConfig) -> &'static str {
+    let s = &c.settings;
+    if s.get("pinned") == Some(&Value::Bool(true)) { "per_worker_round_robin" }
+    else if s.get("pinned_cores").is_some() { "block_on_thread" }
+    else { "none" }
+}
+
+/// Allocator this binary links: "mimalloc" with the `mimalloc` feature, else "system".
+pub fn linked_allocator() -> &'static str {
+    if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" }
+}
+
+/// Refuse a config whose allocator differs from the one this binary links.
+pub fn check_allocator(c: &TunedConfig) -> Result<(), String> {
+    let have = linked_allocator();
+    if c.allocator == have { Ok(()) } else {
+        Err(format!("config requests allocator {} but this binary links {have}; build with --features {}", c.allocator, c.allocator))
+    }
+}
+
+/// Test hook: `ARL_FORCE_PIN_FAIL=worker|block_on` makes that pin attempt fail,
+/// so the refusal path can be tested on machines where pinning always works.
+pub fn forced_pin_fail(which: &str) -> bool {
+    std::env::var("ARL_FORCE_PIN_FAIL").map(|v| v == which).unwrap_or(false)
 }

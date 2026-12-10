@@ -1,16 +1,22 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
+//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[allow(dead_code)]
 mod analysis;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use async_runtime_latency::workloads as wl_lib;
 
 use hdrhistogram::Histogram;
 use std::time::{Duration, Instant};
 
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
+
+static NOTIFIER_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram<u64>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
@@ -29,14 +35,21 @@ macro_rules! workloads {
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
                 measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }).await }
             "wake" => {
-                // cross-thread: OS thread notifies, task measures notify->poll
+                // Latency item 7: one long-lived notifier thread; it stamps the time, then
+                // notifies. The task reads the stamp after waking (no blocking recv on the executor).
                 let ev = std::sync::Arc::new(event_listener::Event::new());
-                measure($w, $m, || { let ev = ev.clone(); async move {
-                    let l = ev.listen();
-                    let ev2 = ev.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || { let t = Instant::now(); ev2.notify(1); tx.send(t).unwrap(); });
-                    l.await; let now = Instant::now(); let t = rx.recv().unwrap(); now.duration_since(t).as_nanos() as u64 } }).await
+                let stamp = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let base = Instant::now();
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let (ev2, st2) = (ev.clone(), stamp.clone());
+                NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let th = std::thread::spawn(move || { for () in rx {
+                    st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
+                let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
+                    l.await; let now = base.elapsed().as_nanos() as u64;
+                    now.saturating_sub(stamp.load(std::sync::atomic::Ordering::Acquire)) } }).await;
+                drop(tx); th.join().unwrap();
+                h
             }
             w @ ("echo64" | "echo4k") => {
                 let size = if w == "echo64" { 64 } else { 4096 };
@@ -83,6 +96,8 @@ fn main() {
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
+    let mut tuned_meta: Option<serde_json::Value> = None;
+    let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
@@ -101,36 +116,83 @@ fn main() {
             } else {
                 tokio::runtime::Builder::new_current_thread()
             };
-            builder.enable_all().build().unwrap().block_on(async {
+            let u = builder.enable_all().build().unwrap().block_on(async {
                 let _ = wl_lib::uneven_tokio(w).await;
                 wl_lib::uneven_tokio(m).await
+            });
+            cens = Some(u.censored); u.measured
+        }
+        ("tokio-mt" | "tokio-ct", "echo64" | "echo4k") => {
+            let size = if wl == "echo64" { 64 } else { 4096 };
+            let mut builder = if rt == "tokio-mt" { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
+            builder.enable_all().build().unwrap().block_on(async {
+                let _ = wl_lib::echo_tokio(size, w).await;
+                wl_lib::echo_tokio(size, m).await
             })
+        }
+        ("smol", "echo64" | "echo4k") => {
+            let size = if wl == "echo64" { 64 } else { 4096 };
+            smol::block_on(async { let _ = wl_lib::echo_smol(size, w).await; wl_lib::echo_smol(size, m).await })
         }
         ("smol", "fanout64") => smol::block_on(async {
             let _ = wl_lib::fanout_smol(64, w).await;
             wl_lib::fanout_smol(64, m).await
         }),
-        ("smol", "uneven") => smol::block_on(async {
+        ("smol", "uneven") => { let u = smol::block_on(async {
             let _ = wl_lib::uneven_smol(w).await;
             wl_lib::uneven_smol(m).await
-        }),
+        }); cens = Some(u.censored); u.measured }
         ("tokio-mt", _) => tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
         ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+        ("tokio-tuned", _) => {
+            // Step 2: tuned tier from a frozen config (spec B1); use case from TUNED_UC.
+            let uc = std::env::var("TUNED_UC").unwrap_or_else(|_| { eprintln!("tokio-tuned needs TUNED_UC=u1..u6"); std::process::exit(2) });
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+            let c = async_runtime_latency::tuned_rt::load_frozen(&root.join("FROZEN.lock"), &root.join("tuned"), "tokio", &uc)
+                .unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            async_runtime_latency::tuned_rt::check_allocator(&c).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            let pin = async_runtime_latency::tuned_rt::pin_mode(&c);
+            if pin == "block_on_thread" {
+                let ok = core_affinity::get_core_ids().and_then(|v| v.first().copied()).map(core_affinity::set_for_current).unwrap_or(false);
+                if !ok || async_runtime_latency::tuned_rt::forced_pin_fail("block_on") { eprintln!("tuned config refused: could not pin the block_on thread"); std::process::exit(2); }
+            }
+            let sha = async_runtime_latency::freeze::lock_line(&root.join("tuned"), &format!("tokio/{uc}.json")).unwrap();
+            tuned_meta = Some(serde_json::json!({ "tuned_uc": uc, "config_sha256": &sha[..64], "pinned": pin,
+                "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            eprintln!("tuned config tokio/{uc} frozen");
+            match wl {
+                "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
+                "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
+                "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
+                    r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
+                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+            }
+        }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
             // still has to type-check, so it gets tokio types but is refused first.
             if wl.starts_with("echo") || wl == "fanout64" || wl == "uneven" { eprintln!("runtime ours: {wl} not supported yet (no I/O driver)"); std::process::exit(2); }
-            let core = std::env::var("OURS_CORE").ok().map(|c| c.parse().expect("OURS_CORE must be a core index")).unwrap_or(0);
+            // Latency item 6: never core 0 (it usually takes IRQs); default 1, matching run_matrix's PIN.
+            let core: usize = std::env::var("OURS_CORE").ok().map(|c| c.parse().expect("OURS_CORE must be a core index")).unwrap_or(1);
+            if core == 0 { eprintln!("runtime ours: OURS_CORE=0 refused (IRQ core); use the PIN core"); std::process::exit(2); }
             let r = tpc::Runtime::new(tpc::Config { core: Some(core), ..tpc::Config::default() });
             eprintln!("runtime ours: pin = {:?}", r.pin());
+            if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
-    let o = async_runtime_latency::summarize(rt, wl, &h);
+    if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_threads={}", NOTIFIER_THREADS.load(std::sync::atomic::Ordering::Relaxed)); }
+    let mut o = match cens {
+        Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
+        None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
+    };
+    if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }

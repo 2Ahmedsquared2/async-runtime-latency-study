@@ -25,5 +25,5 @@ print(json.dumps({
  "clocksource":sh("cat /sys/devices/system/clocksource/clocksource0/current_clocksource"),
  "rustc":sh("rustc -V"),"cargo_lock_sha256":sh("sha256sum Cargo.lock | cut -c1-64"),
  "git_commit":sh("git rev-parse HEAD"),"profile":"release lto=fat codegen-units=1",
- "pin":os.environ.get("PIN",""),"runs":os.environ.get("RUNS","10"),"warmup_s":os.environ.get("WARMUP_S","5"),"measure_s":os.environ.get("MEASURE_S","30")},indent=1))
+ "pin":os.environ.get("PIN",""),"ours_core":os.environ.get("OURS_CORE",""),"runs":os.environ.get("RUNS","10"),"warmup_s":os.environ.get("WARMUP_S","5"),"measure_s":os.environ.get("MEASURE_S","30")},indent=1))
 PY
