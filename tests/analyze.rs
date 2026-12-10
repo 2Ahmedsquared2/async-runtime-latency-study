@@ -155,3 +155,20 @@ fn missing_max_is_na_not_zero_and_small_n_bootstrap_is_na() {
     assert_eq!((f[10], f[11]), ("NA", "NA"), "{l}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn primary_needs_all_planned_pairs_and_enough_samples() {
+    let d = std::env::temp_dir().join(format!("analyze_plan_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for i in 1..=6u32 { write(&d, "smol", "wake", i, 1000 + 13 * i as u64); write(&d, "tokio-mt", "wake", i, 700 + 9 * i as u64); }
+    let pre = d.join("pre.txt");
+    std::fs::write(&pre, "wake/p99/tokio-mt-vs-smol\n").unwrap();
+    let (_, s, err) = run_analyze(&["--compare", d.to_str().unwrap(), "tokio-mt", "smol", "--prereg", pre.to_str().unwrap()]);
+    let l = s.lines().find(|l| l.starts_with("wake/p99/")).unwrap_or_else(|| panic!("{s}{err}"));
+    assert!(l.contains(",primary,p99,0,NA,1.000000") && l.ends_with(",none"), "6 of 10 planned pairs: {l}");
+    assert!(err.contains("incomplete"), "{err}");
+    // p99 floor: n(1-p) >= 10 means 1000 samples; 999 is unsupported
+    use async_runtime_latency::analysis::tail_supported;
+    assert!(!tail_supported(999, 0.99) && tail_supported(1000, 0.99));
+    let _ = std::fs::remove_dir_all(&d);
+}
