@@ -34,3 +34,10 @@ o=subprocess.run(["bash","scripts/round2_all.sh"],capture_output=True,text=True,
 o=subprocess.run(["python3","scripts/round2_analysis.py",q,"--workloads","spawn","--reps","10"],capture_output=True,text=True).stdout
 assert "partial 6/10" in o, o
 print("OK-py3")
+import sys as _s; _s.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+import round2_analysis as _a
+_h, _w = _a.host_info([{"host": "x86_64-2cpu-X"}])
+assert "2cpu" in _h and "WARNING" in _w
+_h, _w = _a.host_info([{"host": "x86_64-8cpu-X"}])
+assert _w == ""
+print("OK-py4")
