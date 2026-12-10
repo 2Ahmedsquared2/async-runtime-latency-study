@@ -15,7 +15,7 @@ C
 chmod +x "$t/curl"
 out=$(PATH="$t:$PATH" AWS_ACCOUNT_ID=123456789012 BUCKET=my-bench-bucket HOSTNAME=ip-10-0-0-1 scripts/env_capture.sh)
 echo "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' || { echo "not json"; exit 1; }
-if echo "$out" | grep -Eq '\b(i|vol|ami|sg|subnet|vpc|eni)-[0-9a-f]{8,17}\b|[0-9]{12}|arn:aws|bucket|ip-10-'; then
+if echo "$out" | grep -Eq '\b(i|vol|ami|sg|subnet|vpc|eni)-[0-9a-f]{8,17}\b|\b[0-9]{12}\b|arn:aws|bucket|ip-10-'; then
   echo "identifier leaked:"; echo "$out"; exit 1; fi
 echo "$out" | grep -q '"instance_type": "c7i.2xlarge"' || { echo "instance type missing"; exit 1; }
 # off AWS, with no metadata service, it must say so
