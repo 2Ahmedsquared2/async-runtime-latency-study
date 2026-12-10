@@ -15,7 +15,7 @@ fn pilot_summary_flags_noisy_cells_and_reports_max_raw() {
     let out = Command::new(env!("CARGO_BIN_EXE_analyze")).args(["--pilot", d.to_str().unwrap()]).output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{s}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(s.starts_with("runtime,workload,n_runs,samples_min,p99_median,"), "{s}");
+    assert!(s.starts_with("runtime,workload,n_runs,samples_min,p50_median,"), "{s}");
     assert!(s.contains("tokio-mt,wake,3,1000000,50,"), "{s}");
     let ours = s.lines().find(|l| l.starts_with("ours,wake")).unwrap();
     assert!(ours.contains(",true,701,"), "{ours}");
@@ -35,7 +35,7 @@ fn full_summary_reports_median_cis_iqr_robust_cv_and_sample_counts() {
                 "p99_ci_boot_hi", "p99_iqr", "p99_robust_cv"] {
         assert!(header.split(',').any(|c| c == col), "missing {col}: {header}");
     }
-    let row = s.lines().find(|l| l.starts_with(",105.5,102,109,")).unwrap_or_else(|| panic!("{s}"));
+    let row = s.lines().find(|l| l.starts_with("smol,wake,10,1000000,") && l.contains(",105.5,102,109,")).unwrap_or_else(|| panic!("{s}"));
     assert!(!row.is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
