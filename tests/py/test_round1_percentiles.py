@@ -30,4 +30,15 @@ class P999(unittest.TestCase):
     def test_high_count_kept(self):
         rows = [dict(R("1000"), count="200000") for _ in range(3)]
         self.assertIsNotNone(r.summarize(rows, 50, 1)[0]["p999_ns"][0])
+    def test_edge_pinned(self):
+        lo = [dict(R("1000"), count="99999") for _ in range(3)]
+        hi = [dict(R("1000"), count="100000") for _ in range(3)]
+        self.assertIsNone(r.summarize(lo, 50, 1)[0]["p999_ns"][0])
+        self.assertIsNotNone(r.summarize(hi, 50, 1)[0]["p999_ns"][0])
+    def test_any_short_run_flags(self):
+        rows = [dict(R("1000"), count=c) for c in ("200000", "200000", "50000")]
+        self.assertIsNone(r.summarize(rows, 50, 1)[0]["p999_ns"][0])
+    def test_missing_count_na(self):
+        s = r.summarize([R("1000") for _ in range(3)], 50, 1)[0]
+        self.assertIsNone(s["p999_ns"][0]); self.assertIn("n/a", r.table([s]))
 if __name__ == "__main__": unittest.main()
