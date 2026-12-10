@@ -78,6 +78,16 @@ pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
         if due >= start + dur {
             break;
         }
+        // Bounded backlog: past the deadline, record every remaining due probe as
+        // censored at (now - due), a lower bound, and stop instead of draining.
+        if Instant::now() >= start + dur {
+            let now = Instant::now();
+            while start + PROBE_PERIOD * k < start + dur {
+                h.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                k += 1;
+            }
+            break;
+        }
         tokio::time::sleep_until(due.into()).await;
         let _ = tokio::spawn(async {}).await;
         h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
@@ -135,6 +145,16 @@ pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
     loop {
         let due = start + PROBE_PERIOD * k;
         if due >= start + dur {
+            break;
+        }
+        // Bounded backlog: past the deadline, record every remaining due probe as
+        // censored at (now - due), a lower bound, and stop instead of draining.
+        if Instant::now() >= start + dur {
+            let now = Instant::now();
+            while start + PROBE_PERIOD * k < start + dur {
+                h.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                k += 1;
+            }
             break;
         }
         if Instant::now() < due {

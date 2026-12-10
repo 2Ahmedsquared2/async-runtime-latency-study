@@ -12,10 +12,13 @@ BIN=${BIN:-target/release/async-runtime-latency}; DATA_DIR=${DATA_DIR:-data}
 REPLAY_BIN=${REPLAY_BIN:-target/release/hl_replay}; HL_RECORDING=${HL_RECORDING:-tests/fixtures/hl_sample.jsonl}
 OUT="$DATA_DIR/${HOST_LABEL}/$( [ -n "$PIN" ] && echo pinned || echo unpinned )"
 mkdir -p "$OUT"
+# Latency item 6: ours pins to the first PIN core (never 0), same as the baselines.
+first=$(echo "$PIN" | sed -n 's/.*-c[ ]*\([0-9]*\).*/\1/p'); [ -z "$first" ] || [ "$first" = 0 ] && first=1
+export OURS_CORE=${OURS_CORE:-$first}
 if [ ! -f "$OUT/order.txt" ]; then
   SEED=${SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   echo "$SEED" > "$OUT/seed.txt"
-  PIN="$PIN" RUNS="$RUNS" WARMUP_S="$WARMUP_S" MEASURE_S="$MEASURE_S" scripts/env_capture.sh > "$OUT/environment.json"
+  PIN="$PIN" OURS_CORE="$OURS_CORE" RUNS="$RUNS" WARMUP_S="$WARMUP_S" MEASURE_S="$MEASURE_S" scripts/env_capture.sh > "$OUT/environment.json"
   python3 - "$SEED" "$RUNS" > "$OUT/order.txt" <<'PY'
 import random, sys
 seed, runs = int(sys.argv[1]), int(sys.argv[2])

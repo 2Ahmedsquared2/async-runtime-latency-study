@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
+//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[allow(dead_code)]
@@ -15,6 +15,8 @@ use hdrhistogram::Histogram;
 use std::time::{Duration, Instant};
 
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
+
+static NOTIFIER_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram<u64>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
@@ -33,14 +35,21 @@ macro_rules! workloads {
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
                 measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }).await }
             "wake" => {
-                // cross-thread: OS thread notifies, task measures notify->poll
+                // Latency item 7: one long-lived notifier thread; it stamps the time, then
+                // notifies. The task reads the stamp after waking (no blocking recv on the executor).
                 let ev = std::sync::Arc::new(event_listener::Event::new());
-                measure($w, $m, || { let ev = ev.clone(); async move {
-                    let l = ev.listen();
-                    let ev2 = ev.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || { let t = Instant::now(); ev2.notify(1); tx.send(t).unwrap(); });
-                    l.await; let now = Instant::now(); let t = rx.recv().unwrap(); now.duration_since(t).as_nanos() as u64 } }).await
+                let stamp = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let base = Instant::now();
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let (ev2, st2) = (ev.clone(), stamp.clone());
+                NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let th = std::thread::spawn(move || { for () in rx {
+                    st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
+                let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
+                    l.await; let now = base.elapsed().as_nanos() as u64;
+                    now.saturating_sub(stamp.load(std::sync::atomic::Ordering::Acquire)) } }).await;
+                drop(tx); th.join().unwrap();
+                h
             }
             w @ ("echo64" | "echo4k") => {
                 let size = if w == "echo64" { 64 } else { 4096 };
@@ -166,13 +175,16 @@ fn main() {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
             // still has to type-check, so it gets tokio types but is refused first.
             if wl.starts_with("echo") || wl == "fanout64" || wl == "uneven" { eprintln!("runtime ours: {wl} not supported yet (no I/O driver)"); std::process::exit(2); }
-            let core = std::env::var("OURS_CORE").ok().map(|c| c.parse().expect("OURS_CORE must be a core index")).unwrap_or(0);
+            // Latency item 6: never core 0 (it usually takes IRQs); default 1, matching run_matrix's PIN.
+            let core: usize = std::env::var("OURS_CORE").ok().map(|c| c.parse().expect("OURS_CORE must be a core index")).unwrap_or(1);
+            if core == 0 { eprintln!("runtime ours: OURS_CORE=0 refused (IRQ core); use the PIN core"); std::process::exit(2); }
             let r = tpc::Runtime::new(tpc::Config { core: Some(core), ..tpc::Config::default() });
             eprintln!("runtime ours: pin = {:?}", r.pin());
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
+    if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_threads={}", NOTIFIER_THREADS.load(std::sync::atomic::Ordering::Relaxed)); }
     let mut o = serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap();
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
