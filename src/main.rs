@@ -1,6 +1,8 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
 //! runtimes: tokio-mt, tokio-ct, smol ; workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k
+#[allow(dead_code)]
+mod analysis;
 use hdrhistogram::Histogram;
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -85,7 +87,7 @@ fn main() {
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
         "tokio-ct" => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
-        "smol" => smol::block_on(async { workloads!(smol_spawn, smol_detach, |d| smol::Timer::after(d), smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
+        "smol" => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         other => panic!("unknown runtime {other}"),
     };
     let mut buf = Vec::new();
