@@ -1,0 +1,17 @@
+{
+  "runtime": "compio",
+  "use_case": "u1",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "per_core_dispatcher": true,
+    "ring_capacity": 256,
+    "sqpoll": true,
+    "sqpoll_idle_ms": 2000,
+    "sqpoll_thread": "separate_core",
+    "coop_taskrun": true,
+    "event_interval": 1,
+    "capability_probe": true
+  },
+  "rationale": "Lowest-latency submit path; SQPOLL thread on its own core. Cell recorded 'not run' if io_uring/SQPOLL refused."
+}

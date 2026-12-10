@@ -1,0 +1,15 @@
+{
+  "runtime": "tokio",
+  "use_case": "u3",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "flavor": "multi_thread",
+    "worker_threads": "N",
+    "pinned": true,
+    "disable_lifo_slot": true,
+    "global_queue_interval": 13,
+    "cfg": "tokio_unstable"
+  },
+  "rationale": "Uneven load needs stealing; LIFO slot disabled because a task in it cannot be stolen."
+}
