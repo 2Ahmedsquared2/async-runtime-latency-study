@@ -203,9 +203,10 @@ pub enum Verdict {
 
 /// Pre-registered hypothesis (reworded per Math review 0e012bfe):
 /// "On workload W, tier T, metric M, runtime A's M is at least X% lower than
-/// B's. One-sided paired Wilcoxon on log ratios, Holm-adjusted. Supported if
-/// adjusted p < alpha and the HL ratio upper bound is below (1 - X); refuted if
-/// the interval excludes that improvement; otherwise inconclusive."
+/// B's. One-sided paired Wilcoxon on log ratios shifted by ln(1 - X), Holm-
+/// adjusted. Supported if adjusted p < alpha and the HL ratio upper bound is
+/// below (1 - X); refuted if the lower bound is above (1 - X); otherwise
+/// inconclusive." (verdict fix: Math review 39c597b1 #3)
 #[derive(Debug, Clone)]
 pub struct Hypothesis {
     pub id: &'static str,
@@ -230,11 +231,38 @@ impl Hypothesis {
     }
 }
 
-/// Exact distribution-free interval for the HL ratio using the Walsh-average
-/// order statistics: with n = 10 the one-sided 95% critical count is 10, so the
-/// upper bound is the (N - 10)-th sorted Walsh average (N = 55). For other n
-/// a conservative fallback uses the largest Walsh average.
-pub fn hl_ratio_upper_bound(log_diffs: &[f64]) -> f64 {
+/// Largest c with P(T <= c) <= alpha under the exact Wilcoxon signed-rank
+/// null for n untied pairs (Math review 39c597b1 #3). `None` when even
+/// T = 0 has probability above alpha (n < 5 at 0.05): the bound is unattainable.
+pub fn wilcoxon_critical_count(n: usize, alpha: f64) -> Option<usize> {
+    let max = n * (n + 1) / 2;
+    let mut ways = vec![0f64; max + 1];
+    ways[0] = 1.0;
+    for r in 1..=n {
+        for t in (r..=max).rev() {
+            ways[t] += ways[t - r];
+        }
+    }
+    let total = 2f64.powi(n as i32);
+    let mut cum = 0.0;
+    let mut best = None;
+    for (c, w) in ways.iter().enumerate() {
+        cum += w;
+        if cum / total <= alpha + 1e-12 {
+            best = Some(c);
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// Exact distribution-free (lower, upper) bounds of the HL ratio from the
+/// Walsh-average order statistics: each is a one-sided (1 - alpha) bound.
+/// The upper bound is the (N - c)-th Walsh average, 1-indexed. `None` when
+/// the bound is unattainable at this n.
+pub fn hl_ratio_bounds(log_diffs: &[f64], alpha: f64) -> Option<(f64, f64)> {
+    let c = wilcoxon_critical_count(log_diffs.len(), alpha)?;
     let mut walsh = Vec::new();
     for i in 0..log_diffs.len() {
         for j in i..log_diffs.len() {
@@ -243,28 +271,20 @@ pub fn hl_ratio_upper_bound(log_diffs: &[f64]) -> f64 {
     }
     walsh.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n_w = walsh.len();
-    // Critical values (one-sided 0.05) of Wilcoxon T for n = 6..=10.
-    let c = match log_diffs.len() {
-        6 => 2,
-        7 => 3,
-        8 => 5,
-        9 => 8,
-        10 => 10,
-        _ => 0,
-    };
-    walsh[n_w - 1 - c].exp()
+    Some((walsh[c].exp(), walsh[n_w - 1 - c].exp()))
 }
 
-/// Three-way verdict from an adjusted p and the HL upper bound.
-pub fn verdict(adjusted_p: f64, hl_upper: f64, min_effect: f64, alpha: f64) -> Verdict {
+/// Three-way verdict (Math review 39c597b1 #3). `p` must be the Holm-adjusted
+/// margin-shifted p-value and `bounds` computed at the matching level.
+/// Supported: p < alpha and upper bound < 1 - X. Refuted: lower bound > 1 - X
+/// (the X% improvement is excluded). Otherwise, or with no attainable bound,
+/// Inconclusive.
+pub fn verdict(adjusted_p: f64, bounds: Option<(f64, f64)>, min_effect: f64, alpha: f64) -> Verdict {
     let target = 1.0 - min_effect;
-    if adjusted_p < alpha && hl_upper < target {
-        Verdict::Supported
-    } else if hl_upper >= target && adjusted_p >= alpha && hl_upper > 1.0 {
-        // Interval reaches no improvement at all and beyond: improvement excluded.
-        Verdict::Refuted
-    } else {
-        Verdict::Inconclusive
+    match bounds {
+        Some((_, hi)) if adjusted_p < alpha && hi < target => Verdict::Supported,
+        Some((lo, _)) if lo > target => Verdict::Refuted,
+        _ => Verdict::Inconclusive,
     }
 }
 
@@ -272,20 +292,24 @@ pub fn verdict(adjusted_p: f64, hl_upper: f64, min_effect: f64, alpha: f64) -> V
 #[derive(Debug, Clone)]
 pub struct PairedResult {
     pub stat: TailStat,
+    /// One-sided p for "ratio <= 1 - X": Wilcoxon on log ratios shifted by -ln(1 - X).
     pub p_value: f64,
     pub hl_ratio: f64,
-    pub hl_upper: f64,
+    /// Exact HL ratio bounds at `alpha`; `None` if unattainable at this n.
+    pub bounds: Option<(f64, f64)>,
 }
 
-pub fn compare(a: &[RunSummary], b: &[RunSummary], stat: TailStat) -> PairedResult {
+pub fn compare(a: &[RunSummary], b: &[RunSummary], stat: TailStat, min_effect: f64, alpha: f64) -> PairedResult {
     let av: Vec<f64> = a.iter().map(|r| r.tail(stat)).collect();
     let bv: Vec<f64> = b.iter().map(|r| r.tail(stat)).collect();
     let d = log_ratios(&av, &bv);
+    let shift = (1.0 - min_effect).ln();
+    let shifted: Vec<f64> = d.iter().map(|x| x - shift).collect();
     PairedResult {
         stat,
-        p_value: wilcoxon_signed_rank(&d, Alternative::Less),
+        p_value: wilcoxon_signed_rank(&shifted, Alternative::Less),
         hl_ratio: hodges_lehmann_ratio(&d),
-        hl_upper: hl_ratio_upper_bound(&d),
+        bounds: hl_ratio_bounds(&d, alpha),
     }
 }
 
@@ -340,10 +364,10 @@ mod tests {
         let b: Vec<_> = (0..10).map(|i| run(1000.0 + 13.0 * i as f64, 5e4)).collect();
         let a: Vec<_> = b.iter().enumerate()
             .map(|(i, r)| run(r.p99 * (0.78 + 0.004 * i as f64), 5e4)).collect();
-        let res = compare(&a, &b, TailStat::P99);
+        let res = compare(&a, &b, TailStat::P99, 0.10, 0.05);
         assert!(res.hl_ratio < 0.82 && res.hl_ratio > 0.78);
         let adj = holm_adjust(&[res.p_value, 0.5]);
-        assert_eq!(verdict(adj[0], res.hl_upper, 0.10, 0.05), Verdict::Supported);
+        assert_eq!(verdict(adj[0], res.bounds, 0.10, 0.05), Verdict::Supported);
     }
 
     #[test]
@@ -351,8 +375,8 @@ mod tests {
         let b: Vec<_> = (0..10).map(|i| run(1000.0 + 13.0 * i as f64, 5e4)).collect();
         let a: Vec<_> = b.iter().enumerate()
             .map(|(i, r)| run(r.p99 * if i % 2 == 0 { 1.03 } else { 0.97 }, 5e4)).collect();
-        let res = compare(&a, &b, TailStat::P999);
-        assert_ne!(verdict(res.p_value, res.hl_upper, 0.10, 0.05), Verdict::Supported);
+        let res = compare(&a, &b, TailStat::P999, 0.10, 0.05);
+        assert_ne!(verdict(res.p_value, res.bounds, 0.10, 0.05), Verdict::Supported);
     }
 
     #[test]
@@ -375,5 +399,40 @@ mod tests {
             runtime_a: "tokio", runtime_b: "smol", min_effect: 0.10 };
         let s = h.statement();
         assert!(s.contains("at least 10% lower") && s.contains("inconclusive"));
+    }
+
+    #[test]
+    fn math3_noisy_no_effect_cell_is_inconclusive() {
+        // Math review 39c597b1 #3: a noisy cell with no effect used to return Refuted.
+        let b: Vec<_> = (0..10).map(|_| run(1000.0, 5e4)).collect();
+        let f = [1.6, 0.7, 1.3, 0.8, 1.5, 0.9, 1.2, 1.4, 0.75, 1.1];
+        let a: Vec<_> = f.iter().map(|&x| run(1000.0 * x, 5e4)).collect();
+        let res = compare(&a, &b, TailStat::P99, 0.10, 0.05);
+        assert_eq!(verdict(res.p_value, res.bounds, 0.10, 0.05), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn math3_clearly_slower_is_refuted_and_margin_shifts_p() {
+        let b: Vec<_> = (0..10).map(|i| run(1000.0 + 13.0 * i as f64, 5e4)).collect();
+        let a: Vec<_> = b.iter().enumerate()
+            .map(|(i, r)| run(r.p99 * (1.40 + 0.004 * i as f64), 5e4)).collect();
+        let res = compare(&a, &b, TailStat::P99, 0.10, 0.05);
+        assert_eq!(verdict(res.p_value, res.bounds, 0.10, 0.05), Verdict::Refuted);
+        // 5% faster: p for "theta < 0" is tiny, but "at least 10% lower" must not be supported.
+        let c: Vec<_> = b.iter().enumerate()
+            .map(|(i, r)| run(r.p99 * (0.95 + 0.001 * i as f64), 5e4)).collect();
+        let res = compare(&c, &b, TailStat::P99, 0.10, 0.05);
+        assert!(res.p_value > 0.5, "margin-shifted p {}", res.p_value);
+        assert_ne!(verdict(res.p_value, res.bounds, 0.10, 0.05), Verdict::Supported);
+    }
+
+    #[test]
+    fn math3_exact_critical_counts_and_small_n_unattainable() {
+        assert_eq!(wilcoxon_critical_count(4, 0.05), None);
+        let want = [(5, 0), (6, 2), (7, 3), (8, 5), (9, 8), (10, 10), (11, 13), (12, 17)];
+        for (n, c) in want {
+            assert_eq!(wilcoxon_critical_count(n, 0.05), Some(c), "n={n}");
+        }
+        assert!(hl_ratio_bounds(&[-0.1, -0.2, -0.3], 0.05).is_none());
     }
 }
