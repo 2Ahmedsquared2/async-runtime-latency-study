@@ -4,6 +4,7 @@
 pub mod fakex;
 pub mod hl;
 pub mod replay;
+pub mod tpc;
 pub mod workloads;
 
 use hdrhistogram::Histogram;
