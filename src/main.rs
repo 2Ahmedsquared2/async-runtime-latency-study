@@ -2,6 +2,8 @@
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
 //! runtimes: tokio-mt, tokio-ct, smol
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
+#[allow(dead_code)]
+mod analysis;
 use async_runtime_latency::workloads as wl_lib;
 mod tuned_config;
 use hdrhistogram::Histogram;
