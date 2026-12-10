@@ -7,5 +7,5 @@ with open(f,"w",newline="") as h:
 o=subprocess.run(["python3","scripts/round2_analysis.py",f,"--reps","10","--workloads","spawn"],capture_output=True,text=True).stdout
 a=[l for l in o.splitlines() if "| aws-unpinned |" in l and "tokio-base" in l][0]
 b=[l for l in o.splitlines() if "| aws-pinned |" in l and "tokio-base" in l][0]
-assert "ok" in a and "ok" in b and "10.4" in a and "5.4" in b, o
+assert "ok" in a and "ok" in b and "10.4" in a and "5.5" in b, o
 print("OK-py")

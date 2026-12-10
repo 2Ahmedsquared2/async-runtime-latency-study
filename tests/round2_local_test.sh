@@ -17,4 +17,5 @@ sed 's/,local,/,aws,/' <(grep ',local,tokio-base,' $t/res/v1/index.csv) >> $t/p.
 python3 scripts/round2_analysis.py $t/p.csv --reps 3 --workloads spawn > $t/p.md
 grep -q 'partial 2/3' $t/p.md && grep -q '| aws | tokio-base | spawn | ok' $t/p.md && grep -q '| local | smol-base | spawn | NOT RUN' $t/p.md || { cat $t/p.md; exit 1; }
 cmp <(python3 scripts/round2_analysis.py $t/p.csv --out $t/r1 >/dev/null; cat $t/r1/p99.svg) <(python3 scripts/round2_analysis.py $t/p.csv --out $t/r2 >/dev/null; cat $t/r2/p99.svg)
+python3 tests/round2_analysis_test.py
 echo OK
