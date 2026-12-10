@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Probe period for `uneven`.
+const PROBE_PERIOD: Duration = Duration::from_micros(100);
+
 /// Histogram helper: 1 ns .. 60 s, 3 significant figures.
 pub fn hist() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap()
@@ -65,13 +68,20 @@ pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
         }
     });
 
+    // Fixed schedule: probe k is due at start + k*100 µs and latency is measured
+    // from its due time, so a stalled runtime cannot hide delay (coordinated omission).
     let mut h = hist();
-    let end = Instant::now() + dur;
-    while Instant::now() < end {
-        let t = Instant::now();
+    let start = Instant::now();
+    let mut k: u32 = 0;
+    loop {
+        let due = start + PROBE_PERIOD * k;
+        if due >= start + dur {
+            break;
+        }
+        tokio::time::sleep_until(due.into()).await;
         let _ = tokio::spawn(async {}).await;
-        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
-        tokio::time::sleep(Duration::from_micros(100)).await;
+        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        k += 1;
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -118,17 +128,57 @@ pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
         }
     });
 
+    // Fixed schedule measured from due time; see [`uneven_tokio`].
     let mut h = hist();
-    let end = Instant::now() + dur;
-    while Instant::now() < end {
-        let t = Instant::now();
+    let start = Instant::now();
+    let mut k: u32 = 0;
+    loop {
+        let due = start + PROBE_PERIOD * k;
+        if due >= start + dur {
+            break;
+        }
+        if Instant::now() < due {
+            smol::Timer::at(due).await;
+        }
         smol::spawn(async {}).await;
-        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
-        smol::Timer::after(Duration::from_micros(100)).await;
+        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        k += 1;
     }
 
     stop.store(true, Ordering::Relaxed);
     bg1.await;
     bg2.await;
+    h
+}
+
+/// Echo round trips of `size` bytes over loopback TCP on the current Tokio runtime.
+pub async fn echo_tokio(size: usize, dur: Duration) -> Histogram<u64> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = vec![0u8; size];
+        while s.read_exact(&mut b).await.is_ok() {
+            if s.write_all(&b).await.is_err() { break; }
+        }
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = c.set_nodelay(true);
+    let mut b = vec![1u8; size];
+    let mut h = hist();
+    let start = Instant::now();
+    // Fixed schedule: round trip k is due at start + k*100 µs; latency is measured
+    // from the due time so a slow round trip cannot hide the backlog behind it.
+    let mut k: u32 = 0;
+    loop {
+        let due = start + PROBE_PERIOD * k;
+        if due >= start + dur { break; }
+        tokio::time::sleep_until(due.into()).await;
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        k += 1;
+    }
     h
 }
