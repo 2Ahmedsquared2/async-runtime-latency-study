@@ -40,7 +40,12 @@ Source: team Latency knowledge base (`team:/latency-best-practices*`, principles
 1. Take every kept knob from phase 1. Build combos greedily: best single knob, then add the next-best, keep if it still improves (the rule above), else drop.
 2. Then try pairwise interactions that the mechanisms suggest (e.g. K2 ct + K3 pinned + K9 nodelay; K1 workers=1 + K5 ei=1).
 3. Stop when 3 consecutive combos fail the keep rule. Every combo is a trial line in the trials file and is stored like any other.
-Order: tokio, smol, compio, glommio, monoio. `ours` is NOT swept in phases 1-2: our runtime is designed only in phase 4, from these findings. glommio/monoio need knob-runner adapters (`glommio-knob`, `monoio-knob`, same `ARL_KNOBS` keys, TDD) in a stacked PR before their AWS rows run; they have no LOCAL pilot rows yet.
+Order: tokio, smol, compio, glommio, monoio, then the no-runtime control.
+
+### Control: no-runtime busy-poll loop
+A plain loop on one pinned core, non-blocking sockets, spinning on recv/epoll with SO_BUSY_POLL where the NIC/kernel allow it; no executor, no wakers. This is what real HFT setups compare against, so every runtime's numbers are reported as a delta from it. Knobs that apply: K3, K4, K8, K9, K13-K15, K17, plus SO_BUSY_POLL off/50 us. Needs a `busypoll` adapter (TDD) in the stacked PR. Hypothesis: lowest p50/p99 of all at the cost of a full core; the gap to each runtime is that runtime's scheduling overhead.
+
+Runtime order: `ours` is NOT swept in phases 1-2: our runtime is designed only in phase 4, from these findings. glommio/monoio need knob-runner adapters (`glommio-knob`, `monoio-knob`, same `ARL_KNOBS` keys, TDD) in a stacked PR before their AWS rows run; they have no LOCAL pilot rows yet.
 
 ## Phase 3 - every trial's raw data is saved
 - `results/<version>/<label>/<trial>/<workload>/rep<k>.json` raw output (HdrHistogram base64 inside) plus `.err`.
@@ -113,14 +118,14 @@ Units are microseconds (the plan template asked ms; these deltas are sub-millise
 - The pilot also ran the old `ours` prototype (rows kept as raw data, marked out of scope for phases 1-2); it has no echo64 workload (4 runs recorded as failed).
 
 ## AWS cost and time estimate (full sweep, 2 x c7i.xlarge Tokyo, ~$0.2247/h each)
-Assumptions: 5 runtimes (tokio, smol, compio, glommio, monoio) x ~26 trials (17 single + ~9 combos) x 6 workloads x 10 reps x 13 s (2 s warm-up + 10 s measure + 1 s overhead) = 101,400 s = 28.2 instance-hours of runs. Phase 4 adds our runtime: 1 x ~26 trials x 6 x 10 x 13 s = 5.6 instance-hours.
+Assumptions: 5 runtimes (tokio, smol, compio, glommio, monoio) + busy-poll control (~10 trials x 6 x 10 x 13 s = 2.2 inst-h, included below) x ~26 trials (17 single + ~9 combos) x 6 workloads x 10 reps x 13 s (2 s warm-up + 10 s measure + 1 s overhead) = 101,400 s = 28.2 instance-hours of runs. Phase 4 adds our runtime: 1 x ~26 trials x 6 x 10 x 13 s = 5.6 instance-hours.
 | Item | Hours | Cost |
 |---|---|---|
-| Phase 1+2 sweep split across both instances in parallel | 14.1 h wall, 28.2 inst-h | $6.33 |
-| Or: both instances as client/server pair for every cell | 28.2 h wall, 56.3 inst-h | $12.66 |
+| Phase 1+2 sweep split across both instances in parallel | 15.2 h wall, 30.4 inst-h | $6.83 |
+| Or: both instances as client/server pair for every cell | 30.4 h wall, 60.8 inst-h | $13.66 |
 | Phase 4 runs of our runtime (split / paired) | 2.8 / 5.6 h wall | $1.27 / $2.53 |
 | Setup, build, K17 host tuning, reruns (+20%) | +3.5-7 h wall | +$1.5-3.0 |
 | Phase 5 HL replay, 2 instances | ~2 h | $0.90 |
 | EBS gp3 + data transfer | - | ~$0.50 |
-| **Total** | **~22-43 h wall** | **~$10.5-19.6** |
-The paired setup exceeds the approved $15 cap; recommended: split mode (~$10.5), or paired only for echo64 (~$13). Placeholders: per-cell time and trial count are estimates, not AWS measurements. All AWS work goes through the AWS Reason, after Ahmed's approval.
+| **Total** | **~23-46 h wall** | **~$11.0-20.6** |
+The paired setup exceeds the approved $15 cap; recommended: split mode (~$11.0), or paired only for echo64 (~$13). Placeholders: per-cell time and trial count are estimates, not AWS measurements. All AWS work goes through the AWS Reason, after Ahmed's approval.
