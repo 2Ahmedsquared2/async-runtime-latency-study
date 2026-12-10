@@ -1,0 +1,15 @@
+{
+  "runtime": "compio",
+  "use_case": "u3",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "per_core_dispatcher": true,
+    "ring_capacity": 4096,
+    "sqpoll": false,
+    "coop_taskrun": true,
+    "event_interval": "default",
+    "capability_probe": true
+  },
+  "rationale": "As U2; Compio has no work stealing, so nothing more to tune (reported)."
+}

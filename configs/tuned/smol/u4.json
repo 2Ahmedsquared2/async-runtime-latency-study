@@ -1,0 +1,12 @@
+{
+  "runtime": "smol",
+  "use_case": "u4",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "executor": "global",
+    "smol_threads": "N",
+    "pinned": true
+  },
+  "rationale": "Uneven/fan-out loads use the global executor with SMOL_THREADS=N, pinned, so work can spread."
+}
