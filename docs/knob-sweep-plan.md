@@ -11,28 +11,28 @@ PR #18 (merged as c791529) and the Data Science PR. Pilot numbers below are LOCA
 - Keep a value when its p99 improves by >= 5% with a 95% CI that excludes 0 and p50/p99.9 do not regress by > 5%; then move to the next knob with the kept value folded into the baseline only in phase 2 (phase 1 always uses the stock baseline so effects are attributable).
 - Tooling: runtime `tokio-knob` (`ARL_KNOBS` JSON, same keys as `configs/tuned`), `scripts/knob_sweep.sh` (runs a trials file, stores raw data + index), `scripts/knob_summary.py` (findings table with bootstrap CIs; paper tests stay in `src/analysis.rs`).
 
-## Phase 1 - top 16 settings, one change per test, per runtime
+## Phase 1 - top 17 settings, one change per test, per runtime
 Source: team Latency knowledge base (`team:/latency-best-practices*`, principles P1-P10) mapped to concrete runtime/OS knobs. "n/a" = runtime has no such knob (reported, not tested).
 
-| # | Knob | Values | tokio | smol | compio (io_uring) | ours (tpc) | Mechanism hypothesis |
-|---|---|---|---|---|---|---|---|
-| K1 | Worker count | 1, N/2, N | `worker_threads` | `SMOL_THREADS` | runtimes per core | cores | Fewer workers = fewer cross-core wakes; more = less queueing under load (P8). |
-| K2 | Flavor: per-core single-thread vs work-stealing | ct, mt | `current_thread` | `LocalExecutor` | default | default | Removes stealing/synchronisation on the hot path (P8 single writer). |
-| K3 | Pin threads to cores | off, on | `on_thread_start` + affinity | affinity | affinity | `OURS_CORE` | Avoids migration, keeps caches warm (P9, P10). |
-| K4 | Avoid core 0 / IRQ core | core 0, core >= 1 | same | same | same | same | Core 0 takes interrupts; moving off it trims the tail (P10). |
-| K5 | event_interval (I/O poll cadence) | 1, 7, 61*, 255 | `event_interval` | n/a | n/a | n/a | Lower = I/O seen sooner, more polling overhead. |
-| K6 | global_queue_interval | 1, 7, 31*, 127 | `global_queue_interval` | n/a | n/a | n/a | Fairness of injected tasks vs local-queue locality. |
-| K7 | LIFO slot | on*, off | `disable_lifo_slot` (tokio_unstable) | n/a | n/a | n/a | LIFO helps wake->run chains but blocks stealing. |
-| K8 | Allocator | system*, mimalloc, jemalloc | feature | feature | feature | feature | Thread-local caches cut allocation latency and lock contention (P7). |
-| K9 | TCP_NODELAY | off*, on | `set_nodelay` | `set_nodelay` | option | option | Nagle + delayed ACK add up to ~40 ms/ms-scale stalls on small writes. |
-| K10 | Busy-poll vs park | park*, spin N us | n/a (custom park) | n/a | `SQPOLL` | spin loop | Spinning removes wake-up latency at the cost of a core (P9). |
-| K11 | io_uring vs epoll | epoll*, io_uring | tokio-uring (separate) | n/a | io_uring vs polling driver | n/a | Fewer syscalls per op, batched submission. |
-| K12 | Ring size / batch size | 64, 256*, 1024 | n/a | n/a | `capacity` | batch | Bigger batches amortise syscalls but add queueing delay. |
-| K13 | LTO / codegen units | thin+16, fat+1* | profile | profile | profile | profile | Cross-crate inlining of the poll path (P9 compile-time dispatch). |
-| K14 | target-cpu=native | off*, on | RUSTFLAGS | RUSTFLAGS | RUSTFLAGS | RUSTFLAGS | Wider instructions; small effect expected - control knob. |
-| K15 | PGO (+BOLT) | off*, on | profile | profile | profile | profile | Better code layout for the hot path (P5 layout bias, P9). |
-| K16 | Timer driver granularity | 1 ms*, finer | n/a (1 ms wheel) | `Timer` | timer | timer | Explains the 100 us timer cell. |
-| K17 | Host: CPU governor/C-states, isolcpus, IRQ affinity | default*, tuned | host | host | host | host | Removes frequency and interrupt jitter (P5, P10); AWS only (needs root). |
+| # | Knob | Values | tokio | smol | compio (io_uring) | glommio (io_uring, tpc) | monoio (io_uring/epoll, tpc) | Mechanism hypothesis |
+|---|---|---|---|---|---|---|---|---|
+| K1 | Worker count | 1, N/2, N | `worker_threads` | `SMOL_THREADS` | runtimes per core | executors per core | threads per core | Fewer workers = fewer cross-core wakes; more = less queueing under load (P8). |
+| K2 | Flavor: per-core single-thread vs work-stealing | ct, mt | `current_thread` | `LocalExecutor` | default | LocalExecutor (default) | default (tpc) | Removes stealing/synchronisation on the hot path (P8 single writer). |
+| K3 | Pin threads to cores | off, on | `on_thread_start` + affinity | affinity | affinity | `pin_to_cpu` placement | affinity | Avoids migration, keeps caches warm (P9, P10). |
+| K4 | Avoid core 0 / IRQ core | core 0, core >= 1 | same | same | same | same | same | Core 0 takes interrupts; moving off it trims the tail (P10). |
+| K5 | event_interval (I/O poll cadence) | 1, 7, 61*, 255 | `event_interval` | n/a | n/a | n/a | n/a | Lower = I/O seen sooner, more polling overhead. |
+| K6 | global_queue_interval | 1, 7, 31*, 127 | `global_queue_interval` | n/a | n/a | n/a | n/a | Fairness of injected tasks vs local-queue locality. |
+| K7 | LIFO slot | on*, off | `disable_lifo_slot` (tokio_unstable) | n/a | n/a | n/a | n/a | LIFO helps wake->run chains but blocks stealing. |
+| K8 | Allocator | system*, mimalloc, jemalloc | feature | feature | feature | feature | feature | Thread-local caches cut allocation latency and lock contention (P7). |
+| K9 | TCP_NODELAY | off*, on | `set_nodelay` | `set_nodelay` | option | option | option | Nagle + delayed ACK add up to ~40 ms/ms-scale stalls on small writes. |
+| K10 | Busy-poll vs park | park*, spin N us | n/a (custom park) | n/a | `SQPOLL` | `spin_before_park` | n/a (custom park) | Spinning removes wake-up latency at the cost of a core (P9). |
+| K11 | io_uring vs epoll | epoll*, io_uring | tokio-uring (separate) | n/a | io_uring vs polling driver | n/a (io_uring only) | `IoUringDriver` vs `LegacyDriver` | Fewer syscalls per op, batched submission. |
+| K12 | Ring size / batch size | 64, 256*, 1024 | n/a | n/a | `capacity` | `ring_depth` | `entries` | Bigger batches amortise syscalls but add queueing delay. |
+| K13 | LTO / codegen units | thin+16, fat+1* | profile | profile | profile | profile | profile | Cross-crate inlining of the poll path (P9 compile-time dispatch). |
+| K14 | target-cpu=native | off*, on | RUSTFLAGS | RUSTFLAGS | RUSTFLAGS | RUSTFLAGS | RUSTFLAGS | Wider instructions; small effect expected - control knob. |
+| K15 | PGO (+BOLT) | off*, on | profile | profile | profile | profile | profile | Better code layout for the hot path (P5 layout bias, P9). |
+| K16 | Timer driver granularity | 1 ms*, finer | n/a (1 ms wheel) | `Timer` | timer | timer | `enable_timer` | Explains the 100 us timer cell. |
+| K17 | Host: CPU governor/C-states, isolcpus, IRQ affinity | default*, tuned | host | host | host | host | host | Removes frequency and interrupt jitter (P5, P10); AWS only (needs root). |
 
 `*` = default. K17 runs once per runtime at the end since it changes the host, not the runtime.
 
@@ -40,7 +40,7 @@ Source: team Latency knowledge base (`team:/latency-best-practices*`, principles
 1. Take every kept knob from phase 1. Build combos greedily: best single knob, then add the next-best, keep if it still improves (the rule above), else drop.
 2. Then try pairwise interactions that the mechanisms suggest (e.g. K2 ct + K3 pinned + K9 nodelay; K1 workers=1 + K5 ei=1).
 3. Stop when 3 consecutive combos fail the keep rule. Every combo is a trial line in the trials file and is stored like any other.
-Order: tokio, smol, compio, ours; glommio/monoio are not in the repo yet - adding them is a separate PR.
+Order: tokio, smol, compio, glommio, monoio. `ours` is NOT swept in phases 1-2: our runtime is designed only in phase 4, from these findings. glommio/monoio need knob-runner adapters (`glommio-knob`, `monoio-knob`, same `ARL_KNOBS` keys, TDD) in a stacked PR before their AWS rows run; they have no LOCAL pilot rows yet.
 
 ## Phase 3 - every trial's raw data is saved
 - `results/<version>/<label>/<trial>/<workload>/rep<k>.json` raw output (HdrHistogram base64 inside) plus `.err`.
@@ -48,10 +48,10 @@ Order: tokio, smol, compio, ours; glommio/monoio are not in the repo yet - addin
 - `results/<version>/order-<label>-seed<seed>.txt` run order. Raw data is never edited; a rerun is a new version.
 
 ## Phase 4 - design our HFT runtime from the findings
-Map each kept knob to a design rule (e.g. K2+K3 -> thread-per-core, pinned, no stealing on the trading path; K9 -> nodelay by default; K10 -> spin on the hot core). Write the design doc, then implement in `ours` with TDD and rerun phases 1-2 on it.
+Map each kept knob to a design rule (e.g. K2+K3 -> thread-per-core, pinned, no stealing on the trading path; K9 -> nodelay by default; K10 -> spin on the hot core). Write the design doc, then build our runtime with TDD and run the same workloads on it against the best config of each of the five runtimes. The existing `ours` (tpc) prototype is only a starting point, not part of phases 1-2.
 
 ## Phase 5 - test against Hyperliquid
-Run `hl_record` / `hl_replay` (U1 trading path) with the best config of every runtime and ours, replayed from a recorded HL feed on AWS Tokyo; live read-only HL comparison last. No orders or funds.
+Run `hl_record` / `hl_replay` (U1 trading path) with the best config of every runtime and our phase-4 runtime, replayed from a recorded HL feed on AWS Tokyo; live read-only HL comparison last. No orders or funds.
 
 ## LOCAL pilot (label `local`, not AWS)
 Host: Reason cloud VM, 2 vCPU x86_64, shared. 15 trials x 3 workloads x 4 reps, 0.5 s warm-up, 1.5 s measure, seed 20261210.
@@ -110,16 +110,17 @@ Units are microseconds (the plan template asked ms; these deltas are sub-millise
 - tokio echo64 sits at ~1.1 ms p50 vs smol 28 us. Hypothesis: Nagle + delayed ACK on the tokio echo path (K9 TCP_NODELAY); this must be checked before any echo comparison is published.
 - `event_interval=1` and pinning (K3) helped tokio spawn; no knob moved tokio wake reliably at n=4.
 - smol: mimalloc helped wake (p50 6.2 -> 2.4 us, CI excludes 0); SMOL_THREADS=2 cut echo64 p99.9.
-- `ours` has no echo64 workload (4 runs recorded as failed, not as zero).
+- The pilot also ran the old `ours` prototype (rows kept as raw data, marked out of scope for phases 1-2); it has no echo64 workload (4 runs recorded as failed).
 
 ## AWS cost and time estimate (full sweep, 2 x c7i.xlarge Tokyo, ~$0.2247/h each)
-Assumptions: 4 runtimes (tokio, smol, compio, ours) x ~26 trials (17 single + ~9 combos) x 6 workloads x 10 reps x 13 s (2 s warm-up + 10 s measure + 1 s overhead) = 81,120 s = 22.5 instance-hours of runs.
+Assumptions: 5 runtimes (tokio, smol, compio, glommio, monoio) x ~26 trials (17 single + ~9 combos) x 6 workloads x 10 reps x 13 s (2 s warm-up + 10 s measure + 1 s overhead) = 101,400 s = 28.2 instance-hours of runs. Phase 4 adds our runtime: 1 x ~26 trials x 6 x 10 x 13 s = 5.6 instance-hours.
 | Item | Hours | Cost |
 |---|---|---|
-| Phase 1+2 sweep split across both instances in parallel | 11.3 h wall, 22.5 inst-h | $5.06 |
-| Or: both instances as client/server pair for every cell | 22.5 h wall, 45 inst-h | $10.11 |
-| Setup, build, K17 host tuning, reruns (+20%) | +2-4.5 h wall | +$1.0-2.0 |
+| Phase 1+2 sweep split across both instances in parallel | 14.1 h wall, 28.2 inst-h | $6.33 |
+| Or: both instances as client/server pair for every cell | 28.2 h wall, 56.3 inst-h | $12.66 |
+| Phase 4 runs of our runtime (split / paired) | 2.8 / 5.6 h wall | $1.27 / $2.53 |
+| Setup, build, K17 host tuning, reruns (+20%) | +3.5-7 h wall | +$1.5-3.0 |
 | Phase 5 HL replay, 2 instances | ~2 h | $0.90 |
 | EBS gp3 + data transfer | - | ~$0.50 |
-| **Total** | **~16-29 h wall** | **~$7.5-13.5** (inside the approved $15 cap) |
-Placeholders: the per-cell time and trial count are estimates, not measured on AWS. All AWS work goes through the AWS Reason, after Ahmed's approval.
+| **Total** | **~22-43 h wall** | **~$10.5-19.6** |
+The paired setup exceeds the approved $15 cap; recommended: split mode (~$10.5), or paired only for echo64 (~$13). Placeholders: per-cell time and trial count are estimates, not AWS measurements. All AWS work goes through the AWS Reason, after Ahmed's approval.
