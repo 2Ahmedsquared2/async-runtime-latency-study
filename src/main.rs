@@ -5,6 +5,10 @@
 use async_runtime_latency::tpc;
 #[allow(dead_code)]
 mod analysis;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use async_runtime_latency::workloads as wl_lib;
 
 use hdrhistogram::Histogram;
@@ -125,17 +129,17 @@ fn main() {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
             let c = async_runtime_latency::tuned_rt::load_frozen(&root.join("FROZEN.lock"), &root.join("tuned"), "tokio", &uc)
                 .unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            async_runtime_latency::tuned_rt::check_allocator(&c).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
             let pin = async_runtime_latency::tuned_rt::pin_mode(&c);
             if pin == "block_on_thread" {
-                if let Some(id) = core_affinity::get_core_ids().and_then(|v| v.first().copied()) { core_affinity::set_for_current(id); }
+                let ok = core_affinity::get_core_ids().and_then(|v| v.first().copied()).map(core_affinity::set_for_current).unwrap_or(false);
+                if !ok { eprintln!("tuned config refused: could not pin the block_on thread"); std::process::exit(2); }
             }
             let sha = async_runtime_latency::freeze::lock_line(&root.join("tuned"), &format!("tokio/{uc}.json")).unwrap();
-            // Allocator: configs ask for mimalloc; the harness still links the system
-            // allocator until that is decided, and says so in the output.
             tuned_meta = Some(serde_json::json!({ "tuned_uc": uc, "config_sha256": &sha[..64], "pinned": pin,
-                "allocator": format!("system (config requests {})", c.allocator) }));
+                "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             eprintln!("tuned config tokio/{uc} frozen");
             match wl {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),

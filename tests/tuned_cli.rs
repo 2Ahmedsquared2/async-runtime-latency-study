@@ -8,6 +8,7 @@ fn run(uc: &str) -> std::process::Output {
 }
 
 #[test]
+#[cfg(feature = "mimalloc")] // presets request mimalloc; default build refuses them
 fn tokio_tuned_u1_runs_from_frozen_config() {
     let o = run("u1");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -35,6 +36,7 @@ fn tokio_tuned_u2_per_core_replication_is_refused_not_ignored() {
 }
 
 #[test]
+#[cfg(feature = "mimalloc")] // presets request mimalloc; default build refuses them
 fn tokio_tuned_runs_fanout64_and_uneven() {
     for wl in ["fanout64", "uneven"] {
         let (o, _) = run_wl("u1", wl);
@@ -43,6 +45,7 @@ fn tokio_tuned_runs_fanout64_and_uneven() {
 }
 
 #[test]
+#[cfg(feature = "mimalloc")] // presets request mimalloc; default build refuses them
 fn tokio_tuned_output_records_use_case_sha_and_allocator() {
     let (o, out) = run_wl("u1", "spawn");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -51,4 +54,17 @@ fn tokio_tuned_output_records_use_case_sha_and_allocator() {
     assert_eq!(j["config_sha256"].as_str().unwrap().len(), 64);
     assert!(j["allocator"].is_string());
     assert!(j["pinned"].is_string());
+}
+
+#[test]
+fn tokio_tuned_allocator_mismatch_is_refused_or_matches() {
+    let o = run("u1");
+    let linked = if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" };
+    if linked == "system" {
+        // every frozen tokio preset requests mimalloc: a system-allocator build must refuse
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("allocator"));
+    } else {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
 }

@@ -51,11 +51,14 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
     if s.get("pinned") == Some(&Value::Bool(true)) {
         // one worker per core, round robin over the cores this process may use
         let ids = core_affinity::get_core_ids().unwrap_or_default();
+        if ids.is_empty() { return Err("pinned=true but no core ids are available".into()); }
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         b.on_thread_start(move || {
-            if ids.is_empty() { return; }
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            core_affinity::set_for_current(ids[i % ids.len()]);
+            if !core_affinity::set_for_current(ids[i % ids.len()]) {
+                eprintln!("tuned config refused: could not pin worker {i}");
+                std::process::exit(2);
+            }
         });
     }
     b.enable_all().build().map_err(|e| e.to_string())
@@ -68,4 +71,17 @@ pub fn pin_mode(c: &TunedConfig) -> &'static str {
     if s.get("pinned") == Some(&Value::Bool(true)) { "per_worker_round_robin" }
     else if s.get("pinned_cores").is_some() { "block_on_thread" }
     else { "none" }
+}
+
+/// Allocator this binary links: "mimalloc" with the `mimalloc` feature, else "system".
+pub fn linked_allocator() -> &'static str {
+    if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" }
+}
+
+/// Refuse a config whose allocator differs from the one this binary links.
+pub fn check_allocator(c: &TunedConfig) -> Result<(), String> {
+    let have = linked_allocator();
+    if c.allocator == have { Ok(()) } else {
+        Err(format!("config requests allocator {} but this binary links {have}; build with --features {}", c.allocator, c.allocator))
+    }
 }
