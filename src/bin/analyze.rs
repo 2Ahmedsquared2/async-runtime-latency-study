@@ -4,11 +4,12 @@
 //!     per cell and percentile: median of run-level values with exact and bootstrap 95% CIs
 //!     (NA below 6 runs), IQR, robust CV, run and sample counts; p99.9+ is NA when a run has too
 //!     few samples. Max is listed raw only, per run.
-//!   analyze --compare <dir> <runtimeA> <runtimeB> [--prereg <file>]
+//!   analyze --compare <dir> <runtimeA> <runtimeB> [--prereg <file>] [--planned <n>]
 //!     paired tests per workload and percentile family: permutation p (main), Hodges-Lehmann
 //!     ratio with exact CI, Wilcoxon and paired-bootstrap cross-checks. Pre-registered ids
 //!     (`<workload>/<metric>/<X>-vs-<Y>`, any runtime pair) form the primary families; Holm runs
-//!     over the whole family, an unavailable primary counts as p = 1. Only primaries get a winner.
+//!     over the whole family; a primary without exactly the planned runs 1..=n (default 10) on both
+//!     sides is unavailable and counts as p = 1. Only primaries get a winner.
 use async_runtime_latency::analysis::*;
 use std::collections::BTreeMap;
 
@@ -96,7 +97,7 @@ fn test_pair(cells: &Cells, wl: &str, m: &str, a: &str, b: &str, id: &'static st
         boot: (d.len() >= MIN_N_FOR_CI).then(|| paired_bootstrap_ci(&d, 0.95, 10_000, seed_of(id))) }
 }
 
-fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>) {
+fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>, planned: u32) {
     let cells = load(dir);
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let wa: Vec<&String> = cells.keys().filter(|(r, _)| r == a).map(|(_, w)| w).collect();
@@ -110,6 +111,14 @@ fn compare(dir: &str, a: &str, b: &str, prereg: Vec<String>) {
         let parts: Vec<&str> = id.split('/').collect();
         let [wl, m, pair] = parts[..] else { eprintln!("bad prereg id {id}"); std::process::exit(2) };
         let Some((x, y)) = pair.split_once("-vs-") else { eprintln!("bad prereg id {id}"); std::process::exit(2) };
+        let want: Vec<u32> = (1..=planned).collect();
+        let complete = [x, y].iter().all(|r| cells.get(&(r.to_string(), wl.to_string()))
+            .is_some_and(|runs| runs.iter().map(|r| r.idx).collect::<Vec<_>>() == want));
+        if !complete {
+            eprintln!("{id}: incomplete, needs runs 1..={planned} on both sides");
+            rows.push(Cmp { id: leak(id.clone()), family: leak(m.into()), n: 0, perm: None, hl: None, wil: None, boot: None });
+            continue;
+        }
         rows.push(test_pair(&cells, wl, m, x, y, leak(id.clone()), leak(m.into())));
     }
     for wl in wa.iter().filter(|w| wb.contains(w)) {
@@ -145,13 +154,17 @@ fn main() {
         [_, m, d] if m == "--pilot" => summary(Mode::Pilot, d),
         [_, m, d] if m == "--full" => summary(Mode::Full, d),
         [_, c, d, ra, rb, rest @ ..] if c == "--compare" => {
-            let prereg = match rest {
-                [] => vec![],
-                [f, p] if f == "--prereg" => std::fs::read_to_string(p).expect("read prereg").lines()
-                    .map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
-                _ => { eprintln!("usage: analyze --compare <dir> <A> <B> [--prereg <file>]"); std::process::exit(2) }
-            };
-            compare(d, ra, rb, prereg)
+            let (mut prereg, mut planned) = (vec![], FULL_RUNS_PER_CELL as u32);
+            let mut it = rest.iter();
+            while let Some(f) = it.next() {
+                match (f.as_str(), it.next()) {
+                    ("--prereg", Some(p)) => prereg = std::fs::read_to_string(p).expect("read prereg").lines()
+                        .map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
+                    ("--planned", Some(n)) => planned = n.parse().expect("--planned <n>"),
+                    _ => { eprintln!("usage: analyze --compare <dir> <A> <B> [--prereg <file>] [--planned <n>]"); std::process::exit(2) }
+                }
+            }
+            compare(d, ra, rb, prereg, planned)
         }
         _ => { eprintln!("usage: analyze [--pilot|--full] <dir> | --compare <dir> <A> <B> [--prereg <file>]"); std::process::exit(2); }
     }
