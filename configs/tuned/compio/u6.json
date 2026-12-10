@@ -1,0 +1,13 @@
+{
+  "runtime": "compio",
+  "use_case": "u6",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "per_core_dispatcher": true,
+    "ring_capacity": 256,
+    "sqpoll": false,
+    "capability_probe": true
+  },
+  "rationale": "Small ring; wake/spawn is executor-bound."
+}

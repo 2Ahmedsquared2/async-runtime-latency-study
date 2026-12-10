@@ -1,4 +1,13 @@
-//! Pieces of the harness that are worth testing on their own.
+//! Library pieces for the async runtime latency harness: replay pacing, a local
+//! fake exchange, and additional workloads.
+
+pub mod fakex;
+pub mod freeze;
+pub mod hl;
+pub mod replay;
+pub mod tpc;
+pub mod workloads;
+
 use hdrhistogram::Histogram;
 use serde::Serialize;
 

@@ -1,0 +1,12 @@
+{
+  "runtime": "tokio",
+  "use_case": "u5",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "flavor": "current_thread",
+    "pinned_cores": 1,
+    "event_interval": 1
+  },
+  "rationale": "Timers on one pinned thread. Tokio timer granularity is 1 ms, so the 100 us cell cannot be tuned."
+}

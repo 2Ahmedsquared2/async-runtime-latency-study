@@ -1,0 +1,12 @@
+{
+  "runtime": "tokio",
+  "use_case": "u1",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "flavor": "current_thread",
+    "pinned_cores": 1,
+    "event_interval": 1
+  },
+  "rationale": "Single pinned thread minimises hand-offs on the trading path; I/O checked after every task poll."
+}

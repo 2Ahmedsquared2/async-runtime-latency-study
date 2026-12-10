@@ -1,0 +1,15 @@
+{
+  "runtime": "compio",
+  "use_case": "u2",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "per_core_dispatcher": true,
+    "ring_capacity": 4096,
+    "sqpoll": false,
+    "coop_taskrun": true,
+    "event_interval": "default",
+    "capability_probe": true
+  },
+  "rationale": "Large ring with batching; SQPOLL off because an extra core per ring is unfair at matched cores."
+}

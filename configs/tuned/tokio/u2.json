@@ -1,0 +1,13 @@
+{
+  "runtime": "tokio",
+  "use_case": "u2",
+  "tier": "tuned",
+  "allocator": "mimalloc",
+  "settings": {
+    "flavor": "current_thread_per_core",
+    "runtimes": "N",
+    "pinned": true,
+    "so_reuseport": true
+  },
+  "rationale": "One runtime per core with its own SO_REUSEPORT listener avoids cross-core wakes; defaults otherwise."
+}

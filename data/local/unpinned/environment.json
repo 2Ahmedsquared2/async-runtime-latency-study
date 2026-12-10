@@ -1,0 +1,20 @@
+{
+ "label": "local, not AWS",
+ "instance_type": "unknown",
+ "region": "unknown",
+ "kernel": "6.1.189-sc",
+ "arch": "x86_64",
+ "cpu_model": "Intel(R) Xeon(R) Processor",
+ "nproc": 2,
+ "smt": "0",
+ "governor": null,
+ "clocksource": "tsc",
+ "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "cargo_lock_sha256": "b0ca0be27a57b3be3a08a9ba3c20234a436b75345a5525d267cea487bd029f60",
+ "git_commit": "d07c5f7d522896c582f514223f36ff133f10c6ea",
+ "profile": "release lto=fat codegen-units=1",
+ "pin": "",
+ "runs": "10",
+ "warmup_s": "5",
+ "measure_s": "30"
+}
