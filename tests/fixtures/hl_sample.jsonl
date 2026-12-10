@@ -1,0 +1,4 @@
+{"t_ns":0,"msg":"{\"channel\":\"subscriptionResponse\",\"data\":{\"method\":\"subscribe\"}}"}
+{"t_ns":100000000,"msg":"{\"channel\":\"trades\",\"data\":[{\"coin\":\"BTC\",\"px\":\"1\"}]}"}
+{"t_ns":250000000,"msg":"{\"channel\":\"l2Book\",\"data\":{\"coin\":\"BTC\"}}"}
+{"t_ns":1000000000,"msg":"{\"channel\":\"trades\",\"data\":[{\"coin\":\"ETH\",\"px\":\"2\"}]}"}

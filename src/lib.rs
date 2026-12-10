@@ -2,6 +2,7 @@
 //! fake exchange, and additional workloads.
 
 pub mod fakex;
+pub mod hl;
 pub mod replay;
 pub mod workloads;
 
