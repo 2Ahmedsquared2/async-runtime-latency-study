@@ -12,4 +12,14 @@ class T(unittest.TestCase):
         self.assertEqual(r.summarize(a, 200, 7), r.summarize(a, 200, 7))
     def test_table(self):
         self.assertIn("| x | t | w | 1 |", r.table(r.summarize([R("1000")], 50, 1)))
+    def test_real_data(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "results", "round1")
+        s = r.summarize(r.load(root), 50, 1)
+        self.assertEqual(len(s), 48)
+        self.assertTrue(all(o["n"] == 10 for o in s))
+        self.assertFalse(any("mimalloc" in o["key"][1] for o in s))
+    def test_small_n(self):
+        s = r.summarize([R("1"), R("2")], 50, 1)[0]
+        self.assertIsNone(s["p50_ns"][1])
+        self.assertIn("n/a", r.table([s]))
 if __name__ == "__main__": unittest.main()

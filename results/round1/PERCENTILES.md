@@ -1,3 +1,13 @@
+# Round-1 percentiles (AWS, 2 hosts x 5 reps = n=10 per cell)
+
+Method: each cell is the median across runs of each run's percentile. The 95% CI is a seeded
+bootstrap (10,000 draws, seed 20261211) resampling whole runs. Both hosts are pooled and runs
+are treated as interchangeable, so the intervals ignore host-to-host differences and may be
+too narrow if the hosts differ. CI shows n/a when a cell has fewer than 3 runs.
+
+NOT RUN: smol-mimalloc failed (binary missing, 0 rows); tokio-mimalloc was not in the run
+order. There are no numbers for either.
+
 | runtime | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] |
 |---|---|---|---|---|---|---|
 | smol | smol-base | echo64 | 10 | 34.4 [22.3, 299.7] | 4788.2 [4446.2, 5673.0] | 5390.3 [5177.3, 8386.6] |
