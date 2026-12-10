@@ -4,9 +4,10 @@
 //! - Full study: n = 10 runs per cell; pilot mode: 3 runs.
 //! - Cells whose run-level p99 coefficient of variation exceeds 10% are flagged
 //!   so n can be raised.
-//! - Tail statistics (p99 and above) are compared with an exact paired Wilcoxon
-//!   signed-rank test on log ratios, with a Hodges–Lehmann median ratio, and
-//!   Holm correction for the confirmatory family.
+//! - Tail statistics (p99 and above) are compared with a paired permutation test
+//!   on log ratios (primary), with a Hodges–Lehmann median ratio and exact CI;
+//!   Wilcoxon signed-rank and paired bootstrap are cross-checks. Holm correction
+//!   runs over the confirmatory family.
 //! - Max is reported raw only (per-run values and range); it is never tested.
 
 pub const FULL_RUNS_PER_CELL: usize = 10;

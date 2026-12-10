@@ -87,10 +87,9 @@ fn compare_runs_paired_tests_and_only_calls_primary_winners() {
     let f: Vec<&str> = w.split(',').collect();
     let (raw, adj): (f64, f64) = (f[4].parse().unwrap(), f[5].parse().unwrap());
     assert!((adj - (3.0 * raw).min(1.0)).abs() < 1e-6, "{w}");
-    // a missing pair is an error, not a silent drop
+    // a missing pair is reported, not silently dropped
     std::fs::remove_file(d.join("smol_wake_run3.json")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_analyze")).args(["--compare", d.to_str().unwrap(), "tokio-mt", "smol"]).output().unwrap();
-    assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unpaired"));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -171,4 +170,48 @@ fn primary_needs_all_planned_pairs_and_enough_samples() {
     use async_runtime_latency::analysis::tail_supported;
     assert!(!tail_supported(999, 0.99) && tail_supported(1000, 0.99));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn one_sided_missing_run_is_unavailable_not_fatal() {
+    let d = std::env::temp_dir().join(format!("analyze_one_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for i in 1..=10u32 {
+        for wl in ["wake", "spawn"] {
+            write(&d, "smol", wl, i, 1000 + 13 * i as u64);
+            if !(wl == "wake" && i == 10) { write(&d, "tokio-mt", wl, i, 700 + 9 * i as u64); }
+        }
+    }
+    let pre = d.join("pre.txt");
+    std::fs::write(&pre, "wake/p99/tokio-mt-vs-smol\nspawn/p99/tokio-mt-vs-smol\n").unwrap();
+    let (ok, s, err) = run_analyze(&["--compare", d.to_str().unwrap(), "tokio-mt", "smol", "--prereg", pre.to_str().unwrap()]);
+    assert!(ok, "{s}{err}");
+    let w = s.lines().find(|l| l.starts_with("wake/p99/")).unwrap_or_else(|| panic!("{s}"));
+    assert!(w.contains(",primary,p99,0,NA,1.000000") && w.ends_with(",none"), "{w}");
+    assert!(s.lines().any(|l| l.starts_with("wake/p999/") && l.contains(",0,NA,")), "{s}");
+    let sp = s.lines().find(|l| l.starts_with("spawn/p99/")).unwrap();
+    assert!(sp.contains(",primary,p99,10,") && sp.ends_with(",tokio-mt"), "{sp}");
+    assert!(err.contains("unpaired"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn p99_cv_and_rerun_flag_respect_sample_floor() {
+    for (count, gated) in [(999u64, true), (1000, false)] {
+        let d = std::env::temp_dir().join(format!("analyze_cv_{}_{count}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 1..=3u32 {
+            let c = if i == 1 { count } else { 100000 };
+            std::fs::write(d.join(format!("smol_wake_run{i}.json")), format!(
+                r#"{{"runtime":"smol","workload":"wake","count":{c},"p50":50,"p90":75,"p99":{},"p999":200,"p9999":400,"max":900}}"#,
+                100 + 3 * i)).unwrap();
+        }
+        let (_, s, _) = run_analyze(&["--pilot", d.to_str().unwrap()]);
+        let h: Vec<&str> = s.lines().next().unwrap().split(',').collect();
+        let row: Vec<&str> = s.lines().nth(1).unwrap().split(',').collect();
+        let col = |c: &str| row[h.iter().position(|x| *x == c).unwrap()];
+        assert_eq!(col("p99_cv") == "NA", gated, "{s}");
+        assert_eq!(col("needs_more_runs") == "NA", gated, "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

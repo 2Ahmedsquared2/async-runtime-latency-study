@@ -8,7 +8,7 @@
 //!     paired tests per workload and percentile family: permutation p (main), Hodges-Lehmann
 //!     ratio with exact CI, Wilcoxon and paired-bootstrap cross-checks. Pre-registered ids
 //!     (`<workload>/<metric>/<X>-vs-<Y>`, any runtime pair) form the primary families; Holm runs
-//!     over the whole family; a primary without exactly the planned runs 1..=n (default 10) on both
+//!     over the whole family; unpaired comparisons are unavailable (p = 1), not fatal; a primary without exactly the planned runs 1..=n (default 10) on both
 //!     sides is unavailable and counts as p = 1. Only primaries get a winner.
 use async_runtime_latency::analysis::*;
 use std::collections::BTreeMap;
@@ -72,11 +72,13 @@ fn summary(mode: Mode, dir: &str) {
         }
         let observed: Vec<RunSummary> = runs.iter().filter_map(|r| r.max.map(|m| RunSummary {
             p50: 0.0, p99: r.p99, p999: 0.0, p9999: 0.0, max: m, samples: r.samples })).collect();
-        let all: Vec<RunSummary> = runs.iter().map(|r| RunSummary { p50: 0.0, p99: r.p99, p999: 0.0, p9999: 0.0, max: 0.0, samples: r.samples }).collect();
-        let p99: Vec<f64> = runs.iter().map(|r| r.p99).collect();
+        // Rerun diagnostics use the same sample-floor-gated p99 column as the medians.
+        let p99 = column(runs, "p99");
+        let all: Option<Vec<RunSummary>> = p99.as_ref().map(|xs| runs.iter().zip(xs).map(|(r, &x)| RunSummary {
+            p50: 0.0, p99: x, p999: 0.0, p9999: 0.0, max: 0.0, samples: r.samples }).collect());
         let range = (!observed.is_empty()).then(|| max_report(&observed).range);
         let per_run: Vec<String> = runs.iter().map(|r| format!("run{}={}", r.idx, na(r.max))).collect();
-        row.extend([na(cv(&p99).map(|x| format!("{x:.4}"))), needs_more_runs(&all).to_string(), na(range.map(|r| r.0)),
+        row.extend([na(p99.as_deref().and_then(cv).map(|x| format!("{x:.4}"))), na(all.as_deref().map(needs_more_runs)), na(range.map(|r| r.0)),
             na(range.map(|r| r.1)), per_run.join(";")]);
         println!("{}", row.join(","));
     }
@@ -89,7 +91,7 @@ fn test_pair(cells: &Cells, wl: &str, m: &str, a: &str, b: &str, id: &'static st
     let (Some(ra), Some(rb)) = (cells.get(&(a.into(), wl.into())), cells.get(&(b.into(), wl.into()))) else { return none };
     let ia: Vec<u32> = ra.iter().map(|r| r.idx).collect();
     let ib: Vec<u32> = rb.iter().map(|r| r.idx).collect();
-    if ia != ib { eprintln!("unpaired runs for {wl}: {a} has {ia:?}, {b} has {ib:?}"); std::process::exit(1); }
+    if ia != ib { eprintln!("{id}: unavailable, unpaired runs for {wl}: {a} has {ia:?}, {b} has {ib:?}"); return none; }
     let (Some(xa), Some(xb)) = (column(ra, m), column(rb, m)) else { eprintln!("{id}: unavailable (missing or unsupported tail)"); return none };
     let Some(d) = log_ratios_checked(&xa, &xb).filter(|d| d.len() >= 2) else { eprintln!("{id}: unavailable (zero values)"); return none };
     Cmp { id, family, n: d.len(), perm: Some(paired_permutation_p(&d)), hl: Some(hl_estimate(&d)),
