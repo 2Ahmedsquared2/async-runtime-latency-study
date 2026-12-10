@@ -2,11 +2,14 @@
 # Runs every (runtime, workload) cell RUNS times in a shuffled order and writes
 # data/<host_label>/<pinned|unpinned>/. Re-running with the same output dir
 # resumes: the saved order is reused and finished runs are skipped.
+# Cells: tokio-mt/tokio-ct/smol x 8 workloads, ours x wake/spawn/timers (no I/O driver yet),
+#        hl-replay x hl1x/hl10x (REPLAY_BIN on HL_RECORDING). Tuned tiers are wired separately.
 # Env: RUNS (10), WARMUP_S (5), MEASURE_S (30), HOST_LABEL (local), PIN ("taskset -c 1" or empty),
 #      SEED (random), DATA_DIR (data), BIN (target/release/async-runtime-latency)
 set -euo pipefail
 RUNS=${RUNS:-10}; WARMUP_S=${WARMUP_S:-5}; MEASURE_S=${MEASURE_S:-30}; HOST_LABEL=${HOST_LABEL:-local}; PIN=${PIN:-}
 BIN=${BIN:-target/release/async-runtime-latency}; DATA_DIR=${DATA_DIR:-data}
+REPLAY_BIN=${REPLAY_BIN:-target/release/hl_replay}; HL_RECORDING=${HL_RECORDING:-tests/fixtures/hl_sample.jsonl}
 OUT="$DATA_DIR/${HOST_LABEL}/$( [ -n "$PIN" ] && echo pinned || echo unpinned )"
 mkdir -p "$OUT"
 if [ ! -f "$OUT/order.txt" ]; then
@@ -17,8 +20,10 @@ if [ ! -f "$OUT/order.txt" ]; then
 import random, sys
 seed, runs = int(sys.argv[1]), int(sys.argv[2])
 cells = [f"{r} {w} {i}" for r in ("tokio-mt", "tokio-ct", "smol")
-         for w in ("wake", "spawn", "timer100us", "timer1ms", "echo64", "echo4k")
+         for w in ("wake", "spawn", "timer100us", "timer1ms", "echo64", "echo4k", "fanout64", "uneven")
          for i in range(1, runs + 1)]
+cells += [f"ours {w} {i}" for w in ("wake", "spawn", "timer100us", "timer1ms") for i in range(1, runs + 1)]
+cells += [f"hl-replay {w} {i}" for w in ("hl1x", "hl10x") for i in range(1, runs + 1)]
 random.Random(seed).shuffle(cells)
 print("\n".join(cells))
 PY
@@ -29,7 +34,8 @@ while read -r r w i; do
   f="$OUT/${r}_${w}_run${i}.json"
   [ -f "$f" ] && continue
   read -r s0 t0 < <(cpu)
-  $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" && mv "$f.tmp" "$f"
+  if [ "$r" = hl-replay ]; then $PIN "$REPLAY_BIN" "$HL_RECORDING" "$(echo "${w#hl}" | tr -d x)" > "$f.tmp" && mv "$f.tmp" "$f"
+  else $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" && mv "$f.tmp" "$f"; fi
   read -r s1 t1 < <(cpu)
   echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" >> "$OUT/steal.csv"
 done < "$OUT/order.txt"
