@@ -6,3 +6,5 @@
 *.key
 .aws/
 credentials
+__pycache__/
+*.pyc
