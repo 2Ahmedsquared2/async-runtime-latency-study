@@ -1,10 +1,14 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
+//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[allow(dead_code)]
 mod analysis;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use async_runtime_latency::workloads as wl_lib;
 
 use hdrhistogram::Histogram;
@@ -83,6 +87,7 @@ fn main() {
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
+    let mut tuned_meta: Option<serde_json::Value> = None;
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
@@ -118,6 +123,30 @@ fn main() {
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
         ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+        ("tokio-tuned", _) => {
+            // Step 2: tuned tier from a frozen config (spec B1); use case from TUNED_UC.
+            let uc = std::env::var("TUNED_UC").unwrap_or_else(|_| { eprintln!("tokio-tuned needs TUNED_UC=u1..u6"); std::process::exit(2) });
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+            let c = async_runtime_latency::tuned_rt::load_frozen(&root.join("FROZEN.lock"), &root.join("tuned"), "tokio", &uc)
+                .unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            async_runtime_latency::tuned_rt::check_allocator(&c).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            let pin = async_runtime_latency::tuned_rt::pin_mode(&c);
+            if pin == "block_on_thread" {
+                let ok = core_affinity::get_core_ids().and_then(|v| v.first().copied()).map(core_affinity::set_for_current).unwrap_or(false);
+                if !ok || async_runtime_latency::tuned_rt::forced_pin_fail("block_on") { eprintln!("tuned config refused: could not pin the block_on thread"); std::process::exit(2); }
+            }
+            let sha = async_runtime_latency::freeze::lock_line(&root.join("tuned"), &format!("tokio/{uc}.json")).unwrap();
+            tuned_meta = Some(serde_json::json!({ "tuned_uc": uc, "config_sha256": &sha[..64], "pinned": pin,
+                "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            eprintln!("tuned config tokio/{uc} frozen");
+            match wl {
+                "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
+                "uneven" => r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }),
+                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+            }
+        }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
@@ -130,7 +159,8 @@ fn main() {
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
-    let o = async_runtime_latency::summarize(rt, wl, &h);
+    let mut o = serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap();
+    if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }

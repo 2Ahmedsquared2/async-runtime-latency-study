@@ -40,3 +40,12 @@ fn unstable_setting_refused_without_cfg() {
     let r = tuned_rt::tokio_runtime(&c, 2);
     if cfg!(tokio_unstable) { assert!(r.is_ok()) } else { assert!(r.is_err()) }
 }
+
+#[test]
+fn check_allocator_refuses_a_mismatch() {
+    let mut c: async_runtime_latency::tuned_config::TunedConfig = serde_json::from_value(serde_json::json!({"runtime":"tokio","use_case":"u1","tier":"tuned","allocator":"x","settings":{},"rationale":""})).unwrap();
+    c.allocator = "jemalloc".into();
+    assert!(async_runtime_latency::tuned_rt::check_allocator(&c).is_err());
+    c.allocator = async_runtime_latency::tuned_rt::linked_allocator().into();
+    assert!(async_runtime_latency::tuned_rt::check_allocator(&c).is_ok());
+}
