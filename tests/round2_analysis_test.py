@@ -9,3 +9,19 @@ a=[l for l in o.splitlines() if "| aws-unpinned |" in l and "tokio-base" in l][0
 b=[l for l in o.splitlines() if "| aws-pinned |" in l and "tokio-base" in l][0]
 assert "ok" in a and "ok" in b and "10.4" in a and "5.5" in b, o
 print("OK-py")
+# dedupe, own-runtime baseline, low-count, escaping
+import xml.etree.ElementTree as ET
+H="version label trial runtime workload rep settings p50_ns p99_ns p999_ns count host commit file".split()
+def run(rows,*x):
+    g=tempfile.mkdtemp(); q=g+"/i.csv"
+    with open(q,"w",newline="") as h:
+        w=csv.writer(h); w.writerow(H); [w.writerow(r) for r in rows]
+    return g,subprocess.run(["python3","scripts/round2_analysis.py",q,q,"--workloads","spawn","--reps","5",*x,"--out",g+"/o"],capture_output=True,text=True).stdout
+rows=[["v1","a&b",t,"x","spawn",r,"",100,1000*m,5000,5000 if (t=="tokio-base" and r==0) else 50000,"h","c","f"] for t,m in(("tokio-base",1),("smol-base",9)) for r in range(5)]
+g,o=run(rows)
+ln=[l for l in o.splitlines() if "| smol-base |" in l and "a&b" in l][0]
+assert "| ok |" in ln and "baseline" in ln, ln   # dup input counted once (n=5 not 10)
+tb=[l for l in o.splitlines() if "| tokio-base |" in l and "a&b" in l][0]
+assert "n/a (<10000" in tb, tb
+ET.parse(g+"/o/p99.svg")
+print("OK-py2")
