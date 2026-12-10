@@ -1,0 +1,17 @@
+# Round 2 trials: name|binary|runtime|ENV=VAL;ENV2=VAL2   (one change vs the stock baseline per trial)
+# ARL_ALLOC / ARL_URING_* / ARL_BUSYPOLL keys are PLACEHOLDER hooks: runtime wiring is not merged yet.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-mimalloc|target/release-mimalloc/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+smol-base|target/release/async-runtime-latency|smol|
+smol-mimalloc|target/release-mimalloc/async-runtime-latency|smol|
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-timer-fix|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer_1ms_fix":true}
+monoio-legacy|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"driver":"legacy"}
+monoio-sqpoll|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"sqpoll"}
+monoio-coop-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"coop_taskrun"}
+monoio-defer-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"defer_taskrun"}
+monoio-regbuf|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"registered_buffers"}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-sqpoll|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"uring":"sqpoll"}
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+nic-busypoll|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_NIC_BUSY_POLL_US=50
