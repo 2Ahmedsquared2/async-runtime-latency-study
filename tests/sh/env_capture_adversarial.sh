@@ -16,3 +16,9 @@ for bad in 'ENV_LABEL=i-0123456789abcdef0' 'PIN=echo 123456789012'; do
 done
 PIN="taskset -c 1" ENV_LABEL="pilot/local, not AWS" PATH="$t:$PATH" scripts/env_capture.sh >/dev/null || { echo "rejected valid pin/label"; exit 1; }
 echo ok
+# round 2: RUNS/WARMUP_S/MEASURE_S must be bounded integers
+for bad in 'RUNS=i-0123456789abcdef0' 'WARMUP_S=123456789012' 'MEASURE_S=-1' 'RUNS=0'; do
+  if env "$bad" PATH="$t:$PATH" scripts/env_capture.sh >/dev/null 2>&1; then echo "accepted $bad"; exit 1; fi
+done
+RUNS=20 WARMUP_S=5 MEASURE_S=30 PATH="$t:$PATH" scripts/env_capture.sh >/dev/null || { echo "rejected valid numbers"; exit 1; }
+echo ok2

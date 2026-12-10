@@ -16,3 +16,9 @@ run
 grep -q '^smol,wake,1,' "$o/steal.csv" || { echo "steal row lost forever"; exit 1; }
 [ "$(wc -l < "$o/steal.csv")" -eq 31 ] || { echo "steal.csv rows wrong: $(wc -l < "$o/steal.csv")"; exit 1; }
 echo ok
+# round 2: stale result without sidecar + failing retry must stop, not be marked done
+rm -f "$o/smol_wake_run1.json.steal"
+printf '#!/bin/sh\nexit 3\n' > "$t/bin/fake"
+if run; then echo "failed retry did not stop the script"; exit 1; fi
+[ ! -f "$o/smol_wake_run1.json.steal" ] || { echo "stale result marked complete"; exit 1; }
+echo ok2

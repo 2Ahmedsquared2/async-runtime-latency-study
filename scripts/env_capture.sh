@@ -8,6 +8,10 @@ region=$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $(curl -sf -m 2 -X PUT http
 label=${ENV_LABEL:-$([ "$itype" = unknown ] && echo "local, not AWS" || echo aws)}
 case "$label" in aws|"local, not AWS"|"pilot/local, not AWS") ;; *) echo "env_capture: unsupported ENV_LABEL" >&2; exit 2;; esac
 [[ "${PIN:-}" =~ ^(taskset\ -c\ [0-9]+([,-][0-9]+)*)?$ ]] || { echo "env_capture: unsupported PIN" >&2; exit 2; }
+for v in RUNS WARMUP_S MEASURE_S; do  # bounded integers only, so no ID can ride along
+  val=${!v:-}; [ -z "$val" ] && continue
+  [[ "$val" =~ ^[0-9]{1,5}$ ]] && [ "$val" -ge 1 -o "$v" != RUNS ] && [ "$val" -le 86400 ] || { echo "env_capture: unsupported $v" >&2; exit 2; }
+done
 python3 - "$itype" "$region" "$label" <<'PY'
 import json,platform,subprocess,sys,os
 def sh(c):

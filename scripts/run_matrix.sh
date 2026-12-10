@@ -36,10 +36,13 @@ while read -r r w i; do
   f="$OUT/${r}_${w}_run${i}.json"
   [ -f "$f" ] && [ -f "$f.steal" ] && continue
   read -r s0 t0 < <(cpu)
-  if [ "$r" = hl-replay ]; then $PIN "$REPLAY_BIN" "$HL_RECORDING" "$(echo "${w#hl}" | tr -d x)" > "$f.tmp" && mv "$f.tmp" "$f"
-  else $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" && mv "$f.tmp" "$f"; fi
+  # a failed run stops the script (never mark a stale result complete)
+  if [ "$r" = hl-replay ]; then $PIN "$REPLAY_BIN" "$HL_RECORDING" "$(echo "${w#hl}" | tr -d x)" > "$f.tmp" || { echo "run failed: $r $w $i" >&2; exit 1; }
+  else $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" || { echo "run failed: $r $w $i" >&2; exit 1; }; fi
+  mv "$f.tmp" "$f" || exit 1
   read -r s1 t1 < <(cpu)
-  echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" > "$f.steal.tmp" && mv "$f.steal.tmp" "$f.steal"
+  echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" > "$f.steal.tmp" || exit 1
+  mv "$f.steal.tmp" "$f.steal" || exit 1
 done < "$OUT/order.txt"
 { echo "runtime,workload,run,steal_fraction"
   while read -r r w i; do cat "$OUT/${r}_${w}_run${i}.json.steal"; done < "$OUT/order.txt"; } > "$OUT/steal.csv.tmp"

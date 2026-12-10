@@ -14,11 +14,22 @@ ID=""; RUN_ID="art2-$(date +%s)-$$-$RANDOM"
 # non-zero and print TERMINATE FAILED so a human checks the console.
 cleanup() {
   rc=$?
-  ids="$ID"
-  [ -n "$ids" ] || ids=$(aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
-    "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-    --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null || true)
-  [ -n "$ids" ] && [ "$ids" != None ] || exit "$rc"
+  ids="$ID"; looked_ok=0
+  # retry the tag lookup: EC2 is eventually consistent and calls can fail transiently
+  if [ -z "$ids" ]; then
+    for _ in 1 2 3 4 5; do
+      if out=$(aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
+          "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+          --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null); then
+        looked_ok=1; [ -n "$out" ] && [ "$out" != None ] && { ids=$out; break; }
+      fi
+      sleep "${RETRY_S:-10}"
+    done
+    if [ -z "$ids" ] && [ "$looked_ok" = 0 ]; then
+      echo "CLEANUP UNCONFIRMED: could not look up run-id tag $RUN_ID; check the console" >&2; exit 1
+    fi
+  fi
+  [ -n "$ids" ] || exit "$rc"
   for _ in 1 2 3 4 5; do
     # shellcheck disable=SC2086
     if aws ec2 terminate-instances --instance-ids $ids >/dev/null; then echo terminated; exit "$rc"; fi
