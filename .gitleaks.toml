@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aws-account-id"
+description = "12-digit AWS account id"
+regex = '''(?i)(account[_-]?id|arn:aws:[a-z0-9-]*:[a-z0-9-]*:)\D{0,4}(\d{12})'''
+secretGroup = 2
+
+[[rules]]
+id = "aws-resource-id"
+description = "AWS instance/volume/ami/sg/subnet ids"
+regex = '''\b((?:i|vol|ami|sg|subnet|vpc|eni)-[0-9a-f]{8,17})\b'''
+secretGroup = 1
