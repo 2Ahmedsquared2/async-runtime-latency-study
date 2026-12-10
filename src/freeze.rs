@@ -1,38 +1,23 @@
-//! Config freeze (spec B1): a tuned config may only be used if its SHA-256 is
-//! listed in `configs/FROZEN.lock` (`<sha256>  <relative path>` per line).
+//! Config freeze (spec B1): a tuned cell may only run if its config file's
+//! SHA-256 is listed in `configs/FROZEN.lock`. A changed file is refused.
+//! Lock lines are `<sha256>  <runtime>/<use_case>.json`, relative to `configs/tuned`.
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::{fs, path::Path};
 
-pub type Lock = BTreeMap<String, String>;
-
-pub fn sha256_file(p: &Path) -> Result<String, String> {
-    let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect())
+/// One lock line for `rel` (relative to `dir`).
+pub fn lock_line(dir: &Path, rel: &str) -> Result<String, String> {
+    let bytes = fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+    let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{hex}  {rel}\n"))
 }
 
-pub fn parse_lock(s: &str) -> Result<Lock, String> {
-    let mut m = Lock::new();
-    for (i, l) in s.lines().enumerate() {
-        let l = l.trim();
-        if l.is_empty() || l.starts_with('#') { continue; }
-        let (h, p) = l.split_once("  ").ok_or(format!("lock line {}: bad format", i + 1))?;
-        if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("lock line {}: bad hash", i + 1));
-        }
-        m.insert(p.trim().to_string(), h.to_ascii_lowercase());
+/// Ok if the lock lists this exact file content; Err otherwise.
+pub fn verify(lock: &Path, dir: &Path, rel: &str) -> Result<(), String> {
+    let want = lock_line(dir, rel)?;
+    let l = fs::read_to_string(lock).map_err(|e| format!("{}: {e}", lock.display()))?;
+    if l.lines().any(|x| format!("{x}\n") == want) {
+        Ok(())
+    } else {
+        Err(format!("{rel} not frozen in {}", lock.display()))
     }
-    Ok(m)
-}
-
-pub fn read_lock(p: &Path) -> Result<Lock, String> {
-    parse_lock(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?)
-}
-
-/// Refuses a config that is missing from the lock or whose hash changed.
-pub fn verify(root: &Path, lock: &Lock, rel: &str) -> Result<(), String> {
-    let want = lock.get(rel).ok_or(format!("{rel}: not in FROZEN.lock"))?;
-    let got = sha256_file(&root.join(rel))?;
-    if &got != want { return Err(format!("{rel}: hash {got} != frozen {want}")); }
-    Ok(())
 }
