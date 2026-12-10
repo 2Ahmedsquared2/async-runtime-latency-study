@@ -16,7 +16,7 @@ if [ ! -f "$OUT/order.txt" ]; then
   SEED=${SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   echo "$SEED" > "$OUT/seed.txt"
   PIN="$PIN" RUNS="$RUNS" WARMUP_S="$WARMUP_S" MEASURE_S="$MEASURE_S" scripts/env_capture.sh > "$OUT/environment.json"
-  python3 - "$SEED" "$RUNS" > "$OUT/order.txt" <<'PY'
+  python3 - "$SEED" "$RUNS" > "$OUT/order.txt.tmp" <<'PY'
 import random, sys
 seed, runs = int(sys.argv[1]), int(sys.argv[2])
 cells = [f"{r} {w} {i}" for r in ("tokio-mt", "tokio-ct", "smol")
@@ -27,15 +27,20 @@ cells += [f"hl-replay {w} {i}" for w in ("hl1x", "hl10x") for i in range(1, runs
 random.Random(seed).shuffle(cells)
 print("\n".join(cells))
 PY
-  echo "runtime,workload,run,steal_fraction" > "$OUT/steal.csv"
+  mv "$OUT/order.txt.tmp" "$OUT/order.txt"   # publish only a complete order
 fi
+# steal.csv is rebuilt from per-run sidecars, so a run interrupted between its
+# result and its steal row gets the row back on resume (the result is redone).
 cpu() { awk '/^cpu /{s=0; for(k=2;k<=NF;k++) s+=$k; print $9, s}' /proc/stat; }
 while read -r r w i; do
   f="$OUT/${r}_${w}_run${i}.json"
-  [ -f "$f" ] && continue
+  [ -f "$f" ] && [ -f "$f.steal" ] && continue
   read -r s0 t0 < <(cpu)
   if [ "$r" = hl-replay ]; then $PIN "$REPLAY_BIN" "$HL_RECORDING" "$(echo "${w#hl}" | tr -d x)" > "$f.tmp" && mv "$f.tmp" "$f"
   else $PIN "$BIN" "$r" "$w" "$WARMUP_S" "$MEASURE_S" "$f.tmp" && mv "$f.tmp" "$f"; fi
   read -r s1 t1 < <(cpu)
-  echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" >> "$OUT/steal.csv"
+  echo "$r,$w,$i,$(awk -v a=$((s1-s0)) -v b=$((t1-t0)) 'BEGIN{printf "%.4f", (b>0?a/b:0)}')" > "$f.steal.tmp" && mv "$f.steal.tmp" "$f.steal"
 done < "$OUT/order.txt"
+{ echo "runtime,workload,run,steal_fraction"
+  while read -r r w i; do cat "$OUT/${r}_${w}_run${i}.json.steal"; done < "$OUT/order.txt"; } > "$OUT/steal.csv.tmp"
+mv "$OUT/steal.csv.tmp" "$OUT/steal.csv"
