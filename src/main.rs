@@ -1,7 +1,9 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo yet) ; workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k
+//! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
+//! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
+use async_runtime_latency::workloads as wl_lib;
 use hdrhistogram::Histogram;
 use std::time::{Duration, Instant};
 
@@ -78,22 +80,52 @@ fn main() {
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
-    let h = match rt {
-        "tokio-mt" => tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
+    let h = match (rt, wl) {
+        ("tokio-mt" | "tokio-ct", "fanout64") => {
+            let mut builder = if rt == "tokio-mt" {
+                tokio::runtime::Builder::new_multi_thread()
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            builder.enable_all().build().unwrap().block_on(async {
+                let _ = wl_lib::fanout_tokio(64, w).await;
+                wl_lib::fanout_tokio(64, m).await
+            })
+        }
+        ("tokio-mt" | "tokio-ct", "uneven") => {
+            let mut builder = if rt == "tokio-mt" {
+                tokio::runtime::Builder::new_multi_thread()
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            builder.enable_all().build().unwrap().block_on(async {
+                let _ = wl_lib::uneven_tokio(w).await;
+                wl_lib::uneven_tokio(m).await
+            })
+        }
+        ("smol", "fanout64") => smol::block_on(async {
+            let _ = wl_lib::fanout_smol(64, w).await;
+            wl_lib::fanout_smol(64, m).await
+        }),
+        ("smol", "uneven") => smol::block_on(async {
+            let _ = wl_lib::uneven_smol(w).await;
+            wl_lib::uneven_smol(m).await
+        }),
+        ("tokio-mt", _) => tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
-        "tokio-ct" => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
-        "smol" => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
-        "ours" => {
+        ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
+        ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
             // still has to type-check, so it gets tokio types but is refused first.
-            if wl.starts_with("echo") { eprintln!("runtime ours: {wl} not supported yet (no I/O driver)"); std::process::exit(2); }
+            if wl.starts_with("echo") || wl == "fanout64" || wl == "uneven" { eprintln!("runtime ours: {wl} not supported yet (no I/O driver)"); std::process::exit(2); }
             let core = std::env::var("OURS_CORE").ok().map(|c| c.parse().expect("OURS_CORE must be a core index")).unwrap_or(0);
             let r = tpc::Runtime::new(tpc::Config { core: Some(core), ..tpc::Config::default() });
             eprintln!("runtime ours: pin = {:?}", r.pin());
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
         }
-        other => panic!("unknown runtime {other}"),
+        (other, _) => panic!("unknown runtime {other}"),
     };
     let o = async_runtime_latency::summarize(rt, wl, &h);
     use std::io::Write as _;
