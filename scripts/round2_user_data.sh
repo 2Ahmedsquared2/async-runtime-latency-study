@@ -1,16 +1,33 @@
 #!/bin/bash
 # Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION.
-# Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned) -> upload -> shutdown.
+# Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
 set -ux
 MARK=/var/lib/round2.phase1.done
-upload() { tar czf /tmp/results.tgz -C /opt/b results/round2 2>/dev/null; aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/results.tgz"; }
+DEADLINE=/var/lib/round2.deadline
+ENVF=/opt/round2.env
+upload() {
+  tar czf /tmp/results.tgz -C /opt/b results/round2 2>/dev/null
+  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/results.tgz" && return 0; sleep 5; done
+  echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
+  return 1
+}
 finish() { upload; shutdown -h now; }
 trap finish EXIT
-[ -f "$MARK" ] || shutdown -h +${MAX_RUN_MIN:-600}
+if [ ! -f "$MARK" ]; then
+  date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"
+  shutdown -h +${MAX_RUN_MIN:-600}
+  mkdir -p /opt
+  { for v in RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION; do echo "$v=${!v}"; done; } > "$ENVF"
+  cp "$0" /opt/round2_user_data.sh
+else
+  left=$(( ( $(cat "$DEADLINE") - $(date +%s) ) / 60 ))
+  [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
+  shutdown -h +"$left"
+fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   dnf install -y git gcc python3 util-linux grubby
-  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-stable}"
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.83.0}"
   source /root/.cargo/env
   git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA"
   cargo build --release --locked
@@ -18,8 +35,23 @@ if [ ! -f "$MARK" ]; then
   mkdir -p results/round2; { echo "sha=$GIT_SHA"; rustc -V; uname -r; } > results/round2/env.txt
   TRIALS=configs/round2/trials LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
   grubby --update-kernel=ALL --args="isolcpus=2-5"
+  cat > /etc/systemd/system/round2-phase2.service <<UNIT
+[Unit]
+Description=round2 phase 2
+After=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=$ENVF
+ExecStart=/bin/bash /opt/round2_user_data.sh
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl enable round2-phase2.service
   touch "$MARK"; trap - EXIT; upload; reboot; exit 0
 fi
 cd /opt/b
-scripts/round2_host_tune.sh || echo "host tune failed; pinned pass skipped" >&2
-scripts/round2_host_tune.sh >/dev/null 2>&1 && PIN_CPUS=2-5 TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+if scripts/round2_host_tune.sh; then
+  PIN_CPUS=2-5 TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+else
+  echo "host tune failed; pinned pass skipped" >&2
+fi

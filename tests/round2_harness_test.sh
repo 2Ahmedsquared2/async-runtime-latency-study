@@ -13,3 +13,6 @@ grep -q 'PIN_CPUS' scripts/round2_user_data.sh && grep -q 'taskset' scripts/knob
 grep -q 'GIT_SHA' scripts/round2_user_data.sh
 set +e; scripts/round2_budget_guard.sh 0 1 15 54000 >/dev/null 2>&1; [ $? -eq 3 ] || { echo "guard exit != 3"; exit 1; }
 echo OK
+grep -q 'systemctl enable' scripts/round2_user_data.sh
+grep -q 'round2.deadline' scripts/round2_user_data.sh
+! grep -q 'stable' scripts/round2_user_data.sh scripts/round2_launch.sh

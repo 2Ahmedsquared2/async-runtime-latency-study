@@ -13,7 +13,7 @@ echo "TAGS {$TAGS}"
 if [ "${CONFIRM_LAUNCH:-no}" != yes ]; then echo "DRY RUN: nothing launched (set CONFIRM_LAUNCH=yes after Ahmed approves)"; exit 0; fi
 : "${AWS_REGION:?}"; : "${INSTANCE_PROFILE:?}"; : "${RESULTS_BUCKET:?}"
 GIT_SHA=${GIT_SHA:-$(git rev-parse HEAD)}
-UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$((MAX_HOURS*60)) RUST_VERSION=${RUST_VERSION:-stable}"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
+UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$((MAX_HOURS*60)) RUST_VERSION=${RUST_VERSION:-1.83.0}"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
 ID=""
 cleanup() { rc=$?; ids="$ID"
   [ -n "$ids" ] || ids=$(aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null || true)
