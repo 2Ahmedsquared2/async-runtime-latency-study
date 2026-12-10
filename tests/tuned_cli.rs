@@ -19,3 +19,36 @@ fn tokio_tuned_missing_use_case_is_refused() {
     let o = run("u9");
     assert!(!o.status.success());
 }
+
+fn run_wl(uc: &str, wl: &str) -> (std::process::Output, std::path::PathBuf) {
+    let out = std::env::temp_dir().join(format!("tuned-cli-{uc}-{wl}-{}.json", std::process::id()));
+    let o = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args(["tokio-tuned", wl, "0.02", "0.05", out.to_str().unwrap()])
+        .env("TUNED_UC", uc).output().unwrap();
+    (o, out)
+}
+
+#[test]
+fn tokio_tuned_u2_per_core_replication_is_refused_not_ignored() {
+    let (o, _) = run_wl("u2", "spawn");
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn tokio_tuned_runs_fanout64_and_uneven() {
+    for wl in ["fanout64", "uneven"] {
+        let (o, _) = run_wl("u1", wl);
+        assert!(o.status.success(), "{wl}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+#[test]
+fn tokio_tuned_output_records_use_case_sha_and_allocator() {
+    let (o, out) = run_wl("u1", "spawn");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
+    assert_eq!(j["tuned_uc"], "u1");
+    assert_eq!(j["config_sha256"].as_str().unwrap().len(), 64);
+    assert!(j["allocator"].is_string());
+    assert!(j["pinned"].is_string());
+}
