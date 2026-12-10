@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Records the benchmark environment. Deliberately records NO account, instance, AMI, volume or bucket identifiers.
-itype=$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/instance-type || echo unknown)
-region=$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/placement/region || echo unknown)
-[ -z "$itype" ] && itype=unknown; [ -z "$region" ] && region=unknown
+itype=$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $(curl -sf -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/instance-type || echo unknown)
+region=$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $(curl -sf -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/placement/region || echo unknown)
+# accept only well-formed values; anything else (error pages, odd bodies) becomes unknown
+[[ "$itype" =~ ^[a-z][a-z0-9-]*\.[a-z0-9]+$ ]] || itype=unknown
+[[ "$region" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]$ ]] || region=unknown
 label=${ENV_LABEL:-$([ "$itype" = unknown ] && echo "local, not AWS" || echo aws)}
+case "$label" in aws|"local, not AWS"|"pilot/local, not AWS") ;; *) echo "env_capture: unsupported ENV_LABEL" >&2; exit 2;; esac
+[[ "${PIN:-}" =~ ^(taskset\ -c\ [0-9]+([,-][0-9]+)*)?$ ]] || { echo "env_capture: unsupported PIN" >&2; exit 2; }
+for v in RUNS WARMUP_S MEASURE_S; do  # bounded integers only, so no ID can ride along
+  val=${!v:-}; [ -z "$val" ] && continue
+  [[ "$val" =~ ^[0-9]{1,5}$ ]] && [ "$val" -le 86400 ] || { echo "env_capture: unsupported $v" >&2; exit 2; }
+done
 python3 - "$itype" "$region" "$label" <<'PY'
 import json,platform,subprocess,sys,os
 def sh(c):
