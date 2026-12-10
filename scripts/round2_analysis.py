@@ -2,7 +2,7 @@
 """Round-2 analysis. Usage: round2_analysis.py INDEX_CSV... [--trials F] [--out DIR] [--reps N] [--workloads "a b"] [--baseline NAME]
 Expected cells = planned trials x workloads x labels. Missing cell -> NOT RUN row; fewer than REPS runs -> partial k/N.
 Cells group by (label,trial,workload): labels are never pooled. CI = seeded bootstrap of whole-run medians, n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory.
-p99.9 is n/a when any run has <10000 samples (timer1ms at 10s is usually n/a); p99.9 is flagged unreliable when a run has < 10000 samples. Header host/vCPU is derived from the host column."""
+p99.9 is n/a when any run has <100000 samples (timer1ms at 10s is usually n/a); Header host/vCPU is derived from the host column."""
 import csv, hashlib, html, os, random, re, statistics, sys
 def opt(a, k, d): return a[a.index(k)+1] if k in a else d
 def plan(path):
@@ -33,7 +33,7 @@ def build(rows, act, nr, wls, reps, seed=20261211):
                     rng = random.Random(f"{seed}|{lb}|{t}|{w}")
                     for c in ("p50_ns", "p99_ns", "p999_ns"):
                         v = [float(r[c]) for r in rs]; lo, hi = ci(v, rng); o[c] = (statistics.median(v), lo, hi)
-                    o["low_samples"] = min(float(r["count"]) for r in rs) < 10000
+                    o["low_samples"] = min(float(r["count"]) for r in rs) < 100000
                 out.append(o)
     return out
 def table(s, base):
@@ -42,7 +42,7 @@ def table(s, base):
     for o in s:
         if "p99_ns" not in o: L.append(f"| {o['label']} | {o['trial']} | {o['wl']} | {o['status']} | - | - | - | - |"); continue
         c = [f"{us(o[k][0])} [{us(o[k][1])}, {us(o[k][2])}]" for k in ("p50_ns", "p99_ns", "p999_ns")]
-        if o["low_samples"]: c[2] = "n/a (<10000 samples)"
+        if o["low_samples"]: c[2] = "n/a (<100000 samples)"
         rt = o["trial"].split("-")[0]; bt = rt + "-base"
         b = bm.get((o["label"], bt, o["wl"])); d = "baseline" if o["trial"] == bt else (f"{(o['p99_ns'][0]/b-1)*100:+.1f}%" if b else "n/a")
         L.append(f"| {o['label']} | {o['trial']} | {o['wl']} | {o['status']} | {' | '.join(c)} | {d} |")

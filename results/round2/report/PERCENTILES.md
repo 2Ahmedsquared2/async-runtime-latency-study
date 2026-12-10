@@ -1,4 +1,4 @@
-# Round-2 percentiles (single host, 8 vCPU)
+# Round-2 percentiles (host unknown)
 
 Inputs: commit=none index_sha256=e3b0c44298fc seed=20261211 reps_expected=10 baseline=tokio-base
 CI: 95% seeded bootstrap of whole-run medians; n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory. Labels are not pooled.

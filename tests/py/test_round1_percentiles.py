@@ -24,10 +24,10 @@ class T(unittest.TestCase):
         self.assertIn("n/a", r.table([s]))
 class P999(unittest.TestCase):
     def test_low_count_flagged(self):
-        rows = [dict(R("1000"), count="5000") for _ in range(3)]
+        rows = [dict(R("1000"), count="50000") for _ in range(3)]
         s = r.summarize(rows, 50, 1)[0]
-        self.assertIsNone(s["p999_ns"][0]); self.assertIn("n/a (count<10000)", r.table([s]))
+        self.assertIsNone(s["p999_ns"][0]); self.assertIn("n/a (count<100000)", r.table([s]))
     def test_high_count_kept(self):
-        rows = [dict(R("1000"), count="20000") for _ in range(3)]
+        rows = [dict(R("1000"), count="200000") for _ in range(3)]
         self.assertIsNotNone(r.summarize(rows, 50, 1)[0]["p999_ns"][0])
 if __name__ == "__main__": unittest.main()

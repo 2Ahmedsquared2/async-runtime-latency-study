@@ -13,6 +13,7 @@ def ci(v, nb, rng):
         return None, None
     m = sorted(statistics.median(rng.choices(v, k=len(v))) for _ in range(nb))
     return m[int(.025 * nb)], m[max(int(.975 * nb) - 1, 0)]
+MINN = 100000
 def summarize(rows, nb=10000, seed=20261211):
     rng = random.Random(seed); cells = {}
     for r in rows:
@@ -23,7 +24,7 @@ def summarize(rows, nb=10000, seed=20261211):
         for c in ("p50_ns", "p99_ns", "p999_ns"):
             v = [float(r[c]) for r in rs]; lo, hi = ci(v, nb, rng)
             o[c] = (statistics.median(v), lo, hi)
-            if c == "p999_ns" and any(float(r.get("count", 0) or 0) < 10000 for r in rs): o[c] = (None, None, None)
+            if c == "p999_ns" and any(float(r.get("count", 0) or 0) < MINN for r in rs): o[c] = (None, None, None)
         out.append(o)
     return out
 HEADER = """# Round-1 percentiles (AWS, 2 hosts x 5 reps = n=10 per cell)
@@ -33,8 +34,8 @@ bootstrap (10,000 draws, seed 20261211) resampling whole runs. Both hosts are po
 are treated as interchangeable, so the intervals ignore host-to-host differences and may be
 too narrow if the hosts differ. CI shows n/a when a cell has fewer than 3 runs.
 
-LOW-SAMPLE: p99.9 is n/a for any cell with a run under 10,000 samples (all timer1ms cells).
-echo64 p99.9 rests on about 30 tail samples: usable but wide. Round 1 is index-only: no raw JSON.
+LOW-SAMPLE: p99.9 is n/a for any cell with a run under 100,000 samples (all timer1ms and echo64 cells).
+echo64 p99.9 rests on about 30 tail samples, so it is not shown. Round 1 is index-only: no raw JSON.
 
 NOT RUN: smol-mimalloc failed (binary missing, 0 rows); tokio-mimalloc was not in the run
 order. There are no numbers for either.
@@ -44,7 +45,7 @@ def table(s):
     us = lambda x: "n/a" if x is None else f"{x/1000:.1f}"
     L = ["| runtime | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] |", "|---|---|---|---|---|---|---|"]
     for o in s:
-        f = lambda k: "n/a (count<10000)" if k == "p999_ns" and o[k][0] is None else f"{us(o[k][0])} [{us(o[k][1])}, {us(o[k][2])}]"
+        f = lambda k: "n/a (count<100000)" if k == "p999_ns" and o[k][0] is None else f"{us(o[k][0])} [{us(o[k][1])}, {us(o[k][2])}]"
         c = " | ".join(f(k) for k in ("p50_ns", "p99_ns", "p999_ns"))
         L.append(f"| {' | '.join(o['key'])} | {o['n']} | {c} |")
     return "\n".join(L) + "\n"
