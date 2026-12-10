@@ -24,7 +24,7 @@ for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    "$bin" "$rt" "$wl" "$WARMUP_S" "$MEASURE_S" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
+    ${PIN_CPUS:+taskset -c "$PIN_CPUS"} "$bin" "$rt" "$wl" "$WARMUP_S" "$MEASURE_S" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
   read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f")
   s="${envs//\"/\"\"}"
   echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f" >> "$idx"
