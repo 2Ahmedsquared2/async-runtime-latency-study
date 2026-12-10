@@ -3,6 +3,7 @@ name = "async-runtime-latency"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
@@ -12,6 +13,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-lite = "2"
 event-listener = "5"
+hmac = "0.12"
+sha2 = "0.10"
 
 [profile.release]
 lto = "fat"
