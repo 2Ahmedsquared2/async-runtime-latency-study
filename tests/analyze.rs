@@ -234,9 +234,40 @@ fn compare_prints_confirmatory_verdicts_from_math_fixes() {
     assert!(ok, "{s}{err}");
     assert!(s.contains("confirmatory,design,delta,p_shifted,p_holm,level,ratio,lo,hi,verdict"), "{s}");
     let line = |p: &str| s.lines().find(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {s}"));
-    assert!(line("confirm:wake/p99/tokio-mt-vs-smol,paired,0.1,").ends_with(",Supported"));
-    assert!(line("confirm:spawn/p99/tokio-mt-vs-smol,paired,").ends_with(",Refuted"));
-    assert!(line("confirm:wake/p99/tokio-ct-vs-smol,unpaired,").ends_with(",Supported"));
-    assert!(line("confirm:wake/p99/ours-vs-smol,unavailable,").ends_with(",Inconclusive"));
+    assert!(line("confirm:wake/p99/tokio-mt-vs-smol,paired,0.1,").contains(",Supported,"));
+    assert!(line("confirm:spawn/p99/tokio-mt-vs-smol,paired,").contains(",Refuted,"));
+    assert!(line("confirm:wake/p99/tokio-ct-vs-smol,unpaired,").contains(",Supported,"));
+    assert!(line("confirm:wake/p99/ours-vs-smol,unavailable,").contains(",Inconclusive,"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn compare_rejects_bad_prereg_ids_and_deltas_without_panicking() {
+    let d = std::env::temp_dir().join(format!("analyze_nits_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for i in 1..=10u32 { write(&d, "smol", "wake", i, 1000 + i as u64); write(&d, "tokio-mt", "wake", i, 700 + i as u64); }
+    let pre = d.join("bad.txt");
+    std::fs::write(&pre, "wake/p99\n").unwrap();
+    let ds = d.to_str().unwrap();
+    let (ok, _, err) = run_analyze(&["--compare", ds, "tokio-mt", "smol", "--prereg", pre.to_str().unwrap()]);
+    assert!(!ok && err.contains("malformed prereg id") && !err.contains("panicked"), "{err}");
+    for bad in ["1", "1.5", "-0.1", "0", "abc", "NaN"] {
+        let (ok, _, err) = run_analyze(&["--compare", ds, "tokio-mt", "smol", "--delta", bad]);
+        assert!(!ok && err.contains("--delta") && !err.contains("panicked"), "{bad}: {err}");
+    }
+    let (ok, _, err) = run_analyze(&["--compare", ds, "tokio-mt", "smol", "--planned", "x"]);
+    assert!(!ok && err.contains("--planned") && !err.contains("panicked"), "{err}");
+    let (ok, _, err) = run_analyze(&["--bogus"]);
+    assert!(!ok && err.contains("--planned") && err.contains("--delta"), "{err}");
+    // unavailable rows say why; a non-default delta is echoed and changes the verdict
+    let pre = d.join("pre.txt");
+    std::fs::write(&pre, "wake/p99/tokio-mt-vs-smol\nwake/p99/ours-vs-smol\n").unwrap();
+    let (ok, s, err) = run_analyze(&["--compare", ds, "tokio-mt", "smol", "--prereg", pre.to_str().unwrap(), "--planned", "10", "--delta", "0.5"]);
+    assert!(ok, "{s}{err}");
+    let line = |p: &str| s.lines().find(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {s}"));
+    assert!(s.contains("verdict,reason"), "{s}");
+    // a 30% improvement clears the default 10% margin but not a 50% one
+    assert!(line("confirm:wake/p99/tokio-mt-vs-smol,paired,0.5,").ends_with(",Refuted,"), "{s}");
+    assert!(line("confirm:wake/p99/ours-vs-smol,unavailable,").ends_with(",Inconclusive,missing runs"), "{s}");
     let _ = std::fs::remove_dir_all(&d);
 }
