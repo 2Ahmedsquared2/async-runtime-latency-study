@@ -97,6 +97,7 @@ fn main() {
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
+    let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
@@ -115,10 +116,11 @@ fn main() {
             } else {
                 tokio::runtime::Builder::new_current_thread()
             };
-            builder.enable_all().build().unwrap().block_on(async {
+            let u = builder.enable_all().build().unwrap().block_on(async {
                 let _ = wl_lib::uneven_tokio(w).await;
                 wl_lib::uneven_tokio(m).await
-            })
+            });
+            cens = Some(u.censored); u.measured
         }
         ("tokio-mt" | "tokio-ct", "echo64" | "echo4k") => {
             let size = if wl == "echo64" { 64 } else { 4096 };
@@ -136,10 +138,10 @@ fn main() {
             let _ = wl_lib::fanout_smol(64, w).await;
             wl_lib::fanout_smol(64, m).await
         }),
-        ("smol", "uneven") => smol::block_on(async {
+        ("smol", "uneven") => { let u = smol::block_on(async {
             let _ = wl_lib::uneven_smol(w).await;
             wl_lib::uneven_smol(m).await
-        }),
+        }); cens = Some(u.censored); u.measured }
         ("tokio-mt", _) => tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
         ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
@@ -164,7 +166,7 @@ fn main() {
             eprintln!("tuned config tokio/{uc} frozen");
             match wl {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
-                "uneven" => r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }),
+                "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
                     r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
                 _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
@@ -180,12 +182,16 @@ fn main() {
             if core == 0 { eprintln!("runtime ours: OURS_CORE=0 refused (IRQ core); use the PIN core"); std::process::exit(2); }
             let r = tpc::Runtime::new(tpc::Config { core: Some(core), ..tpc::Config::default() });
             eprintln!("runtime ours: pin = {:?}", r.pin());
+            if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
     if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_threads={}", NOTIFIER_THREADS.load(std::sync::atomic::Ordering::Relaxed)); }
-    let mut o = serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap();
+    let mut o = match cens {
+        Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
+        None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
+    };
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();

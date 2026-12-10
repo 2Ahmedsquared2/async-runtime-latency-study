@@ -21,7 +21,7 @@ fn env_capture_records_ours_core() {
 #[test]
 fn run_matrix_derives_ours_core_from_pin() {
     let s = std::fs::read_to_string("scripts/run_matrix.sh").unwrap();
-    assert!(s.contains("OURS_CORE=${OURS_CORE:-"), "run_matrix must set OURS_CORE from PIN");
+    assert!(s.contains("export OURS_CORE=$first"), "run_matrix must set OURS_CORE from PIN");
 }
 fn tempfile_dir() -> String {
     let d = std::env::temp_dir().join(format!("oc{}", std::process::id()));

@@ -3,6 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// `uneven` result: completed probes, and due-but-unsent probes recorded as
+/// censored lower bounds (never mixed into the measured percentiles).
+pub struct Uneven { pub measured: Histogram<u64>, pub censored: Histogram<u64> }
+
 /// Probe period for `uneven`.
 const PROBE_PERIOD: Duration = Duration::from_micros(100);
 
@@ -49,7 +53,7 @@ pub async fn fanout_tokio(n: usize, dur: Duration) -> Histogram<u64> {
 
 /// Two background CPU-burst tasks (heavy-tailed sizes) plus a light spawn+await
 /// probe every 100 µs; background stopped on exit.
-pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
+pub async fn uneven_tokio(dur: Duration) -> Uneven {
     let stop = Arc::new(AtomicBool::new(false));
     let s1 = stop.clone();
     let s2 = stop.clone();
@@ -71,6 +75,7 @@ pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
     // Fixed schedule: probe k is due at start + k*100 µs and latency is measured
     // from its due time, so a stalled runtime cannot hide delay (coordinated omission).
     let mut h = hist();
+    let mut c = hist();
     let start = Instant::now();
     let mut k: u32 = 0;
     loop {
@@ -83,7 +88,7 @@ pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
         if Instant::now() >= start + dur {
             let now = Instant::now();
             while start + PROBE_PERIOD * k < start + dur {
-                h.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                c.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
                 k += 1;
             }
             break;
@@ -97,7 +102,7 @@ pub async fn uneven_tokio(dur: Duration) -> Histogram<u64> {
     stop.store(true, Ordering::Relaxed);
     let _ = bg1.await;
     let _ = bg2.await;
-    h
+    Uneven { measured: h, censored: c }
 }
 
 /// Smol equivalent of [`fanout_tokio`].
@@ -119,7 +124,7 @@ pub async fn fanout_smol(n: usize, dur: Duration) -> Histogram<u64> {
 }
 
 /// Smol equivalent of [`uneven_tokio`].
-pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
+pub async fn uneven_smol(dur: Duration) -> Uneven {
     let stop = Arc::new(AtomicBool::new(false));
     let s1 = stop.clone();
     let s2 = stop.clone();
@@ -140,6 +145,7 @@ pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
 
     // Fixed schedule measured from due time; see [`uneven_tokio`].
     let mut h = hist();
+    let mut c = hist();
     let start = Instant::now();
     let mut k: u32 = 0;
     loop {
@@ -152,7 +158,7 @@ pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
         if Instant::now() >= start + dur {
             let now = Instant::now();
             while start + PROBE_PERIOD * k < start + dur {
-                h.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                c.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
                 k += 1;
             }
             break;
@@ -168,7 +174,7 @@ pub async fn uneven_smol(dur: Duration) -> Histogram<u64> {
     stop.store(true, Ordering::Relaxed);
     bg1.await;
     bg2.await;
-    h
+    Uneven { measured: h, censored: c }
 }
 
 /// Echo round trips of `size` bytes over loopback TCP on the current Tokio runtime.

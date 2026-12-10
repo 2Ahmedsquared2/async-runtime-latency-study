@@ -34,3 +34,15 @@ pub fn base64(d: &[u8]) -> String {
         for i in 0..4 { if i <= c.len() { s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char) } else { s.push('=') } } }
     s
 }
+
+/// Summary for `uneven`: percentiles cover completed probes only; censored
+/// (due but unsent at the deadline) probes are counted and bounded separately.
+#[derive(Serialize)]
+pub struct UnevenOut { #[serde(flatten)] pub measured: Out, pub censored_count: u64, pub censored_min_lower_bound_ns: u64,
+    pub censored_max_lower_bound_ns: u64 }
+
+pub fn summarize_uneven(runtime: &str, workload: &str, u: &workloads::Uneven) -> UnevenOut {
+    let e = u.censored.is_empty();
+    UnevenOut { measured: summarize(runtime, workload, &u.measured), censored_count: u.censored.len(),
+        censored_min_lower_bound_ns: if e { 0 } else { u.censored.min() }, censored_max_lower_bound_ns: if e { 0 } else { u.censored.max() } }
+}

@@ -9,9 +9,9 @@ fn uneven_tokio_records_every_scheduled_probe_on_a_stalled_runtime() {
     let dur = Duration::from_millis(300);
     let h = rt.block_on(workloads::uneven_tokio(dur));
     let expected = dur.as_micros() as u64 / 100; // 3000 due probes
-    assert!(h.len() >= expected * 9 / 10, "only {} of {expected} probes recorded", h.len());
+    assert!((h.measured.len() + h.censored.len()) >= expected * 9 / 10, "only {} of {expected} probes recorded", (h.measured.len() + h.censored.len()));
     // Background bursts up to 5 ms block the only thread; that delay must show up.
-    assert!(h.max() >= 1_000_000, "max {} ns hides the stalls", h.max());
+    assert!(h.measured.max().max(h.censored.max()) >= 1_000_000, "max {} ns hides the stalls", h.measured.max().max(h.censored.max()));
 }
 
 #[test]
@@ -19,8 +19,8 @@ fn uneven_smol_records_every_scheduled_probe_on_a_stalled_runtime() {
     let dur = Duration::from_millis(300);
     let h = smol::block_on(smol::LocalExecutor::new().run(async { workloads::uneven_smol(dur).await }));
     let expected = dur.as_micros() as u64 / 100;
-    assert!(h.len() >= expected * 9 / 10, "only {} of {expected} probes recorded", h.len());
-    assert!(h.max() >= 1_000_000, "max {} ns hides the stalls", h.max());
+    assert!((h.measured.len() + h.censored.len()) >= expected * 9 / 10, "only {} of {expected} probes recorded", (h.measured.len() + h.censored.len()));
+    assert!(h.measured.max().max(h.censored.max()) >= 1_000_000, "max {} ns hides the stalls", h.measured.max().max(h.censored.max()));
 }
 
 #[test]

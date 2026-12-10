@@ -13,8 +13,12 @@ REPLAY_BIN=${REPLAY_BIN:-target/release/hl_replay}; HL_RECORDING=${HL_RECORDING:
 OUT="$DATA_DIR/${HOST_LABEL}/$( [ -n "$PIN" ] && echo pinned || echo unpinned )"
 mkdir -p "$OUT"
 # Latency item 6: ours pins to the first PIN core (never 0), same as the baselines.
-first=$(echo "$PIN" | sed -n 's/.*-c[ ]*\([0-9]*\).*/\1/p'); [ -z "$first" ] || [ "$first" = 0 ] && first=1
-export OURS_CORE=${OURS_CORE:-$first}
+# Refuse before measuring: PIN on core 0, or an OURS_CORE override that differs from PIN.
+first=$(echo "$PIN" | sed -n 's/.*-c[ ]*\([0-9]*\).*/\1/p')
+if [ "$first" = 0 ]; then echo "run_matrix: PIN uses core 0 (IRQ core); pick another core" >&2; exit 2; fi
+[ -z "$first" ] && first=1
+if [ -n "${OURS_CORE:-}" ] && [ "$OURS_CORE" != "$first" ]; then echo "run_matrix: OURS_CORE=$OURS_CORE differs from PIN core $first" >&2; exit 2; fi
+export OURS_CORE=$first
 if [ ! -f "$OUT/order.txt" ]; then
   SEED=${SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   echo "$SEED" > "$OUT/seed.txt"

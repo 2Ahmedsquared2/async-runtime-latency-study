@@ -30,5 +30,5 @@ fn fanout_and_uneven_produce_samples_on_tokio_mt() {
     let h = rt.block_on(workloads::fanout_tokio(16, std::time::Duration::from_millis(50)));
     assert!(!h.is_empty());
     let h = rt.block_on(workloads::uneven_tokio(std::time::Duration::from_millis(50)));
-    assert!(!h.is_empty());
+    assert!(!h.measured.is_empty());
 }
