@@ -8,6 +8,11 @@ too narrow if the hosts differ. CI shows n/a when a cell has fewer than 3 runs.
 NOT RUN: smol-mimalloc failed (binary missing, 0 rows); tokio-mimalloc was not in the run
 order. There are no numbers for either.
 
+LOW-SAMPLE WARNING: every timer1ms run has fewer than 10,000 samples (about 1,300 to 2,900),
+so its p99.9 rests on 1 to 3 tail samples and is not reliable. Do not quote timer1ms p99.9.
+echo64 p99.9 rests on about 30 tail samples (30,000 requests per run): usable but wide.
+Round 1 is index-only: no raw JSON is committed.
+
 | runtime | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] |
 |---|---|---|---|---|---|---|
 | smol | smol-base | echo64 | 10 | 34.4 [22.3, 299.7] | 4788.2 [4446.2, 5673.0] | 5390.3 [5177.3, 8386.6] |
