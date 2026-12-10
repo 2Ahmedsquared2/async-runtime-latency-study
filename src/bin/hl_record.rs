@@ -1,6 +1,6 @@
 //! Record Hyperliquid PUBLIC websocket market data (trades, l2Book). No keys, no orders.
 //! Usage: hl_record <out.jsonl> <seconds> <COIN>...
-#[path = "../hl.rs"] #[allow(dead_code)] mod hl;
+use async_runtime_latency::hl;
 use futures_util::{SinkExt, StreamExt};
 use std::io::Write;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,7 +23,7 @@ async fn main() {
         if let Message::Text(txt) = msg {
             let now = std::time::Instant::now();
             let t_ns = now.duration_since(*t0.get_or_insert(now)).as_nanos() as u64;
-            serde_json::to_writer(&mut out, &hl::Record { t_ns, msg: txt.to_string() }).unwrap();
+            serde_json::to_writer(&mut out, &serde_json::json!({"t_ns": t_ns, "msg": txt.as_str()})).unwrap();
             out.write_all(b"\n").unwrap(); n += 1;
         }
     }
