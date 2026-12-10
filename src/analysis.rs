@@ -300,8 +300,8 @@ fn mann_whitney_null(n: usize, m: usize) -> Vec<f64> {
     // f[i][j][u]: arrangements of i x's and j y's with U = u (x before y counts).
     let umax = n * m;
     let mut f = vec![vec![vec![0f64; umax + 1]; m + 1]; n + 1];
-    for j in 0..=m {
-        f[0][j][0] = 1.0;
+    for row in f[0].iter_mut() {
+        row[0] = 1.0;
     }
     for i in 1..=n {
         f[i][0][0] = 1.0;
@@ -331,8 +331,8 @@ pub fn mann_whitney_less(x: &[f64], y: &[f64]) -> f64 {
         while j + 1 < nn && all[j + 1].0 == all[i].0 {
             j += 1;
         }
-        for k in i..=j {
-            r2[k] = i + j + 2;
+        for r in r2[i..=j].iter_mut() {
+            *r = i + j + 2;
         }
         i = j + 1;
     }
