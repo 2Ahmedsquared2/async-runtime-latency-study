@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: tokio-mt, tokio-ct, smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
+//! runtimes: tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 0; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[allow(dead_code)]
@@ -118,6 +118,17 @@ fn main() {
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
         ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+        ("tokio-tuned", _) => {
+            // Step 2: tuned tier from a frozen config (spec B1); use case from TUNED_UC.
+            let uc = std::env::var("TUNED_UC").unwrap_or_else(|_| { eprintln!("tokio-tuned needs TUNED_UC=u1..u6"); std::process::exit(2) });
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+            let c = async_runtime_latency::tuned_rt::load_frozen(&root.join("FROZEN.lock"), &root.join("tuned"), "tokio", &uc)
+                .unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("tuned config refused: {e}"); std::process::exit(2) });
+            eprintln!("tuned config tokio/{uc} frozen");
+            r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
+        }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
         ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
