@@ -1,0 +1,1 @@
+{"allocator":"system","count":1999,"hist_base64_v2":"HISTEwAAAEAAAAAAAAAAAwAAAAAAAAABAAAADfhHWAA/8AAAAAAAAEkGBgoIBAgQKFBYaGhUaFZYYEZsZFpganZQSGRUbFxiTlZuUGZcaIYBVlBcaHhSRl46XDISBAMCMwLrJwKvfgI=","knobs":{"pin_core":1},"max":790015,"mean":461.42021010505255,"p50":65,"p90":81,"p99":86,"p999":3291,"p9999":790015,"runtime":"busypoll","unit":"ns","workload":"timer1ms"}

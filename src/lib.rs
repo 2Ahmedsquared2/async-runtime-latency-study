@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod fakex;
 pub mod freeze;
 pub mod hl;
+pub mod mini;
 pub mod replay;
 pub mod tpc;
 pub mod tuned_config;

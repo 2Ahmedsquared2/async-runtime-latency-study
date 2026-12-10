@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -84,6 +84,13 @@ impl AsyncRwAny for smol::net::TcpStream {
     async fn rexact(&mut self, b: &mut [u8]) -> std::io::Result<()> { futures_lite::AsyncReadExt::read_exact(self, b).await }
     async fn wall(&mut self, b: &[u8]) -> std::io::Result<()> { futures_lite::AsyncWriteExt::write_all(self, b).await }
 }
+
+impl AsyncRwAny for async_runtime_latency::mini::TcpStream {
+    async fn rexact(&mut self, b: &mut [u8]) -> std::io::Result<()> { self.read_exact(b).await }
+    async fn wall(&mut self, b: &[u8]) -> std::io::Result<()> { self.write_all(b).await }
+}
+async fn mini_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { async_runtime_latency::mini::spawn(f).await }
+fn mini_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(async_runtime_latency::mini::spawn(f)); }
 
 async fn ours_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { tpc::spawn_local(f).expect("tpc slab full").await }
 fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::spawn_local(f).expect("tpc slab full")); }
@@ -200,6 +207,16 @@ fn main() {
             eprintln!("runtime ours: pin = {:?}", r.pin());
             if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
+        }
+        ("mini", _) => {
+            // Staged own runtime (docs/mini-runtime.md): MINI_STEP selects the cumulative design.
+            use async_runtime_latency::mini;
+            let step: u8 = std::env::var("MINI_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| { eprintln!("mini needs MINI_STEP"); std::process::exit(2) });
+            let core: usize = std::env::var("MINI_CORE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let r = mini::Runtime::new(mini::Config::step(step, core));
+            let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m) });
+            tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
+            h
         }
         ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll", _) => {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());

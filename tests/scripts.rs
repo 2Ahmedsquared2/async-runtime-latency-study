@@ -12,3 +12,4 @@ fn run(name: &str) {
 #[test] fn env_capture_no_ids() { run("env_capture_no_ids.sh"); }
 #[test] fn aws_run_terminates() { run("aws_run_terminates.sh"); }
 #[test] fn knob_sweep_index() { run("knob_sweep_index.sh"); }
+#[test] fn mini_summary() { run("mini_summary.sh"); }
