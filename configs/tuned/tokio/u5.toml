@@ -1,3 +1,0 @@
-# U5 timers: current_thread, pinned, event_interval 1. 100us cell untunable (1ms timer granularity).
-flavor = "current_thread"
-event_interval = 1

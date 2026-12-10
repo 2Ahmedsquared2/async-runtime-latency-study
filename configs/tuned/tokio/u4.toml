@@ -1,4 +1,0 @@
-# U4 fan-out: as U3 with a shorter global queue interval.
-flavor = "multi_thread"
-disable_lifo_slot = true
-global_queue_interval = 7

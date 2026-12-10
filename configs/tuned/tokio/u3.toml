@@ -1,4 +1,0 @@
-# U3 uneven: multi_thread, N pinned workers, LIFO slot off (needs --cfg tokio_unstable).
-flavor = "multi_thread"
-disable_lifo_slot = true
-global_queue_interval = 13

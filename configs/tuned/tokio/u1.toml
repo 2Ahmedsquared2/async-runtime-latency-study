@@ -1,5 +1,0 @@
-# U1 trading: current_thread, pinned 1 core, I/O polled after every task.
-# Builder::new_current_thread().event_interval(1) (tokio 1.54.1)
-flavor = "current_thread"
-pinned_cores = 1
-event_interval = 1

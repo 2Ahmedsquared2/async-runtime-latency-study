@@ -1,25 +1,25 @@
-use async_runtime_latency::freeze::{verify, lock_line};
-use std::fs;
+use async_runtime_latency::freeze;
+use std::path::Path;
+
+fn root() -> &'static Path { Path::new(env!("CARGO_MANIFEST_DIR")) }
 
 #[test]
-fn tuned_config_must_be_in_lock() {
-    let d = std::env::temp_dir().join(format!("frz{}", std::process::id()));
-    fs::create_dir_all(&d).unwrap();
-    let cfg = d.join("u1.toml");
-    fs::write(&cfg, "event_interval = 1\n").unwrap();
-    let lock = d.join("FROZEN.lock");
-    fs::write(&lock, "").unwrap();
-    assert!(verify(&lock, &cfg).is_err(), "unlocked config must be refused");
-    fs::write(&lock, lock_line(&cfg).unwrap()).unwrap();
-    assert!(verify(&lock, &cfg).is_ok());
-    fs::write(&cfg, "event_interval = 2\n").unwrap();
-    assert!(verify(&lock, &cfg).is_err(), "edited config must be refused");
+fn every_tuned_config_matches_lock() {
+    let lock = freeze::read_lock(&root().join("configs/FROZEN.lock")).unwrap();
+    for r in ["tokio", "compio", "smol"] { for u in ["u1","u2","u3","u4","u5","u6"] {
+        let rel = format!("configs/tuned/{r}/{u}.json");
+        freeze::verify(root(), &lock, &rel).unwrap_or_else(|e| panic!("{e}"));
+    }}
 }
 
 #[test]
-fn repo_tuned_configs_are_frozen() {
-    for e in fs::read_dir("configs/tuned/tokio").unwrap() {
-        let p = e.unwrap().path();
-        verify(std::path::Path::new("configs/FROZEN.lock"), &p).unwrap();
-    }
+fn changed_config_is_refused() {
+    let d = std::env::temp_dir().join(format!("freeze-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("c")).unwrap();
+    std::fs::write(d.join("c/x.json"), "{}").unwrap();
+    let lock = freeze::parse_lock(&format!("{}  c/x.json\n", freeze::sha256_file(&d.join("c/x.json")).unwrap())).unwrap();
+    assert!(freeze::verify(&d, &lock, "c/x.json").is_ok());
+    std::fs::write(d.join("c/x.json"), "{ }").unwrap();
+    assert!(freeze::verify(&d, &lock, "c/x.json").is_err());
+    assert!(freeze::verify(&d, &lock, "c/missing.json").is_err());
 }
