@@ -1,7 +1,7 @@
 //! Pre-registered tier-2 ("tuned") configurations, one JSON file per
 //! runtime and use case under `configs/tuned/`. Frozen before any data
 //! (see docs/preregistered-tuning.md); a change means a new named tier.
-#![allow(dead_code)]
+
 
 use serde::Deserialize;
 use std::path::Path;

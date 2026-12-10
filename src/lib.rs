@@ -6,6 +6,8 @@ pub mod freeze;
 pub mod hl;
 pub mod replay;
 pub mod tpc;
+pub mod tuned_config;
+pub mod tuned_rt;
 pub mod workloads;
 
 use hdrhistogram::Histogram;
