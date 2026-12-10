@@ -2,7 +2,7 @@
 """Round-2 analysis. Usage: round2_analysis.py INDEX_CSV... [--trials F] [--out DIR] [--reps N] [--workloads "a b"] [--baseline NAME]
 Expected cells = planned trials x workloads x labels. Missing cell -> NOT RUN row; fewer than REPS runs -> partial k/N.
 Cells group by (label,trial,workload): labels are never pooled. CI = seeded bootstrap of whole-run medians, n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory.
-p99.9 is n/a when any run has <10000 samples (timer1ms at 10s is usually n/a); p99.9 is flagged unreliable when a run has < 10000 samples. Results: single host, 8 vCPU."""
+p99.9 is n/a when any run has <100000 samples (timer1ms at 10s is usually n/a); Header host/vCPU is derived from the host column."""
 import csv, hashlib, html, os, random, re, statistics, sys
 def opt(a, k, d): return a[a.index(k)+1] if k in a else d
 def plan(path):
@@ -33,7 +33,7 @@ def build(rows, act, nr, wls, reps, seed=20261211):
                     rng = random.Random(f"{seed}|{lb}|{t}|{w}")
                     for c in ("p50_ns", "p99_ns", "p999_ns"):
                         v = [float(r[c]) for r in rs]; lo, hi = ci(v, rng); o[c] = (statistics.median(v), lo, hi)
-                    o["low_samples"] = min(float(r["count"]) for r in rs) < 10000
+                    o["low_samples"] = min(float(r["count"]) for r in rs) < 100000
                 out.append(o)
     return out
 def table(s, base):
@@ -42,7 +42,7 @@ def table(s, base):
     for o in s:
         if "p99_ns" not in o: L.append(f"| {o['label']} | {o['trial']} | {o['wl']} | {o['status']} | - | - | - | - |"); continue
         c = [f"{us(o[k][0])} [{us(o[k][1])}, {us(o[k][2])}]" for k in ("p50_ns", "p99_ns", "p999_ns")]
-        if o["low_samples"]: c[2] = "n/a (<10000 samples)"
+        if o["low_samples"]: c[2] = "n/a (<100000 samples)"
         rt = o["trial"].split("-")[0]; bt = rt + "-base"
         b = bm.get((o["label"], bt, o["wl"])); d = "baseline" if o["trial"] == bt else (f"{(o['p99_ns'][0]/b-1)*100:+.1f}%" if b else "n/a")
         L.append(f"| {o['label']} | {o['trial']} | {o['wl']} | {o['status']} | {' | '.join(c)} | {d} |")
@@ -60,6 +60,15 @@ def svg(s):
         b.append(f'<rect x="{x}" y="{y(p):.1f}" width="50" height="{200-y(p):.1f}"><title>{html.escape(o["label"]+"/"+o["trial"]+"/"+o["wl"])} p99 {p/1000:.1f}us</title></rect>')
         if l is not None: b.append(f'<line x1="{x+25}" x2="{x+25}" y1="{y(l):.1f}" y2="{y(h):.1f}" stroke="red"/>')
     return f'<svg xmlns="http://www.w3.org/2000/svg" width="{40+70*len(v)}" height="220">{"".join(b)}<text x="2" y="215">p99 {"log" if lg else "linear"} scale</text></svg>\n'
+def host_info(rows, planned=8):
+    hs = sorted({r.get("host", "") for r in rows if r.get("host", "")})
+    cp = sorted({int(m.group(1)) for h in hs for m in [re.search(r"(\d+)cpu", h)] if m})
+    if not hs: return "host unknown", ""
+    line = f"{len(hs)} host(s): " + "; ".join(hs)
+    w = ""
+    if len(hs) > 1 or cp != [planned]:
+        w = f"WARNING: host mismatch: vCPU seen {cp or 'unknown'} vs planned {planned}, hosts={len(hs)}; results are not comparable with the plan.\n\n"
+    return line, w
 def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     reps = int(opt(a, "--reps", 10)); wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
@@ -74,7 +83,8 @@ def main(a):
     act, nr = plan(tf)
     h = hashlib.sha256(b"".join(open(f, "rb").read() for f in idx)).hexdigest()[:12]
     commits = sorted({r.get("commit", "") for r in rows})
-    t = f"# Round-2 percentiles (single host, 8 vCPU)\n\nInputs: commit={','.join(commits) or 'none'} index_sha256={h} seed=20261211 reps_expected={reps} baseline={base}\nCI: 95% seeded bootstrap of whole-run medians; n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory. Labels are not pooled.\n\n" + table(build(rows, act, nr, wls, reps), base)
+    hostline, warn = host_info(rows)
+    t = f"# Round-2 percentiles ({hostline})\n\n{warn}Inputs: commit={','.join(commits) or 'none'} index_sha256={h} seed=20261211 reps_expected={reps} baseline={base}\nCI: 95% seeded bootstrap of whole-run medians; n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory. Labels are not pooled.\n\n" + table(build(rows, act, nr, wls, reps), base)
     if not rows: t += "\nNo measured rows: every number is a placeholder.\n"
     print(t)
     if out:
