@@ -1,0 +1,16 @@
+# name|binary|runtime|env. mimalloc binary: cargo build --release --features mimalloc --target-dir target/mimalloc (pilot used copies in /tmp)
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-workers1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-ct|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread"}
+tokio-ei1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":1}
+tokio-ei7|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":7}
+tokio-ei255|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+tokio-gqi1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":1}
+tokio-gqi7|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":7}
+tokio-gqi127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
+tokio-pinned|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","pinned":true}
+tokio-mimalloc|target/mimalloc/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+smol-base|target/release/async-runtime-latency|smol|
+smol-threads2|target/release/async-runtime-latency|smol|SMOL_THREADS=2
+smol-mimalloc|target/mimalloc/async-runtime-latency|smol|
+ours-base|target/release/async-runtime-latency|ours|
