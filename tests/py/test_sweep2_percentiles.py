@@ -18,6 +18,25 @@ class T(unittest.TestCase):
             w.writerow(["full2", "a-base", "spawn", "1", "results/full2/aws/a-base/spawn/rep1.json"])
             w.writerow(["full2", "a-base", "spawn", "2", "results/full2/aws/a-base/spawn/rep2.json"])
 
+    def test_non_full2_version_ignored(self):
+        with open(os.path.join(self.t, "d2.csv"), "w", newline="") as f:
+            w = csv.writer(f); w.writerow(["version", "trial", "workload", "rep", "file"])
+            w.writerow(["other", "a-base", "spawn", "1", "x"])
+        self.assertEqual(len(sp.load(self.t, os.path.join(self.t, "d2.csv"))), 10)
+
+    def test_small_n_shows_na(self):
+        o = {"dataset": "d", "trial": "t", "workload": "w", "n": 1}
+        for k, _ in sp.KEYS: o[k] = {"median": 4400, "lo": 4400, "hi": 4400}
+        self.assertIn("[n/a]", sp.table([o]))
+        self.assertNotIn("4.4, 4.4", sp.table([o]))
+
+    def test_real_data_excludes_13(self):
+        r = "results/sweep2"
+        if not os.path.isdir(r): self.skipTest("no data")
+        n = len(__import__("glob").glob(r + "/unpinned-full2/aws/*/*/rep*.json"))
+        rows = sp.load(r, r + "/DISCARDED-contaminated-index.csv")
+        self.assertEqual(n - len([x for x in rows if x["dataset"] == "unpinned-full2"]), 13)
+
     def test_discarded_rows_excluded(self):
         rows = sp.load(self.t, os.path.join(self.t, "disc.csv"))
         unp = [r for r in rows if r["dataset"] == "unpinned-full2"]

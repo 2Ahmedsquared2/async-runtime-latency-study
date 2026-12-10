@@ -12,6 +12,8 @@ def discarded(path):
     s = set()
     if os.path.exists(path):
         for r in csv.DictReader(open(path)):
+            if r.get("version", "full2") != "full2":
+                continue
             s.add((r["trial"], r["workload"], int(r["rep"])))
     return s
 
@@ -55,7 +57,8 @@ def table(summary):
     L = ["| dataset | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] |",
          "|---|---|---|---|---|---|---|"]
     for o in summary:
-        c = " | ".join(f"{us(o[k]['median'])} [{us(o[k]['lo'])}, {us(o[k]['hi'])}]" for k, _ in KEYS)
+        c = " | ".join(f"{us(o[k]['median'])} [{us(o[k]['lo'])}, {us(o[k]['hi'])}]" if o["n"] >= 3
+                       else f"{us(o[k]['median'])} [n/a]" for k, _ in KEYS)
         L.append(f"| {o['dataset']} | {o['trial']} | {o['workload']} | {o['n']} | {c} |")
     return "\n".join(L) + "\n"
 

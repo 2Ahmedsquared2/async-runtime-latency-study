@@ -7,7 +7,7 @@ Coverage gaps: pinned-full2r has only compio, glommio, monoio-legacy (compio ech
 
 | dataset | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] |
 |---|---|---|---|---|---|---|
-| pinned-full2r | compio-base | echo64 | 1 | 4.4 [4.4, 4.4] | 5.0 [5.0, 5.0] | 10.5 [10.5, 10.5] |
+| pinned-full2r | compio-base | echo64 | 1 | 4.4 [n/a] | 5.0 [n/a] | 10.5 [n/a] |
 | pinned-full2r | compio-base | spawn | 5 | 0.2 [0.2, 0.2] | 3.9 [3.9, 4.0] | 4.5 [4.5, 5.1] |
 | pinned-full2r | compio-base | timer1ms | 5 | 23.1 [22.8, 23.7] | 156.7 [138.6, 159.4] | 208.6 [203.4, 239.0] |
 | pinned-full2r | compio-base | wake | 5 | 3.8 [3.5, 4.0] | 4.7 [4.2, 5.1] | 21.0 [8.4, 24.8] |
@@ -19,8 +19,8 @@ Coverage gaps: pinned-full2r has only compio, glommio, monoio-legacy (compio ech
 | pinned-full2r | monoio-legacy | spawn | 5 | 0.2 [0.2, 0.2] | 0.2 [0.2, 0.2] | 0.3 [0.3, 0.3] |
 | pinned-full2r | monoio-legacy | timer1ms | 5 | 1076.2 [1076.2, 1078.3] | 1201.2 [1190.9, 1230.8] | 1256.4 [1243.1, 1313.8] |
 | pinned-full2r | monoio-legacy | wake | 5 | 4.0 [3.3, 4.1] | 5.0 [4.8, 5.2] | 22.6 [12.8, 25.3] |
-| unpinned-full2 | monoio-legacy | echo64 | 1 | 4.0 [4.0, 4.0] | 4.4 [4.4, 4.4] | 9.1 [9.1, 9.1] |
-| unpinned-full2 | monoio-legacy | spawn | 1 | 0.2 [0.2, 0.2] | 0.3 [0.3, 0.3] | 0.3 [0.3, 0.3] |
+| unpinned-full2 | monoio-legacy | echo64 | 1 | 4.0 [n/a] | 4.4 [n/a] | 9.1 [n/a] |
+| unpinned-full2 | monoio-legacy | spawn | 1 | 0.2 [n/a] | 0.3 [n/a] | 0.3 [n/a] |
 
 ## Mimalloc trials: NOT RUN
 
