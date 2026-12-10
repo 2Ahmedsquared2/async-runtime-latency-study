@@ -45,7 +45,7 @@ n = 5 runs per cell, so CIs are wide at p99.9.
 2. **Pinning alone does not change cross-thread wake** (s2 vs s1: +0.1 µs p50, CI includes 0) once the notifier
    thread is kept off the runtime's core. **Busy-polling then cuts wake by 4.9 µs p50** (6.5 µs p99.9), since no eventfd
    write or `epoll_wait` wakeup is needed. The round-1 numbers (pin −3.5 µs, busy-poll +2.0 µs) were an artefact:
-   the notifier inherited the core-1 pin and shared the runtime's core (CI/CD r1, PR #26); fixed in 05a3337, rerun at a4d32e4.
+   the notifier inherited the core-1 pin and shared the runtime's core (CI/CD r1, PR #26); fixed and rerun in PR #26; the rerun's source is identical to main merge commit 337b7f5 (`src/`, `scripts/`, Cargo files), which index.csv now cites because the squash merge removed the branch commits.
 3. **Waker caching is noise-level here** (spawn p99.9 -0.1 µs, CI barely excludes 0). Allocation per poll costs tens of ns, below these workloads' resolution.
 4. **mini beats busypoll-base on echo** (echo4k p50 -2.6 µs). That is a harness asymmetry, not a runtime win: mini runs client and server
    as tasks on one thread, while busypoll-base puts the server on a second spinning thread on another core. Treat echo vs busypoll as non-comparable
