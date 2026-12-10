@@ -10,7 +10,9 @@ WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}";
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 [ -f "$idx" ] || echo "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file" > "$idx"
 host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' | tr ',' ' ' | sed 's/^ //' || echo unknown)"
-commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
+commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+[ "$commit" = unknown ] || git diff --quiet HEAD -- src Cargo.toml Cargo.lock scripts || commit="$commit-dirty"
 cells=()
 while IFS='|' read -r name bin rt envs; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue

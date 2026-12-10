@@ -25,6 +25,17 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     h
 }
 
+fn cpus_of_current() -> Vec<usize> {
+    // SAFETY: zeroed cpu_set_t filled by sched_getaffinity for the calling thread.
+    let mut s: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut s) } != 0 { return vec![]; }
+    (0..libc::CPU_SETSIZE as usize).filter(|&i| unsafe { libc::CPU_ISSET(i, &s) }).collect()
+}
+fn set_cpus(cs: &[usize]) {
+    // SAFETY: zeroed cpu_set_t with valid indices, applied to the calling thread.
+    unsafe { let mut s: libc::cpu_set_t = std::mem::zeroed(); for &c in cs { libc::CPU_SET(c, &mut s); }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &s); }
+}
 macro_rules! workloads {
     ($spawn:path, $detach:path, $sleep:expr, $listener:ty, $stream:ty, $rt:expr, $wl:expr, $w:expr, $m:expr) => {{
         match $wl {
@@ -40,7 +51,13 @@ macro_rules! workloads {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let (ev2, st2) = (ev.clone(), stamp.clone());
                 NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let th = std::thread::spawn(move || { for () in rx {
+                // CI/CD r1 (PR #26): never inherit a single-core pin from the runtime thread;
+                // move the notifier to the other cores so it does not share the runtime's core.
+                let parent = cpus_of_current();
+                let th = std::thread::spawn(move || {
+                    if parent.len() == 1 { let all: Vec<usize> = (0..std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).filter(|c| *c != parent[0]).collect(); if !all.is_empty() { set_cpus(&all); } }
+                    if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_affinity={}", cpus_of_current().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")); }
+                    for () in rx {
                     st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
                     l.await; let now = base.elapsed().as_nanos() as u64;
