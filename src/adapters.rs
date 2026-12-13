@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 pub type Knobs = Map<String, Value>;
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
-fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
+pub(crate) fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
     for key in k.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); } }
     Ok(())
 }
@@ -24,6 +24,37 @@ fn pin(k: &Knobs) -> Result<(), String> {
         if !core_affinity::set_for_current(id) { return Err(format!("could not pin to core {c}")); }
     }
     Ok(())
+}
+/// Prefix for a kernel refusal of an io_uring setup knob: main.rs exits 4, writes no
+/// result, and the analysis reports the cell as NOT RUN (never a silent baseline).
+pub const NOT_RUN: &str = "NOT RUN:";
+/// SQPOLL kernel thread idle time before it sleeps (same as configs/tuned/compio/u1.json).
+pub const SQPOLL_IDLE_MS: u32 = 2000;
+/// The `uring` setup mode, if any; values outside `allowed` are refused (exit 2).
+fn uring_mode(k: &Knobs, allowed: &[&'static str]) -> Result<Option<&'static str>, String> {
+    match k.get("uring") {
+        None => Ok(None),
+        Some(Value::String(v)) => allowed.iter().find(|a| **a == v).map(|a| Some(*a)).ok_or_else(|| format!("unsupported uring mode {v}")),
+        Some(v) => Err(format!("uring must be a string, got {v}")),
+    }
+}
+/// io_uring ring setup flags for one knob (monoio passes this builder to the ring).
+fn uring_setup(mode: &str) -> io_uring::Builder {
+    let mut b = io_uring::IoUring::builder();
+    match mode {
+        "sqpoll" => { b.setup_sqpoll(SQPOLL_IDLE_MS); }
+        "coop_taskrun" => { b.setup_coop_taskrun(); }
+        // The kernel requires SINGLE_ISSUER with DEFER_TASKRUN; monoio submits only from the block_on thread.
+        "defer_taskrun" => { b.setup_single_issuer().setup_defer_taskrun(); }
+        _ => unreachable!("uring_mode filters modes"),
+    }
+    b
+}
+/// Ring construction with a setup knob: an error is the kernel refusing it -> NOT RUN.
+/// ARL_FORCE_URING_REFUSE=1 simulates that refusal for tests.
+pub(crate) fn refusal<T>(r: std::io::Result<T>) -> Result<T, String> {
+    if std::env::var_os("ARL_FORCE_URING_REFUSE").is_some() { return Err(format!("{NOT_RUN} io_uring setup refused (forced by ARL_FORCE_URING_REFUSE)")); }
+    r.map_err(|e| format!("{NOT_RUN} kernel refused io_uring setup: {e}"))
 }
 /// Warm up for `w`, then record `body` (ns) for `m`. Inline so `.await` works in `body`.
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
@@ -75,25 +106,58 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 }
 
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "driver", "entries", "nodelay"])?;
+    check(k, &["pin_core", "driver", "entries", "nodelay", "uring", "timer_1ms_fix"])?;
     pin(k)?;
     let nd = nodelay(k);
+    let tfix = match k.get("timer_1ms_fix") { None => false, Some(Value::Bool(b)) => *b, Some(v) => return Err(format!("timer_1ms_fix must be a bool, got {v}")) };
     match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
         "uring" => {
+            let mode = uring_mode(k, &["sqpoll", "coop_taskrun", "defer_taskrun"])?;
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new();
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
-            b.enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd))
+            if let Some(mode) = mode { b = b.uring_builder(uring_setup(mode)); }
+            let rt = b.enable_timer().build();
+            let mut rt = if mode.is_some() { refusal(rt)? } else { rt.map_err(|e| e.to_string())? };
+            rt.block_on(monoio_body(wl, w, m, nd, tfix))
         }
         "legacy" => {
+            if tfix { return Err("timer_1ms_fix applies only to driver=uring".into()); }
             if k.contains_key("entries") { return Err("entries applies only to driver=uring".into()); }
-            monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd))
+            if k.contains_key("uring") { return Err("uring applies only to driver=uring".into()); }
+            monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd, false))
         }
         d => Err(format!("unknown monoio driver {d}")),
     }
 }
-async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
+/// timer_1ms_fix: one CLOCK_MONOTONIC timerfd armed per sleep and read through the
+/// ring, so the deadline has the kernel's hrtimer resolution instead of monoio's
+/// whole-millisecond wheel.
+struct TimerFd(monoio::fs::File);
+impl TimerFd {
+    fn new() -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain syscall; the fd is checked and then owned by the File.
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC) };
+        if fd < 0 { return Err(format!("timerfd_create: {}", std::io::Error::last_os_error())); }
+        // SAFETY: fd is a fresh, valid descriptor that nothing else owns.
+        monoio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(fd) }).map(TimerFd).map_err(|e| e.to_string())
+    }
+    async fn sleep(&self, d: Duration) {
+        use std::os::fd::AsRawFd;
+        let its = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos() as libc::c_long } };
+        // SAFETY: valid timerfd and a live itimerspec; old value not requested.
+        let r = unsafe { libc::timerfd_settime(self.0.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
+        assert_eq!(r, 0, "timerfd_settime: {}", std::io::Error::last_os_error());
+        let (r, _) = self.0.read_at(vec![0u8; 8], 0).await;
+        assert_eq!(r.expect("timerfd read"), 8);
+    }
+}
+async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfix: bool) -> Result<Histogram<u64>, String> {
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
+        "timer100us" | "timer1ms" if tfix => { let d = timer_d(wl); let tf = TimerFd::new()?;
+            lp!(w, m, { let t = Instant::now(); tf.sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
         "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
@@ -176,11 +240,14 @@ fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "event_interval", "nodelay"])?;
+    check(k, &["pin_core", "event_interval", "nodelay", "uring"])?;
     pin(k)?;
+    let mode = uring_mode(k, &["sqpoll"])?;
     let mut b = compio::runtime::RuntimeBuilder::new();
     if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
-    let rt = b.build().map_err(|e| e.to_string())?;
+    if mode == Some("sqpoll") { let mut p = compio::driver::ProactorBuilder::new(); p.sqpoll_idle(Duration::from_millis(SQPOLL_IDLE_MS.into())); b.with_proactor(p); }
+    let rt = b.build();
+    let rt = if mode.is_some() { refusal(rt)? } else { rt.map_err(|e| e.to_string())? };
     let nd = nodelay(k);
     let wl = wl.to_string();
     rt.block_on(async move { compio_body(&wl, w, m, nd).await })

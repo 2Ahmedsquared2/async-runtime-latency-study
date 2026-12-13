@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: uring-raw (raw io_uring echo pair; ARL_KNOBS registered_buffers), glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -235,11 +235,14 @@ fn main() {
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
-        ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll", _) => {
+        ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll" | "uring-raw", _) => {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
-            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, _ => async_runtime_latency::adapters::busypoll };
-            let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(2) });
+            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, "uring-raw" => async_runtime_latency::uring_raw::uring_raw, _ => async_runtime_latency::adapters::busypoll };
+            let h = f(wl, w, m, &k).unwrap_or_else(|e| {
+                if e.starts_with(async_runtime_latency::adapters::NOT_RUN) { eprintln!("{e} ({rt} {raw})"); std::process::exit(4) }
+                eprintln!("{rt} refused: {e}"); std::process::exit(2)
+            });
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             h
         }
