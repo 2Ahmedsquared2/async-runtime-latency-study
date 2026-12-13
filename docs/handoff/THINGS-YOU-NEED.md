@@ -65,6 +65,6 @@ scripts/article2/make_all.sh <DATA_DIR>         # stats, figures, draft .docx
 - Done: harness and tests; AWS launcher with auto-terminate, S3 upload and budget guard; round 1 knob screening on 2 AWS hosts; round-2 harness; analysis pipeline with winner rule; full article draft with a prose pass and readable charts (PR #64).
 - Left:
   1. Run the final 30-run baseline on AWS (needs your approval for spend). Until then every number in the draft is stamped PLACEHOLDER.
-  2. Fix the round-1 mimalloc trials (binary was missing, 0 rows) and wire the round-2 hooks still marked PLACEHOLDER (monoio 1 ms timer fix, io_uring options, NIC busy-poll).
+  2. Fix the round-1 mimalloc trials (binary was missing, 0 rows) and decide the method for the two round-2 hooks still marked NOT RUN in `configs/round2/trials` (monoio 1 ms timer fix, NIC busy-poll); the io_uring options are wired.
   3. Run rounds 2 to 4 (combine winners, leave-one-out) and the head-to-head comparison, checking the live hourly price first.
   4. Re-run `make_all.sh` on final data, replace placeholders, final edit, publish.
