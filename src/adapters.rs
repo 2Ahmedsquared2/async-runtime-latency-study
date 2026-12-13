@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Knobs = Map<String, Value>;
+pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
 fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
     for key in k.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); } }
