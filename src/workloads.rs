@@ -12,6 +12,29 @@ const PROBE_PERIOD: Duration = Duration::from_micros(100);
 /// TCP_NODELAY for echo_tokio (knob "nodelay"; default true = harness baseline).
 pub static NODELAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Extra socket options for echo_smol, set from ARL_SMOL_* env vars (0 = leave default).
+pub static SMOL_RCVBUF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_SNDBUF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_BUSY_POLL_US: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_QUICKACK: AtomicBool = AtomicBool::new(false);
+
+fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let set = |level, opt, v: libc::c_int| {
+        // SAFETY: valid fd, pointer to a live c_int of the declared size.
+        let r = unsafe { libc::setsockopt(s.as_raw_fd(), level, opt, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        if r != 0 {
+            // SO_BUSY_POLL above net.core.busy_poll needs CAP_NET_ADMIN (run as root).
+            eprintln!("setsockopt {opt}: {}", std::io::Error::last_os_error());
+            std::process::exit(2);
+        }
+    };
+    for (opt, v) in [(libc::SO_RCVBUF, SMOL_RCVBUF.load(Relaxed)), (libc::SO_SNDBUF, SMOL_SNDBUF.load(Relaxed)), (libc::SO_BUSY_POLL, SMOL_BUSY_POLL_US.load(Relaxed))] {
+        if v > 0 { set(libc::SOL_SOCKET, opt, v); }
+    }
+    if SMOL_QUICKACK.load(Relaxed) { set(libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1); }
+}
+
 /// Histogram helper: 1 ns .. 60 s, 3 significant figures.
 pub fn hist() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap()
@@ -222,6 +245,8 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
     .detach();
     let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
     let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
+    smol_sockopts(&c);
+    let quickack = SMOL_QUICKACK.load(std::sync::atomic::Ordering::Relaxed);
     let mut b = vec![1u8; size];
     let mut h = hist();
     // A3: closed loop (see echo_tokio).
@@ -230,6 +255,8 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
         let t = Instant::now();
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
+        // TCP_QUICKACK is not sticky on Linux, so re-arm it after each read.
+        if quickack { smol_sockopts(&c); }
         h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
     }
     h
