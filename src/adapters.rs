@@ -79,7 +79,7 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 }
 
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer"])?;
+    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"])?;
     pin(k)?;
     let nd = nodelay(k);
     let tfd = match k.get("timer").and_then(Value::as_str) { None | Some("builtin") => false, Some("timerfd") => true, Some(t) => return Err(format!("unknown timer {t}")) };
@@ -91,12 +91,14 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
             if let Some(i) = num(k, "sqpoll_idle_ms") { urb.setup_sqpoll(u32::try_from(i).map_err(|_| format!("sqpoll_idle_ms {i} exceeds u32"))?); }
             if flag("coop_taskrun") { urb.setup_coop_taskrun(); }
             if flag("defer_taskrun") { urb.setup_single_issuer(); urb.setup_defer_taskrun(); }
+            if flag("single_issuer") { urb.setup_single_issuer(); }
+            if let Some(c) = num(k, "cq_entries") { urb.setup_cqsize(u32::try_from(c).map_err(|_| format!("cq_entries {c} exceeds u32"))?); }
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
             b.enable_timer().build().map_err(not_run)?.block_on(monoio_body(wl, w, m, nd, tfd))
         }
         "legacy" => {
-            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
+            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
             monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd, tfd))
         }
         d => Err(format!("unknown monoio driver {d}")),
