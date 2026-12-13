@@ -25,6 +25,7 @@ glommio = "0.9"
 monoio = { version = "0.2", features = ["sync"] }
 compio = { version = "0.13", features = ["time"] }
 libc = "0.2"
+io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
 
 [profile.release]
