@@ -49,6 +49,10 @@ else
 fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
+  # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
+  echo "host_index=$HOST_INDEX sha=$GIT_SHA" > /tmp/STARTED; ok=0
+  for i in 1 2 3 4 5 6; do aws s3 cp /tmp/STARTED "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/STARTED" && { ok=1; break; }; sleep 10; done
+  [ $ok = 1 ] || { echo "round2: cannot write to the results bucket; stopping before the build" >&2; exit 3; }
   dnf install -y git gcc python3 util-linux grubby
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.88.0}"
   source /root/.cargo/env

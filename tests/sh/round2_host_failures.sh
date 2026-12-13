@@ -88,5 +88,13 @@ done_is 1 && ran '^shutdown -h now$' && ! ran '^reboot' || fail "B9: host left i
 host PHASES=2 FAIL='^reboot'
 done_is 9 && ran '^shutdown -h now$' || fail "B9: host left idle after a failed reboot: $(why)"
 
+# B6: a bucket the host cannot write to is found before anything is installed or built; a short wait is ridden out.
+host
+[ "$(grep -nE '^aws s3 cp .*/host-0/STARTED' "$q/host/cmds" | head -1 | cut -d: -f1)" -lt "$(grep -n '^dnf' "$q/host/cmds" | head -1 | cut -d: -f1)" ] 2>/dev/null \
+  && [ -s "$q/host/s3/STARTED" ] || fail "B6: no STARTED marker before dnf install"
+host FAIL='^aws'
+! ran '^(dnf|git|cargo)' && [ ! -s "$q/host/runs" ] && ran '^shutdown -h now$' || fail "B6: worked on without a writable bucket: $(why)"
+[ "$(grep -cE '^aws s3 cp .*/STARTED' "$q/host/cmds")" -gt 1 ] || fail "B6: gave up on the bucket after one try"
+
 [ "$bad" = 0 ] || exit 1
 echo ok
