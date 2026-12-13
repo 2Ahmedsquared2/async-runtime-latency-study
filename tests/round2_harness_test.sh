@@ -54,7 +54,8 @@ echo OK-A4
 # ---- A4 review r2: no false success (mock aws) ----
 m=$(mktemp -d); mkdir -p $m/bin $m/st; printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/r.state
 printf '#!/bin/sh\nexit 255\n' > $m/bin/aws; chmod +x $m/bin/aws
-if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh teardown >/dev/null 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
+if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh teardown >$m/td 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
+grep -q 'DISCOVERY FAILED' $m/td || { echo "teardown failed before the lookup: $(cat $m/td)"; exit 1; }
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
 if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
 echo OK-A4R2
@@ -103,6 +104,12 @@ grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 $L plan)" || fail "d
 # a launch against a mock aws, from a copy of the repo cut to three trials
 q=$(mktemp -d); mkdir -p $q/repo $q/bin $q/st $q/host/{opt,var/lib,usr/local/bin,root/.cargo,tmp,s3}; cp -R scripts configs $q/repo/
 grep -E '^(tokio-base|tokio-mimalloc|smol-base)[|]' configs/round1/screening.trials > $q/repo/configs/round1/screening.trials
+# launch takes only a commit that is on a branch of the repository the host clones: a local bare one answers for its URL
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+rg() { git -C $q/repo -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+url=https://github.com/2Ahmedsquared2/async-runtime-latency-study
+git init -q --bare $q/origin.git; rg init -q; rg remote add origin $url; rg config "url.$q/origin.git.insteadOf" $url
+rg add .; rg commit -qm t; rg push -q origin HEAD:refs/heads/main; SHA=$(rg rev-parse HEAD)
 cat > $q/bin/aws <<'A'
 #!/bin/bash
 printf '%s\n' "$@" >> "$Q/aws.log"
@@ -114,7 +121,7 @@ case "$1 $2" in
 esac
 A
 chmod +x $q/bin/aws
-launch() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA=abc CONFIRM_LAUNCH=yes "$@" $q/repo/$L launch; }
+launch() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA=$SHA CONFIRM_LAUNCH=yes "$@" $q/repo/$L launch; }
 echo 'smol-old|target/mimalloc/async-runtime-latency|smol|' >> $q/repo/configs/round1/screening.trials
 rc=0; launch ROUND=1 >/dev/null 2>$q/err || rc=$?
 [ $rc = 2 ] && grep -q 'smol-old: target/mimalloc/async-runtime-latency' $q/err && [ ! -e $q/aws.log ] || fail "pre-flight: rc=$rc, $(cat $q/err)"
@@ -125,7 +132,7 @@ grep -qx ROUND=1 "$q/st/$id.state" && grep -qx PHASES=1 "$q/st/$id.state" || fai
 # run that user-data with its paths moved under $q/host and the system commands stubbed
 for c in dnf grubby systemctl reboot shutdown; do printf '#!/bin/sh\necho "%s $*" >> "$Q/host/cmds"\n' $c > $q/bin/$c; done
 printf '#!/bin/sh\necho :\n' > $q/bin/curl; printf '#!/bin/sh\necho 9999999999\n' > $q/bin/date; printf '#!/bin/sh\necho rustc\n' > $q/bin/rustc; touch $q/host/root/.cargo/env
-printf '#!/bin/sh\ncase $1 in clone) cp -R "$Q/repo" "$3" ;; rev-parse) echo abc ;; esac\n' > $q/bin/git
+printf '#!/bin/sh\ncase $1 in clone) cp -R "$Q/repo" "$3" ;; rev-parse) echo %s ;; esac\n' $SHA > $q/bin/git
 cat > $q/bin/cargo <<'C'
 #!/bin/bash
 d=target/release; [[ "$*" != *mm-build* ]] || d=target/mm-build/release
