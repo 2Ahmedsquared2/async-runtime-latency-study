@@ -94,10 +94,10 @@ f = write("z.csv", rows(ts=(("a-base", 1.0),)))
 o = cli([f], tf3, "--labels", "L aws-pinned"); assert o.returncode == 0, o.stderr
 assert "| L | x | a-base | spawn | 0/10 |" in o.stdout and "NOT RUN" in o.stdout, o.stdout
 assert "| aws-pinned | x | a-base | spawn |" in o.stdout and "aws-pinned" in o.stderr, o.stderr
-# Real trials file: 3 active knobs on own base, 7 NOT RUN
+# Real trials file: 4 active knobs on own base (incl. A2 uring-regbuf, #43), 6 NOT RUN
 act, nr = v.contrasts(open(os.path.join(ROOT, "configs/round2/trials")).read().splitlines())
-assert sorted(act) == [("monoio-legacy", "monoio-base"), ("smol-mimalloc", "smol-base"), ("tokio-mimalloc", "tokio-base")], act
-assert len(nr) == 7 and ("nic-busypoll", "tokio-base") in nr, nr
+assert sorted(act) == [("monoio-legacy", "monoio-base"), ("smol-mimalloc", "smol-base"), ("tokio-mimalloc", "tokio-base"), ("uring-regbuf", "uring-base")], act
+assert len(nr) == 6 and ("nic-busypoll", "tokio-base") in nr, nr
 # Holm m per label: two labels with different testable counts
 fm = {("A", "k1", "w"): (runs(0.7), runs(1.0)), ("A", "k2", "w"): (runs(0.7), runs(1.0)), ("B", "k1", "w"): (runs(0.7), runs(1.0))}
 assert {r["key"][0]: r["m"] for r in v.verdicts(fm, seed=1)} == {"A": 2, "B": 1}
