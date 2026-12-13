@@ -740,6 +740,26 @@
   },
   {
    "rt": "monoio",
+   "name": "singleissuer",
+   "set": {
+    "single_issuer": true
+   },
+   "wired": true,
+   "why": "Kernel skips multi-submitter locking; only the runtime thread submits.",
+   "source": "io_uring_setup(2) IORING_SETUP_SINGLE_ISSUER"
+  },
+  {
+   "rt": "monoio",
+   "name": "cq4096",
+   "set": {
+    "cq_entries": 4096
+   },
+   "wired": true,
+   "why": "Larger completion queue; fewer CQ-overflow paths under bursts.",
+   "source": "io_uring_setup(2) IORING_SETUP_CQSIZE"
+  },
+  {
+   "rt": "monoio",
    "name": "mimalloc",
    "set": {},
    "binary": "target/release-mimalloc/async-runtime-latency",

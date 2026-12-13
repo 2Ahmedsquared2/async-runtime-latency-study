@@ -76,4 +76,6 @@ monoio-coop|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"coop_ta
 monoio-defer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"defer_taskrun":true}
 monoio-timerfd|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd"}
 monoio-nodelayoff|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"nodelay":false}
+monoio-singleissuer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"single_issuer":true}
+monoio-cq4096|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"cq_entries":4096}
 monoio-mimalloc|target/release-mimalloc/async-runtime-latency|monoio-knob|ARL_KNOBS={}
