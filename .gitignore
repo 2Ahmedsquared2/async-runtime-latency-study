@@ -9,3 +9,4 @@ credentials
 __pycache__/
 *.pyc
 .round2/
+results/article2/
