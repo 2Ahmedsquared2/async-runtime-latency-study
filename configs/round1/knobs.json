@@ -14,6 +14,14 @@
   "smol": {
    "runtime": "smol",
    "knobs": null
+  },
+  "glommio": {
+   "runtime": "glommio-knob",
+   "knobs": {}
+  },
+  "monoio": {
+   "runtime": "monoio-knob",
+   "knobs": {}
   }
  },
  "knobs": [
@@ -460,6 +468,284 @@
    "wired": true,
    "why": "Send ACKs at once instead of delaying them; can cut echo round trips.",
    "source": "tcp(7) TCP_QUICKACK"
+  },
+  {
+   "rt": "glommio",
+   "name": "pin1",
+   "set": {
+    "pin_core": 1
+   },
+   "wired": true,
+   "why": "Pin the executor off core 0 (IRQs).",
+   "source": "glommio Placement::Fixed"
+  },
+  {
+   "rt": "glommio",
+   "name": "pin3",
+   "set": {
+    "pin_core": 3
+   },
+   "wired": true,
+   "why": "Different core; checks placement effects.",
+   "source": "glommio Placement::Fixed"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin10",
+   "set": {
+    "spin_before_park_us": 10
+   },
+   "wired": true,
+   "why": "Short spin before sleeping: cheaper wakeups.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin100",
+   "set": {
+    "spin_before_park_us": 100
+   },
+   "wired": true,
+   "why": "Covers the 100us timer gap without parking.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin1000",
+   "set": {
+    "spin_before_park_us": 1000
+   },
+   "wired": true,
+   "why": "Near busy-poll; costs CPU.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring32",
+   "set": {
+    "ring_depth": 32
+   },
+   "wired": true,
+   "why": "Small ring; cache footprint.",
+   "source": "LocalExecutorBuilder::ring_depth (default 128)"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring512",
+   "set": {
+    "ring_depth": 512
+   },
+   "wired": true,
+   "why": "Fewer full-ring stalls.",
+   "source": "LocalExecutorBuilder::ring_depth"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring2048",
+   "set": {
+    "ring_depth": 2048
+   },
+   "wired": true,
+   "why": "Tests whether ring size matters at all.",
+   "source": "LocalExecutorBuilder::ring_depth"
+  },
+  {
+   "rt": "glommio",
+   "name": "iomem2m",
+   "set": {
+    "io_memory_kb": 2048
+   },
+   "wired": true,
+   "why": "Smaller registered buffer area.",
+   "source": "LocalExecutorBuilder::io_memory (default 10 MiB)"
+  },
+  {
+   "rt": "glommio",
+   "name": "iomem64m",
+   "set": {
+    "io_memory_kb": 65536
+   },
+   "wired": true,
+   "why": "Larger registered buffer area.",
+   "source": "LocalExecutorBuilder::io_memory"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt10us",
+   "set": {
+    "preempt_timer_us": 10
+   },
+   "wired": true,
+   "why": "Yield to the reactor sooner: fresher I/O.",
+   "source": "LocalExecutorBuilder::preempt_timer (default 100ms)"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt1ms",
+   "set": {
+    "preempt_timer_us": 1000
+   },
+   "wired": true,
+   "why": "Middle preemption budget.",
+   "source": "LocalExecutorBuilder::preempt_timer"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt1s",
+   "set": {
+    "preempt_timer_us": 1000000
+   },
+   "wired": true,
+   "why": "Rare preemption; throughput bias.",
+   "source": "LocalExecutorBuilder::preempt_timer"
+  },
+  {
+   "rt": "glommio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle control.",
+   "source": "tcp(7)"
+  },
+  {
+   "rt": "glommio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
+  },
+  {
+   "rt": "monoio",
+   "name": "pin1",
+   "set": {
+    "pin_core": 1
+   },
+   "wired": true,
+   "why": "Pin the runtime thread off core 0.",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "monoio",
+   "name": "pin3",
+   "set": {
+    "pin_core": 3
+   },
+   "wired": true,
+   "why": "Different core; checks placement effects.",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "monoio",
+   "name": "legacy",
+   "set": {
+    "driver": "legacy"
+   },
+   "wired": true,
+   "why": "epoll driver instead of io_uring.",
+   "source": "monoio LegacyDriver"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries256",
+   "set": {
+    "entries": 256
+   },
+   "wired": true,
+   "why": "Smaller ring.",
+   "source": "RuntimeBuilder::with_entries (default 1024)"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries4096",
+   "set": {
+    "entries": 4096
+   },
+   "wired": true,
+   "why": "Larger ring.",
+   "source": "RuntimeBuilder::with_entries"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries64",
+   "set": {
+    "entries": 64
+   },
+   "wired": true,
+   "why": "Tiny ring; stress full-ring path.",
+   "source": "RuntimeBuilder::with_entries"
+  },
+  {
+   "rt": "monoio",
+   "name": "sqpoll1",
+   "set": {
+    "sqpoll_idle_ms": 1
+   },
+   "wired": true,
+   "why": "Kernel SQ poll thread: no submit syscall.",
+   "source": "io_uring_setup(2) IORING_SETUP_SQPOLL"
+  },
+  {
+   "rt": "monoio",
+   "name": "sqpoll100",
+   "set": {
+    "sqpoll_idle_ms": 100
+   },
+   "wired": true,
+   "why": "SQ thread stays awake longer.",
+   "source": "io_uring_setup(2)"
+  },
+  {
+   "rt": "monoio",
+   "name": "coop",
+   "set": {
+    "coop_taskrun": true
+   },
+   "wired": true,
+   "why": "Fewer task-work IPIs.",
+   "source": "IORING_SETUP_COOP_TASKRUN"
+  },
+  {
+   "rt": "monoio",
+   "name": "defer",
+   "set": {
+    "defer_taskrun": true
+   },
+   "wired": true,
+   "why": "Completions run only when the runtime asks.",
+   "source": "IORING_SETUP_DEFER_TASKRUN"
+  },
+  {
+   "rt": "monoio",
+   "name": "timerfd",
+   "set": {
+    "timer": "timerfd"
+   },
+   "wired": true,
+   "why": "Kernel timerfd instead of the built-in wheel.",
+   "source": "timerfd_create(2)"
+  },
+  {
+   "rt": "monoio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle control.",
+   "source": "tcp(7)"
+  },
+  {
+   "rt": "monoio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
   }
  ]
 }
