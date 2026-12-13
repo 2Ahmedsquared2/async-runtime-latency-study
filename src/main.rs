@@ -235,10 +235,10 @@ fn main() {
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
-        ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll", _) => {
+        ("glommio-knob" | "monoio-knob" | "compio-knob" | "uring-fixed" | "busypoll", _) => {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
-            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, _ => async_runtime_latency::adapters::busypoll };
+            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, "uring-fixed" => async_runtime_latency::adapters::uring_fixed, _ => async_runtime_latency::adapters::busypoll };
             let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             h

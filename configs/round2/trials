@@ -10,8 +10,10 @@ monoio-legacy|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"drive
 # NOT RUN (knob not wired in src/): monoio-sqpoll|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"sqpoll"}
 # NOT RUN (knob not wired in src/): monoio-coop-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"coop_taskrun"}
 # NOT RUN (knob not wired in src/): monoio-defer-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"defer_taskrun"}
-# NOT RUN (knob not wired in src/): monoio-regbuf|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"uring":"registered_buffers"}
 compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
 # NOT RUN (knob not wired in src/): compio-sqpoll|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"uring":"sqpoll"}
+# A2: registered buffers on a raw io_uring echo pair (monoio/compio expose no register_buffers); echo64/echo4k only.
+uring-base|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":false}
+uring-regbuf|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":true}
 glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
 # NOT RUN (knob not wired in src/): nic-busypoll|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_NIC_BUSY_POLL_US=50
