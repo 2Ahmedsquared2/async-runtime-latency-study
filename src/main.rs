@@ -119,6 +119,7 @@ fn main() {
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
+    if rt == "smol" { smol_env(); }
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
@@ -257,3 +258,17 @@ fn main() {
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }
 
+
+/// smol has no builder, so its Round 1 knobs come from env vars:
+/// ARL_SMOL_PIN_CORE pins the block_on thread, ARL_SMOL_NODELAY=0 turns Nagle on for echo.
+fn smol_env() {
+    if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
+        let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
+        if !core_affinity::set_for_current(core_affinity::CoreId { id }) { eprintln!("could not pin to core {id}"); std::process::exit(2) }
+    }
+    match std::env::var("ARL_SMOL_NODELAY").as_deref() {
+        Ok("0") => wl_lib::NODELAY.store(false, std::sync::atomic::Ordering::Relaxed),
+        Ok("1") | Err(_) => {}
+        Ok(v) => { eprintln!("ARL_SMOL_NODELAY must be 0 or 1, got {v}"); std::process::exit(2) }
+    }
+}

@@ -208,11 +208,15 @@ fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms"])?;
+    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit"])?;
     pin(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
     if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
-    if let Some(i) = num(k, "sqpoll_idle_ms") { let mut p = compio::driver::ProactorBuilder::new(); if u32::try_from(i).is_err() { return Err(format!("sqpoll_idle_ms {i} exceeds u32")); } p.sqpoll_idle(Duration::from_millis(i)); b.with_proactor(p); }
+    let mut p = compio::driver::ProactorBuilder::new();
+    if let Some(i) = num(k, "sqpoll_idle_ms") { if u32::try_from(i).is_err() { return Err(format!("sqpoll_idle_ms {i} exceeds u32")); } p.sqpoll_idle(Duration::from_millis(i)); }
+    if let Some(e) = num(k, "entries") { p.capacity(u32::try_from(e).map_err(|_| format!("entries {e} exceeds u32"))?); }
+    if let Some(t) = num(k, "thread_pool_limit") { p.thread_pool_limit(t as usize); }
+    b.with_proactor(p);
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
