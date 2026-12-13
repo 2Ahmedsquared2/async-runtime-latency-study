@@ -8,3 +8,4 @@
 credentials
 __pycache__/
 *.pyc
+.round2/

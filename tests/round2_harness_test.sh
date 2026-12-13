@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=$(scripts/round2_launch.sh); echo "$out" | grep -q "DRY RUN: nothing launched"
-echo "$out" | grep -q "Key=auto-terminate"
+out=$(scripts/round2_launch.sh); grep -q "DRY RUN: nothing launched" <<<"$out"
+grep -q "Key=auto-terminate" <<<"$out"
 scripts/round2_budget_guard.sh 0 1 15 3600 >/dev/null            # $1 spent: ok
 if scripts/round2_budget_guard.sh 0 1 15 54000 >/dev/null 2>&1; then echo "guard failed to trip"; exit 1; fi
-DRY_RUN=1 scripts/round2_host_tune.sh | grep -q performance
+grep -q performance <<<"$(DRY_RUN=1 scripts/round2_host_tune.sh)"
 bash -n scripts/round2_user_data.sh scripts/round2_launch.sh
 [ "$(grep -vc '^#' configs/round2/trials)" -ge 8 ]
 grep -q 's3 cp' scripts/round2_user_data.sh
@@ -25,3 +25,45 @@ grep -q '^-c 2-5' $t/log && [ "$(wc -l < $t/res/v1/index.csv)" -eq 2 ] || { echo
 ! grep -q 'busy_poll=50' scripts/round2_host_tune.sh
 grep -q 'DONE' scripts/round2_launch.sh
 echo OK2
+# ---- A4: launcher fixes ----
+# toolchain pinned >= 1.88 everywhere
+grep -q 'channel = "1.88' rust-toolchain.toml
+grep -q '^rust-version = "1.88"' Cargo.toml
+! grep -q '1\.83' scripts/round2_launch.sh scripts/round2_user_data.sh
+# budget summed across hosts: 2 hosts x $1/h x 8h = $16 >= $15 trips; 1 host does not
+scripts/round2_budget_guard.sh 0 1 15 28800 1 >/dev/null
+if scripts/round2_budget_guard.sh 0 1 15 28800 2 >/dev/null 2>&1; then echo "guard ignores host count"; exit 1; fi
+HOSTS=4 HOURLY_USD=1 BUDGET_USD=40 scripts/round2_launch.sh plan | grep -s 'max_hours=9 ' >/dev/null   # 40/(1*4)*0.9
+# detached launcher: subcommands exist, default/plan is a dry run, unknown verb fails
+for v in plan launch status collect teardown; do grep -Eq "^  ([a-z]+[|])*$v[|)]" scripts/round2_launch.sh || { echo "missing verb $v"; exit 1; }; done
+scripts/round2_launch.sh | grep -s "DRY RUN" >/dev/null
+if scripts/round2_launch.sh bogus >/dev/null 2>&1; then echo "unknown verb accepted"; exit 1; fi
+! grep -q 'while :; do' scripts/round2_launch.sh     # launch must not block polling
+# hosts as blocks: each host gets HOST_INDEX and its own result prefix; HOSTS in plan
+grep -q 'HOST_INDEX' scripts/round2_user_data.sh
+grep -q 'host-\$HOST_INDEX' scripts/round2_user_data.sh
+HOSTS=3 scripts/round2_launch.sh plan | grep -s 'hosts=3 ' >/dev/null
+# sibling-aware pinning: fake sysfs, 4 cores x 2 threads, siblings N and N+4
+s=$(mktemp -d); for c in 0 1 2 3 4 5 6 7; do mkdir -p $s/cpu$c/topology; echo "$((c%4)),$((c%4+4))" > $s/cpu$c/topology/thread_siblings_list; done
+out=$(SYSFS_CPU=$s scripts/round2_pick_cpus.sh)
+echo "$out" | grep -sx 'ISOLATE=1,2,3,5,6,7' >/dev/null || { echo "bad isolate: $out"; exit 1; }
+echo "$out" | grep -sx 'PIN=1,2,3' >/dev/null || { echo "bad pin: $out"; exit 1; }
+! grep -q 'isolcpus=2-5' scripts/round2_user_data.sh
+grep -q 'round2_pick_cpus.sh' scripts/round2_user_data.sh
+echo OK-A4
+# ---- A4 review r2: no false success (mock aws) ----
+m=$(mktemp -d); mkdir -p $m/bin $m/st; printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/r.state
+printf '#!/bin/sh\nexit 255\n' > $m/bin/aws; chmod +x $m/bin/aws
+if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh teardown >/dev/null 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
+echo OK-A4R2
+# ---- A4 review r3: stale DONE / missing archives must fail ----
+printf '#!/bin/sh\nexit 0\n' > $m/bin/aws
+mkdir -p $m/results/round2/r/host-0 && touch $m/results/round2/r/host-0/DONE
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok with stale DONE"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE" "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok without phase1"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; echo x > "$d/phase1.tgz"; echo x > "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
+(cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1) || { echo "collect failed on complete host"; exit 1; }
+echo OK-A4R3
