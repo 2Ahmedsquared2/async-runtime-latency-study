@@ -15,7 +15,7 @@ def num(c, m): v = c.get(m, {}).get("median"); return "n/a" if v is None else f"
 
 doc.add_heading("Your Async Runtime Is Lying to You (a Little): Tail Latency Across Rust Runtimes", 0)
 para("Review draft. Anything in red brackets is a placeholder, not a result. The final 30-run AWS Tokyo round replaces it.")
-doc.add_heading("TL;DR", 1); ph("one-sentence verdict from the 30-run round; e.g. which runtime pays the biggest p99 tax and on which workload")
+doc.add_heading("TL;DR", 1); ph("one-sentence verdict from the 30-run round: which runtime config has the worst p99, on which workload, by how much (with CI)")
 doc.add_heading("1. The question", 1)
 para("Most people pick an async runtime the way they pick a gym: whichever one their friends use. We wanted to know what that choice costs in the slowest 1% and 0.1% of requests, "
      "the p99 and p99.9 that wake people up at night. Every runtime ran the same small workloads: cross-thread wake, spawn and join, timers at 100 us and 1 ms, and TCP loopback echo.")
@@ -23,7 +23,7 @@ para("We wrote our claims down before measuring (docs/round2-preregistration.md)
 doc.add_heading("2. How we measured", 1)
 para("One process run measures one runtime on one workload. We throw away the warm-up, then record a fixed window into an HdrHistogram. Runs go in shuffled blocks so time of day hits every runtime equally. "
      "Each run also logs CPU steal and the binary's hash, so a swapped build would show up.")
-ph("instance type, region (ap-northeast-1), kernel, run count = 30, total machine-hours, cost")
+ph("instance type, kernel version, run count per cell (target 30), machine-hours and AWS cost, all from the final round's logs; region is ap-northeast-1")
 doc.add_heading("3. Results", 1)
 for f, cap in (("p99_by_cell.png", "p99 per cell, median across runs with 95% bootstrap CI"),
                ("percentile_ladder.png", "How each runtime climbs from p50 to max"),
@@ -55,7 +55,7 @@ if os.path.exists(kp):
                    ("quickack_before_after.png", "smol quickack p99 per run, before and after fix #59")):
         fp = os.path.join(out, f)
         if os.path.exists(fp): doc.add_picture(fp, width=Inches(5.5)); para(f"Figure: {cap}. If stamped PLACEHOLDER, it is drawn from pre-final or illustrative data and shows layout only.")
-    ph("smol quickack p99 before vs after fix #59 (needs Round 1 data plus a same-host run of the pre-#59 commit)")
+    ph("smol quickack p99 before vs after fix #59, 30 runs each on the same host; needs Round 1 data plus a run of the pre-#59 commit")
     t = doc.add_table(rows=1, cols=5); t.style = "Light Grid Accent 1"
     for i, h in enumerate(("trial", "workload", "runs", "p99 vs base", "base p99")): t.rows[0].cells[i].text = h
     for d in kd:
@@ -63,16 +63,18 @@ if os.path.exists(kp):
         pct = "n/a" if d["pct"] is None else f"{d['pct']:+.1f}%"
         for i, v in enumerate((d["trial"], d["workload"], str(d["n"]), tag + pct, tag + f"{d['base_p99']/1000:.1f} us")): r[i].text = v
 doc.add_heading("3c. Rounds 2-4: stacking the winners", 1)
-ph("R2 all winners per runtime vs baseline; R3 leave-one-out interactions; R4 only if valid. Effect sizes + bootstrap CIs")
+ph("Round 2 stacks every Round 1 winner per runtime and compares with baseline; Round 3 drops one winner at a time to find interactions; Round 4 runs only if Round 3 says it is meaningful. Report effect sizes with bootstrap CIs")
 doc.add_heading("3d. Head-to-head: best config of each runtime", 1)
-ph("30-run comparison, pairwise tests with Holm correction, total AWS spend and machine-hours")
-doc.add_heading("4. What surprised us", 1); ph("2-3 findings with effect size and CI, only from the 30-run round")
-doc.add_heading("5. Caveats (read these before tweeting)", 1)
-for c in ("Tokio's timer100us cell measures its ~1 ms wheel granularity, not a 100 us timer.",
-          "smol spawn/fanout cross threads; single-threaded runtimes don't pay that handoff.",
-          "Timer overshoot is clamped at 0, so early fires read as 0 ns.",
-          "Pinning pins the process to a CPU set, not each worker thread."):
+ph("each runtime's best config, 30 runs each, pairwise tests with Holm correction; state total AWS spend and machine-hours")
+doc.add_heading("4. What surprised us", 1); ph("two or three findings from the 30-run round, each with its effect size and CI and marked confirmed (preregistered) or exploratory")
+doc.add_heading("5. Caveats", 1)
+for c in ("These are loopback microbenchmarks on one instance type. They say nothing about real network latency or other hardware.",
+          "Any number from fewer than 30 runs is marked PLACEHOLDER and is not a result.",
+          "Tokio's timer wheel ticks at about 1 ms, so its timer100us cell measures that tick, not a 100 us timer.",
+          "In smol, spawn and fanout hand work to another thread. Single-threaded runtimes skip that handoff, so the comparison is not like for like.",
+          "A timer that fires early is recorded as 0 ns late, not as a negative number.",
+          "The pinned config pins the whole process to a set of CPUs, not each worker thread to its own core."):
     doc.add_paragraph(c, style="List Bullet")
-doc.add_heading("6. So which runtime should you pick?", 1); ph("recommendation grounded in final numbers; no recommendation until then")
+doc.add_heading("6. Which runtime should you pick?", 1); ph("recommendation drawn from the final numbers only; this section stays empty until they exist")
 doc.add_heading("Reproduce it", 1); para("cargo build --release --locked; then scripts/article2/make_all.sh <data dir> regenerates every number and figure in this draft.")
 p = os.path.join(out, "article2_draft.docx"); doc.save(p); print(p)

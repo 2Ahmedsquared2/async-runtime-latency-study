@@ -10,6 +10,7 @@ bootstrap 95% CI of that median (n/a below 5 runs). A cell with fewer than
 those numbers are pipeline checks, never results.
 """
 import argparse, csv, glob, json, os, random, re, statistics
+import matplotlib.ticker
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -57,16 +58,20 @@ def summarise(rows, final_reps, seed=20261211):
 
 def us(x): return "n/a" if x is None else f"{x / 1000:.1f}"
 
-def stamp(ax, any_ph):
+def stamp(ax, any_ph, size=26):
     if any_ph:
         ax.text(.5, .5, "PLACEHOLDER\nnot final 30-run data", transform=ax.transAxes, ha="center",
-                va="center", fontsize=26, color="red", alpha=.25, rotation=20, weight="bold")
+                va="center", fontsize=size, color="red", alpha=.25, rotation=20, weight="bold")
+
+def colors(rts):
+    cm = plt.get_cmap("tab20")
+    return {rt: cm(i % 20) for i, rt in enumerate(rts)}
 
 def figures(s, out):
     cells = list(s.values()); ph = any(c["placeholder"] for c in cells)
-    wls = sorted({c["workload"] for c in cells}); rts = sorted({c["runtime"] for c in cells})
-    # p99 median + CI per cell, grouped by workload (log scale)
-    fig, ax = plt.subplots(figsize=(max(6, 1.4 * len(wls)), 4.5)); w = .8 / max(1, len(rts))
+    wls = sorted({c["workload"] for c in cells}); rts = sorted({c["runtime"] for c in cells}); col = colors(rts)
+    # p99 median + CI per cell, grouped by workload (log scale); one distinct colour per runtime config
+    fig, ax = plt.subplots(figsize=(max(8, 2.2 * len(wls)), 5)); w = .8 / max(1, len(rts))
     for i, rt in enumerate(rts):
         xs, ys, el, eh = [], [], [], []
         for j, wl in enumerate(wls):
@@ -74,28 +79,35 @@ def figures(s, out):
             if not c or "p99" not in c: continue
             m = c["p99"]; xs.append(j + i * w); ys.append(m["median"] / 1e3)
             el.append((m["median"] - (m["lo"] or m["median"])) / 1e3); eh.append(((m["hi"] or m["median"]) - m["median"]) / 1e3)
-        ax.bar(xs, ys, w, yerr=[el, eh], capsize=2, label=rt, color=PALETTE.get(rt))
-    ax.set_xticks([j + w * (len(rts) - 1) / 2 for j in range(len(wls))], wls, rotation=20)
-    ax.set_yscale("log"); ax.set_ylabel("p99 latency (us), median of runs, 95% CI"); ax.legend(fontsize=8)
+        ax.bar(xs, ys, w, yerr=[el, eh], capsize=2, label=rt, color=col[rt])
+    ax.set_xticks([j + w * (len(rts) - 1) / 2 for j in range(len(wls))], wls)
+    ax.set_yscale("log"); ax.set_ylabel("p99 latency (us), median of runs, 95% CI")
+    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1))
     stamp(ax, ph); fig.tight_layout(); fig.savefig(os.path.join(out, "p99_by_cell.png"), dpi=150); plt.close(fig)
-    # percentile ladder per workload
-    fig, axs = plt.subplots(1, len(wls), figsize=(3.2 * len(wls), 3.6), squeeze=False)
-    for ax, wl in zip(axs[0], wls):
+    # percentile ladder: 2-column grid of workloads, one shared legend outside
+    nc = 2; nr = (len(wls) + nc - 1) // nc
+    fig, axs = plt.subplots(nr, nc, figsize=(11, 3.6 * nr), squeeze=False)
+    for k, wl in enumerate(wls):
+        ax = axs[k // nc][k % nc]
         for rt in rts:
             c = s.get((rt, wl))
             if not c: continue
-            ax.plot(range(len(METRICS)), [c[m]["median"] / 1e3 if m in c else None for m in METRICS], "o-", label=rt, color=PALETTE.get(rt))
-        ax.set_xticks(range(len(METRICS)), ["p50", "p99", "p99.9", "max"]); ax.set_yscale("log"); ax.set_title(wl, fontsize=9); stamp(ax, ph)
-    axs[0][0].set_ylabel("latency (us)"); axs[0][-1].legend(fontsize=7)
-    fig.tight_layout(); fig.savefig(os.path.join(out, "percentile_ladder.png"), dpi=150); plt.close(fig)
-    # run-to-run spread of p99 (each dot = one run)
-    fig, ax = plt.subplots(figsize=(max(6, .5 * len(cells)), 4.5))
-    labels = []
-    for i, c in enumerate(cells):
-        v = [x / 1e3 for x in c.get("p99", {}).get("runs", [])]
-        ax.scatter([i] * len(v), v, s=10, color=PALETTE.get(c["runtime"]), alpha=.7); labels.append(f"{c['runtime']}\n{c['workload']}")
-    ax.set_xticks(range(len(cells)), labels, fontsize=6, rotation=90); ax.set_yscale("log"); ax.set_ylabel("p99 per run (us)")
-    stamp(ax, ph); fig.tight_layout(); fig.savefig(os.path.join(out, "run_spread.png"), dpi=150); plt.close(fig)
+            ax.plot(range(len(METRICS)), [c[m]["median"] / 1e3 if m in c else None for m in METRICS], "o-", label=rt, color=col[rt])
+        ax.set_xticks(range(len(METRICS)), [{"p50":"p50","p99":"p99","p999":"p99.9","max":"max"}.get(m, m) for m in METRICS]); ax.set_yscale("log")
+        ax.set_title(wl, fontsize=10); ax.set_ylabel("latency (us)"); stamp(ax, ph, 14)
+    for k in range(len(wls), nr * nc): axs[k // nc][k % nc].axis("off")
+    h, l = axs[0][0].get_legend_handles_labels()
+    fig.legend(h, l, fontsize=8, loc="center left", bbox_to_anchor=(1.0, .5))
+    fig.tight_layout(); fig.savefig(os.path.join(out, "percentile_ladder.png"), dpi=150, bbox_inches="tight"); plt.close(fig)
+    # run-to-run spread of p99: one panel per workload, one row per runtime config, each dot = one run
+    fig, axs = plt.subplots(1, len(wls), figsize=(3.4 * len(wls), .32 * len(rts) + 1.5), squeeze=False, sharey=True)
+    for ax, wl in zip(axs[0], wls):
+        for i, rt in enumerate(rts):
+            v = [x / 1e3 for x in s.get((rt, wl), {}).get("p99", {}).get("runs", [])]
+            ax.scatter(v, [i] * len(v), s=12, color=col[rt], alpha=.7)
+        ax.set_xscale("log"); ax.xaxis.set_major_locator(matplotlib.ticker.LogLocator(subs=(1, 2, 5))); ax.xaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%g")); ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter()); ax.set_title(wl, fontsize=10); ax.set_xlabel("p99 per run (us)"); stamp(ax, ph, 12)
+    axs[0][0].set_yticks(range(len(rts)), rts, fontsize=8); axs[0][0].invert_yaxis()
+    fig.tight_layout(); fig.savefig(os.path.join(out, "run_spread.png"), dpi=150); plt.close(fig)
 
 def write(s, out, final_reps):
     cells = list(s.values())
@@ -167,11 +179,13 @@ def winners_figure(W, out):
 def quickack_figure(qa, out):
     """smol quickack p99 before vs after #59. qa = {"before": [p99 ns...], "after": [...]} or None -> illustrative placeholder."""
     ph = qa is None or min(len(qa.get("before", [])), len(qa.get("after", []))) < 30
+    illustrative = qa is None
     if qa is None: qa = {"before": [100.0, 110, 120], "after": [90.0, 95, 100]}  # illustrative shape only, NOT data
     fig, ax = plt.subplots(figsize=(4.5, 3.5))
     ax.boxplot([[v / 1000 for v in qa["before"]], [v / 1000 for v in qa["after"]]])
     ax.set_xticks([1, 2]); ax.set_xticklabels(["before #59", "after #59"])
-    ax.set_ylabel("smol quickack p99 per run (us)"); stamp(ax, ph)
+    ax.set_ylabel("smol quickack p99 per run (us)"); stamp(ax, ph, 18)
+    if illustrative: ax.set_title("ILLUSTRATIVE SHAPE ONLY: no measured data yet", fontsize=8, color="red")
     fig.tight_layout(); fig.savefig(os.path.join(out, "quickack_before_after.png"), dpi=150); plt.close(fig); return ph
 
 def main():
