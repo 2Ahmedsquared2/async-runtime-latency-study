@@ -138,6 +138,24 @@ t "B12 teardown ends its own run and no other" eval '[ $rc = 0 ] && [ "$(cut -d"
 reset; touch "$Q/lookup_fails"; run teardown RUN_ID=art2-r1-5-5
 t "B12 teardown with a valid run-id still fails when the lookup fails" eval '[ $rc = 1 ] && says "DISCOVERY FAILED"'
 
+cp "$Q/st/x.state" "$Q/outside.state"
+reset; run collect RUN_ID=../outside
+t "B12 collect reads no state file outside STATE_DIR" eval '[ $rc = 64 ] && no_aws'
+
+# ---- values that size the spend or reach the host's root shell (security review of PR 69) ----
+for v in HOSTS=1+9 HOSTS=0 HOSTS=x 'RUST_VERSION=1.88.0;id' RUST_VERSION=stable 'RESULTS_BUCKET=b;id' 'RESULTS_BUCKET=$(id)' 'RESULTS_BUCKET=b c'; do
+  reset; short "$v"
+  t "values: launch refuses $v" eval '[ $rc = 64 ] && no_aws'
+done
+reset; run plan HOSTS=1+9
+t "values: plan refuses HOSTS=1+9" eval '[ $rc = 64 ]'
+reset; short GIT_SHA="$PUSHED;id"
+t "values: launch refuses a GIT_SHA with a command in it" eval '[ $rc != 0 ] && no_aws'
+mkdir "$Q/plain"; cp -R scripts configs "$Q/plain/"; CLONE=$L; L=$Q/plain/scripts/round2_launch.sh   # a copy without .git: nothing to look the SHA up in
+reset; short GIT_SHA='abc;id'
+t "values: the same from a copy that is not a git checkout" eval '[ $rc = 64 ] && no_aws'
+L=$CLONE
+
 # ---- B8: collect keeps what an incomplete host uploaded ----
 ID=art2-r1-8-8; O=$Q/repo/results/round1/$ID
 printf 'RUN_ID=%s\nSTART=0\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' $ID > "$Q/st/$ID.state"
