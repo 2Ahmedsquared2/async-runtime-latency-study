@@ -77,3 +77,79 @@ rm -f "$fake"
 # DONE comes from the EXIT trap (survives a failed step) and each trial is uploaded as it finishes.
 grep -q 'round2_trial_upload' scripts/round2_user_data.sh
 sed -n '/^finish()/,/^}/p' scripts/round2_user_data.sh | grep -q '/DONE'
+# ---- round 1 launch: ROUND, PHASES, pass-through values, binary pre-flight, teardown filter ----
+fail() { echo "FAIL: $*" >&2; exit 1; }
+rc_of() { local rc=0; "$@" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+L=scripts/round2_launch.sh
+# defaults: round 2, both phases. 8 full trials x (3x(1+10)+241) + 2 uring-fixed x 11 (echo64 only) = 2214 s/rep/phase
+out=$($L plan)
+grep -q '^PLAN run_id=art2-r2-' <<<"$out" && grep -q 'Key=round,Value=2}' <<<"$out" || fail "round-2 defaults changed: $out"
+grep -q 'trials_file=configs/round2/trials trials=10 workloads="spawn wake timer1ms echo64" reps=10 phases=2 est_s_per_host=44280 est_cost_usd=4.39 ' <<<"$out" || fail "round-2 estimate: $out"
+grep -q 'WORKLOADS:-spawn wake timer1ms echo64}' scripts/knob_sweep.sh && grep -q 'WARMUP_S:-1}' scripts/knob_sweep.sh || fail "plan and knob_sweep.sh defaults differ"
+# round 1: 78 trials x (2+3 + 2+20) x 4 reps x 1 phase = 8424 s; 2 hosts x 2.34 h x $1
+out=$(ROUND=1 PHASES=1 RUNS=4 HOSTS=2 HOURLY_USD=1 WARMUP_S=2 MEASURE_S=3 MEASURE_S_timer1ms=20 WORKLOADS="spawn timer1ms" $L plan)
+grep -q '^PLAN run_id=art2-r1-' <<<"$out" && grep -q 'Key=round,Value=1}' <<<"$out" || fail "round-1 id or tag: $out"
+grep -q 'trials_file=configs/round1/screening.trials trials=78 workloads="spawn timer1ms" reps=4 phases=1 est_s_per_host=8424 est_cost_usd=4.68 ' <<<"$out" || fail "round-1 estimate: $out"
+# an estimate longer than the on-box deadline is cut off: say so
+grep -q 'WARNING.*deadline' <<<"$(ROUND=1 MAX_RUN_MIN=10 $L plan 2>&1)" || fail "no warning when the estimate exceeds the deadline"
+# strict values: these end up in a root shell on the host
+for bad in ROUND=3 'ROUND=1;id' PHASES=0 PHASES=3 'MEASURE_S=1;id' MEASURE_S=0 MEASURE_S=1.5 'MEASURE_S_timer1ms=$(id)' MEASURE_S_timer100us=x WARMUP_S=-1 \
+  'SEED=1 2' RUNS=x "WORKLOADS=spawn';id;'" 'WORKLOADS=spawn$IFS' 'WORKLOADS= ' $'WORKLOADS=spawn\nid' MAX_RUN_MIN=9 MAX_RUN_MIN=1h MAX_RUN_MIN=999999; do
+  [ "$(rc_of env "$bad" $L plan)" = 64 ] || fail "accepted $bad"
+done
+[ "$(rc_of env HOURLY_USD=1 BUDGET_USD=10 MAX_RUN_MIN=541 $L plan)" = 64 ] || fail "MAX_RUN_MIN above the budget's 540 accepted"
+grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 MAX_RUN_MIN=540 $L plan)" || fail "MAX_RUN_MIN=540 refused"
+grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 $L plan)" || fail "default deadline is not the budget's"
+# a launch against a mock aws, from a copy of the repo cut to three trials
+q=$(mktemp -d); mkdir -p $q/repo $q/bin $q/st $q/host/{opt,var/lib,usr/local/bin,root/.cargo,tmp,s3}; cp -R scripts configs $q/repo/
+grep -E '^(tokio-base|tokio-mimalloc|smol-base)[|]' configs/round1/screening.trials > $q/repo/configs/round1/screening.trials
+cat > $q/bin/aws <<'A'
+#!/bin/bash
+printf '%s\n' "$@" >> "$Q/aws.log"
+case "$1 $2" in
+  "ssm get-parameter") echo ami ;;
+  "ec2 describe-instances") echo inst-of-this-run ;;
+  "ec2 run-instances") for a; do case "$a" in file://*) cp "${a#file://}" "$Q/ud" ;; esac; done; echo inst-new ;;
+  "s3 cp") case "$3" in --recursive) mkdir -p "$5"; cp "$Q"/host/s3/* "$5" ;; *) cp "$3" "$Q/host/s3/${4##*/}" ;; esac ;;
+esac
+A
+chmod +x $q/bin/aws
+launch() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA=abc CONFIRM_LAUNCH=yes "$@" $q/repo/$L launch; }
+echo 'smol-old|target/mimalloc/async-runtime-latency|smol|' >> $q/repo/configs/round1/screening.trials
+rc=0; launch ROUND=1 >/dev/null 2>$q/err || rc=$?
+[ $rc = 2 ] && grep -q 'smol-old: target/mimalloc/async-runtime-latency' $q/err && [ ! -e $q/aws.log ] || fail "pre-flight: rc=$rc, $(cat $q/err)"
+sed -i.bak '/^smol-old/d' $q/repo/configs/round1/screening.trials
+out=$(launch ROUND=1 PHASES=1 RUNS=2 WORKLOADS="spawn wake" MEASURE_S=7 WARMUP_S=2 SEED=9 MAX_RUN_MIN=30)
+id=$(sed -n 's/^PLAN run_id=\([^ ]*\) .*/\1/p' <<<"$out"); [ -s "$q/st/$id.state" ] && [ -s $q/ud ] || fail "mock launch: $out"
+grep -qx ROUND=1 "$q/st/$id.state" && grep -qx PHASES=1 "$q/st/$id.state" || fail "ROUND/PHASES not in the state file"
+# run that user-data with its paths moved under $q/host and the system commands stubbed
+for c in dnf grubby systemctl reboot shutdown; do printf '#!/bin/sh\necho "%s $*" >> "$Q/host/cmds"\n' $c > $q/bin/$c; done
+printf '#!/bin/sh\necho :\n' > $q/bin/curl; printf '#!/bin/sh\necho 9999999999\n' > $q/bin/date; printf '#!/bin/sh\necho rustc\n' > $q/bin/rustc; touch $q/host/root/.cargo/env
+printf '#!/bin/sh\ncase $1 in clone) cp -R "$Q/repo" "$3" ;; rev-parse) echo abc ;; esac\n' > $q/bin/git
+cat > $q/bin/cargo <<'C'
+#!/bin/bash
+d=target/release; [[ "$*" != *mm-build* ]] || d=target/mm-build/release
+mkdir -p $d; printf '#!/bin/sh\necho "$2 $3 $4" >> "$Q/host/runs"\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' > $d/async-runtime-latency; chmod +x $d/async-runtime-latency
+C
+chmod +x $q/bin/*
+sed -e "s#/tmp/#$q/host/tmp/#g" -e "s#/opt/#$q/host/opt/#g" -e "s#/var/lib/#$q/host/var/lib/#g" -e "s#/usr/local/bin/#$q/host/usr/local/bin/#g" -e "s#/root#$q/host/root#g" $q/ud > $q/ud.local
+host() { rm -rf $q/host/opt/* $q/host/s3/* $q/host/cmds $q/host/runs; env Q=$q PATH=$q/bin:$PATH bash $q/ud.local >$q/ud.log 2>&1 || true; }
+host
+grep -qx 'exit=0' $q/host/s3/DONE && [ -s $q/host/s3/phase1.tgz ] && [ ! -e $q/host/s3/phase2.tgz ] || fail "PHASES=1 host: $(tail -5 $q/ud.log)"
+! grep -Eq '^(grubby|systemctl|reboot)' $q/host/cmds && grep -qx 'shutdown -h +30' $q/host/cmds && grep -qx 'shutdown -h now' $q/host/cmds || fail "PHASES=1 host ran: $(cat $q/host/cmds)"
+[ "$(sort $q/host/runs | uniq -c | awk '{print $1,$2,$3,$4}')" = $'6 spawn 2 7\n6 wake 2 7' ] || fail "values not passed to the sweep: $(cat $q/host/runs)"
+tar xzOf $q/host/s3/phase1.tgz results/round1/index.csv > $q/idx; [ "$(grep -c '^round1,aws-unpinned,.*,9$' $q/idx)" = 12 ] || fail "round1 rows: $(cat $q/idx)"
+grep -q '/host-0/trials/results/round1/aws-unpinned/tokio-mimalloc/spawn/rep1.json$' $q/aws.log || fail "trials not uploaded one by one"
+# collect: PHASES=1 needs no phase2.tgz and lands in results/round1; without phase1.tgz it fails
+col() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st RUN_ID=$id $q/repo/$L collect; }
+col >/dev/null && [ -s "$q/repo/results/round1/$id/host-0/phase1.tgz" ] || fail "collect PHASES=1"
+rm $q/host/s3/phase1.tgz; [ "$(rc_of col)" = 2 ] || fail "collect ok without phase1.tgz"
+# second line of defence: a missing binary on the host ends in DONE with exit=2 and shutdown
+echo 'smol-old|target/mimalloc/async-runtime-latency|smol|' >> $q/repo/configs/round1/screening.trials
+host; grep -qx 'exit=2' $q/host/s3/DONE && [ ! -e $q/host/runs ] && grep -qx 'shutdown -h now' $q/host/cmds || fail "host pre-flight: $(cat $q/host/s3/DONE)"
+# teardown selects by run-id only: hosts of other setups also carry project=art2
+rm $q/aws.log; env Q=$q PATH=$q/bin:$PATH RUN_ID=$id $L teardown >/dev/null
+[ "$(grep '^Name=' $q/aws.log)" = "Name=tag:run-id,Values=$id"$'\n''Name=instance-state-name,Values=pending,running,stopping,stopped' ] || fail "teardown filter: $(cat $q/aws.log)"
+! grep -Eq 'tag:(project|round)' $q/aws.log && grep -qx inst-of-this-run $q/aws.log || fail "teardown: $(cat $q/aws.log)"
+rm -rf $q
+echo OK-ROUND1
