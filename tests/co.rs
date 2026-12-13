@@ -23,21 +23,18 @@ fn uneven_smol_records_every_scheduled_probe_on_a_stalled_runtime() {
     assert!(h.measured.max().max(h.censored.max()) >= 1_000_000, "max {} ns hides the stalls", h.measured.max().max(h.censored.max()));
 }
 
+// A3: echo is a closed loop on every runtime (write, read back, record), so it
+// finishes far more round trips than the old 100 µs schedule's ~3000.
 #[test]
-fn echo_tokio_runs_on_a_fixed_schedule() {
+fn echo_tokio_is_closed_loop() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let dur = Duration::from_millis(300);
-    let h = rt.block_on(workloads::echo_tokio(64, dur));
-    let expected = dur.as_micros() as u64 / 100;
-    // One sample per due slot: a closed loop records as many as it can finish instead.
-    assert!(h.len() >= expected * 9 / 10 && h.len() <= expected * 11 / 10, "{} samples, expected ~{expected}", h.len());
+    let h = rt.block_on(workloads::echo_tokio(64, Duration::from_millis(300)));
+    assert!(h.len() > 4000, "{} samples: still paced?", h.len());
 }
 
 #[test]
-fn echo_smol_runs_on_a_fixed_schedule() {
-    let dur = Duration::from_millis(300);
+fn echo_smol_is_closed_loop() {
     let ex = std::sync::Arc::new(smol::Executor::new());
-    let h = smol::block_on(ex.run(workloads::echo_smol(64, dur)));
-    let expected = dur.as_micros() as u64 / 100;
-    assert!(h.len() >= expected * 9 / 10 && h.len() <= expected * 11 / 10, "{} samples, expected ~{expected}", h.len());
+    let h = smol::block_on(ex.run(workloads::echo_smol(64, Duration::from_millis(300))));
+    assert!(h.len() > 4000, "{} samples: still paced?", h.len());
 }

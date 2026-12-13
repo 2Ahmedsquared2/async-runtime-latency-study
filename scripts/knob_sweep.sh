@@ -3,12 +3,17 @@
 # TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional).
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
+# A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
+# samples); each row records the measure_s used and the sha256 of the binary that ran.
 set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
-[ -f "$idx" ] || echo "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file" > "$idx"
+hdr="version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
+[ -f "$idx" ] || echo "$hdr" > "$idx"
+# Review r1 (PR #40): never append 19-column rows under an older header.
+[ "$(head -1 "$idx")" = "$hdr" ] || { echo "index header mismatch in $idx: use a new VERSION or move the old index" >&2; exit 2; }
 host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' | tr ',' ' ' | sed 's/^ //' || echo unknown)"
 # Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
 commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -18,16 +23,20 @@ while IFS='|' read -r name bin rt envs; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
   for wl in $WORKLOADS; do for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"
-mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -v s="$SEED" 'BEGIN{srand(s)}{print rand()"\t"$0}' | sort -n | cut -f2-)
+# Randomised complete blocks: block r runs every trial x workload once (rep r), each block
+# shuffled from one seeded stream; the seed is in the order file name and every index row.
+mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3-)
 printf '%s\n' "${order[@]}" > "$RESULTS/$VERSION/order-$LABEL-seed$SEED.txt"
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
+  mv="MEASURE_S_$wl"; ms="${!mv:-$MEASURE_S}"
+  bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$MEASURE_S" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
+    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
   read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f")
   s="${envs//\"/\"\"}"
-  echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f" >> "$idx"
+  echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f,$ms,$bsha,$(( n >= 100000 ? 1 : 0 )),$r,$SEED" >> "$idx"
 done
 echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx"

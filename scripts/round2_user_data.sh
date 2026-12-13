@@ -33,7 +33,7 @@ if [ ! -f "$MARK" ]; then
   cargo build --release --locked
   cargo build --release --locked --features mimalloc --target-dir target/mm-build && mkdir -p target/release-mimalloc && cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   mkdir -p results/round2; { echo "sha=$GIT_SHA"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round2/env.txt
-  TRIALS=configs/round2/trials MEASURE_S=${MEASURE_S:-10} LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  TRIALS=configs/round2/trials MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
@@ -52,7 +52,7 @@ UNIT
 fi
 cd /opt/b
 if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
-  MEASURE_S=${MEASURE_S:-10} PIN_CPUS=$PIN TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
 else
   echo "host tune failed; pinned pass skipped" >&2
 fi

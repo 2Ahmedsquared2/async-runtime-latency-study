@@ -195,18 +195,14 @@ pub async fn echo_tokio(size: usize, dur: Duration) -> Histogram<u64> {
     let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
     let mut b = vec![1u8; size];
     let mut h = hist();
-    let start = Instant::now();
-    // Fixed schedule: round trip k is due at start + k*100 µs; latency is measured
-    // from the due time so a slow round trip cannot hide the backlog behind it.
-    let mut k: u32 = 0;
-    loop {
-        let due = start + PROBE_PERIOD * k;
-        if due >= start + dur { break; }
-        tokio::time::sleep_until(due.into()).await;
+    // A3: closed loop, identical to every other runtime's echo (adapters.rs, main.rs
+    // workloads!): write, read back, record the round trip. No timer pacing.
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        let t = Instant::now();
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
-        k += 1;
+        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
     }
     h
 }
@@ -228,19 +224,13 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
     let _ = c.set_nodelay(true);
     let mut b = vec![1u8; size];
     let mut h = hist();
-    let start = Instant::now();
-    // Fixed schedule, latency from due time (see echo_tokio).
-    let mut k: u32 = 0;
-    loop {
-        let due = start + PROBE_PERIOD * k;
-        if due >= start + dur { break; }
-        if Instant::now() < due {
-            smol::Timer::at(due).await;
-        }
+    // A3: closed loop (see echo_tokio).
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        let t = Instant::now();
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
-        k += 1;
+        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
     }
     h
 }
