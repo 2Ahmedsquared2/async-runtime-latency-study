@@ -41,13 +41,23 @@ impl Pair {
         // SAFETY: the buffer lives in self.bufs (registered at index `side` when fixed) and
         // outlives the op, because we wait for its completion before returning.
         unsafe { self.ring.submission().push(&e).map_err(|_| "submission queue full".to_string())?; }
-        self.ring.submit_and_wait(1).map_err(|e| format!("submit: {e}"))?;
-        let c = self.ring.completion().next().ok_or("no completion")?;
+        // From here the op may be in flight: never return while the kernel could still touch the buffers.
+        let c = loop {
+            if let Some(c) = self.ring.completion().next() { break c; }
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                Err(e) => { self.leak_bufs(); return Err(format!("submit: {e}")); }
+            }
+        };
         let r = c.result();
         if r < 0 { return Err(format!("{} {}: {}", if write { "write" } else { "read" }, if self.fixed { "fixed" } else { "plain" }, std::io::Error::from_raw_os_error(-r))); }
         if r == 0 && len > 0 { return Err("peer closed".into()); }
         Ok(r as usize)
     }
+    /// An op may still be in flight after a failed submit/wait, and dropping the ring does not
+    /// synchronously cancel it on every supported kernel: leak the buffers instead of freeing them.
+    fn leak_bufs(&mut self) { for b in &mut self.bufs { std::mem::forget(std::mem::take(b)); } }
     fn all(&mut self, write: bool, side: usize, size: usize) -> Result<(), String> {
         let mut n = 0; while n < size { n += self.op(write, side, n, size - n)?; } Ok(())
     }
@@ -63,8 +73,9 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
     let entries = match k.get("entries") { None => 8, Some(v) => match v.as_u64() {
         Some(e) if (1..=4096).contains(&e) && e.is_power_of_two() => e as u32,
         _ => return Err(format!("entries {v} must be a power of two in 1..=4096")) } };
-    let nd = k.get("nodelay").and_then(Value::as_bool).unwrap_or(true);
-    if let Some(c) = k.get("pin_core").and_then(Value::as_u64) {
+    let nd = match k.get("nodelay") { None => true, Some(v) => v.as_bool().ok_or(format!("nodelay {v} must be true|false"))? };
+    let pin = match k.get("pin_core") { None => None, Some(v) => Some(v.as_u64().ok_or(format!("pin_core {v} must be a core number"))?) };
+    if let Some(c) = pin {
         if !core_affinity::set_for_current(core_affinity::CoreId { id: c as usize }) { return Err(format!("could not pin to core {c}")); }
     }
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;

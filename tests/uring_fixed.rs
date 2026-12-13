@@ -48,3 +48,10 @@ fn ok_or_not_run(wl: &str, knobs: &str) {
     assert!(live.iter().any(|l| l.starts_with("uring-base|") && l.contains("|uring-fixed|") && l.contains(r#""registered":false"#)), "{t}");
     assert!(live.iter().any(|l| l.starts_with("uring-regbuf|") && l.contains("|uring-fixed|") && l.contains(r#""registered":true"#)), "{t}");
 }
+
+// Review round 1: malformed optional knobs must be bad config, never silently defaulted.
+#[test] fn malformed_optional_knobs_are_bad_config() {
+    for k in [r#"{"registered":true,"nodelay":"false"}"#, r#"{"registered":true,"pin_core":"nope"}"#, r#"{"registered":"yes"}"#] {
+        assert_eq!(run("echo64", k).0.status.code(), Some(2), "{k}");
+    }
+}
