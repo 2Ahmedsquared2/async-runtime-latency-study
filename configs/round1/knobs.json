@@ -406,6 +406,60 @@
    "wired": true,
    "why": "Different core from pin; core placement check.",
    "source": "core_affinity"
+  },
+  {
+   "rt": "smol",
+   "name": "threads3",
+   "set": {},
+   "env": "SMOL_THREADS=3",
+   "wired": true,
+   "why": "Odd count between 2 and 4; checks the thread-count curve shape.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "threads6",
+   "set": {},
+   "env": "SMOL_THREADS=6",
+   "wired": true,
+   "why": "Leaves two vCPUs for IRQs and the reactor.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "rcvbuf16k",
+   "set": {},
+   "env": "ARL_SMOL_RCVBUF=16384",
+   "wired": true,
+   "why": "Small receive buffer; less memory per socket, may cut cache misses.",
+   "source": "socket(7) SO_RCVBUF"
+  },
+  {
+   "rt": "smol",
+   "name": "sndbuf16k",
+   "set": {},
+   "env": "ARL_SMOL_SNDBUF=16384",
+   "wired": true,
+   "why": "Small send buffer; same idea on the write side.",
+   "source": "socket(7) SO_SNDBUF"
+  },
+  {
+   "rt": "smol",
+   "name": "busypoll50",
+   "set": {},
+   "env": "ARL_SMOL_BUSY_POLL_US=50",
+   "wired": true,
+   "why": "Kernel busy-polls the device queue on read; trades CPU for tail latency. Needs root (CAP_NET_ADMIN).",
+   "source": "socket(7) SO_BUSY_POLL"
+  },
+  {
+   "rt": "smol",
+   "name": "quickack",
+   "set": {},
+   "env": "ARL_SMOL_QUICKACK=1",
+   "wired": true,
+   "why": "Send ACKs at once instead of delaying them; can cut echo round trips.",
+   "source": "tcp(7) TCP_QUICKACK"
   }
  ]
 }

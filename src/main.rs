@@ -260,7 +260,8 @@ fn main() {
 
 
 /// smol has no builder, so its Round 1 knobs come from env vars:
-/// ARL_SMOL_PIN_CORE pins the block_on thread, ARL_SMOL_NODELAY=0 turns Nagle on for echo.
+/// ARL_SMOL_PIN_CORE pins the block_on thread, ARL_SMOL_NODELAY=0 turns Nagle on for echo,
+/// ARL_SMOL_RCVBUF / SNDBUF / BUSY_POLL_US / QUICKACK set echo client socket options.
 fn smol_env() {
     if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
         let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
@@ -270,5 +271,16 @@ fn smol_env() {
         Ok("0") => wl_lib::NODELAY.store(false, std::sync::atomic::Ordering::Relaxed),
         Ok("1") | Err(_) => {}
         Ok(v) => { eprintln!("ARL_SMOL_NODELAY must be 0 or 1, got {v}"); std::process::exit(2) }
+    }
+    for (var, slot) in [("ARL_SMOL_RCVBUF", &wl_lib::SMOL_RCVBUF), ("ARL_SMOL_SNDBUF", &wl_lib::SMOL_SNDBUF), ("ARL_SMOL_BUSY_POLL_US", &wl_lib::SMOL_BUSY_POLL_US)] {
+        if let Ok(v) = std::env::var(var) {
+            let n: i32 = v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| { eprintln!("{var}: want a positive integer, got {v}"); std::process::exit(2) });
+            slot.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    match std::env::var("ARL_SMOL_QUICKACK").as_deref() {
+        Ok("1") => wl_lib::SMOL_QUICKACK.store(true, std::sync::atomic::Ordering::Relaxed),
+        Ok("0") | Err(_) => {}
+        Ok(v) => { eprintln!("ARL_SMOL_QUICKACK must be 0 or 1, got {v}"); std::process::exit(2) }
     }
 }
