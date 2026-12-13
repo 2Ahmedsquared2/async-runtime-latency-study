@@ -58,4 +58,21 @@ class T(unittest.TestCase):
         kd = analyze.knob_deltas(analyze.summarise(rows, 30))
         self.assertEqual(len(kd), 1); self.assertAlmostEqual(kd[0]["pct"], -20.0); self.assertTrue(kd[0]["placeholder"])
 
+    def _rows(self, base, knob, n):
+        import random; rng = random.Random(1)
+        R = [{"runtime": "smol-base", "workload": "w", "p99": base * (1 + rng.uniform(-.02, .02))} for _ in range(n)]
+        return R + [{"runtime": "smol-x", "workload": "w", "p99": knob * (1 + rng.uniform(-.02, .02))} for _ in range(n)]
+
+    def test_winner_clear_effect(self):
+        w = analyze.winners(self._rows(100.0, 70.0, 30), 30)
+        self.assertEqual(w[0]["verdict"], "WINNER"); self.assertFalse(w[0]["placeholder"])
+
+    def test_not_winner_inside_noise(self):
+        w = analyze.winners(self._rows(100.0, 99.0, 30), 30)
+        self.assertEqual(w[0]["verdict"], "NOT A WINNER")
+
+    def test_winner_placeholder_before_30_rep_base(self):
+        w = analyze.winners(self._rows(100.0, 70.0, 10), 30)
+        self.assertTrue(w[0]["verdict"].startswith("PLACEHOLDER"))
+
 if __name__ == "__main__": unittest.main()

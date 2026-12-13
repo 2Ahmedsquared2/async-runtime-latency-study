@@ -17,10 +17,10 @@ doc.add_heading("Your Async Runtime Is Lying to You (a Little): Tail Latency Acr
 para("DRAFT for review. Red bracketed text is a PLACEHOLDER: it is not a result and will be replaced by the final 30-run AWS Tokyo round.")
 doc.add_heading("TL;DR", 1); ph("one-sentence verdict from the 30-run round; e.g. which runtime pays the biggest p99 tax and on which workload")
 doc.add_heading("1. The question", 1)
-para("Everyone picks an async runtime the way they pick a gym: whichever one their friends use. We wanted to know what that choice costs you at the tail, "
-     "the p99 and p99.9 where your pager actually lives, on the same small workloads: cross-thread wake, spawn+join, timers at 100 us and 1 ms, and TCP loopback echo.")
+para("Most people pick an async runtime the way they pick a gym: whichever one their friends use. We measured what that choice costs at the tail, "
+     "the p99 and p99.9 where your pager lives, on the same small workloads: cross-thread wake, spawn+join, timers at 100 us and 1 ms, and TCP loopback echo.")
 para("Claims written down before measuring: see docs/round2-preregistration.md. Only pre-named contrasts are confirmatory; everything else is exploratory.")
-doc.add_heading("2. How we measured (the boring part that makes the rest true)", 1)
+doc.add_heading("2. How we measured", 1)
 para("Each process run is one (runtime, workload) cell: warm-up discarded, then a fixed measure window into an HdrHistogram. Cells run in randomised complete blocks, "
      "CPU steal is recorded per run, and the binary hash is recorded per run so nobody swaps a build mid-study.")
 ph("instance type, region (ap-northeast-1), kernel, run count = 30, total machine-hours, cost")
@@ -42,7 +42,16 @@ if os.path.exists(kp):
     doc.add_heading("3b. Round 1 screening: one knob at a time", 1)
     para("Each knob changed alone against its runtime's baseline, same workload. Negative = lower p99 (better). "
          "A knob counts as a winner only if the change beats baseline run-to-run noise after Holm correction (preregistered).")
-    ph("winner threshold from 30-run baseline noise (e.g. > 2x CV); winners list per runtime; smol quickack p99 before vs after fix #59")
+    wp = os.path.join(out, "winners.json")
+    if os.path.exists(wp):
+        W = json.load(open(wp)); para("Winner rule: Holm-adjusted permutation p < 0.05, 95% CI of the p99 ratio excludes 1, and the change is larger than 2x the baseline's run-to-run CV.")
+        wt = doc.add_table(rows=1, cols=5); wt.style = "Light Grid Accent 1"
+        for i, h in enumerate(("trial", "workload", "p99 ratio", "Holm p", "verdict")): wt.rows[0].cells[i].text = h
+        for d in W:
+            r = wt.add_row().cells; tag = "PLACEHOLDER " if d["placeholder"] else ""
+            ra = "n/a" if d["ratio"] is None else f"{d['ratio']:.2f}"; hp = "n/a" if d["p_holm"] is None else f"{d['p_holm']:.3g}"
+            for i, v in enumerate((d["trial"], d["workload"], tag + ra, tag + hp, d["verdict"])): r[i].text = v
+    ph("smol quickack p99 before vs after fix #59 (needs Round 1 data plus a same-host run of the pre-#59 commit)")
     t = doc.add_table(rows=1, cols=5); t.style = "Light Grid Accent 1"
     for i, h in enumerate(("trial", "workload", "runs", "p99 vs base", "base p99")): t.rows[0].cells[i].text = h
     for d in kd:
