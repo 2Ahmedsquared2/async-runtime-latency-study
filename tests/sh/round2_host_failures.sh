@@ -96,5 +96,30 @@ host FAIL='^aws'
 ! ran '^(dnf|git|cargo)' && [ ! -s "$q/host/runs" ] && ran '^shutdown -h now$' || fail "B6: worked on without a writable bucket: $(why)"
 [ "$(grep -cE '^aws s3 cp .*/STARTED' "$q/host/cmds")" -gt 1 ] || fail "B6: gave up on the bucket after one try"
 
+# B7: the machine goes down before the final upload. The index, status, order and env are already in the bucket.
+host FAIL='^aws .*/(phase1[.]tgz|DONE)'
+mkdir -p "$q/part"; tar xzf "$q/host/s3/partial.tgz" -C "$q/part" 2>/dev/null || true; p="$q/part/results/round1"
+[ "$(grep -c '^round1,' "$p/index.csv" 2>/dev/null)" = 2 ] && [ -e "$p/status.txt" ] && [ -s "$p/order-aws-unpinned-seed1.txt" ] && grep -qx 'sha=abc' "$p/env.txt" \
+  || fail "B7: without the final upload the bucket has only: $(cd "$q/host/s3" && find . -type f | tr '\n' ' ')"
+# the uploads take time between trials: an empty .err is not sent, so it is still two calls a trial
+[ "$(grep -cE '^aws .*/host-0/(trials/|partial[.]tgz)' "$q/host/cmds")" = 4 ] || fail "B7: uploads per trial: $(grep '^aws' "$q/host/cmds")"
+
+# F4 (review of PR 69): with PHASES=1 a sweep that ends early still leaves the phase1.tgz that collect asks for;
+# a host that never got to the sweep must not.
+cp "$q/repo/configs/round1/screening.trials" "$q/keep"; echo 'gone|target/none/x|smol|' >> "$q/repo/configs/round1/screening.trials"
+host; cp "$q/keep" "$q/repo/configs/round1/screening.trials"
+done_is 2 && [ -s "$q/host/s3/phase1.tgz" ] || fail "F4: no phase1.tgz after a sweep that ended early: $(why)"
+host FAIL='^cargo'
+done_is 9 && [ ! -e "$q/host/s3/phase1.tgz" ] && [ -s "$q/host/s3/results.tgz" ] || fail "F4: a failed build looks like a phase 1: $(why)"
+
+# B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
+printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec sleep 20\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$5"\n' > "$q/hang"; chmod +x "$q/hang"
+printf 'h|%s|hung|\nd|%s|deaf|\ng|%s|good|\n' "$q/hang" "$q/hang" "$q/hang" > "$q/trials"
+SECONDS=0
+TRIALS="$q/trials" LABEL=t RESULTS="$q/res" WORKLOADS=spawn REPS=1 WARMUP_S=0 MEASURE_S=1 TRIAL_GRACE_S=1 scripts/knob_sweep.sh > "$q/sweep.log" 2>&1 || fail "B4: sweep exit $?"
+[ $SECONDS -lt 18 ] || fail "B4: the sweep waited ${SECONDS}s for hung trials"
+grep -qx 'FAILED h/spawn/rep1 (stopped after 2s)' "$q/res/v1/status-t.txt" && grep -qx 'FAILED d/spawn/rep1 (killed: over 2s, or out of memory)' "$q/res/v1/status-t.txt" || fail "B4: status: $(cat "$q/res/v1/status-t.txt")"
+[ "$(grep -c '^v1,t,g,' "$q/res/v1/index.csv")" = 1 ] && [ "$(wc -l < "$q/res/v1/index.csv")" -eq 2 ] || fail "B4: index: $(cat "$q/res/v1/index.csv")"
+
 [ "$bad" = 0 ] || exit 1
 echo ok

@@ -17,12 +17,16 @@ upload() {
   return 1
 }
 # Per-trial upload: knob_sweep.sh calls this after each trial so a lost host loses at most one trial.
+# partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
+# An empty .err is not sent, so a good trial still costs two uploads.
 cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
 d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
-  [ -f "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
+  [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
 done
+cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt || true
+aws s3 cp /tmp/partial.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/partial.tgz" --only-show-errors || true
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
 export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round$ROUND/status.txt
@@ -66,9 +70,11 @@ if [ ! -f "$MARK" ]; then
   cargo build --release --locked --features mimalloc --target-dir target/mm-build
   mkdir -p target/release-mimalloc
   cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
-  mkdir -p results/round$ROUND; { echo "sha=$head";echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
+  mkdir -p results/round$ROUND; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
+  # Set before the sweep: one that is cut off must still upload the phase1.tgz that collect asks for.
+  [ "$PHASES" != 1 ] || PHASE_KEY=phase1
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
-  if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
+  if [ "$PHASES" = 1 ]; then exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
