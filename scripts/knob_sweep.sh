@@ -10,6 +10,10 @@ set -euo pipefail
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
+# STATUS_FILE gets one "FAILED <trial>/<wl>/rep<k>" line per failed trial; the sweep still exits 0.
+# TRIAL_HOOK (optional) runs after every trial as: $TRIAL_HOOK <dir> <rep>; its failure never stops the sweep.
+STATUS_FILE="${STATUS_FILE:-$RESULTS/$VERSION/status-$LABEL.txt}"; : >> "$STATUS_FILE"
+hook() { [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$1" "$2" || echo "trial hook failed for $1 rep$2" >&2; }
 hdr="version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
 [ -f "$idx" ] || echo "$hdr" > "$idx"
 # Review r1 (PR #40): never append 19-column rows under an older header.
@@ -21,7 +25,10 @@ commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 cells=()
 while IFS='|' read -r name bin rt envs; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
-  for wl in $WORKLOADS; do for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
+  for wl in $WORKLOADS; do
+    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
+    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
+    for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"
 # Randomised complete blocks: block r runs every trial x workload once (rep r), each block
 # shuffled from one seeded stream; the seed is in the order file name and every index row.
@@ -34,9 +41,13 @@ for c in "${order[@]}"; do
   bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
-  read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f")
+    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; echo "FAILED $name/$wl/rep$r" >> "$STATUS_FILE"; hook "$d" "$r"; continue; }
+  if ! read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f"); then
+    echo "FAILED $name/$wl/rep$r (unreadable json)" >> "$STATUS_FILE"; hook "$d" "$r"; continue
+  fi
   s="${envs//\"/\"\"}"
   echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f,$ms,$bsha,$(( n >= 100000 ? 1 : 0 )),$r,$SEED" >> "$idx"
+  hook "$d" "$r"
 done
-echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx"
+echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx; $(grep -c ^FAILED "$STATUS_FILE" || true) failed (see $STATUS_FILE)"
+exit 0
