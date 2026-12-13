@@ -15,3 +15,4 @@ fn run(name: &str) {
 #[test] fn knob_sweep_skip_and_status() { run("knob_sweep_skip_and_status.sh"); }
 #[test] fn mini_summary() { run("mini_summary.sh"); }
 #[test] fn mini_provenance() { run("mini_provenance.sh"); }
+#[test] fn gate_runs_everything() { run("gate_runs_everything.sh"); }

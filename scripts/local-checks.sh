@@ -26,6 +26,16 @@ run_shell_tests() {
   done
 }
 
+# results/ holds published numbers: the tests must leave its files and git status as they were.
+results_state() { git status --porcelain --untracked-files=all -- results; git diff HEAD -- results | cksum; }
+results_unchanged() {
+  [ "$(results_state)" = "$results_before" ] && return 0
+  echo "ERROR: the tests changed results/:" >&2
+  git status --short --untracked-files=all -- results >&2
+  return 1
+}
+results_before="$(results_state)"
+
 step cargo clippy --release --all-targets --locked -- -D warnings
 step cargo build --release --locked
 step cargo test --release --locked
@@ -34,9 +44,10 @@ trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
 step python3 -m pytest -q tests
 step run_shell_tests
+step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=7
+EXPECTED=8
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
