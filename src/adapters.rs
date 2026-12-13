@@ -122,6 +122,7 @@ fn timerfd() -> Result<monoio::fs::File, String> {
     monoio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(fd) }).map_err(|e| e.to_string())
 }
 async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) -> Result<Histogram<u64>, String> {
+    record_uring_probe();
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
@@ -218,6 +219,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     rt.block_on(async move { compio_body(&wl, w, m, nd).await })
 }
 async fn compio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
+    record_uring_probe();
     use compio::io::{AsyncReadExt, AsyncWriteExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); let _ = compio::runtime::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
@@ -247,3 +249,26 @@ fn set_nodelay_fd<S: std::os::fd::AsRawFd>(s: &S, nd: bool) -> Result<(), String
     if r != 0 { return Err(format!("TCP_NODELAY: {}", std::io::Error::last_os_error())); }
     Ok(())
 }
+
+/// Live evidence that io_uring setup knobs took effect, taken while the runtime is running:
+/// the io_uring fds this process holds, each fd's `SqThread` pid from /proc fdinfo (-1 = no SQPOLL).
+/// Recorded as `uring_probe` in run metadata.
+/// Linux 6.1 fdinfo does not print setup flags; scripts/uring_trace logs the exact flags word instead.
+pub fn uring_probe() -> Value {
+    let mut rings = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+        for e in rd.flatten() {
+            let fd = e.file_name().to_string_lossy().to_string();
+            if std::fs::read_link(e.path()).map(|l| l.to_string_lossy().contains("io_uring")).unwrap_or(false) {
+                let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap_or_default();
+                let sq = info.lines().find_map(|l| l.strip_prefix("SqThread:")).and_then(|v| v.trim().parse::<i64>().ok());
+                rings.push(serde_json::json!({ "fd": fd.parse::<i64>().unwrap_or(-1), "sq_thread": sq }));
+            }
+        }
+    }
+    serde_json::json!({ "rings": rings })
+}
+static URING_PROBE: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+fn record_uring_probe() { *URING_PROBE.lock().unwrap() = Some(uring_probe()); }
+/// The probe taken by the last monoio/compio uring run, if any.
+pub fn take_uring_probe() -> Option<Value> { URING_PROBE.lock().unwrap().take() }
