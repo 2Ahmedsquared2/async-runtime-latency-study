@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Round-2 pre-registered confirmatory verdicts. Rules are frozen in docs/round2-preregistration.md.
+Usage: round2_verdict.py INDEX_CSV... [--trials F] [--workloads "a b"] [--out DIR]
+Each knob is compared with ITS OWN runtime's base trial (same runtime column, name ending -base), per label and
+workload; labels are never pooled. Unit = one process run's p99. Effect = median(knob p99)/median(base p99).
+Test = two-sided seeded permutation test on the difference of median log p99; Holm over every contrast with
+>= MIN_RUNS runs in both arms, within one label (family). Margin = 10%. Verdicts (first match wins):
+INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
+NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
+INCONCLUSIVE."""
+import csv, math, os, random, re, statistics, sys
+ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED = 0.05, 0.10, 5, 4000, 4000, 20261211
+
+def holm(ps):
+    o = sorted(range(len(ps)), key=lambda i: ps[i]); m = len(ps); adj = [0.0] * m; run = 0.0
+    for r, i in enumerate(o):
+        run = max(run, min(1.0, (m - r) * ps[i])); adj[i] = run
+    return adj
+
+def contrasts(lines):
+    """Return ([(knob, base)] to test, [(knob, base)] planned but NOT RUN)."""
+    rows = []
+    for l in lines:
+        l = l.strip(); m = re.match(r"# NOT RUN[^:]*: (.*)", l)
+        if m: rows.append((m.group(1).split("|"), True))
+        elif l and not l.startswith("#"): rows.append((l.split("|"), False))
+    base = {f[2]: f[0] for f, _ in rows if len(f) > 2 and f[0].endswith("-base")}
+    act, nr = [], []
+    for f, skipped in rows:
+        if len(f) < 3 or f[0].endswith("-base"): continue
+        b = base.get(f[2], "(no base)")
+        (nr if skipped else act).append((f[0], b))
+    return act, nr
+
+def _stat(a, b): return statistics.median(map(math.log, a)) - statistics.median(map(math.log, b))
+
+def perm_p(a, b, rng):
+    obs = abs(_stat(a, b)); pool = list(a) + list(b); n = len(a); hit = 0
+    for _ in range(NPERM):
+        rng.shuffle(pool)
+        if abs(_stat(pool[:n], pool[n:])) >= obs - 1e-12: hit += 1
+    return (hit + 1) / (NPERM + 1)
+
+def boot_ci(a, b, rng):
+    r = sorted(statistics.median(rng.choices(a, k=len(a))) / statistics.median(rng.choices(b, k=len(b))) for _ in range(NBOOT))
+    return r[int(.025 * NBOOT)], r[int(.975 * NBOOT) - 1]
+
+def verdicts(fam, seed=SEED):
+    """fam: {(label, knob, workload): (knob_p99s, base_p99s)} -> list of result dicts (Holm per label)."""
+    out = []
+    for k in sorted(fam):
+        a, b = fam[k]; rng = random.Random(f"{seed}|{'|'.join(k)}")
+        r = {"key": k, "n": (len(a), len(b)), "ratio": None, "ci": None, "p": None, "p_holm": None, "m": None}
+        if len(a) >= MIN_RUNS and len(b) >= MIN_RUNS:
+            r["ratio"] = statistics.median(a) / statistics.median(b); r["p"] = perm_p(a, b, rng); r["ci"] = boot_ci(a, b, rng)
+        out.append(r)
+    for lb in {r["key"][0] for r in out}:
+        t = [r for r in out if r["key"][0] == lb and r["p"] is not None]
+        for r, q in zip(t, holm([r["p"] for r in t])): r["p_holm"] = q; r["m"] = len(t)
+    for r in out:
+        if r["p"] is None: r["verdict"] = "INSUFFICIENT DATA"; continue
+        sig, x, (lo, hi) = r["p_holm"] < ALPHA, r["ratio"], r["ci"]
+        if sig and x <= 1 - MARGIN and hi < 1: r["verdict"] = "BETTER"
+        elif sig and x >= 1 + MARGIN and lo > 1: r["verdict"] = "WORSE"
+        elif lo > 1 - MARGIN and hi < 1 + MARGIN: r["verdict"] = "NO PRACTICAL DIFFERENCE"
+        elif sig and (hi < 1 or lo > 1): r["verdict"] = "SIGNIFICANT, BELOW MARGIN"
+        else: r["verdict"] = "INCONCLUSIVE"
+    return out
+
+def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
+
+def main(a):
+    tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
+    wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
+    skip = {a[i + 1] for i, x in enumerate(a) if x.startswith("--")}
+    runs, seen = {}, set()
+    for f in [x for x in a if x.endswith(".csv") and x not in skip]:
+        for r in csv.DictReader(open(f, newline="")):
+            k = tuple(r.get(c, "") for c in ("label", "trial", "workload", "rep", "commit"))
+            if k in seen: continue
+            seen.add(k); runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(float(r["p99_ns"]))
+    act, nr = contrasts(open(tf).read().splitlines())
+    labels = sorted({k[0] for k in runs}) or ["(none)"]
+    fam = {(lb, kn, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
+    base_of = dict(act)
+    L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
+         f"Metric p99 per run; each knob vs its own runtime base; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
+         "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
+    for r in verdicts(fam):
+        lb, kn, w = r["key"]
+        if r["ratio"] is None:
+            L.append(f"| {lb} | {kn} | {base_of[kn]} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
+        L.append(f"| {lb} | {kn} | {base_of[kn]} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")
+    for lb in labels:
+        for kn, bs in nr:
+            for w in wls: L.append(f"| {lb} | {kn} | {bs} | {w} | 0/0 | - | - | - | NOT RUN |")
+    if not runs: L += ["", "No measured rows: every cell is a PLACEHOLDER until measured."]
+    t = "\n".join(L) + "\n"; print(t)
+    if out:
+        os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
+
+if __name__ == "__main__": main(sys.argv[1:])
