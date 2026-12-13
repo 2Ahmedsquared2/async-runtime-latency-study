@@ -32,7 +32,16 @@ fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
     for (opt, v) in [(libc::SO_RCVBUF, SMOL_RCVBUF.load(Relaxed)), (libc::SO_SNDBUF, SMOL_SNDBUF.load(Relaxed)), (libc::SO_BUSY_POLL, SMOL_BUSY_POLL_US.load(Relaxed))] {
         if v > 0 { set(libc::SOL_SOCKET, opt, v); }
     }
-    if SMOL_QUICKACK.load(Relaxed) { set(libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1); }
+    if SMOL_QUICKACK.load(Relaxed) { smol_quickack(s); }
+}
+
+/// Re-arm only TCP_QUICKACK (one setsockopt), so the per-iteration call does not
+/// also reset buffer and busy-poll options inside the timed region.
+fn smol_quickack<S: std::os::fd::AsRawFd>(s: &S) {
+    let v: libc::c_int = 1;
+    // SAFETY: valid fd, pointer to a live c_int of the declared size.
+    let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_QUICKACK, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    if r != 0 { eprintln!("setsockopt TCP_QUICKACK: {}", std::io::Error::last_os_error()); std::process::exit(2); }
 }
 
 /// Histogram helper: 1 ns .. 60 s, 3 significant figures.
@@ -256,7 +265,7 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
         // TCP_QUICKACK is not sticky on Linux, so re-arm it after each read.
-        if quickack { smol_sockopts(&c); }
+        if quickack { smol_quickack(&c); }
         h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
     }
     h
