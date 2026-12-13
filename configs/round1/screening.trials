@@ -1,0 +1,37 @@
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-ct|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread"}
+tokio-workers1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-workers2|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":2}
+tokio-workers4|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":4}
+tokio-ei1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":1}
+tokio-ei7|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":7}
+tokio-ei255|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+tokio-gqi1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":1}
+tokio-gqi127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
+tokio-nolifo|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","disable_lifo_slot":true}
+tokio-pinned|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","pinned":true}
+tokio-nodelayoff|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","nodelay":false}
+tokio-maxblocking8|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","max_blocking_threads":8}
+tokio-mimalloc|target/release-mimalloc/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+# NOT WIRED: tokio-keepalive|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","thread_keep_alive_ms":100}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-pin1|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"pin_core":1}
+compio-ei1|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":1}
+compio-ei8|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":8}
+compio-ei256|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256}
+compio-sqpoll1|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"sqpoll_idle_ms":1}
+compio-sqpoll100|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"sqpoll_idle_ms":100}
+compio-nodelayoff|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"nodelay":false}
+compio-mimalloc|target/release-mimalloc/async-runtime-latency|compio-knob|ARL_KNOBS={}
+# NOT WIRED: compio-entries1024|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"entries":1024}
+# NOT WIRED: compio-coop|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"coop_taskrun":true}
+# NOT WIRED: compio-defer|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"defer_taskrun":true}
+smol-base|target/release/async-runtime-latency|smol|
+smol-threads1|target/release/async-runtime-latency|smol|SMOL_THREADS=1
+smol-threads2|target/release/async-runtime-latency|smol|SMOL_THREADS=2
+smol-threads4|target/release/async-runtime-latency|smol|SMOL_THREADS=4
+smol-threads8|target/release/async-runtime-latency|smol|SMOL_THREADS=8
+smol-mimalloc|target/release-mimalloc/async-runtime-latency|smol|
+smol-blocking1|target/release/async-runtime-latency|smol|BLOCKING_MAX_THREADS=1
+# NOT WIRED: smol-pin|target/release/async-runtime-latency|smol|
+# NOT WIRED: smol-nodelayoff|target/release/async-runtime-latency|smol|
