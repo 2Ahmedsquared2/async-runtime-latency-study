@@ -119,6 +119,37 @@ def knob_deltas(s):
                     "pct": 100 * (km - bm) / bm if bm else None, "placeholder": c["placeholder"] or b["placeholder"]})
     return sorted(out, key=lambda d: (d["workload"], d["pct"] if d["pct"] is not None else 0))
 
+def winners(rows, final_reps, k_cv=2.0, seed=20261211):
+    """Winner rule (docs/article2-multiround-plan.md): per (<rt>-<knob>, workload) vs <rt>-base, preregistered
+    permutation test on log p99 + Holm per workload family (scripts/round2_verdict.py), plus a noise threshold:
+    |ratio - 1| must exceed k_cv x the base arm's run-to-run CV of p99. WINNER/LOSER need Holm p < 0.05, CI excluding 1,
+    and the threshold. Base arm with < final_reps runs -> PLACEHOLDER (threshold not yet from the 30-run baseline)."""
+    import sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import round2_verdict as v
+    g = {}
+    for r in rows:
+        if "p99" in r and r["p99"] > 0: g.setdefault((r["runtime"], r["workload"]), []).append(float(r["p99"]))
+    fam = {}
+    for (t, wl), a in g.items():
+        if "-" not in t or t.endswith("-base"): continue
+        b = g.get((t.split("-")[0] + "-base", wl))
+        if b: fam[("wl:" + wl, t, wl)] = (a, b)
+    out = []
+    for r in v.verdicts(fam, seed):
+        a, b = fam[r["key"]]
+        cv = statistics.stdev(b) / statistics.mean(b) if len(b) > 1 else None
+        thr = None if cv is None else k_cv * cv
+        d = {"trial": r["key"][1], "workload": r["key"][2], "n": r["n"], "ratio": r["ratio"], "ci": r["ci"],
+             "p": r["p"], "p_holm": r["p_holm"], "m": r["m"], "base_cv": cv, "threshold": thr,
+             "placeholder": len(b) < final_reps or len(a) < 5}
+        if r["p_holm"] is None or thr is None: w = r["verdict"]
+        else:
+            lo, hi = r["ci"]; big = abs(r["ratio"] - 1) > thr; sig = r["p_holm"] < v.ALPHA
+            w = ("WINNER" if sig and big and hi < 1 else "LOSER" if sig and big and lo > 1 else "NOT A WINNER")
+        d["verdict"] = ("PLACEHOLDER " + w) if d["placeholder"] else w
+        out.append(d)
+    return sorted(out, key=lambda d: (d["workload"], d["ratio"] or 1))
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("dirs", nargs="+"); a.add_argument("--out", default="results/article2")
     a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211); o = a.parse_args()
@@ -126,6 +157,7 @@ def main():
     if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
     os.makedirs(o.out, exist_ok=True); s = summarise(rows, o.final_reps, o.seed)
     write(s, o.out, o.final_reps); figures(s, o.out)
+    json.dump(winners(rows, o.final_reps), open(os.path.join(o.out, "winners.json"), "w"), indent=1)
     kd = knob_deltas(s); json.dump(kd, open(os.path.join(o.out, "knob_deltas.json"), "w"), indent=1)
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
 
