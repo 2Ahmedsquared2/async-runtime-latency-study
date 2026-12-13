@@ -67,3 +67,10 @@ if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; echo x > "$d/phase1.tgz"; echo x > "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
 (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1) || { echo "collect failed on complete host"; exit 1; }
 echo OK-A4R3
+# cloud-init leaves HOME unset; under set -u, sourcing ~/.cargo/env (which uses $HOME) dies unless HOME is exported first
+home_ln=$(grep -n '^export HOME=/root$' scripts/round2_user_data.sh | head -1 | cut -d: -f1)
+cargo_ln=$(grep -n 'cargo/env' scripts/round2_user_data.sh | head -1 | cut -d: -f1)
+[ -n "$home_ln" ] && [ "$home_ln" -lt "$cargo_ln" ]
+fake=$(mktemp); echo 'export PATH="$HOME/.cargo/bin:$PATH"' > "$fake"
+env -u HOME bash -eu -c "$(sed -n "${home_ln}p" scripts/round2_user_data.sh); source $fake; [ \"\$HOME\" = /root ]"
+rm -f "$fake"
