@@ -93,6 +93,7 @@ def verdicts(fam, seed=SEED):
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
 def main(a):
+    if a and a[-1] in {"--trials", "--workloads", "--out", "--labels"}: sys.exit(f"error: {a[-1]} needs a value")
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     VAL = {"--trials", "--workloads", "--out", "--labels"}; FLAG = {"--allow-mixed-commits"}

@@ -28,7 +28,7 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
   valid because run order is randomized (order-*-seed files); the CI condition carries the median claim.
 - Assumption: all arms of one label run on the same instance type, interleaved in that randomized order.
 - INSUFFICIENT POWER: a contrast whose smallest attainable p (2/C(n1+n2,n1)) exceeds 0.05/m leaves the family
-  (depends on n only). m shrinks with untestable contrasts; claims are per label (two labels: up to 0.10 overall).
+  (depends on n only). m is the initial count of contrasts with data (the power gate uses this initial m, which is conservative); Holm then runs over the testable ones; claims are per label (two labels: up to 0.10 overall).
 - Holm step-down over every testable contrast within one label, family-wise alpha 0.05.
 - 95% CI: seeded bootstrap (4000) of the ratio of medians, each arm resampled on its own. Seed 20261211.
 
@@ -43,11 +43,10 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 | NO PRACTICAL DIFFERENCE | whole 95% CI inside (0.90, 1.10) |
 | SIGNIFICANT, BELOW MARGIN | Holm p < 0.05 and CI excludes 1, but not past the margin |
 | INCONCLUSIVE | anything else |
-| NOT RUN | knob not wired or not launched |
 
 BETTER/WORSE mean "point estimate at least 10% and distinguishable from no effect", not "true effect >= 10%".
 NO PRACTICAL DIFFERENCE is not multiplicity-adjusted (about 2.5% error per contrast). Only BETTER and WORSE are reported as a knob "helping" or "hurting". The CI condition stops a tight base arm
-from making a noisy knob arm look significant (pinned by the noisy case in the test).
+from making a noisy knob arm look significant (shown by Math's Monte Carlo for balanced arms; not pinned by a frozen test). The error guarantee assumes similar n and spread across arms: a small noisy arm against a large tight one (e.g. n=6, sd 0.4 vs n=10, sd 0.05) gave about 5% false BETTER/WORSE in simulation.
 
 ## Verdict table (PLACEHOLDER, no data)
 Produced by `python3 scripts/round2_verdict.py <index.csv>... --out <dir>` into `VERDICTS.md`, columns:
