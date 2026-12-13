@@ -52,10 +52,17 @@ if [ ! -f "$MARK" ]; then
   dnf install -y git gcc python3 util-linux grubby
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.88.0}"
   source /root/.cargo/env
-  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA" && [ "$(git rev-parse HEAD)" = "$GIT_SHA" ]
+  # One command per line: under set -e a failure before the last && of a list does not stop the script.
+  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b
+  cd /opt/b
+  git checkout "$GIT_SHA"
+  head=$(git rev-parse HEAD)
+  [ "$head" = "$GIT_SHA" ]
   cargo build --release --locked
-  cargo build --release --locked --features mimalloc --target-dir target/mm-build && mkdir -p target/release-mimalloc && cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
-  mkdir -p results/round$ROUND; { echo "sha=$GIT_SHA"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
+  cargo build --release --locked --features mimalloc --target-dir target/mm-build
+  mkdir -p target/release-mimalloc
+  cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
+  mkdir -p results/round$ROUND; { echo "sha=$head";echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
@@ -72,7 +79,10 @@ ExecStart=/bin/bash /opt/round2_user_data.sh
 WantedBy=multi-user.target
 UNIT
   systemctl enable round2-phase2.service
-  touch "$MARK"; trap - EXIT; PHASE_KEY=phase1 upload; reboot; exit 0
+  # The trap stays until the upload is through: if it fails, finish writes DONE and shuts down instead of idling.
+  PHASE_KEY=phase1; upload
+  touch "$MARK"; trap - EXIT; reboot || finish
+  exit 0
 fi
 cd /opt/b
 if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
