@@ -19,7 +19,7 @@ PALETTE = {"tokio-mt": "#1b9e77", "tokio-ct": "#d95f02", "smol": "#7570b3",
            "monoio": "#e7298a", "compio": "#66a61e", "glommio": "#e6ab02"}
 
 def load(dirs):
-    rows = []
+    rows, seen = [], set()
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, "**", "*_run*.json"), recursive=True)):
             if not re.search(r"_run\d+\.json$", f): continue
@@ -30,6 +30,10 @@ def load(dirs):
             with open(f, newline="") as fh:
                 for r in csv.DictReader(fh):
                     if not r.get("p99_ns"): continue
+                    # phase2.tgz repeats the phase-1 rows: the same row in two index files is one run
+                    k = tuple(r.items())
+                    if k in seen: continue
+                    seen.add(k)
                     j = {"runtime": r["trial"], "workload": r["workload"], "_file": f}
                     for m in ("p50", "p99", "p999"):
                         if r.get(f"{m}_ns"): j[m] = float(r[f"{m}_ns"])

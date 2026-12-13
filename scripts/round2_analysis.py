@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Round-2 analysis. Usage: round2_analysis.py INDEX_CSV... [--trials F] [--out DIR] [--reps N] [--workloads "a b"] [--baseline NAME]
 Expected cells = planned trials x workloads x labels. Missing cell -> NOT RUN row; fewer than REPS runs -> partial k/N.
+Identical rows count once; the same (label,trial,workload,rep) with different data (a second host, another run) is an error, as in round2_verdict.py.
 Cells group by (label,trial,workload): labels are never pooled. CI = seeded bootstrap of whole-run medians, n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory.
 p99.9 is n/a when any run has <100000 samples (timer1ms at 10s is usually n/a); Header host/vCPU is derived from the host column."""
 import csv, hashlib, html, os, random, re, statistics, sys
@@ -74,12 +75,14 @@ def main(a):
     reps = int(opt(a, "--reps", 10)); wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     base = opt(a, "--baseline", "tokio-base"); skip = {a[i+1] for i, x in enumerate(a) if x.startswith("--")}
     idx = [x for x in a if x.endswith(".csv") and x not in skip]
-    rows, seen = [], set()
+    rows, seen = [], {}
     for f in idx:
         with open(f, newline="") as fh:
-            for r in csv.DictReader(fh):
-                k = tuple(r.get(c, "") for c in ("label", "trial", "workload", "rep", "commit"))
-                if k not in seen: seen.add(k); rows.append(r)
+            rd = csv.DictReader(fh)
+            for r in rd:
+                k = tuple(r.get(c, "") for c in ("label", "trial", "workload", "rep")); at = f"{f}:{rd.line_num}"
+                if k not in seen: seen[k] = (r, at); rows.append(r)
+                elif seen[k][0] != r: sys.exit(f"error: duplicate run {k} with different data: {seen[k][1]} and {at} (two hosts or two runs? analyse them separately)")
     act, nr = plan(tf)
     h = hashlib.sha256(b"".join(open(f, "rb").read() for f in idx)).hexdigest()[:12]
     commits = sorted({r.get("commit", "") for r in rows})
