@@ -1,9 +1,13 @@
 //! A1: io_uring setup knobs for monoio-knob and compio-knob. Each knob must be
 //! accepted, recorded in the output, and a kernel refusal must exit 3 with "NOT RUN".
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 fn run(rt: &str, wl: &str, knobs: &str) -> (std::process::Output, serde_json::Value) {
-    let out = std::env::temp_dir().join(format!("uring-{}-{}-{}.json", rt, knobs.len(), std::process::id()));
+    // One file per run: these tests run in parallel, and naming the file by
+    // knobs.len() gave the sqpoll and coop_taskrun knobs (both 21 bytes) one file.
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let out = std::env::temp_dir().join(format!("uring-{}-{}-{}.json", rt, RUN.fetch_add(1, Relaxed), std::process::id()));
     let o = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
         .args([rt, wl, "0.02", "0.05", out.to_str().unwrap()]).env("ARL_KNOBS", knobs).output().unwrap();
     let v = std::fs::read_to_string(&out).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
