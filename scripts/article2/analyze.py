@@ -22,7 +22,8 @@ def load(dirs):
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, "**", "*_run*.json"), recursive=True)):
             if not re.search(r"_run\d+\.json$", f): continue
-            j = json.load(open(f)); j["_file"] = f; rows.append(j)
+            with open(f) as fh: j = json.load(fh)
+            j["_file"] = f; rows.append(j)
     return rows
 
 def boot_ci(v, rng, nb=5000):
@@ -55,7 +56,7 @@ def stamp(ax, any_ph):
 def figures(s, out):
     cells = list(s.values()); ph = any(c["placeholder"] for c in cells)
     wls = sorted({c["workload"] for c in cells}); rts = sorted({c["runtime"] for c in cells})
-    # 1. p99 median + CI per cell, grouped by workload (log scale)
+    # p99 median + CI per cell, grouped by workload (log scale)
     fig, ax = plt.subplots(figsize=(max(6, 1.4 * len(wls)), 4.5)); w = .8 / max(1, len(rts))
     for i, rt in enumerate(rts):
         xs, ys, el, eh = [], [], [], []
@@ -68,7 +69,7 @@ def figures(s, out):
     ax.set_xticks([j + w * (len(rts) - 1) / 2 for j in range(len(wls))], wls, rotation=20)
     ax.set_yscale("log"); ax.set_ylabel("p99 latency (us), median of runs, 95% CI"); ax.legend(fontsize=8)
     stamp(ax, ph); fig.tight_layout(); fig.savefig(os.path.join(out, "p99_by_cell.png"), dpi=150); plt.close(fig)
-    # 2. percentile ladder per workload
+    # percentile ladder per workload
     fig, axs = plt.subplots(1, len(wls), figsize=(3.2 * len(wls), 3.6), squeeze=False)
     for ax, wl in zip(axs[0], wls):
         for rt in rts:
@@ -78,7 +79,7 @@ def figures(s, out):
         ax.set_xticks(range(len(METRICS)), ["p50", "p99", "p99.9", "max"]); ax.set_yscale("log"); ax.set_title(wl, fontsize=9); stamp(ax, ph)
     axs[0][0].set_ylabel("latency (us)"); axs[0][-1].legend(fontsize=7)
     fig.tight_layout(); fig.savefig(os.path.join(out, "percentile_ladder.png"), dpi=150); plt.close(fig)
-    # 3. run-to-run spread of p99 (each dot = one run)
+    # run-to-run spread of p99 (each dot = one run)
     fig, ax = plt.subplots(figsize=(max(6, .5 * len(cells)), 4.5))
     labels = []
     for i, c in enumerate(cells):
