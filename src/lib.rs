@@ -2,6 +2,7 @@
 //! fake exchange, and additional workloads.
 
 pub mod adapters;
+pub mod uring_raw;
 pub mod analysis;
 pub mod fakex;
 pub mod freeze;
