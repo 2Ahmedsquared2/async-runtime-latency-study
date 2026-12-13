@@ -150,8 +150,9 @@ printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec s
 printf 'h|%s|hung|\nd|%s|deaf|\ng|%s|good|\n' "$q/hang" "$q/hang" "$q/hang" > "$q/trials"
 SECONDS=0
 TRIALS="$q/trials" LABEL=t RESULTS="$q/res" WORKLOADS=spawn REPS=1 WARMUP_S=0 MEASURE_S=1 TRIAL_GRACE_S=1 scripts/knob_sweep.sh > "$q/sweep.log" 2>&1 || fail "B4: sweep exit $?"
+# d is the one that ignores SIGTERM: after SIGKILL, timeout --foreground gives 137 on the Mac and 124 on the Linux check host
 [ $SECONDS -lt 18 ] || fail "B4: the sweep waited ${SECONDS}s for hung trials"
-grep -qx 'FAILED h/spawn/rep1 (stopped after 2s)' "$q/res/v1/status-t.txt" && grep -qx 'FAILED d/spawn/rep1 (killed: over 2s, or out of memory)' "$q/res/v1/status-t.txt" || fail "B4: status: $(cat "$q/res/v1/status-t.txt")"
+grep -qx 'FAILED h/spawn/rep1 (stopped after 2s)' "$q/res/v1/status-t.txt" && grep -qxE 'FAILED d/spawn/rep1 [(](stopped after 2s|killed: over 2s, or out of memory)[)]' "$q/res/v1/status-t.txt" || fail "B4: status: $(cat "$q/res/v1/status-t.txt")"
 [ "$(grep -c '^v1,t,g,' "$q/res/v1/index.csv")" = 1 ] && [ "$(wc -l < "$q/res/v1/index.csv")" -eq 2 ] || fail "B4: index: $(cat "$q/res/v1/index.csv")"
 
 [ "$bad" = 0 ] || exit 1
