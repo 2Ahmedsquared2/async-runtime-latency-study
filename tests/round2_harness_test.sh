@@ -51,3 +51,10 @@ echo "$out" | grep -sx 'PIN=1,2,3' >/dev/null || { echo "bad pin: $out"; exit 1;
 ! grep -q 'isolcpus=2-5' scripts/round2_user_data.sh
 grep -q 'round2_pick_cpus.sh' scripts/round2_user_data.sh
 echo OK-A4
+# ---- A4 review r2: no false success (mock aws) ----
+m=$(mktemp -d); mkdir -p $m/bin $m/st; printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/r.state
+printf '#!/bin/sh\nexit 255\n' > $m/bin/aws; chmod +x $m/bin/aws
+if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh teardown >/dev/null 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
+echo OK-A4R2

@@ -17,7 +17,7 @@ MAX_HOURS=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{print
 load_state() { : "${RUN_ID:?set RUN_ID}"; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; source "$f"; }
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
-teardown() { ids=$(ids_by_tag || true); [ -n "$ids" ] && [ "$ids" != None ] || { echo "nothing running for $RUN_ID"; return 0; }
+teardown() { ids=$(ids_by_tag) || { echo "DISCOVERY FAILED for run-id $RUN_ID: cannot confirm teardown" >&2; return 1; }; [ -n "$ids" ] && [ "$ids" != None ] || { echo "nothing running for $RUN_ID"; return 0; }
   for _ in 1 2 3 4 5; do aws ec2 terminate-instances --instance-ids $ids >/dev/null && { echo "terminated $RUN_ID"; return 0; }; sleep 10; done
   echo "TERMINATE FAILED for run-id $RUN_ID" >&2; return 1; }
 case "$VERB" in
@@ -55,7 +55,7 @@ case "$VERB" in
   collect)
     load_state; out="results/round2/$RUN_ID"; mkdir -p "$out"; miss=0
     for ((i=0; i<HOSTS; i++)); do
-      aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$out/host-$i/" >/dev/null || true
+      aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$out/host-$i/" >/dev/null || { echo "host-$i: DOWNLOAD FAILED" >&2; miss=1; }
       [ -f "$out/host-$i/DONE" ] || { echo "host-$i: PHASE 2 DONE MARKER MISSING" >&2; miss=1; }
     done
     echo "collected into $out"; exit $((miss*2)) ;;
