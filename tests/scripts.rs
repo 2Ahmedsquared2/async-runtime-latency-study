@@ -7,6 +7,17 @@ fn run(name: &str) {
         String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
+// tests/round2_harness_test.sh is not in tests/sh. It runs from the repo root and leaves
+// results/round2/r behind (a collect test writes there); remove it so the tree stays clean.
+#[test] fn round2_harness() {
+    let leftover = "results/round2/r";
+    let _ = std::fs::remove_dir_all(leftover);
+    let out = Command::new("bash").arg("tests/round2_harness_test.sh").output().unwrap();
+    let _ = std::fs::remove_dir_all(leftover);
+    assert!(out.status.success(), "round2_harness_test.sh failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 #[test] fn runner_order() { run("runner_order.sh"); }
 #[test] fn runner_matrix_cells() { run("runner_matrix_cells.sh"); }
 #[test] fn env_capture_no_ids() { run("env_capture_no_ids.sh"); }
