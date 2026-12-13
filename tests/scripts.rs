@@ -13,5 +13,6 @@ fn run(name: &str) {
 #[test] fn aws_run_terminates() { run("aws_run_terminates.sh"); }
 #[test] fn knob_sweep_index() { run("knob_sweep_index.sh"); }
 #[test] fn knob_sweep_skip_and_status() { run("knob_sweep_skip_and_status.sh"); }
+#[test] fn knob_sweep_missing_binary() { run("knob_sweep_missing_binary.sh"); }
 #[test] fn mini_summary() { run("mini_summary.sh"); }
 #[test] fn mini_provenance() { run("mini_provenance.sh"); }

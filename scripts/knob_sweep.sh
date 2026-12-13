@@ -9,6 +9,13 @@ set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
+# Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
+missing=0
+while IFS='|' read -r name bin _; do
+  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+  [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
+done < "$TRIALS"
+[ "$missing" = 0 ] || exit 2
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 # STATUS_FILE gets one "FAILED <trial>/<wl>/rep<k>" line per failed trial; the sweep still exits 0.
 # TRIAL_HOOK (optional) runs after every trial as: $TRIAL_HOOK <dir> <rep>; its failure never stops the sweep.
