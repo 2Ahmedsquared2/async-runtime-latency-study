@@ -5,7 +5,8 @@ Each knob is compared with ITS OWN runtime's base trial (same runtime column, na
 workload; labels are never pooled. Unit = one process run's p99. Effect = median(knob p99)/median(base p99).
 Test = two-sided seeded permutation test on the difference of median log p99; Holm over every contrast with
 >= MIN_RUNS runs in both arms, within one label (family). Margin = 10%. Verdicts (first match wins):
-NO BASE (knob's runtime has no -base trial), INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
+Exit non-zero on: active knob without -base, two -base per runtime, bad/missing p99_ns (file:line), conflicting
+duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-commits). NOT RUN (0 knob runs), INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
 INCONCLUSIVE."""
 import csv, math, os, random, re, statistics, sys
@@ -24,11 +25,18 @@ def contrasts(lines):
         l = l.strip(); m = re.match(r"# NOT RUN[^:]*: (.*)", l)
         if m: rows.append((m.group(1).split("|"), True))
         elif l and not l.startswith("#"): rows.append((l.split("|"), False))
-    base = {f[2]: f[0] for f, _ in rows if len(f) > 2 and f[0].endswith("-base")}
+    base = {}
+    for f, _ in rows:
+        if len(f) > 2 and f[0].endswith("-base"):
+            if f[2] in base: sys.exit(f"error: runtime {f[2]} has two base trials: {base[f[2]]}, {f[0]}")
+            base[f[2]] = f[0]
     act, nr = [], []
     for f, skipped in rows:
         if len(f) < 3 or f[0].endswith("-base"): continue
-        b = base.get(f[2], "(no base)")
+        b = base.get(f[2])
+        if b is None:
+            if skipped: b = "(no base)"
+            else: sys.exit(f"error: active knob {f[0]} has no base trial for runtime {f[2]}")
         (nr if skipped else act).append((f[0], b))
     return act, nr
 
@@ -58,7 +66,7 @@ def verdicts(fam, seed=SEED):
         t = [r for r in out if r["key"][0] == lb and r["p"] is not None]
         for r, q in zip(t, holm([r["p"] for r in t])): r["p_holm"] = q; r["m"] = len(t)
     for r in out:
-        if r["p"] is None: r["verdict"] = "INSUFFICIENT DATA"; continue
+        if r["p"] is None: r["verdict"] = "NOT RUN" if not r["n"][0] else "INSUFFICIENT DATA"; continue
         sig, x, (lo, hi) = r["p_holm"] < ALPHA, r["ratio"], r["ci"]
         if sig and x <= 1 - MARGIN and hi < 1: r["verdict"] = "BETTER"
         elif sig and x >= 1 + MARGIN and lo > 1: r["verdict"] = "WORSE"
@@ -72,26 +80,35 @@ def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
-    skip = {a[i + 1] for i, x in enumerate(a) if x.startswith("--")}
-    runs, seen, bad = {}, set(), 0
+    skip = {a[i + 1] for i, x in enumerate(a) if x.startswith("--") and i + 1 < len(a)}
+    runs, seen, commits = {}, {}, {}
     for f in [x for x in a if x.endswith(".csv") and x not in skip]:
-        for r in csv.DictReader(open(f, newline="")):
-            k = tuple(r.get(c, "") for c in ("label", "trial", "workload", "rep", "commit"))
-            if k in seen: continue
-            try: x = float(r.get("p99_ns") or "nan")
-            except ValueError: x = float("nan")
-            if not x > 0 or math.isinf(x): bad += 1; continue
-            seen.add(k); runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(x)
-    if bad: print(f"warning: dropped {bad} row(s) with missing or non-positive p99_ns", file=sys.stderr)
+        rd = csv.DictReader(open(f, newline=""))
+        miss = [c for c in ("label", "trial", "workload", "rep", "p99_ns", "commit") if c not in (rd.fieldnames or [])]
+        if miss: sys.exit(f"error: {f}: missing column(s) {', '.join(miss)}")
+        for r in rd:
+            ln = rd.line_num
+            try: x = float(r["p99_ns"])
+            except (TypeError, ValueError): x = float("nan")
+            if not (x > 0 and math.isfinite(x)): sys.exit(f"error: {f}:{ln}: p99_ns must be finite and > 0, got {r['p99_ns']!r}")
+            k = (r["label"], r["trial"], r["workload"], r["rep"]); v = (x, r.get("file", ""), r["commit"])
+            if k in seen:
+                if seen[k][0] == v: continue
+                sys.exit(f"error: duplicate run {k} with different data: {seen[k][1]} and {f}:{ln}")
+            seen[k] = (v, f"{f}:{ln}"); commits.setdefault(r["label"], set()).add(r["commit"])
+            runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(x)
+    mixed = {lb: c for lb, c in commits.items() if len(c) > 1}
+    if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
     act, nr = contrasts(open(tf).read().splitlines())
-    labels = sorted({k[0] for k in runs}) or ["(none)"]
+    want = opt(a, "--labels", None); labels = sorted(set(want.split()) | {k[0] for k in runs}) if want else (sorted({k[0] for k in runs}) or ["(none)"])
+    for lb in labels:
+        if want and not any(k[0] == lb for k in runs): print(f"warning: expected label {lb} has zero rows", file=sys.stderr)
     fam = {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; each knob vs its own runtime base; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
     for r in verdicts(fam):
         lb, kn, bs, w = r["key"]
-        if bs == "(no base)": r["verdict"] = "NO BASE"
         if r["ratio"] is None:
             L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
         L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")

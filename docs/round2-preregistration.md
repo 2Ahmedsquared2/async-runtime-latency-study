@@ -30,7 +30,7 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 ## Practical margin: 10%
 | Verdict | Rule (first match wins) |
 |---|---|
-| NO BASE | the knob's runtime has no `-base` trial in the trials file (a typo or a missing base); not tested |
+| NOT RUN | the knob arm has zero runs (not launched, or every run failed) |
 | INSUFFICIENT DATA | fewer than 5 runs in either arm |
 | BETTER | Holm p < 0.05, ratio <= 0.90, CI upper < 1 |
 | WORSE | Holm p < 0.05, ratio >= 1.10, CI lower > 1 |
@@ -45,3 +45,10 @@ from making a noisy knob arm look significant (pinned by the noisy case in the t
 ## Verdict table (PLACEHOLDER, no data)
 Produced by `python3 scripts/round2_verdict.py <index.csv>... --out <dir>` into `VERDICTS.md`, columns:
 label, knob, base, workload, n knob/base, p99 ratio [95% CI], p, Holm p (m), verdict.
+
+## Input checks and disclosures
+
+- The script exits non-zero (no table) on: an active knob without a `-base` trial for its runtime, two `-base` trials for one runtime, a missing column or a `p99_ns` that is not finite and > 0 (reported as file:line), a duplicate (label, trial, workload, rep) with different data, or more than one commit inside a label (unless `--allow-mixed-commits`). Exact duplicate rows are dropped.
+- `--labels` lists expected labels; one with zero rows still gets all its cells and a warning.
+- Power floor (pending Math): with n per arm < 8 the exact permutation p cannot pass Holm over 12 contrasts per label, so such arms cannot reach BETTER/WORSE.
+- timer1ms runs hold about 2,900 samples, so each run's p99 rests on about 29 tail samples.

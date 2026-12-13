@@ -30,7 +30,7 @@ res = {r["key"]: r for r in v.verdicts(fam, seed=1)}
 assert res[("L", "k1", "spawn")]["verdict"] == "BETTER", res[("L", "k1", "spawn")]
 assert res[("L", "k2", "spawn")]["verdict"] == "WORSE"
 assert res[("L", "k3", "spawn")]["verdict"] == "NO PRACTICAL DIFFERENCE", res[("L", "k3", "spawn")]
-assert res[("L", "k4", "spawn")]["verdict"] in ("NO PRACTICAL DIFFERENCE", "SIGNIFICANT, BELOW MARGIN"), res[("L", "k4", "spawn")]
+assert res[("L", "k4", "spawn")]["verdict"] == "NO PRACTICAL DIFFERENCE", res[("L", "k4", "spawn")]
 assert res[("L", "k5", "spawn")]["verdict"] == "INSUFFICIENT DATA"
 # family size = contrasts with enough data (k5 excluded), Holm applied over it
 assert all(r["m"] == 4 for r in res.values() if r["verdict"] != "INSUFFICIENT DATA")
@@ -57,22 +57,48 @@ out = o.stdout
 assert "| aws-pinned | tokio-mimalloc | tokio-base | spawn |" in out and "BETTER" in out, out
 assert "| aws-unpinned | tokio-mimalloc | tokio-base | spawn |" in out, out
 assert "nic-busypoll" in out and "NOT RUN" in out, out
-assert "smol-mimalloc" in out and "INSUFFICIENT DATA" in out, out
+assert "| aws-pinned | smol-mimalloc | smol-base | spawn | 0/0 | - | - | - | NOT RUN |" in out, out
 e = subprocess.run(["python3", SCRIPT, "--trials", tf], capture_output=True, text=True, cwd=tempfile.gettempdir()).stdout
 assert "PLACEHOLDER" in e, e
-# Knob with no base row -> NO BASE (typo visible); same knob name under two runtimes keeps both bases
-p2, _ = v.contrasts(["a-base|b|ra|", "x|b|ra|", "b-base|b|rb|", "x|b|rb|", "y|b|rc|"])
-assert ("x", "a-base") in p2 and ("x", "b-base") in p2 and ("y", "(no base)") in p2, p2
-tf2 = d + "/t2"; open(tf2, "w").write("a-base|b|ra|\nx|b|ra|\nb-base|b|rb|\nx|b|rb|\ny|b|rc|\n")
-with open(d + "/j.csv", "w", newline="") as h:
-    w = csv.writer(h); w.writerow(H)
-    for t, m in (("a-base", 1.0), ("x", 0.7), ("b-base", 1.0)):
-        for r, x in enumerate(runs(m)): w.writerow(["v1", "L", t, "r", "spawn", r, "", 1, x, 1, 1, "h", "c", "f"])
-    w.writerow(["v1", "L", "x", "r", "spawn", 99, "", 1, "0", 1, 1, "h", "c", "f"])
-    w.writerow(["v1", "L", "x", "r", "spawn", 98, "", 1, "", 1, 1, "h", "c", "f"])
-o = subprocess.run(["python3", SCRIPT, d + "/j.csv", "--trials", tf2, "--workloads", "spawn"], capture_output=True, text=True, cwd=tempfile.gettempdir())
-assert o.returncode == 0, o.stderr
-assert "| L | x | a-base |" in o.stdout and "| L | x | b-base |" in o.stdout, o.stdout
-assert "| L | y | (no base) |" in o.stdout and "NO BASE" in o.stdout, o.stdout
-assert "dropped 2" in o.stderr, o.stderr
+# Missing base / duplicate base for an active knob -> exit non-zero (Data Science #2)
+def cli(csvs, tf, *extra):
+    return subprocess.run(["python3", SCRIPT, *csvs, "--trials", tf, "--workloads", "spawn", *extra], capture_output=True, text=True, cwd=tempfile.gettempdir())
+p2, _ = v.contrasts(["a-base|b|ra|", "x|b|ra|", "b-base|b|rb|", "x|b|rb|"])
+assert ("x", "a-base") in p2 and ("x", "b-base") in p2, p2
+for bad_t in ("a-base|b|ra|\nx|b|ra|\ny|b|rc|\n", "a-base|b|ra|\na2-base|b|ra|\nx|b|ra|\n"):
+    tf2 = d + "/t2"; open(tf2, "w").write(bad_t)
+    o = cli([], tf2); assert o.returncode != 0 and "base" in o.stderr, (bad_t, o.returncode, o.stderr)
+tf3 = d + "/t3"; open(tf3, "w").write("a-base|b|ra|\nx|b|ra|\n")
+def write(name, rows, header=H):
+    with open(d + "/" + name, "w", newline="") as h:
+        w = csv.writer(h); w.writerow(header); w.writerows(rows)
+    return d + "/" + name
+def rows(lb="L", commit="c", fl="f", ts=(("a-base", 1.0), ("x", 0.7))):
+    return [["v1", lb, t, "r", "spawn", r, "", 1, x, 1, 1, "h", commit, fl] for t, m in ts for r, x in enumerate(runs(m))]
+# Bad p99 (0, blank, non-numeric) or missing column -> exit with file:line (Data Science #3)
+for badv in ("0", "", "abc", "-5"):
+    f = write("b.csv", rows() + [["v1", "L", "x", "r", "spawn", 99, "", 1, badv, 1, 1, "h", "c", "f"]])
+    o = cli([f], tf3); assert o.returncode != 0 and "b.csv:22" in o.stderr and "Traceback" not in o.stderr, (badv, o.stderr)
+f = write("m.csv", [r[:8] + r[9:] for r in rows()], [c for c in H if c != "p99_ns"])
+o = cli([f], tf3); assert o.returncode != 0 and "p99_ns" in o.stderr and "Traceback" not in o.stderr, o.stderr
+# Dedupe key = (label, trial, workload, rep) (Data Science #1)
+f1 = write("d1.csv", rows(fl="f1")); f2 = write("d2.csv", rows(fl="f1"))
+o = cli([f1, f2], tf3); assert o.returncode == 0 and "| 10/10 |" in o.stdout, o.stdout + o.stderr  # exact duplicates dropped
+f2 = write("d2.csv", rows(fl="f2")); o = cli([f1, f2], tf3)
+assert o.returncode != 0 and "duplicate" in o.stderr, o.stderr  # same key, different file -> conflict
+f2 = write("d2.csv", rows(commit="c2", ts=(("a-base", 1.0),)) [:0] + [["v1", "L", "a-base", "r", "spawn", 50, "", 1, 1000, 1, 1, "h", "c2", "f1"]])
+o = cli([f1, f2], tf3); assert o.returncode != 0 and "commit" in o.stderr, o.stderr
+assert cli([f1, f2, "--allow-mixed-commits"], tf3).returncode == 0
+# Zero-run knob arm -> NOT RUN; expected label with no rows -> all cells + warning (Data Science #4, #6)
+f = write("z.csv", rows(ts=(("a-base", 1.0),)))
+o = cli([f], tf3, "--labels", "L aws-pinned"); assert o.returncode == 0, o.stderr
+assert "| L | x | a-base | spawn | 0/10 |" in o.stdout and "NOT RUN" in o.stdout, o.stdout
+assert "| aws-pinned | x | a-base | spawn |" in o.stdout and "aws-pinned" in o.stderr, o.stderr
+# Real trials file: 3 active knobs on own base, 7 NOT RUN
+act, nr = v.contrasts(open(os.path.join(ROOT, "configs/round2/trials")).read().splitlines())
+assert sorted(act) == [("monoio-legacy", "monoio-base"), ("smol-mimalloc", "smol-base"), ("tokio-mimalloc", "tokio-base")], act
+assert len(nr) == 7 and ("nic-busypoll", "tokio-base") in nr, nr
+# Holm m per label: two labels with different testable counts
+fm = {("A", "k1", "w"): (runs(0.7), runs(1.0)), ("A", "k2", "w"): (runs(0.7), runs(1.0)), ("B", "k1", "w"): (runs(0.7), runs(1.0))}
+assert {r["key"][0]: r["m"] for r in v.verdicts(fm, seed=1)} == {"A": 2, "B": 1}
 print("OK-verdict")
