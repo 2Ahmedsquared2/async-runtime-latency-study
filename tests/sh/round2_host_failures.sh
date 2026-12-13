@@ -13,17 +13,25 @@ grep -E '^(tokio-base|tokio-mimalloc)[|]' configs/round1/screening.trials > "$q/
 for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))" > "$q/sys/cpu$c/topology/thread_siblings_list"; done
 
 # Stubs. Each logs one line to cmds, so the order of steps can be checked. FAIL is a pattern of calls that fail.
-STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee"
+# CUT is a call, or trial<n>, during which the whole host script gets SIGTERM, as in a shutdown at the deadline.
+# TAR_CUT is a pattern of tar calls that leave a cut-off archive, as on a full disk, once a partial.tgz is in the bucket.
+STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init"
+TAR=$(command -v tar); export TAR
 cat > "$q/bin/stub" <<'S'
 #!/bin/bash
 me=${0##*/}; H=$Q/host
-case $me in date|rustc|tee|logger) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
+case $me in date|rustc|tee|logger|tar) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
 [[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || exit 9
+[[ -z "${CUT:-}" || ! "$me $*" =~ $CUT ]] || kill -TERM -- "-$(cat "$H/pgid")"
 case $me in
-  aws) [ "$1 $2" = "s3 cp" ] || exit 9; k=${4#s3://b/r/host-0/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k" ;;
+  aws) [ "$1 $2" = "s3 cp" ] || exit 9
+    if [ "$3" = --recursive ]; then cp -R "$H/s3/." "$5"; exit; fi
+    k=${4#s3://b/r/host-0/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k" ;;
   curl) echo : ;;
   date) echo 9999999999 ;;
   tee) cat ;;
+  tar) if [[ -n "${TAR_CUT:-}" && -e "$H/s3/partial.tgz" && "$*" =~ $TAR_CUT ]]; then echo cut > "$2"; exit 2; fi
+    exec "$TAR" "$@" ;;
   logger) cat > /dev/null ;;
   git) case $1 in
     clone) cp -R "$Q/repo" "$3"; echo default-branch > "$H/head" ;;
@@ -37,6 +45,7 @@ S
 cat > "$q/fakebin" <<'B'
 #!/bin/bash
 echo "$1 $2" >> "$Q/host/runs"
+[ "${CUT:-}" != "trial$(wc -l < "$Q/host/runs" | tr -d ' ')" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
 echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
 B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
@@ -58,7 +67,17 @@ host() {
   rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
   echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
   # from inside the mock host: a script that misses its cd must not write into this checkout
-  (cd "$q/host" && env Q="$q" SYSFS_CPU="$q/sys" PATH="$q/bin:$PATH" PHASES=1 "$@" bash "$q/ud.local" > "$q/host/log" 2>&1) || true
+  # set -m: the script gets its own process group, so that CUT reaches it and its children and not this test
+  (cd "$q/host"; set -m; env Q="$q" SYSFS_CPU="$q/sys" PATH="$q/bin:$PATH" PHASES=1 "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null > "$q/host/log" 2>&1 &
+    wait $!) 2>/dev/null || true
+}
+# collected PHASES: what the launcher's collect makes of the mock bucket: finished, partial or the exit status.
+mkdir -p "$q/col/.round2"; cp -R scripts "$q/col/"
+collected() {
+  local rc=0 out="$q/col/results/round1/r"; rm -rf "$q/col/results"
+  printf 'RUN_ID=r\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=%s\n' "$1" > "$q/col/.round2/r.state"
+  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=r STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 || rc=$?
+  if [ $rc = 0 ] && [ -s "$out/host-0/phase1.tgz" ]; then echo finished; elif [ $rc = 2 ] && [ ! -e "$out/host-0" ]; then echo partial; else echo "exit $rc"; fi
 }
 ran() { grep -Eq "$1" "$q/host/cmds"; }
 done_is() { [ "$(head -1 "$q/host/s3/DONE" 2>/dev/null)" = "exit=$1" ]; }
@@ -68,6 +87,7 @@ why() { echo "DONE='$(head -1 "$q/host/s3/DONE" 2>/dev/null)' runs=$(wc -l < "$q
 host
 done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
 tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt | grep -qx 'sha=abc' || fail "env.txt does not hold the measured commit"
+[ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
 
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
 host FAIL='^git checkout'
@@ -104,13 +124,26 @@ mkdir -p "$q/part"; tar xzf "$q/host/s3/partial.tgz" -C "$q/part" 2>/dev/null ||
 # the uploads take time between trials: an empty .err is not sent, so it is still two calls a trial
 [ "$(grep -cE '^aws .*/host-0/(trials/|partial[.]tgz)' "$q/host/cmds")" = 4 ] || fail "B7: uploads per trial: $(grep '^aws' "$q/host/cmds")"
 
-# F4 (review of PR 69): with PHASES=1 a sweep that ends early still leaves the phase1.tgz that collect asks for;
-# a host that never got to the sweep must not.
+# A tar that fails must not replace the good partial.tgz, or pass a cut-off phase1.tgz for a finished host.
+host TAR_CUT='/partial[.]tgz'
+[ "$(tar xzOf "$q/host/s3/partial.tgz" results/round1/index.csv 2>/dev/null | grep -c '^round1,')" = 1 ] || fail "tar: a failed tar replaced the good partial.tgz"
+host TAR_CUT='/results[.]tgz'
+ran '^shutdown -h now$' && [ "$(collected 1)" = partial ] || fail "tar: a cut-off phase1.tgz was uploaded; collect: $(collected 1)"
+
+# F4 and the review of PR 72: with PHASES=1 only a sweep that ran to its end leaves the phase1.tgz that collect asks for.
+# One that ended early or was cut off leaves results.tgz and a status other than 0, and collect must not take it for a finished host.
 cp "$q/repo/configs/round1/screening.trials" "$q/keep"; echo 'gone|target/none/x|smol|' >> "$q/repo/configs/round1/screening.trials"
 host; cp "$q/keep" "$q/repo/configs/round1/screening.trials"
-done_is 2 && [ -s "$q/host/s3/phase1.tgz" ] || fail "F4: no phase1.tgz after a sweep that ended early: $(why)"
+early() { done_is "$1" && ran '^shutdown -h now$' && [ -s "$q/host/s3/results.tgz" ] && [ ! -e "$q/host/s3/phase1.tgz" ] && [ "$(collected 1)" = partial ]; }
+early 2 || fail "F4: a sweep that ended early looks finished: $(why); collect: $(collected 1)"
+host CUT=trial2
+[ "$(wc -l < "$q/host/runs")" -eq 2 ] && [ "$(tar xzOf "$q/host/s3/partial.tgz" results/round1/index.csv | grep -c '^round1,')" = 1 ] || die "the cut did not come during the second trial: $(why)"
+early 143 || fail "cut: a sweep cut off by the deadline looks finished: $(why); collect: $(collected 1)"
 host FAIL='^cargo'
-done_is 9 && [ ! -e "$q/host/s3/phase1.tgz" ] && [ -s "$q/host/s3/results.tgz" ] || fail "F4: a failed build looks like a phase 1: $(why)"
+early 9 || fail "F4: a failed build looks like a phase 1: $(why); collect: $(collected 1)"
+# The sweep is through and the deadline comes during the last upload: the host still gets to DONE and the shutdown.
+host CUT='^aws .*/phase1[.]tgz'
+done_is 0 && ran '^shutdown -h now$' && [ "$(collected 1)" = finished ] || fail "cut: SIGTERM during the last upload: $(why); collect: $(collected 1)"
 
 # B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
 printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec sleep 20\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$5"\n' > "$q/hang"; chmod +x "$q/hang"

@@ -11,7 +11,8 @@ MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
 upload() {
-  tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null
+  # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
+  tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
   for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
@@ -25,14 +26,15 @@ d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
   [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
 done
-cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt || true
-aws s3 cp /tmp/partial.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/partial.tgz" --only-show-errors || true
+# a failed tar is not sent: the good partial.tgz from the trial before stays
+cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt &&
+  aws s3 cp /tmp/partial.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/partial.tgz" --only-show-errors || true
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
 export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round$ROUND/status.txt
 # DONE is written from the EXIT trap, so a failed step (set -e) still produces results + DONE with its status.
 finish() {
-  rc=$?; set +e
+  rc=$?; set +e; trap '' TERM  # a deadline that comes now must not stop the upload and DONE
   mkdir -p /opt/b/results/round$ROUND; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
@@ -40,6 +42,7 @@ finish() {
   shutdown -h now
 }
 trap finish EXIT
+trap 'exit 143' TERM  # the deadline shutdown; without it DONE says exit=0 for a sweep that was cut off
 if [ ! -f "$MARK" ]; then
   date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"
   shutdown -h +${MAX_RUN_MIN:-600}
@@ -71,10 +74,9 @@ if [ ! -f "$MARK" ]; then
   mkdir -p target/release-mimalloc
   cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   mkdir -p results/round$ROUND; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
-  # Set before the sweep: one that is cut off must still upload the phase1.tgz that collect asks for.
-  [ "$PHASES" != 1 ] || PHASE_KEY=phase1
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
-  if [ "$PHASES" = 1 ]; then exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
+  # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
+  if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
