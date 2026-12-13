@@ -121,10 +121,11 @@
    "set": {
     "disable_lifo_slot": true
    },
-   "wired": true,
+   "wired": false,
    "build": "RUSTFLAGS=--cfg tokio_unstable",
    "why": "LIFO slot can starve stolen tasks and inflate p99.",
-   "source": "Builder::disable_lifo_slot (unstable), tokio issue #4941"
+   "source": "Builder::disable_lifo_slot (unstable), tokio issue #4941",
+   "not_runnable": "Needs a tokio_unstable build; Round 1 hosts build stable only, so the harness refuses it."
   },
   {
    "rt": "tokio",

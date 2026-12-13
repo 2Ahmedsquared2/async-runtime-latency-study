@@ -8,7 +8,7 @@ tokio-ei7|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"m
 tokio-ei255|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
 tokio-gqi1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":1}
 tokio-gqi127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
-tokio-nolifo|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","disable_lifo_slot":true}
+# NOT RUNNABLE (needs RUSTFLAGS=--cfg tokio_unstable build, not made on AWS hosts): tokio-nolifo|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","disable_lifo_slot":true}
 tokio-pinned|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","pinned":true}
 tokio-nodelayoff|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","nodelay":false}
 tokio-maxblocking8|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","max_blocking_threads":8}
