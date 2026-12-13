@@ -2,11 +2,13 @@
 import os, sys, math, subprocess, csv, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import round2_verdict as v
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+SCRIPT = os.path.join(ROOT, "scripts", "round2_verdict.py")
 
 # Holm: classic worked example, adjusted p is monotone and capped at 1
 adj = v.holm([0.01, 0.04, 0.03, 0.005])
 assert [round(x, 6) for x in adj] == [0.03, 0.06, 0.06, 0.02], adj
-assert v.holm([0.9, 0.8]) == [1.0, 1.0] or max(v.holm([0.9, 0.8])) <= 1.0
+assert v.holm([0.9, 0.8]) == [1.0, 1.0], v.holm([0.9, 0.8])
 
 # Own-runtime base: nic-busypoll (tokio-knob) compares against tokio-base, not a global baseline
 T = ["tokio-base|b|tokio-knob|", "tokio-mimalloc|b|tokio-knob|", "smol-base|b|smol|", "smol-mimalloc|b|smol|",
@@ -49,13 +51,28 @@ with open(d + "/i.csv", "w", newline="") as h:
     for lb in ("aws-pinned", "aws-unpinned"):
         for t, m in (("tokio-base", 1.0), ("tokio-mimalloc", 0.7)):
             for r, x in enumerate(runs(m)): w.writerow(["v1", lb, t, "tokio-knob", "spawn", r, "", 1, x, 1, 200000, "h", "c", "f"])
-o = subprocess.run(["python3", "scripts/round2_verdict.py", d + "/i.csv", "--trials", tf, "--workloads", "spawn"], capture_output=True, text=True)
+o = subprocess.run(["python3", SCRIPT, d + "/i.csv", "--trials", tf, "--workloads", "spawn"], capture_output=True, text=True, cwd=tempfile.gettempdir())
 assert o.returncode == 0, o.stderr
 out = o.stdout
 assert "| aws-pinned | tokio-mimalloc | tokio-base | spawn |" in out and "BETTER" in out, out
 assert "| aws-unpinned | tokio-mimalloc | tokio-base | spawn |" in out, out
 assert "nic-busypoll" in out and "NOT RUN" in out, out
 assert "smol-mimalloc" in out and "INSUFFICIENT DATA" in out, out
-e = subprocess.run(["python3", "scripts/round2_verdict.py", "--trials", tf], capture_output=True, text=True).stdout
+e = subprocess.run(["python3", SCRIPT, "--trials", tf], capture_output=True, text=True, cwd=tempfile.gettempdir()).stdout
 assert "PLACEHOLDER" in e, e
+# Knob with no base row -> NO BASE (typo visible); same knob name under two runtimes keeps both bases
+p2, _ = v.contrasts(["a-base|b|ra|", "x|b|ra|", "b-base|b|rb|", "x|b|rb|", "y|b|rc|"])
+assert ("x", "a-base") in p2 and ("x", "b-base") in p2 and ("y", "(no base)") in p2, p2
+tf2 = d + "/t2"; open(tf2, "w").write("a-base|b|ra|\nx|b|ra|\nb-base|b|rb|\nx|b|rb|\ny|b|rc|\n")
+with open(d + "/j.csv", "w", newline="") as h:
+    w = csv.writer(h); w.writerow(H)
+    for t, m in (("a-base", 1.0), ("x", 0.7), ("b-base", 1.0)):
+        for r, x in enumerate(runs(m)): w.writerow(["v1", "L", t, "r", "spawn", r, "", 1, x, 1, 1, "h", "c", "f"])
+    w.writerow(["v1", "L", "x", "r", "spawn", 99, "", 1, "0", 1, 1, "h", "c", "f"])
+    w.writerow(["v1", "L", "x", "r", "spawn", 98, "", 1, "", 1, 1, "h", "c", "f"])
+o = subprocess.run(["python3", SCRIPT, d + "/j.csv", "--trials", tf2, "--workloads", "spawn"], capture_output=True, text=True, cwd=tempfile.gettempdir())
+assert o.returncode == 0, o.stderr
+assert "| L | x | a-base |" in o.stdout and "| L | x | b-base |" in o.stdout, o.stdout
+assert "| L | y | (no base) |" in o.stdout and "NO BASE" in o.stdout, o.stdout
+assert "dropped 2" in o.stderr, o.stderr
 print("OK-verdict")

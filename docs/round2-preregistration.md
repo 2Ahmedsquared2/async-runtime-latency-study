@@ -30,6 +30,7 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 ## Practical margin: 10%
 | Verdict | Rule (first match wins) |
 |---|---|
+| NO BASE | the knob's runtime has no `-base` trial in the trials file (a typo or a missing base); not tested |
 | INSUFFICIENT DATA | fewer than 5 runs in either arm |
 | BETTER | Holm p < 0.05, ratio <= 0.90, CI upper < 1 |
 | WORSE | Holm p < 0.05, ratio >= 1.10, CI lower > 1 |

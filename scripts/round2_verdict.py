@@ -5,7 +5,7 @@ Each knob is compared with ITS OWN runtime's base trial (same runtime column, na
 workload; labels are never pooled. Unit = one process run's p99. Effect = median(knob p99)/median(base p99).
 Test = two-sided seeded permutation test on the difference of median log p99; Holm over every contrast with
 >= MIN_RUNS runs in both arms, within one label (family). Margin = 10%. Verdicts (first match wins):
-INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
+NO BASE (knob's runtime has no -base trial), INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
 INCONCLUSIVE."""
 import csv, math, os, random, re, statistics, sys
@@ -73,24 +73,28 @@ def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     skip = {a[i + 1] for i, x in enumerate(a) if x.startswith("--")}
-    runs, seen = {}, set()
+    runs, seen, bad = {}, set(), 0
     for f in [x for x in a if x.endswith(".csv") and x not in skip]:
         for r in csv.DictReader(open(f, newline="")):
             k = tuple(r.get(c, "") for c in ("label", "trial", "workload", "rep", "commit"))
             if k in seen: continue
-            seen.add(k); runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(float(r["p99_ns"]))
+            try: x = float(r.get("p99_ns") or "nan")
+            except ValueError: x = float("nan")
+            if not x > 0 or math.isinf(x): bad += 1; continue
+            seen.add(k); runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(x)
+    if bad: print(f"warning: dropped {bad} row(s) with missing or non-positive p99_ns", file=sys.stderr)
     act, nr = contrasts(open(tf).read().splitlines())
     labels = sorted({k[0] for k in runs}) or ["(none)"]
-    fam = {(lb, kn, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
-    base_of = dict(act)
+    fam = {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; each knob vs its own runtime base; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
     for r in verdicts(fam):
-        lb, kn, w = r["key"]
+        lb, kn, bs, w = r["key"]
+        if bs == "(no base)": r["verdict"] = "NO BASE"
         if r["ratio"] is None:
-            L.append(f"| {lb} | {kn} | {base_of[kn]} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
-        L.append(f"| {lb} | {kn} | {base_of[kn]} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")
+            L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
+        L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")
     for lb in labels:
         for kn, bs in nr:
             for w in wls: L.append(f"| {lb} | {kn} | {bs} | {w} | 0/0 | - | - | - | NOT RUN |")
