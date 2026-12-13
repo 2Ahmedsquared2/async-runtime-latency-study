@@ -74,3 +74,6 @@ cargo_ln=$(grep -n 'cargo/env' scripts/round2_user_data.sh | head -1 | cut -d: -
 fake=$(mktemp); echo 'export PATH="$HOME/.cargo/bin:$PATH"' > "$fake"
 env -u HOME bash -eu -c "$(sed -n "${home_ln}p" scripts/round2_user_data.sh); source $fake; [ \"\$HOME\" = /root ]"
 rm -f "$fake"
+# DONE comes from the EXIT trap (survives a failed step) and each trial is uploaded as it finishes.
+grep -q 'round2_trial_upload' scripts/round2_user_data.sh
+sed -n '/^finish()/,/^}/p' scripts/round2_user_data.sh | grep -q '/DONE'

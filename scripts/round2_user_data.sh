@@ -13,7 +13,25 @@ upload() {
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
-finish() { upload; shutdown -h now; }
+# Per-trial upload: knob_sweep.sh calls this after each trial so a lost host loses at most one trial.
+cat > /usr/local/bin/round2_trial_upload <<'HOOK'
+#!/bin/bash
+d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
+for x in "$d/rep$r.json" "$d/rep$r.err"; do
+  [ -f "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round2/}" --only-show-errors || true
+done
+HOOK
+chmod +x /usr/local/bin/round2_trial_upload
+export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round2/status.txt
+# DONE is written from the EXIT trap, so a failed step (set -e) still produces results + DONE with its status.
+finish() {
+  rc=$?; set +e
+  mkdir -p /opt/b/results/round2; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
+  upload
+  { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
+  aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE" || true
+  shutdown -h now
+}
 trap finish EXIT
 if [ ! -f "$MARK" ]; then
   date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"
@@ -58,4 +76,4 @@ if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
 else
   echo "host tune failed; pinned pass skipped" >&2
 fi
-PHASE_KEY=phase2 upload && echo done > /tmp/DONE && aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE"
+PHASE_KEY=phase2  # finish (EXIT trap) uploads phase2.tgz and DONE
