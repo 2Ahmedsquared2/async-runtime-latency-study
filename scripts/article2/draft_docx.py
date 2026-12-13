@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Build the article-2 Word draft skeleton from results/article2/summary.json + figures.
+Every number from a cell with fewer than final_reps runs is written as [PLACEHOLDER: ...]."""
+import json, os, sys
+from docx import Document
+from docx.shared import Inches, RGBColor
+
+out = sys.argv[1] if len(sys.argv) > 1 else "results/article2"
+S = json.load(open(os.path.join(out, "summary.json"))); cells = S["cells"]
+doc = Document()
+def ph(text):
+    p = doc.add_paragraph(); r = p.add_run(f"[PLACEHOLDER: {text}]"); r.bold = True; r.font.color.rgb = RGBColor(0xC0, 0, 0)
+def para(t): doc.add_paragraph(t)
+def num(c, m): v = c.get(m, {}).get("median"); return "n/a" if v is None else f"{v/1000:.1f} us"
+
+doc.add_heading("Your Async Runtime Is Lying to You (a Little): Tail Latency Across Rust Runtimes", 0)
+para("DRAFT for review. Red bracketed text is a PLACEHOLDER: it is not a result and will be replaced by the final 30-run AWS Tokyo round.")
+doc.add_heading("TL;DR", 1); ph("one-sentence verdict from the 30-run round; e.g. which runtime pays the biggest p99 tax and on which workload")
+doc.add_heading("1. The question", 1)
+para("Everyone picks an async runtime the way they pick a gym: whichever one their friends use. We wanted to know what that choice costs you at the tail, "
+     "the p99 and p99.9 where your pager actually lives, on the same small workloads: cross-thread wake, spawn+join, timers at 100 us and 1 ms, and TCP loopback echo.")
+para("Claims written down before measuring: see docs/round2-preregistration.md. Only pre-named contrasts are confirmatory; everything else is exploratory.")
+doc.add_heading("2. How we measured (the boring part that makes the rest true)", 1)
+para("Each process run is one (runtime, workload) cell: warm-up discarded, then a fixed measure window into an HdrHistogram. Cells run in randomised complete blocks, "
+     "CPU steal is recorded per run, and the binary hash is recorded per run so nobody swaps a build mid-study.")
+ph("instance type, region (ap-northeast-1), kernel, run count = 30, total machine-hours, cost")
+doc.add_heading("3. Results", 1)
+for f, cap in (("p99_by_cell.png", "p99 per cell, median across runs with 95% bootstrap CI"),
+               ("percentile_ladder.png", "How each runtime climbs from p50 to max"),
+               ("run_spread.png", "Every run's p99: how noisy is noisy?")):
+    p = os.path.join(out, f)
+    if os.path.exists(p): doc.add_picture(p, width=Inches(6)); para(f"Figure: {cap}. PLACEHOLDER figure from pre-final data." if any(c["placeholder"] for c in cells) else f"Figure: {cap}.")
+t = doc.add_table(rows=1, cols=6); t.style = "Light Grid Accent 1"
+for i, h in enumerate(("runtime", "workload", "runs", "p50", "p99", "p99.9")): t.rows[0].cells[i].text = h
+for c in cells:
+    r = t.add_row().cells; tag = "PLACEHOLDER " if c["placeholder"] else ""
+    vals = (c["runtime"], c["workload"], str(c["n"]), tag + num(c, "p50"), tag + num(c, "p99"), tag + num(c, "p999"))
+    for i, v in enumerate(vals): r[i].text = v
+doc.add_heading("4. What surprised us", 1); ph("2-3 findings with effect size and CI, only from the 30-run round")
+doc.add_heading("5. Caveats (read these before tweeting)", 1)
+for c in ("Tokio's timer100us cell measures its ~1 ms wheel granularity, not a 100 us timer.",
+          "smol spawn/fanout cross threads; single-threaded runtimes don't pay that handoff.",
+          "Timer overshoot is clamped at 0, so early fires read as 0 ns.",
+          "Pinning pins the process to a CPU set, not each worker thread."):
+    doc.add_paragraph(c, style="List Bullet")
+doc.add_heading("6. So which runtime should you pick?", 1); ph("recommendation grounded in final numbers; no recommendation until then")
+doc.add_heading("Reproduce it", 1); para("cargo build --release --locked; then scripts/article2/make_all.sh <data dir> regenerates every number and figure in this draft.")
+p = os.path.join(out, "article2_draft.docx"); doc.save(p); print(p)

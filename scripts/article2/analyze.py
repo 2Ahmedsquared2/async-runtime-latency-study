@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Article 2 analysis: one command from run JSONs to stats + figures.
+
+Usage: analyze.py DATA_DIR [DATA_DIR...] [--out DIR] [--final-reps 30] [--seed N]
+
+Reads every <runtime>_<workload>_run<k>.json (harness output) under DATA_DIR(s).
+Per (runtime, workload) cell: median across runs of p50/p99/p99.9/max with a seeded
+bootstrap 95% CI of that median (n/a below 5 runs). A cell with fewer than
+--final-reps runs is marked PLACEHOLDER everywhere (tables, JSON, figure stamps):
+those numbers are pipeline checks, never results.
+"""
+import argparse, glob, json, os, random, re, statistics
+import matplotlib; matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+METRICS = ("p50", "p99", "p999", "max")
+PALETTE = {"tokio-mt": "#1b9e77", "tokio-ct": "#d95f02", "smol": "#7570b3",
+           "monoio": "#e7298a", "compio": "#66a61e", "glommio": "#e6ab02"}
+
+def load(dirs):
+    rows = []
+    for d in dirs:
+        for f in sorted(glob.glob(os.path.join(d, "**", "*_run*.json"), recursive=True)):
+            if not re.search(r"_run\d+\.json$", f): continue
+            j = json.load(open(f)); j["_file"] = f; rows.append(j)
+    return rows
+
+def boot_ci(v, rng, nb=5000):
+    if len(v) < 5: return None, None
+    m = sorted(statistics.median(rng.choices(v, k=len(v))) for _ in range(nb))
+    return m[int(.025 * nb)], m[int(.975 * nb) - 1]
+
+def summarise(rows, final_reps, seed=20261211):
+    g = {}
+    for r in rows: g.setdefault((r["runtime"], r["workload"]), []).append(r)
+    out = {}
+    for k, rs in sorted(g.items()):
+        rng = random.Random(f"{seed}|{k[0]}|{k[1]}")
+        c = {"runtime": k[0], "workload": k[1], "n": len(rs), "placeholder": len(rs) < final_reps}
+        for m in METRICS:
+            v = [float(r[m]) for r in rs if m in r]
+            if not v: continue
+            lo, hi = boot_ci(v, rng)
+            c[m] = {"median": statistics.median(v), "lo": lo, "hi": hi, "runs": v}
+        out[k] = c
+    return out
+
+def us(x): return "n/a" if x is None else f"{x / 1000:.1f}"
+
+def stamp(ax, any_ph):
+    if any_ph:
+        ax.text(.5, .5, "PLACEHOLDER\nnot final 30-run data", transform=ax.transAxes, ha="center",
+                va="center", fontsize=26, color="red", alpha=.25, rotation=20, weight="bold")
+
+def figures(s, out):
+    cells = list(s.values()); ph = any(c["placeholder"] for c in cells)
+    wls = sorted({c["workload"] for c in cells}); rts = sorted({c["runtime"] for c in cells})
+    # 1. p99 median + CI per cell, grouped by workload (log scale)
+    fig, ax = plt.subplots(figsize=(max(6, 1.4 * len(wls)), 4.5)); w = .8 / max(1, len(rts))
+    for i, rt in enumerate(rts):
+        xs, ys, el, eh = [], [], [], []
+        for j, wl in enumerate(wls):
+            c = s.get((rt, wl))
+            if not c or "p99" not in c: continue
+            m = c["p99"]; xs.append(j + i * w); ys.append(m["median"] / 1e3)
+            el.append((m["median"] - (m["lo"] or m["median"])) / 1e3); eh.append(((m["hi"] or m["median"]) - m["median"]) / 1e3)
+        ax.bar(xs, ys, w, yerr=[el, eh], capsize=2, label=rt, color=PALETTE.get(rt))
+    ax.set_xticks([j + w * (len(rts) - 1) / 2 for j in range(len(wls))], wls, rotation=20)
+    ax.set_yscale("log"); ax.set_ylabel("p99 latency (us), median of runs, 95% CI"); ax.legend(fontsize=8)
+    stamp(ax, ph); fig.tight_layout(); fig.savefig(os.path.join(out, "p99_by_cell.png"), dpi=150); plt.close(fig)
+    # 2. percentile ladder per workload
+    fig, axs = plt.subplots(1, len(wls), figsize=(3.2 * len(wls), 3.6), squeeze=False)
+    for ax, wl in zip(axs[0], wls):
+        for rt in rts:
+            c = s.get((rt, wl))
+            if not c: continue
+            ax.plot(range(len(METRICS)), [c[m]["median"] / 1e3 if m in c else None for m in METRICS], "o-", label=rt, color=PALETTE.get(rt))
+        ax.set_xticks(range(len(METRICS)), ["p50", "p99", "p99.9", "max"]); ax.set_yscale("log"); ax.set_title(wl, fontsize=9); stamp(ax, ph)
+    axs[0][0].set_ylabel("latency (us)"); axs[0][-1].legend(fontsize=7)
+    fig.tight_layout(); fig.savefig(os.path.join(out, "percentile_ladder.png"), dpi=150); plt.close(fig)
+    # 3. run-to-run spread of p99 (each dot = one run)
+    fig, ax = plt.subplots(figsize=(max(6, .5 * len(cells)), 4.5))
+    labels = []
+    for i, c in enumerate(cells):
+        v = [x / 1e3 for x in c.get("p99", {}).get("runs", [])]
+        ax.scatter([i] * len(v), v, s=10, color=PALETTE.get(c["runtime"]), alpha=.7); labels.append(f"{c['runtime']}\n{c['workload']}")
+    ax.set_xticks(range(len(cells)), labels, fontsize=6, rotation=90); ax.set_yscale("log"); ax.set_ylabel("p99 per run (us)")
+    stamp(ax, ph); fig.tight_layout(); fig.savefig(os.path.join(out, "run_spread.png"), dpi=150); plt.close(fig)
+
+def write(s, out, final_reps):
+    cells = list(s.values())
+    json.dump({"final_reps": final_reps, "cells": cells}, open(os.path.join(out, "summary.json"), "w"), indent=1)
+    L = [f"# Article 2 summary\n", f"Cells with fewer than {final_reps} runs are **PLACEHOLDER** (pipeline check, not a result).\n",
+         "| runtime | workload | runs | status | p50 us [CI] | p99 us [CI] | p99.9 us [CI] |", "|---|---|---|---|---|---|---|"]
+    for c in cells:
+        f = lambda m: f"{us(c[m]['median'])} [{us(c[m]['lo'])}, {us(c[m]['hi'])}]" if m in c else "n/a"
+        L.append(f"| {c['runtime']} | {c['workload']} | {c['n']} | {'PLACEHOLDER' if c['placeholder'] else 'final'} | {f('p50')} | {f('p99')} | {f('p999')} |")
+    open(os.path.join(out, "summary.md"), "w").write("\n".join(L) + "\n")
+
+def main():
+    a = argparse.ArgumentParser(); a.add_argument("dirs", nargs="+"); a.add_argument("--out", default="results/article2")
+    a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211); o = a.parse_args()
+    rows = load(o.dirs)
+    if not rows: raise SystemExit(f"no *_runN.json under {o.dirs}")
+    os.makedirs(o.out, exist_ok=True); s = summarise(rows, o.final_reps, o.seed)
+    write(s, o.out, o.final_reps); figures(s, o.out)
+    print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
+
+if __name__ == "__main__": main()
