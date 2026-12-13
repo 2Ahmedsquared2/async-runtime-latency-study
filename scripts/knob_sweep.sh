@@ -3,14 +3,17 @@
 # TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional).
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
-# A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it for >=100,000
+# A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
 # samples); each row records the measure_s used and the sha256 of the binary that ran.
 set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
-[ -f "$idx" ] || echo "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed" > "$idx"
+hdr="version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
+[ -f "$idx" ] || echo "$hdr" > "$idx"
+# Review r1 (PR #40): never append 19-column rows under an older header.
+[ "$(head -1 "$idx")" = "$hdr" ] || { echo "index header mismatch in $idx: use a new VERSION or move the old index" >&2; exit 2; }
 host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' | tr ',' ' ' | sed 's/^ //' || echo unknown)"
 # Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
 commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"

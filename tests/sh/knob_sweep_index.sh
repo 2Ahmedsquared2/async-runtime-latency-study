@@ -33,4 +33,13 @@ for b in 1 2 3; do blk=$(sed -n "$(( (b-1)*6+1 )),$(( b*6 ))p" "$o")
   [ "$(echo "$blk" | awk -F'|' '{print $1,$5}' | sort -u | wc -l)" -eq 6 ] || { echo "block $b incomplete"; exit 1; }; done
 [ "$(for b in 0 6 12; do sed -n "$((b+1)),$((b+6))p" "$o" | awk -F'|' '{print $1,$5}' | md5sum; done | sort -u | wc -l)" -gt 1 ] || { echo "blocks not reshuffled"; exit 1; }
 [ "$(awk -F, 'NR>1{print $(NF-2)","$(NF-1)","$NF}' "$t/r/v1/index.csv" | sort -u | grep -c '^1,[123],5$')" -eq 3 ] || { echo "tail_ok/block/seed columns wrong"; exit 1; }
+# Review r1 (PR #40): an index with an older header must be refused, not appended to.
+rm -rf "$t/r"; mkdir -p "$t/r/v1"; echo "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file" > "$t/r/v1/index.csv"
+if TRIALS="$t/trials" WORKLOADS="spawn" REPS=1 RESULTS="$t/r" VERSION=v1 LABEL=local WARMUP_S=0 MEASURE_S=0 scripts/knob_sweep.sh >/dev/null 2>"$t/err"; then echo "old header accepted"; exit 1; fi
+grep -q "header" "$t/err" || { echo "no header message"; exit 1; }
+[ "$(wc -l < "$t/r/v1/index.csv")" -eq 1 ] || { echo "rows appended to old index"; exit 1; }
+# Review r1: round-2 timer durations sized from measured rates of the slowest runtime
+# (tokio-knob timer1ms ~470/s, timer100us ~830/s locally) with margin, not nominal periods.
+grep -q 'MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240}' scripts/round2_user_data.sh || { echo "timer1ms not calibrated"; exit 1; }
+grep -q 'MEASURE_S_timer100us=${MEASURE_S_timer100us:-150}' scripts/round2_user_data.sh || { echo "timer100us not calibrated"; exit 1; }
 echo ok
