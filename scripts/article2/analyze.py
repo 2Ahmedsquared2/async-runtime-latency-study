@@ -9,7 +9,7 @@ bootstrap 95% CI of that median (n/a below 5 runs). A cell with fewer than
 --final-reps runs is marked PLACEHOLDER everywhere (tables, JSON, figure stamps):
 those numbers are pipeline checks, never results.
 """
-import argparse, glob, json, os, random, re, statistics
+import argparse, csv, glob, json, os, random, re, statistics
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -24,6 +24,15 @@ def load(dirs):
             if not re.search(r"_run\d+\.json$", f): continue
             with open(f) as fh: j = json.load(fh)
             j["_file"] = f; rows.append(j)
+        # index CSVs (round1/round2 AWS data of record): one row per run, cell = (trial, workload)
+        for f in sorted(glob.glob(os.path.join(d, "**", "index*.csv"), recursive=True)):
+            with open(f, newline="") as fh:
+                for r in csv.DictReader(fh):
+                    if not r.get("p99_ns"): continue
+                    j = {"runtime": r["trial"], "workload": r["workload"], "_file": f}
+                    for m in ("p50", "p99", "p999"):
+                        if r.get(f"{m}_ns"): j[m] = float(r[f"{m}_ns"])
+                    rows.append(j)
     return rows
 
 def boot_ci(v, rng, nb=5000):
@@ -98,13 +107,26 @@ def write(s, out, final_reps):
         L.append(f"| {c['runtime']} | {c['workload']} | {c['n']} | {'PLACEHOLDER' if c['placeholder'] else 'final'} | {f('p50')} | {f('p99')} | {f('p999')} |")
     open(os.path.join(out, "summary.md"), "w").write("\n".join(L) + "\n")
 
+def knob_deltas(s):
+    """Round-1 screening: each <rt>-<knob> trial vs <rt>-base on the same workload, % change of median p99."""
+    out = []
+    for (t, wl), c in s.items():
+        if "-" not in t or t.endswith("-base") or "p99" not in c: continue
+        b = s.get((t.split("-")[0] + "-base", wl))
+        if not b or "p99" not in b: continue
+        bm, km = b["p99"]["median"], c["p99"]["median"]
+        out.append({"trial": t, "workload": wl, "n": c["n"], "base_p99": bm, "p99": km,
+                    "pct": 100 * (km - bm) / bm if bm else None, "placeholder": c["placeholder"] or b["placeholder"]})
+    return sorted(out, key=lambda d: (d["workload"], d["pct"] if d["pct"] is not None else 0))
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("dirs", nargs="+"); a.add_argument("--out", default="results/article2")
     a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211); o = a.parse_args()
     rows = load(o.dirs)
-    if not rows: raise SystemExit(f"no *_runN.json under {o.dirs}")
+    if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
     os.makedirs(o.out, exist_ok=True); s = summarise(rows, o.final_reps, o.seed)
     write(s, o.out, o.final_reps); figures(s, o.out)
+    kd = knob_deltas(s); json.dump(kd, open(os.path.join(o.out, "knob_deltas.json"), "w"), indent=1)
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
 
 if __name__ == "__main__": main()
