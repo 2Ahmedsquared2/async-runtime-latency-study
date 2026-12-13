@@ -55,8 +55,10 @@ case "$VERB" in
   collect)
     load_state; out="results/round2/$RUN_ID"; mkdir -p "$out"; miss=0
     for ((i=0; i<HOSTS; i++)); do
-      aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$out/host-$i/" >/dev/null || { echo "host-$i: DOWNLOAD FAILED" >&2; miss=1; }
-      [ -f "$out/host-$i/DONE" ] || { echo "host-$i: PHASE 2 DONE MARKER MISSING" >&2; miss=1; }
+      stg="$out/.staging-host-$i"; rm -rf "$stg"; mkdir -p "$stg"
+      if ! aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$stg/" >/dev/null; then echo "host-$i: DOWNLOAD FAILED" >&2; miss=1; rm -rf "$stg"; continue; fi
+      ok=1; for f in DONE phase1.tgz phase2.tgz; do [ -s "$stg/$f" ] || [ "$f" = DONE -a -f "$stg/$f" ] || { echo "host-$i: MISSING $f" >&2; ok=0; }; done
+      if [ $ok = 1 ]; then rm -rf "$out/host-$i"; mv "$stg" "$out/host-$i"; else miss=1; rm -rf "$stg"; fi
     done
     echo "collected into $out"; exit $((miss*2)) ;;
   teardown)

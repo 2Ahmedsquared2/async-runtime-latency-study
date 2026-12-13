@@ -58,3 +58,12 @@ if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh teardown 
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
 if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
 echo OK-A4R2
+# ---- A4 review r3: stale DONE / missing archives must fail ----
+printf '#!/bin/sh\nexit 0\n' > $m/bin/aws
+mkdir -p $m/results/round2/r/host-0 && touch $m/results/round2/r/host-0/DONE
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok with stale DONE"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE" "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1); then echo "collect ok without phase1"; exit 1; fi
+printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; echo x > "$d/phase1.tgz"; echo x > "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
+(cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r "$OLDPWD/scripts/round2_launch.sh" collect >/dev/null 2>&1) || { echo "collect failed on complete host"; exit 1; }
+echo OK-A4R3
