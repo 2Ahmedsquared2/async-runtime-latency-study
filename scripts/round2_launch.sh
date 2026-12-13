@@ -3,27 +3,54 @@
 #   plan (default)  print plan and cost; touches nothing
 #   launch          start HOSTS instances (needs CONFIRM_LAUNCH=yes AND Ahmed's approval, AWS-1), write state, return
 #   status          instance states, per-host DONE, budget summed across hosts; over budget -> teardown
-#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/
+#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/; an incomplete one goes to partial-host-<i>/ (exit 2)
 #   teardown        terminate every instance tagged with RUN_ID
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
-# Env: AWS_REGION, INSTANCE_PROFILE, RESULTS_BUCKET, INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357),
+# Env: AWS_REGION, INSTANCE_PROFILE, RESULTS_BUCKET, INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials), PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
+#      GIT_SHA (HEAD; must be on a branch of origin, the host clones from there), RETRY_S (10, between teardown tries)
 #      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
-INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; HOURLY_USD=${HOURLY_USD:-0.357}; BUDGET_USD=${BUDGET_USD:-15}
+INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}
-MAX_HOURS=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b/(r*h)*0.9}')   # 10% headroom, all hosts
 load_state() { : "${RUN_ID:?set RUN_ID}"; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; }   # older state files have neither
 # These values reach a root shell on the host through user-data: accept only plain integers and workload names.
 check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { echo "bad $1: '${!1}'" >&2; exit 64; }; }
+# EC2 filter values take * and ?: let through only a run-id written below.
+check_run_id() { check RUN_ID 'art2-r[12]-[0-9]+-[0-9]+'; }
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
 teardown() { ids=$(ids_by_tag) || { echo "DISCOVERY FAILED for run-id $RUN_ID: cannot confirm teardown" >&2; return 1; }; [ -n "$ids" ] && [ "$ids" != None ] || { echo "nothing running for $RUN_ID"; return 0; }
-  for _ in 1 2 3 4 5; do aws ec2 terminate-instances --instance-ids $ids >/dev/null && { echo "terminated $RUN_ID"; return 0; }; sleep 10; done
-  echo "TERMINATE FAILED for run-id $RUN_ID" >&2; return 1; }
+  terminate $ids && echo "terminated $RUN_ID"; }
+# One id per call: EC2 refuses a whole call when it does not know one of the ids yet.
+terminate() { local left="$*" id next
+  for _ in 1 2 3 4 5; do
+    next=""; for id in $left; do aws ec2 terminate-instances --instance-ids "$id" >/dev/null || next="$next $id"; done
+    left=$next; [ -n "$left" ] || return 0; sleep "${RETRY_S:-10}"
+  done
+  echo "TERMINATE FAILED for run-id $RUN_ID:$left; end it by hand" >&2; return 1; }
+# After a failed launch: end the ids we have, then look for a host whose id never came back. Tags show up late in
+# EC2, so every lookup is made, also after one that found nothing (same reason as the retries in aws_run.sh).
+undo_launch() { local bad=0 ids looked
+  echo "launch failed: tearing down $RUN_ID" >&2
+  [ -z "$IDS" ] || terminate $IDS || bad=1
+  for _ in 1 2 3 4 5; do
+    looked=0; if ids=$(ids_by_tag); then looked=1; [ -z "$ids" ] || [ "$ids" = None ] || terminate $ids || bad=1; fi
+    sleep "${RETRY_S:-10}"
+  done
+  [ $looked = 1 ] || { echo "TEARDOWN UNCONFIRMED for run-id $RUN_ID: the last tag lookup failed; check the console" >&2; bad=1; }
+  return $bad; }
+# B2: the host clones origin and checks GIT_SHA out, so it must be on a branch there now (asked of origin itself:
+# a local origin/* ref can outlive its branch). Also makes it the full SHA, which the host compares with.
+on_origin() { local want=$GIT_SHA tips tip
+  [ -e .git ] || { echo "WARNING: not a git checkout, cannot check that $GIT_SHA is on origin" >&2; return 0; }
+  GIT_SHA=$(git rev-parse --verify --quiet "$want^{commit}") || { echo "REFUSED: no commit $want in this checkout" >&2; exit 1; }
+  tips=$(git ls-remote --heads origin) || { echo "REFUSED: cannot read the branches of origin" >&2; exit 1; }
+  while read -r tip _; do ! git merge-base --is-ancestor "$GIT_SHA" "$tip" 2>/dev/null || return 0; done <<<"$tips"
+  echo "REFUSED: $GIT_SHA is on no branch of origin that this checkout knows; push it, or git fetch origin" >&2; exit 1; }
 case "$VERB" in
   plan|launch)
     ROUND=${ROUND:-2}; PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
@@ -33,7 +60,12 @@ case "$VERB" in
       case $v in MEASURE_S*) check $v "$POS" ;; WORKLOADS) check $v '[a-z0-9 ]*[a-z0-9][a-z0-9 ]*' ;; *) check $v "(0|$POS)" ;; esac
       PASS="$PASS $v='${!v}'"
     done
-    CAP_MIN=$((MAX_HOURS*60)); MAX_RUN_MIN=${MAX_RUN_MIN:-$CAP_MIN}
+    if [ -z "${HOURLY_USD:-}" ]; then
+      [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "set HOURLY_USD: the default rate is for c7i.2xlarge, not $INSTANCE_TYPE" >&2; exit 64; }
+      HOURLY_USD=0.357
+    fi
+    CAP_MIN=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b*54/(r*h)}')   # 60 min/h less 10% headroom, all hosts
+    MAX_HOURS=$((CAP_MIN/60)); MAX_RUN_MIN=${MAX_RUN_MIN:-$CAP_MIN}
     if [ "$MAX_RUN_MIN" != "$CAP_MIN" ]; then
       check MAX_RUN_MIN "$POS"
       [ "$MAX_RUN_MIN" -ge 10 ] && [ "$MAX_RUN_MIN" -le "$CAP_MIN" ] || { echo "bad MAX_RUN_MIN: $MAX_RUN_MIN (10 to $CAP_MIN, the budget's limit)" >&2; exit 64; }
@@ -57,17 +89,19 @@ case "$VERB" in
     echo "TAGS {$TAGS}"
     if [ "$VERB" = plan ] || [ "${CONFIRM_LAUNCH:-no}" != yes ]; then echo "DRY RUN: nothing launched (verb launch + CONFIRM_LAUNCH=yes after Ahmed approves)"; exit 0; fi
     : "${AWS_REGION:?}"; : "${INSTANCE_PROFILE:?}"; : "${RESULTS_BUCKET:?}"
-    [ "$MAX_HOURS" -ge 1 ] || { echo "budget too small for $HOSTS hosts" >&2; exit 1; }
-    GIT_SHA=${GIT_SHA:-$(git rev-parse HEAD)}
-    trap 'rc=$?; [ $rc -eq 0 ] || { echo "launch failed: tearing down" >&2; teardown || true; }' EXIT
+    [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
+    [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
+    GIT_SHA=${GIT_SHA:-$(git rev-parse HEAD)}; on_origin
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
-    mkdir -p "$STATE_DIR"; IDS=""
+    mkdir -p "$STATE_DIR"; IDS=""; UD=""
+    trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
-      UD=$(mktemp); trap 'rc=$?; rm -f "$UD"; [ $rc -eq 0 ] || { echo "launch failed: tearing down" >&2; teardown || true; }' EXIT; { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=${RUST_VERSION:-1.88.0} HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
+      UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=${RUST_VERSION:-1.88.0} HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
       id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
         --tag-specifications "ResourceType=instance,Tags=[{$TAGS},{Key=host-index,Value=$i}]" \
         --user-data "file://$UD" --query 'Instances[0].InstanceId' --output text)
+      [ -n "$id" ] && [ "$id" != None ] || { echo "host $i: run-instances gave no id" >&2; exit 1; }
       IDS="$IDS $id"; rm -f "$UD"
     done
     printf 'RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD=%s\nBUDGET_USD=%s\nRESULTS_BUCKET=%s\nROUND=%s\nPHASES=%s\n' \
@@ -75,7 +109,7 @@ case "$VERB" in
     trap - EXIT
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
-    load_state
+    load_state; check_run_id
     aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
       --query 'Reservations[].Instances[].[Tags[?Key==`host-index`]|[0].Value,State.Name]' --output text
     done_n=0; for ((i=0; i<HOSTS; i++)); do aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 && done_n=$((done_n+1)); done
@@ -88,10 +122,14 @@ case "$VERB" in
       stg="$out/.staging-host-$i"; rm -rf "$stg"; mkdir -p "$stg"
       if ! aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$stg/" >/dev/null; then echo "host-$i: DOWNLOAD FAILED" >&2; miss=1; rm -rf "$stg"; continue; fi
       ok=1; for f in $need; do [ -s "$stg/$f" ] || [ "$f" = DONE -a -f "$stg/$f" ] || { echo "host-$i: MISSING $f" >&2; ok=0; }; done
-      if [ $ok = 1 ]; then rm -rf "$out/host-$i"; mv "$stg" "$out/host-$i"; else miss=1; rm -rf "$stg"; fi
+      part="$out/partial-host-$i"   # not host-<i>: an incomplete host must not be read as a finished one
+      if [ $ok = 1 ]; then rm -rf "$out/host-$i" "$part"; mv "$stg" "$out/host-$i"; continue; fi
+      miss=1; [ -n "$(ls -A "$stg")" ] || { rm -rf "$stg"; continue; }
+      rm -rf "$part"; mv "$stg" "$part"; echo "host-$i: incomplete, kept in $part" >&2
+      [ ! -s "$part/results.tgz" ] || echo "host-$i: a phase failed; its results so far are in results.tgz, its exit status in DONE" >&2
     done
     echo "collected into $out"; exit $((miss*2)) ;;
   teardown)
-    : "${RUN_ID:?set RUN_ID}"; teardown ;;
+    : "${RUN_ID:?set RUN_ID}"; check_run_id; teardown ;;
   *) echo "usage: $0 [plan|launch|status|collect|teardown]" >&2; exit 64 ;;
 esac
