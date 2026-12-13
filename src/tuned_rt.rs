@@ -39,6 +39,7 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
             "event_interval" => { b.event_interval(num(v, n, k)? as u32); }
             "global_queue_interval" => { b.global_queue_interval(num(v, n, k)? as u32); }
             "max_blocking_threads" => { b.max_blocking_threads(num(v, n, k)?); }
+            "thread_keep_alive_ms" => { b.thread_keep_alive(std::time::Duration::from_millis(num(v, n, k)? as u64)); }
             "lifo_slot" if v == &Value::Bool(true) => {} // tokio default
             "disable_lifo_slot" if v == &Value::Bool(true) => {
                 #[cfg(tokio_unstable)]

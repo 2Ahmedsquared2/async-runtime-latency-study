@@ -221,7 +221,7 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
     })
     .detach();
     let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
-    let _ = c.set_nodelay(true);
+    let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
     let mut b = vec![1u8; size];
     let mut h = hist();
     // A3: closed loop (see echo_tokio).
