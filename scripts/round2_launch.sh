@@ -9,15 +9,16 @@
 # Env: AWS_REGION, INSTANCE_PROFILE, RESULTS_BUCKET, INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials), PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
-#      GIT_SHA (HEAD; must be on a branch of origin, the host clones from there), RETRY_S (10, between teardown tries)
+#      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
 INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
-RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}
+RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
 check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { echo "bad $1: '${!1}'" >&2; exit 64; }; }
+check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; }   # older state files have neither
 # EC2 filter values take * and ?: let through only a run-id written below.
 check_run_id() { check RUN_ID 'art2-r[12]-[0-9]+-[0-9]+'; }
@@ -29,26 +30,35 @@ teardown() { ids=$(ids_by_tag) || { echo "DISCOVERY FAILED for run-id $RUN_ID: c
 terminate() { local left="$*" id next
   for _ in 1 2 3 4 5; do
     next=""; for id in $left; do aws ec2 terminate-instances --instance-ids "$id" >/dev/null || next="$next $id"; done
-    left=$next; [ -n "$left" ] || return 0; sleep "${RETRY_S:-10}"
+    left=$next; [ -n "$left" ] || return 0; sleep "$RETRY_S"
   done
   echo "TERMINATE FAILED for run-id $RUN_ID:$left; end it by hand" >&2; return 1; }
 # After a failed launch: end the ids we have, then look for a host whose id never came back. Tags show up late in
 # EC2, so every lookup is made, also after one that found nothing (same reason as the retries in aws_run.sh).
-undo_launch() { local bad=0 ids looked
+# Nothing may stop this: not a second Ctrl-C, and not the message below when Ctrl-C has also ended the `tee` it goes to.
+# The aws calls inherit the ignored signals.
+undo_launch() { trap '' INT TERM HUP PIPE; local bad=0 ids looked
   echo "launch failed: tearing down $RUN_ID" >&2
   [ -z "$IDS" ] || terminate $IDS || bad=1
   for _ in 1 2 3 4 5; do
     looked=0; if ids=$(ids_by_tag); then looked=1; [ -z "$ids" ] || [ "$ids" = None ] || terminate $ids || bad=1; fi
-    sleep "${RETRY_S:-10}"
+    sleep "$RETRY_S"
   done
   [ $looked = 1 ] || { echo "TEARDOWN UNCONFIRMED for run-id $RUN_ID: the last tag lookup failed; check the console" >&2; bad=1; }
   return $bad; }
-# B2: the host clones origin and checks GIT_SHA out, so it must be on a branch there now (asked of origin itself:
+# B2: the host clones a fixed URL and checks GIT_SHA out, so it must be on a branch there now (asked of that URL itself:
 # a local origin/* ref can outlive its branch). Also makes it the full SHA, which the host compares with.
-on_origin() { local want=$GIT_SHA tips tip
-  [ -e .git ] || { echo "WARNING: not a git checkout, cannot check that $GIT_SHA is on origin" >&2; return 0; }
+on_origin() { local want=${GIT_SHA:-HEAD} url origin tips tip
+  [ -e .git ] || { echo "REFUSED: not a git checkout, cannot check that the host can get the commit" >&2; exit 1; }
+  url=$(sed -n 's/^ *git clone \(https:[^ ]*\) .*/\1/p' scripts/round2_user_data.sh)
+  [[ "$url" =~ ^https://github\.com/[A-Za-z0-9._/-]+$ ]] || { echo "REFUSED: cannot read the clone URL in scripts/round2_user_data.sh" >&2; exit 1; }
+  origin=$(git config --get remote.origin.url) || origin=""; origin=${origin%/}; origin=${origin%.git}
+  case "$origin" in
+    "$url"|"git@github.com:${url#https://github.com/}"|"ssh://git@github.com/${url#https://github.com/}") ;;
+    *) echo "REFUSED: origin is not $url, which the host clones" >&2; exit 1 ;;   # does not print origin: it can hold a token
+  esac
   GIT_SHA=$(git rev-parse --verify --quiet "$want^{commit}") || { echo "REFUSED: no commit $want in this checkout" >&2; exit 1; }
-  tips=$(git ls-remote --heads origin) || { echo "REFUSED: cannot read the branches of origin" >&2; exit 1; }
+  tips=$(git ls-remote --heads "$url") || { echo "REFUSED: cannot read the branches of $url" >&2; exit 1; }
   while read -r tip _; do ! git merge-base --is-ancestor "$GIT_SHA" "$tip" 2>/dev/null || return 0; done <<<"$tips"
   echo "REFUSED: $GIT_SHA is on no branch of origin that this checkout knows; push it, or git fetch origin" >&2; exit 1; }
 case "$VERB" in
@@ -64,6 +74,7 @@ case "$VERB" in
       [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "set HOURLY_USD: the default rate is for c7i.2xlarge, not $INSTANCE_TYPE" >&2; exit 64; }
       HOURLY_USD=0.357
     fi
+    for v in BUDGET_USD HOURLY_USD; do check $v '[0-9]{1,6}([.][0-9]{1,6})?'; done   # awk reads "15 usd" as 15, and both go into the state file
     CAP_MIN=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b*54/(r*h)}')   # 60 min/h less 10% headroom, all hosts
     MAX_HOURS=$((CAP_MIN/60)); MAX_RUN_MIN=${MAX_RUN_MIN:-$CAP_MIN}
     if [ "$MAX_RUN_MIN" != "$CAP_MIN" ]; then
@@ -91,7 +102,7 @@ case "$VERB" in
     : "${AWS_REGION:?}"; : "${INSTANCE_PROFILE:?}"; : "${RESULTS_BUCKET:?}"
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
-    GIT_SHA=${GIT_SHA:-$(git rev-parse HEAD)}; on_origin
+    on_origin
     check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
@@ -105,7 +116,7 @@ case "$VERB" in
       [ -n "$id" ] && [ "$id" != None ] || { echo "host $i: run-instances gave no id" >&2; exit 1; }
       IDS="$IDS $id"; rm -f "$UD"
     done
-    printf 'RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD=%s\nBUDGET_USD=%s\nRESULTS_BUCKET=%s\nROUND=%s\nPHASES=%s\n' \
+    printf "RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD='%s'\nBUDGET_USD='%s'\nRESULTS_BUCKET=%s\nROUND=%s\nPHASES=%s\n" \
       "$RUN_ID" "$(date +%s)" "$HOSTS" "$HOURLY_USD" "$BUDGET_USD" "$RESULTS_BUCKET" "$ROUND" "$PHASES" > "$STATE_DIR/$RUN_ID.state"
     trap - EXIT
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
