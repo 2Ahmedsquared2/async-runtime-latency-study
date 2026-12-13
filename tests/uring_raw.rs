@@ -38,3 +38,18 @@ fn non_echo_workloads_and_unknown_keys_are_refused() {
     assert_eq!(run("spawn", "{}", false).0.status.code(), Some(2));
     assert_eq!(run("echo64", r#"{"sqpoll":true}"#, false).0.status.code(), Some(2));
 }
+#[test]
+fn ring_setup_refusal_is_not_run_even_without_registration() {
+    let (o, out) = run("echo64", r#"{"registered_buffers":false}"#, true);
+    assert_eq!(o.status.code(), Some(4), "{}", err(&o));
+    assert!(err(&o).starts_with("NOT RUN:"));
+    assert!(!out.exists());
+}
+#[test]
+fn server_core_is_distinct_from_pinned_client_core() {
+    let cores = core_affinity::get_core_ids().unwrap();
+    if cores.len() < 2 { return; }
+    let c = cores[0].id;
+    assert_ne!(async_runtime_latency::uring_raw::server_core(c, &cores.iter().map(|x| x.id).collect::<Vec<_>>()), Some(c));
+    assert_eq!(async_runtime_latency::uring_raw::server_core(c, &[c]), None);
+}

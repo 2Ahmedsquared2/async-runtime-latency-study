@@ -15,7 +15,7 @@ const ENTRIES: u32 = 8;
 struct Side { ring: IoUring, buf: Vec<u8>, fixed: bool, fd: types::Fd }
 impl Side {
     fn new(s: &std::net::TcpStream, size: usize, fixed: bool, fill: u8) -> Result<Self, String> {
-        let ring = IoUring::new(ENTRIES).map_err(|e| format!("io_uring setup: {e}"))?;
+        let ring = refusal(IoUring::new(ENTRIES))?;
         let mut buf = vec![fill; size];
         if fixed {
             let iov = [libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() }];
@@ -50,20 +50,28 @@ impl Side {
     }
 }
 
+/// Server core: the next allowed CPU after the client's (wrapping), never the client's own.
+pub fn server_core(client: usize, allowed: &[usize]) -> Option<usize> {
+    let mut a: Vec<usize> = allowed.iter().copied().filter(|&c| c != client).collect();
+    a.sort_unstable();
+    a.iter().copied().find(|&c| c > client).or_else(|| a.first().copied())
+}
+
 pub fn uring_raw(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
     check(k, &["pin_core", "registered_buffers", "nodelay"])?;
     let size = match wl { "echo64" => 64, "echo4k" => 4096, o => return Err(format!("uring-raw: workload {o} not supported (echo64/echo4k only)")) };
     let fixed = match k.get("registered_buffers") { None => false, Some(Value::Bool(b)) => *b, Some(v) => return Err(format!("registered_buffers must be a bool, got {v}")) };
     let nd = k.get("nodelay").and_then(Value::as_bool).unwrap_or(true);
     let pin = k.get("pin_core").and_then(Value::as_u64);
+    // Allowed CPUs are read before pinning: after it, the process mask is one core.
+    let allowed: Vec<usize> = core_affinity::get_core_ids().unwrap_or_default().into_iter().map(|c| c.id).collect();
+    let srv_core = match pin { Some(c) => Some(server_core(c as usize, &allowed).ok_or_else(|| format!("no allowed core distinct from {c} for the server"))?), None => None };
     if let Some(c) = pin { if !core_affinity::set_for_current(core_affinity::CoreId { id: c as usize }) { return Err(format!("could not pin to core {c}")); } }
     let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = l.local_addr().map_err(|e| e.to_string())?;
-    // Server core: the sibling slot after the client's, as busypoll does.
-    let srv_core = pin.map(|c| (c as usize + 1) % std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let srv = std::thread::spawn(move || {
-        if let Some(c) = srv_core { core_affinity::set_for_current(core_affinity::CoreId { id: c }); }
+        if let Some(c) = srv_core { if !core_affinity::set_for_current(core_affinity::CoreId { id: c }) { let _ = ready_tx.send(Err(format!("could not pin server to core {c}"))); return; } }
         let (s, _) = match l.accept() { Ok(x) => x, Err(e) => { let _ = ready_tx.send(Err(e.to_string())); return; } };
         let _ = s.set_nodelay(nd);
         let mut side = match Side::new(&s, size, fixed, 0) { Ok(x) => { let _ = ready_tx.send(Ok(())); x } Err(e) => { let _ = ready_tx.send(Err(e)); return; } };
