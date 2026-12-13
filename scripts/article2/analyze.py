@@ -150,6 +150,30 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
         out.append(d)
     return sorted(out, key=lambda d: (d["workload"], d["ratio"] or 1))
 
+def winners_figure(W, out):
+    """Forest plot: p99 ratio (knob / base) with 95% CI per trial; stamped PLACEHOLDER if any row is."""
+    W = [d for d in W if d.get("ratio") is not None]
+    fig, ax = plt.subplots(figsize=(7, max(2.5, .3 * len(W) + 1)))
+    for i, d in enumerate(W):
+        lo, hi = d.get("ci") or (d["ratio"], d["ratio"])
+        ax.errorbar(d["ratio"], i, xerr=[[d["ratio"] - lo], [hi - d["ratio"]]], fmt="o",
+                    color="#1b9e77" if d["verdict"].endswith("WINNER") and "NOT" not in d["verdict"] else "#777")
+    ax.axvline(1, color="k", lw=.8); ax.set_yticks(range(len(W)))
+    ax.set_yticklabels([f"{d['trial']} / {d['workload']}" for d in W], fontsize=7)
+    ax.set_xlabel("p99 ratio vs runtime baseline (<1 = better), 95% CI")
+    ph = not W or any(d["placeholder"] for d in W); stamp(ax, ph)
+    fig.tight_layout(); fig.savefig(os.path.join(out, "winners_forest.png"), dpi=150); plt.close(fig); return ph
+
+def quickack_figure(qa, out):
+    """smol quickack p99 before vs after #59. qa = {"before": [p99 ns...], "after": [...]} or None -> illustrative placeholder."""
+    ph = qa is None or min(len(qa.get("before", [])), len(qa.get("after", []))) < 30
+    if qa is None: qa = {"before": [100.0, 110, 120], "after": [90.0, 95, 100]}  # illustrative shape only, NOT data
+    fig, ax = plt.subplots(figsize=(4.5, 3.5))
+    ax.boxplot([[v / 1000 for v in qa["before"]], [v / 1000 for v in qa["after"]]])
+    ax.set_xticks([1, 2]); ax.set_xticklabels(["before #59", "after #59"])
+    ax.set_ylabel("smol quickack p99 per run (us)"); stamp(ax, ph)
+    fig.tight_layout(); fig.savefig(os.path.join(out, "quickack_before_after.png"), dpi=150); plt.close(fig); return ph
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("dirs", nargs="+"); a.add_argument("--out", default="results/article2")
     a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211); o = a.parse_args()
@@ -157,7 +181,10 @@ def main():
     if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
     os.makedirs(o.out, exist_ok=True); s = summarise(rows, o.final_reps, o.seed)
     write(s, o.out, o.final_reps); figures(s, o.out)
-    json.dump(winners(rows, o.final_reps), open(os.path.join(o.out, "winners.json"), "w"), indent=1)
+    W = winners(rows, o.final_reps); json.dump(W, open(os.path.join(o.out, "winners.json"), "w"), indent=1)
+    winners_figure(W, o.out)
+    qp = os.path.join(o.dirs[0], "quickack_before_after.json")
+    quickack_figure(json.load(open(qp)) if os.path.exists(qp) else None, o.out)
     kd = knob_deltas(s); json.dump(kd, open(os.path.join(o.out, "knob_deltas.json"), "w"), indent=1)
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
 

@@ -14,15 +14,15 @@ def para(t): doc.add_paragraph(t)
 def num(c, m): v = c.get(m, {}).get("median"); return "n/a" if v is None else f"{v/1000:.1f} us"
 
 doc.add_heading("Your Async Runtime Is Lying to You (a Little): Tail Latency Across Rust Runtimes", 0)
-para("DRAFT for review. Red bracketed text is a PLACEHOLDER: it is not a result and will be replaced by the final 30-run AWS Tokyo round.")
+para("Review draft. Anything in red brackets is a placeholder, not a result. The final 30-run AWS Tokyo round replaces it.")
 doc.add_heading("TL;DR", 1); ph("one-sentence verdict from the 30-run round; e.g. which runtime pays the biggest p99 tax and on which workload")
 doc.add_heading("1. The question", 1)
-para("Most people pick an async runtime the way they pick a gym: whichever one their friends use. We measured what that choice costs at the tail, "
-     "the p99 and p99.9 where your pager lives, on the same small workloads: cross-thread wake, spawn+join, timers at 100 us and 1 ms, and TCP loopback echo.")
-para("Claims written down before measuring: see docs/round2-preregistration.md. Only pre-named contrasts are confirmatory; everything else is exploratory.")
+para("Most people pick an async runtime the way they pick a gym: whichever one their friends use. We wanted to know what that choice costs in the slowest 1% and 0.1% of requests, "
+     "the p99 and p99.9 that wake people up at night. Every runtime ran the same small workloads: cross-thread wake, spawn and join, timers at 100 us and 1 ms, and TCP loopback echo.")
+para("We wrote our claims down before measuring (docs/round2-preregistration.md). Only those pre-named comparisons count as confirmed. Anything else we report is exploratory.")
 doc.add_heading("2. How we measured", 1)
-para("Each process run is one (runtime, workload) cell: warm-up discarded, then a fixed measure window into an HdrHistogram. Cells run in randomised complete blocks, "
-     "CPU steal is recorded per run, and the binary hash is recorded per run so nobody swaps a build mid-study.")
+para("One process run measures one runtime on one workload. We throw away the warm-up, then record a fixed window into an HdrHistogram. Runs go in shuffled blocks so time of day hits every runtime equally. "
+     "Each run also logs CPU steal and the binary's hash, so a swapped build would show up.")
 ph("instance type, region (ap-northeast-1), kernel, run count = 30, total machine-hours, cost")
 doc.add_heading("3. Results", 1)
 for f, cap in (("p99_by_cell.png", "p99 per cell, median across runs with 95% bootstrap CI"),
@@ -40,8 +40,8 @@ kp = os.path.join(out, "knob_deltas.json")
 if os.path.exists(kp):
     kd = json.load(open(kp))
     doc.add_heading("3b. Round 1 screening: one knob at a time", 1)
-    para("Each knob changed alone against its runtime's baseline, same workload. Negative = lower p99 (better). "
-         "A knob counts as a winner only if the change beats baseline run-to-run noise after Holm correction (preregistered).")
+    para("Each knob is changed alone and compared with the same runtime's default on the same workload. A negative change means a lower p99, which is better. "
+         "A knob only counts as a winner if the change is bigger than the baseline's normal run-to-run noise and survives the Holm correction we committed to in advance.")
     wp = os.path.join(out, "winners.json")
     if os.path.exists(wp):
         W = json.load(open(wp)); para("Winner rule: Holm-adjusted permutation p < 0.05, 95% CI of the p99 ratio excludes 1, and the change is larger than 2x the baseline's run-to-run CV.")
@@ -51,6 +51,10 @@ if os.path.exists(kp):
             r = wt.add_row().cells; tag = "PLACEHOLDER " if d["placeholder"] else ""
             ra = "n/a" if d["ratio"] is None else f"{d['ratio']:.2f}"; hp = "n/a" if d["p_holm"] is None else f"{d['p_holm']:.3g}"
             for i, v in enumerate((d["trial"], d["workload"], tag + ra, tag + hp, d["verdict"])): r[i].text = v
+    for f, cap in (("winners_forest.png", "p99 ratio of each knob against its baseline, with 95% CI; left of 1 is better"),
+                   ("quickack_before_after.png", "smol quickack p99 per run, before and after fix #59")):
+        fp = os.path.join(out, f)
+        if os.path.exists(fp): doc.add_picture(fp, width=Inches(5.5)); para(f"Figure: {cap}. If stamped PLACEHOLDER, it is drawn from pre-final or illustrative data and shows layout only.")
     ph("smol quickack p99 before vs after fix #59 (needs Round 1 data plus a same-host run of the pre-#59 commit)")
     t = doc.add_table(rows=1, cols=5); t.style = "Light Grid Accent 1"
     for i, h in enumerate(("trial", "workload", "runs", "p99 vs base", "base p99")): t.rows[0].cells[i].text = h

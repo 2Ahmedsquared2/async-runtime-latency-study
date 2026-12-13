@@ -75,4 +75,16 @@ class T(unittest.TestCase):
         w = analyze.winners(self._rows(100.0, 70.0, 10), 30)
         self.assertTrue(w[0]["verdict"].startswith("PLACEHOLDER"))
 
+
+class FigPlan(unittest.TestCase):
+    def test_winners_forest_figure(self):
+        with tempfile.TemporaryDirectory() as d:
+            W = [{"trial": "tokio-pin", "workload": "echo64", "ratio": 0.9, "ci": [0.8, 1.0], "placeholder": True, "verdict": "PLACEHOLDER NOT A WINNER"}]
+            analyze.winners_figure(W, d); self.assertTrue(os.path.exists(os.path.join(d, "winners_forest.png")))
+
+    def test_quickack_figure_without_data_is_placeholder(self):
+        with tempfile.TemporaryDirectory() as d:
+            ph = analyze.quickack_figure(None, d)
+            self.assertTrue(ph); self.assertTrue(os.path.exists(os.path.join(d, "quickack_before_after.png")))
+
 if __name__ == "__main__": unittest.main()
