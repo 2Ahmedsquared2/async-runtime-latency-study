@@ -2,6 +2,7 @@
 # Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX.
 # Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
 set -eux
+export HOME=/root
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
