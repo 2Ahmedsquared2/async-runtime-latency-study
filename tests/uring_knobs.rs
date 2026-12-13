@@ -26,3 +26,25 @@ fn ok_or_not_run(rt: &str, wl: &str, knobs: &str, key: &str) {
     let (o, _) = run("monoio-knob", "spawn", r#"{"driver":"legacy","coop_taskrun":true}"#);
     assert_eq!(o.status.code(), Some(2));
 }
+
+// Review round 1: these must not be masked by NOT RUN.
+#[test] fn monoio_timerfd_on_uring_must_run_and_be_sane() {
+    let (o, v) = run("monoio-knob", "timer100us", r#"{"timer":"timerfd"}"#);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let p50 = v["p50_ns"].as_f64().or_else(|| v["p50"].as_f64()).expect("p50 in output");
+    assert!(p50 < 1_000_000.0, "timerfd p50 {p50} ns >= 1 ms");
+}
+#[test] fn timerfd_on_legacy_driver_is_refused() {
+    let (o, _) = run("monoio-knob", "timer100us", r#"{"driver":"legacy","timer":"timerfd"}"#);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+}
+#[test] fn sqpoll_with_defer_taskrun_is_bad_config_not_not_run() {
+    let (o, _) = run("monoio-knob", "echo64", r#"{"sqpoll_idle_ms":10,"defer_taskrun":true}"#);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+}
+#[test] fn sqpoll_idle_out_of_u32_range_is_refused() {
+    for rt in ["monoio-knob", "compio-knob"] {
+        let (o, _) = run(rt, "spawn", r#"{"sqpoll_idle_ms":4294967296}"#);
+        assert_eq!(o.status.code(), Some(2), "{rt}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}

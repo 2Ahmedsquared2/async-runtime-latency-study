@@ -83,7 +83,8 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
         "uring" => {
             let mut urb = io_uring::IoUring::builder();
-            if let Some(i) = num(k, "sqpoll_idle_ms") { urb.setup_sqpoll(i as u32); }
+            if num(k, "sqpoll_idle_ms").is_some() && flag("defer_taskrun") { return Err("defer_taskrun cannot be combined with sqpoll_idle_ms".into()); }
+            if let Some(i) = num(k, "sqpoll_idle_ms") { urb.setup_sqpoll(u32::try_from(i).map_err(|_| format!("sqpoll_idle_ms {i} exceeds u32"))?); }
             if flag("coop_taskrun") { urb.setup_coop_taskrun(); }
             if flag("defer_taskrun") { urb.setup_single_issuer(); urb.setup_defer_taskrun(); }
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
@@ -91,23 +92,26 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
             b.enable_timer().build().map_err(not_run)?.block_on(monoio_body(wl, w, m, nd, tfd))
         }
         "legacy" => {
-            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
+            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
             monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd, tfd))
         }
         d => Err(format!("unknown monoio driver {d}")),
     }
 }
 /// A kernel refusing an io_uring setup is reported as NOT RUN (exit 3), not a failure.
-fn not_run(e: std::io::Error) -> String { format!("NOT RUN: kernel refused io_uring setup: {e}") }
+/// Only EINVAL/EPERM/ENOSYS from setup mean the kernel refused; anything else is a plain error (exit 2).
+fn not_run(e: std::io::Error) -> String {
+    match e.raw_os_error() { Some(libc::EINVAL | libc::EPERM | libc::ENOSYS) => format!("NOT RUN: kernel refused io_uring setup: {e}"), _ => format!("io_uring setup failed: {e}") }
+}
 /// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd and read it through the runtime.
-async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) {
+async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     let its = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         it_value: libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ } };
     // SAFETY: valid timerfd, pointer to a live itimerspec.
     let r = unsafe { libc::timerfd_settime(f.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
-    assert_eq!(r, 0, "timerfd_settime: {}", std::io::Error::last_os_error());
-    let (r, _) = f.read_at(vec![0u8; 8], 0).await; r.unwrap();
+    if r != 0 { return Err(format!("timerfd_settime: {}", std::io::Error::last_os_error())); }
+    let (r, _) = f.read_at(vec![0u8; 8], 0).await; r.map(|_| ()).map_err(|e| format!("timerfd read: {e}"))
 }
 fn timerfd() -> Result<monoio::fs::File, String> {
     use std::os::fd::FromRawFd;
@@ -120,7 +124,7 @@ async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) ->
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
+        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
         "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
@@ -206,7 +210,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     pin(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
     if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
-    if let Some(i) = num(k, "sqpoll_idle_ms") { let mut p = compio::driver::ProactorBuilder::new(); p.sqpoll_idle(Duration::from_millis(i)); b.with_proactor(p); }
+    if let Some(i) = num(k, "sqpoll_idle_ms") { let mut p = compio::driver::ProactorBuilder::new(); if u32::try_from(i).is_err() { return Err(format!("sqpoll_idle_ms {i} exceeds u32")); } p.sqpoll_idle(Duration::from_millis(i)); b.with_proactor(p); }
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
