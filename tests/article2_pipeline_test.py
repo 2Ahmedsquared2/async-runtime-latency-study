@@ -40,4 +40,22 @@ class T(unittest.TestCase):
             j = json.load(open(os.path.join(out, "summary.json")))
             self.assertTrue(all(c["placeholder"] for c in j["cells"]))
 
+    def test_index_csv_ingest(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "index-host1.csv")
+            with open(f, "w") as fh:
+                fh.write("version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file\n")
+                for r in range(1, 6):
+                    fh.write(f'round1,aws,smol-base,smol,wake,{r},"",100,{200 + r},300,1000,h,c,x\n')
+            rows = analyze.load([d])
+            self.assertEqual(len(rows), 5)
+            self.assertEqual((rows[0]["runtime"], rows[0]["workload"]), ("smol-base", "wake"))
+            self.assertEqual(rows[0]["p99"], 201.0)
+            self.assertTrue(analyze.summarise(rows, 30)[("smol-base", "wake")]["placeholder"])
+
+    def test_knob_deltas(self):
+        rows = [{"runtime": "smol-base", "workload": "w", "p99": 100.0}] * 5 + [{"runtime": "smol-x", "workload": "w", "p99": 80.0}] * 5
+        kd = analyze.knob_deltas(analyze.summarise(rows, 30))
+        self.assertEqual(len(kd), 1); self.assertAlmostEqual(kd[0]["pct"], -20.0); self.assertTrue(kd[0]["placeholder"])
+
 if __name__ == "__main__": unittest.main()

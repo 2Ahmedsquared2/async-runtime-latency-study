@@ -36,6 +36,23 @@ for c in cells:
     r = t.add_row().cells; tag = "PLACEHOLDER " if c["placeholder"] else ""
     vals = (c["runtime"], c["workload"], str(c["n"]), tag + num(c, "p50"), tag + num(c, "p99"), tag + num(c, "p999"))
     for i, v in enumerate(vals): r[i].text = v
+kp = os.path.join(out, "knob_deltas.json")
+if os.path.exists(kp):
+    kd = json.load(open(kp))
+    doc.add_heading("3b. Round 1 screening: one knob at a time", 1)
+    para("Each knob changed alone against its runtime's baseline, same workload. Negative = lower p99 (better). "
+         "A knob counts as a winner only if the change beats baseline run-to-run noise after Holm correction (preregistered).")
+    ph("winner threshold from 30-run baseline noise (e.g. > 2x CV); winners list per runtime; smol quickack p99 before vs after fix #59")
+    t = doc.add_table(rows=1, cols=5); t.style = "Light Grid Accent 1"
+    for i, h in enumerate(("trial", "workload", "runs", "p99 vs base", "base p99")): t.rows[0].cells[i].text = h
+    for d in kd:
+        r = t.add_row().cells; tag = "PLACEHOLDER " if d["placeholder"] else ""
+        pct = "n/a" if d["pct"] is None else f"{d['pct']:+.1f}%"
+        for i, v in enumerate((d["trial"], d["workload"], str(d["n"]), tag + pct, tag + f"{d['base_p99']/1000:.1f} us")): r[i].text = v
+doc.add_heading("3c. Rounds 2-4: stacking the winners", 1)
+ph("R2 all winners per runtime vs baseline; R3 leave-one-out interactions; R4 only if valid. Effect sizes + bootstrap CIs")
+doc.add_heading("3d. Head-to-head: best config of each runtime", 1)
+ph("30-run comparison, pairwise tests with Holm correction, total AWS spend and machine-hours")
 doc.add_heading("4. What surprised us", 1); ph("2-3 findings with effect size and CI, only from the 30-run round")
 doc.add_heading("5. Caveats (read these before tweeting)", 1)
 for c in ("Tokio's timer100us cell measures its ~1 ms wheel granularity, not a 100 us timer.",
