@@ -30,7 +30,7 @@ rows=[["v1","p","tokio-base","x","spawn",r,"",100,1000,5000,50000,"h","c","f"] f
 g=tempfile.mkdtemp(); q=g+"/i.csv"
 with open(q,"w",newline="") as h:
     w=csv.writer(h); w.writerow(H); [w.writerow(r) for r in rows]
-o=subprocess.run(["bash","scripts/round2_all.sh"],capture_output=True,text=True,env={**__import__("os").environ,"RUNS":"10"}).stdout
+o=subprocess.run(["bash","scripts/round2_all.sh",tempfile.mkdtemp()],capture_output=True,text=True,env={**__import__("os").environ,"RUNS":"10"}).stdout
 o=subprocess.run(["python3","scripts/round2_analysis.py",q,"--workloads","spawn","--reps","10"],capture_output=True,text=True).stdout
 assert "partial 6/10" in o, o
 print("OK-py3")
