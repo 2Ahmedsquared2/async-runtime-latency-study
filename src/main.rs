@@ -115,6 +115,7 @@ fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
+    refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
@@ -258,6 +259,17 @@ fn main() {
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }
 
+
+/// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
+/// not measure its own baseline.
+fn refuse_unknown_env() {
+    const KNOWN: [&str; 9] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"];
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }
+    }
+}
 
 /// smol has no builder, so its Round 1 knobs come from env vars:
 /// ARL_SMOL_PIN_CORE pins the block_on thread, ARL_SMOL_NODELAY=0 turns Nagle on for echo,

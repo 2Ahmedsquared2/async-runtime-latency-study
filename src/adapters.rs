@@ -12,7 +12,12 @@ pub type Knobs = Map<String, Value>;
 pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
 fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
 fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
-    for key in k.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); } }
+    for (key, v) in k {
+        if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
+        // A value of the wrong type would be read as "not set" below and measure the baseline.
+        let ok = match key.as_str() { "driver" | "timer" => v.is_string(), "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(), _ => v.is_u64() };
+        if !ok { return Err(format!("unsupported value {key}={v}")); }
+    }
     Ok(())
 }
 fn num(k: &Knobs, n: &str) -> Option<u64> { k.get(n).and_then(Value::as_u64) }
