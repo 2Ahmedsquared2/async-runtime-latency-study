@@ -46,11 +46,14 @@ impl Notifier {
 impl Drop for Notifier { fn drop(&mut self) { self.tx.take(); if let Some(t) = self.th.take() { let _ = t.join(); } } }
 
 pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "spin_before_park_us", "nodelay"])?;
+    check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us"])?;
     use glommio::{LocalExecutorBuilder, Placement};
     let place = match num(k, "pin_core") { Some(c) => Placement::Fixed(c as usize), None => Placement::Unbound };
     let mut b = LocalExecutorBuilder::new(place);
     if let Some(us) = num(k, "spin_before_park_us") { b = b.spin_before_park(Duration::from_micros(us)); }
+    if let Some(d) = num(k, "ring_depth") { b = b.ring_depth(d as usize); }
+    if let Some(kb) = num(k, "io_memory_kb") { b = b.io_memory(kb as usize * 1024); }
+    if let Some(us) = num(k, "preempt_timer_us") { b = b.preempt_timer(Duration::from_micros(us)); }
     let (wl, nd) = (wl.to_string(), nodelay(k));
     b.spawn(move || async move { glommio_body(&wl, w, m, nd).await }).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?
 }
