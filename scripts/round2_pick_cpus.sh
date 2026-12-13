@@ -11,7 +11,7 @@ expand() { local p a b; IFS=, read -ra p <<< "$1"; for a in "${p[@]}"; do
 cpus=$(for d in "$root"/cpu[0-9]*; do echo "${d##*cpu}"; done | sort -n)
 house=$(expand "$(cat "$root/cpu0/topology/thread_siblings_list")" | tr '\n' ' ')
 for c in $cpus; do
-  sib=$(cat "$root/cpu$c/topology/thread_siblings_list")
+  sib=$(cat "$root/cpu$c/topology/thread_siblings_list" 2>/dev/null) || continue  # offline CPU
   [[ " $house " == *" $c "* ]] && continue
   iso+=("$c")
   [ -n "${seen[$sib]:-}" ] && continue

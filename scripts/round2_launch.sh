@@ -34,7 +34,7 @@ case "$VERB" in
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""
     for ((i=0; i<HOSTS; i++)); do
-      UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$((MAX_HOURS*60)) RUST_VERSION=${RUST_VERSION:-1.88.0} HOST_INDEX=$i"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
+      UD=$(mktemp); trap 'rc=$?; rm -f "$UD"; [ $rc -eq 0 ] || { echo "launch failed: tearing down" >&2; teardown || true; }' EXIT; { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$((MAX_HOURS*60)) RUST_VERSION=${RUST_VERSION:-1.88.0} HOST_INDEX=$i"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
       id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
         --tag-specifications "ResourceType=instance,Tags=[{$TAGS},{Key=host-index,Value=$i}]" \
