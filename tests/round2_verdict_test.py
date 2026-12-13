@@ -102,3 +102,21 @@ assert len(nr) == 7 and ("nic-busypoll", "tokio-base") in nr, nr
 fm = {("A", "k1", "w"): (runs(0.7), runs(1.0)), ("A", "k2", "w"): (runs(0.7), runs(1.0)), ("B", "k1", "w"): (runs(0.7), runs(1.0))}
 assert {r["key"][0]: r["m"] for r in v.verdicts(fm, seed=1)} == {"A": 2, "B": 1}
 print("OK-verdict")
+
+# Math review: effect on one scale; exact p; INSUFFICIENT POWER at small n
+assert abs(v._eff([100]*5+[400]*5, [100]*10) - 2.0) < 1e-9
+assert abs(v.min_p(10, 10) - 2/184756) < 1e-15
+pw = {r["key"]: r for r in v.verdicts({("P", "s", "spawn"): (runs(0.5, 5), runs(1.0, 5)), ("P", "t", "spawn"): (runs(0.5), runs(1.0)),
+      **{("P", f"x{i}", "spawn"): (runs(1.0), runs(1.0)) for i in range(10)}}, seed=1)}
+assert pw[("P", "s", "spawn")]["verdict"] == "INSUFFICIENT POWER", pw[("P", "s", "spawn")]
+assert pw[("P", "t", "spawn")]["verdict"] == "BETTER" and pw[("P", "t", "spawn")]["m"] == 11
+# Data Science fix A: flag before CSV still reads the CSV; unknown option and no CSV exit
+with tempfile.TemporaryDirectory() as d:
+    f = os.path.join(d, "a.csv")
+    with open(f, "w", newline="") as h:
+        w = csv.writer(h); w.writerow(["label", "trial", "workload", "rep", "p99_ns", "commit"])
+        for i, x in enumerate(runs(1.0)): w.writerow(["L", "tokio-base", "spawn", i, x, "c"]); w.writerow(["L", "tokio-mimalloc", "spawn", i, x, "c"])
+    o = subprocess.run([sys.executable, SCRIPT, "--allow-mixed-commits", f], capture_output=True, text=True, cwd=ROOT)
+    assert o.returncode == 0 and "| L | tokio-mimalloc |" in o.stdout, o.stdout[-500:]
+    assert subprocess.run([sys.executable, SCRIPT, "--bogus", f], capture_output=True, cwd=ROOT).returncode != 0
+print("OK-math")

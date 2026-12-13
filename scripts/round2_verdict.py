@@ -2,15 +2,16 @@
 """Round-2 pre-registered confirmatory verdicts. Rules are frozen in docs/round2-preregistration.md.
 Usage: round2_verdict.py INDEX_CSV... [--trials F] [--workloads "a b"] [--out DIR]
 Each knob is compared with ITS OWN runtime's base trial (same runtime column, name ending -base), per label and
-workload; labels are never pooled. Unit = one process run's p99. Effect = median(knob p99)/median(base p99).
-Test = two-sided seeded permutation test on the difference of median log p99; Holm over every contrast with
+workload; labels are never pooled. Unit = one process run's p99. Effect = exp(median log knob p99 - median log base p99).
+Test = two-sided permutation test on the difference of MEAN log p99 (exact when C(n1+n2,n1) <= 200000, else 20000
+seeded shuffles); Holm over every contrast with
 >= MIN_RUNS runs in both arms, within one label (family). Margin = 10%. Verdicts (first match wins):
 Exit non-zero on: active knob without -base, two -base per runtime, bad/missing p99_ns (file:line), conflicting
-duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-commits). NOT RUN (0 knob runs), INSUFFICIENT DATA (<5 runs in an arm), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
+duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-commits). NOT RUN (0 knob runs), INSUFFICIENT DATA (<5 runs in an arm), INSUFFICIENT POWER (smallest attainable p > 0.05/m), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
 INCONCLUSIVE."""
-import csv, math, os, random, re, statistics, sys
-ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED = 0.05, 0.10, 5, 4000, 4000, 20261211
+import csv, itertools, math, os, random, re, statistics, sys
+ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
 def holm(ps):
     o = sorted(range(len(ps)), key=lambda i: ps[i]); m = len(ps); adj = [0.0] * m; run = 0.0
@@ -40,17 +41,27 @@ def contrasts(lines):
         (nr if skipped else act).append((f[0], b))
     return act, nr
 
-def _stat(a, b): return statistics.median(map(math.log, a)) - statistics.median(map(math.log, b))
+def _eff(a, b): return math.exp(statistics.median(map(math.log, a)) - statistics.median(map(math.log, b)))
+
+def min_p(n1, n2):
+    """Smallest attainable two-sided p of the exact test (depends on n only, never on outcomes)."""
+    return 2 / math.comb(n1 + n2, n1)
 
 def perm_p(a, b, rng):
-    obs = abs(_stat(a, b)); pool = list(a) + list(b); n = len(a); hit = 0
+    la, lb = [math.log(x) for x in a], [math.log(x) for x in b]; pool = la + lb; n, N = len(la), len(pool); T = sum(pool)
+    st = lambda s: s / n - (T - s) / (N - n); obs = abs(st(sum(la))) - 1e-12
+    if math.comb(N, n) <= EXACT_MAX:
+        tot = hit = 0
+        for c in itertools.combinations(pool, n):
+            tot += 1; hit += abs(st(sum(c))) >= obs
+        return hit / tot
+    hit = 0
     for _ in range(NPERM):
-        rng.shuffle(pool)
-        if abs(_stat(pool[:n], pool[n:])) >= obs - 1e-12: hit += 1
+        rng.shuffle(pool); hit += abs(st(sum(pool[:n]))) >= obs
     return (hit + 1) / (NPERM + 1)
 
 def boot_ci(a, b, rng):
-    r = sorted(statistics.median(rng.choices(a, k=len(a))) / statistics.median(rng.choices(b, k=len(b))) for _ in range(NBOOT))
+    r = sorted(_eff(rng.choices(a, k=len(a)), rng.choices(b, k=len(b))) for _ in range(NBOOT))
     return r[int(.025 * NBOOT)], r[int(.975 * NBOOT) - 1]
 
 def verdicts(fam, seed=SEED):
@@ -60,13 +71,17 @@ def verdicts(fam, seed=SEED):
         a, b = fam[k]; rng = random.Random(f"{seed}|{'|'.join(k)}")
         r = {"key": k, "n": (len(a), len(b)), "ratio": None, "ci": None, "p": None, "p_holm": None, "m": None}
         if len(a) >= MIN_RUNS and len(b) >= MIN_RUNS:
-            r["ratio"] = statistics.median(a) / statistics.median(b); r["p"] = perm_p(a, b, rng); r["ci"] = boot_ci(a, b, rng)
+            r["ratio"] = _eff(a, b); r["p"] = perm_p(a, b, rng); r["ci"] = boot_ci(a, b, rng)
         out.append(r)
     for lb in {r["key"][0] for r in out}:
         t = [r for r in out if r["key"][0] == lb and r["p"] is not None]
-        for r, q in zip(t, holm([r["p"] for r in t])): r["p_holm"] = q; r["m"] = len(t)
+        for r in t:
+            if min_p(*r["n"]) > ALPHA / len(t): r["power"] = False
+        t2 = [r for r in t if r.get("power", True)]
+        for r, q in zip(t2, holm([r["p"] for r in t2])): r["p_holm"] = q; r["m"] = len(t2)
     for r in out:
         if r["p"] is None: r["verdict"] = "NOT RUN" if not r["n"][0] else "INSUFFICIENT DATA"; continue
+        if r.get("power") is False: r["verdict"] = "INSUFFICIENT POWER"; continue
         sig, x, (lo, hi) = r["p_holm"] < ALPHA, r["ratio"], r["ci"]
         if sig and x <= 1 - MARGIN and hi < 1: r["verdict"] = "BETTER"
         elif sig and x >= 1 + MARGIN and lo > 1: r["verdict"] = "WORSE"
@@ -80,7 +95,10 @@ def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
-    skip = {a[i + 1] for i, x in enumerate(a) if x.startswith("--") and i + 1 < len(a)}
+    VAL = {"--trials", "--workloads", "--out", "--labels"}; FLAG = {"--allow-mixed-commits"}
+    bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
+    if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
+    skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
     runs, seen, commits = {}, {}, {}
     for f in [x for x in a if x.endswith(".csv") and x not in skip]:
         rd = csv.DictReader(open(f, newline=""))
@@ -109,7 +127,7 @@ def main(a):
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
     for r in verdicts(fam):
         lb, kn, bs, w = r["key"]
-        if r["ratio"] is None:
+        if r["ratio"] is None or r["p_holm"] is None:
             L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
         L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")
     for lb in labels:

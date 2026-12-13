@@ -19,11 +19,16 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 
 ## Metric and unit
 - Unit of analysis: one process run (one row of the index CSV). Samples inside a run are not independent.
-- Metric: that run's p99 in ns. Effect: median(knob p99) / median(base p99); below 1 is faster.
+- Metric: that run's p99 in ns. Effect: exp(median log knob p99 - median log base p99), used for the margin and the CI alike; below 1 is faster.
 - Planned n: 10 runs per arm. An arm with fewer than 5 runs gives INSUFFICIENT DATA and leaves the family.
 
 ## Test and multiplicity
-- Two-sided permutation test on the difference of median log p99, 4000 seeded shuffles, p = (hits+1)/(4000+1).
+- Two-sided permutation test on the difference of mean log p99: exact when C(n1+n2,n1) <= 200000, else 20000 seeded
+  shuffles, p = (hits+1)/(20000+1). The p is a screening gate for the sharp null (no effect on the run distribution),
+  valid because run order is randomized (order-*-seed files); the CI condition carries the median claim.
+- Assumption: all arms of one label run on the same instance type, interleaved in that randomized order.
+- INSUFFICIENT POWER: a contrast whose smallest attainable p (2/C(n1+n2,n1)) exceeds 0.05/m leaves the family
+  (depends on n only). m shrinks with untestable contrasts; claims are per label (two labels: up to 0.10 overall).
 - Holm step-down over every testable contrast within one label, family-wise alpha 0.05.
 - 95% CI: seeded bootstrap (4000) of the ratio of medians, each arm resampled on its own. Seed 20261211.
 
@@ -32,6 +37,7 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 |---|---|
 | NOT RUN | the knob arm has zero runs (not launched, or every run failed) |
 | INSUFFICIENT DATA | fewer than 5 runs in either arm |
+| INSUFFICIENT POWER | smallest attainable p > 0.05/m |
 | BETTER | Holm p < 0.05, ratio <= 0.90, CI upper < 1 |
 | WORSE | Holm p < 0.05, ratio >= 1.10, CI lower > 1 |
 | NO PRACTICAL DIFFERENCE | whole 95% CI inside (0.90, 1.10) |
@@ -39,7 +45,8 @@ For each knob in `configs/round2/trials`, does it change p99 latency against its
 | INCONCLUSIVE | anything else |
 | NOT RUN | knob not wired or not launched |
 
-Only BETTER and WORSE are reported as a knob "helping" or "hurting". The CI condition stops a tight base arm
+BETTER/WORSE mean "point estimate at least 10% and distinguishable from no effect", not "true effect >= 10%".
+NO PRACTICAL DIFFERENCE is not multiplicity-adjusted (about 2.5% error per contrast). Only BETTER and WORSE are reported as a knob "helping" or "hurting". The CI condition stops a tight base arm
 from making a noisy knob arm look significant (pinned by the noisy case in the test).
 
 ## Verdict table (PLACEHOLDER, no data)
@@ -50,5 +57,9 @@ label, knob, base, workload, n knob/base, p99 ratio [95% CI], p, Holm p (m), ver
 
 - The script exits non-zero (no table) on: an active knob without a `-base` trial for its runtime, two `-base` trials for one runtime, a missing column or a `p99_ns` that is not finite and > 0 (reported as file:line), a duplicate (label, trial, workload, rep) with different data, or more than one commit inside a label (unless `--allow-mixed-commits`). Exact duplicate rows are dropped.
 - `--labels` lists expected labels; one with zero rows still gets all its cells and a warning.
-- Power floor (pending Math): with n per arm < 8 the exact permutation p cannot pass Holm over 12 contrasts per label, so such arms cannot reach BETTER/WORSE.
+- Power (Math Monte Carlo, n=10, m=12, mean-log statistic): sd 0.1 log p99 and +15%: 0.45; sd 0.2 and +30%: 0.37;
+  sd 0.2 and +50%: 0.83. INCONCLUSIVE means underpowered, not "no effect"; above sd ~0.15 the 10% margin is not
+  resolvable at n=10. Raising n or splitting the family is Ahmed's call before launch.
+- Run validity, frozen before data: exactly one commit per label (else exit); failed runs write no row and show as
+  a smaller n; no outcome-based exclusion; labels are fixed by `--labels aws-unpinned aws-pinned`.
 - timer1ms runs hold about 2,900 samples, so each run's p99 rests on about 29 tail samples.
