@@ -10,6 +10,6 @@ for r in 1 2 3; do
   echo "v,local,mini-s2,mini,spawn,$r,,600,1200,1800,1,h,c,f" >> "$t"
 done
 out="$(python3 scripts/mini_summary.py "$t")"
-echo "$out" | grep -q '| mini-s2 | spawn | 3 | 0.6 | -0.5 \[-0.5, -0.5\] | 0.5 \[0.5, 0.5\] |' || { echo "bad p50 row: $out"; exit 1; }
-echo "$out" | grep -q '| mini-s1 | spawn | 3 | 1.1 | n/a | 1.0 \[1.0, 1.0\] |' || { echo "bad s1 row: $out"; exit 1; }
-echo "$out" | grep -q 'LOCAL' || { echo "missing LOCAL label"; exit 1; }
+grep -q '| mini-s2 | spawn | 3 | 0.6 | -0.5 \[-0.5, -0.5\] | 0.5 \[0.5, 0.5\] |' <<<"$out" || { echo "bad p50 row: $out"; exit 1; }
+grep -q '| mini-s1 | spawn | 3 | 1.1 | n/a | 1.0 \[1.0, 1.0\] |' <<<"$out" || { echo "bad s1 row: $out"; exit 1; }
+grep -q 'LOCAL' <<<"$out" || { echo "missing LOCAL label"; exit 1; }
