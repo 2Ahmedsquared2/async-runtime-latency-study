@@ -246,15 +246,33 @@ every runtime to its defaults for the same run. Now it is launched again, once, 
 Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
 
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
+The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
+
+| round | written by | committed files |
+|---|---|---|
+| 3 | `scripts/round3_trials.py make` | `configs/round3/trials`, `configs/round3/decisions.md`, and the reports of rounds 1 and 2 |
+| 4 | `scripts/round4_trials.py make-round4` | `configs/round4/trials`, `configs/round4/decisions.md` |
+| comparison | `scripts/round4_trials.py make-comparison` | `configs/comparison/trials`, `configs/comparison/decisions.md` |
+
 ```
-CONFIRM_LAUNCH=yes ROUND=3 scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=4 scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=cmp scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=3 ROUND1_REPORT=<path> ROUND2_REPORT=<path> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=4 ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=cmp ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> ROUND4_RUN=<folder> scripts/round2_launch.sh launch
 ```
+- `ROUND1_REPORT` and `ROUND2_REPORT` are the committed `VERDICTS.md` of each round, as paths in the repository.
+- `ROUND1_RUN` to `ROUND4_RUN` are the folders of the runs that count, after `collect` and the report. They need not be committed: the
+  decisions list has the sha256 of every file that was read. In the comparison, `ROUND3_RUN` or `ROUND4_RUN` is left out when there
+  was no such round.
+- When a round counts as failed ("Which run counts" above), the comparison gets only the runs of the rounds before it, and
+  `FAILED_ROUND=<number> FAILED_RUNS="<folder> <folder>"` with the two runs that did not finish. When a result of the first one was
+  opened, `FAILED_RUNS` has that one run and `FAILED_OPENED=yes` goes with it.
+
+Before anything is started, the launcher runs the script's `check` on the trials file, compares the committed files with the commit
+that is launched, and runs the script again on the same reports or runs. It refuses to launch when a line other than the "Made by" line
+differs; only text added after the decisions list of round 3 is accepted.
 The launcher carries the numbers above as each round's defaults and prints a DEVIATION line for any that is overridden. It refuses
 to launch with such a line, unless this page, in the commit that is launched, has the same line on a line of its own, with the time
-and the reason next to it. It refuses a trials file that `scripts/round3_trials.py check` does not accept. Each round ends with the closing list of
-`docs/round2-second-run.md`.
+and the reason next to it. Each round ends with the closing list of `docs/round2-second-run.md`.
 
 ## Known limits, said before the data
 - Leave-one-out sees a setting only inside this one combination. Two settings that each help alone and do nothing together
