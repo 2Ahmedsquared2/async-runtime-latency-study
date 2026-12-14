@@ -42,6 +42,15 @@ class Hosts(unittest.TestCase):
             for w in ("EXPLORATORY", "after the pre-registration was frozen", "never pooled"): self.assertIn(w, o, s)
             if s == "round2_verdict.py": self.assertIn("2 families of 0.05: up to 0.10", o)
 
+    def test_some_hosts_of_a_run_are_not_confirmatory(self):
+        a, b = self.two(); c = self.index("host-2", rows(1000, 900))
+        for given, left in (([a], "host-1, host-2"), ([a, c], "host-1")):
+            p = self.run_it("round2_verdict.py", *given); self.assertEqual(p.returncode, 0, p.stderr)
+            for w in ("confirmatory", "pre-registered"): self.assertNotIn(w, p.stdout)
+            for w in ("EXPLORATORY", "3 families of 0.05: up to 0.15", f"Not given here: {left}."): self.assertIn(w, p.stdout)
+            self.assertEqual(p.stdout.count("\n## host-"), len(given))
+        self.assertNotIn("Not given here", self.run_it("round2_verdict.py", a, b, c).stdout)
+
     def test_one_host_folder_prints_the_same_bytes_as_a_plain_folder(self):
         a = self.index("host-0", rows(1000, 700)); b = self.index("plain", rows(1000, 700))
         v = [self.run_it("round2_verdict.py", f) for f in (a, b)]
