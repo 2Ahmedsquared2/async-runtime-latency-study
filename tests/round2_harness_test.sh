@@ -84,10 +84,10 @@ sed -n '/^finish()/,/^}/p' scripts/round2_user_data.sh | grep -q '/DONE'
 fail() { echo "FAIL: $*" >&2; exit 1; }
 rc_of() { local rc=0; "$@" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
 L=scripts/round2_launch.sh
-# defaults: round 2, both phases. 8 full trials x (3x(1+10)+241) + 2 uring-fixed x 11 (echo64 only) = 2214 s/rep/phase
+# defaults: round 2, both phases. 12 full trials x (3x(1+10)+241) + 2 uring-fixed x 11 (echo64 only) = 3310 s/rep/phase
 out=$($L plan)
 grep -q '^PLAN run_id=art2-r2-' <<<"$out" && grep -q 'Key=round,Value=2}' <<<"$out" || fail "round-2 defaults changed: $out"
-grep -q 'trials_file=configs/round2/trials trials=10 workloads="spawn wake timer1ms echo64" reps=10 phases=2 est_s_per_host=44280 est_cost_usd=4.39 ' <<<"$out" || fail "round-2 estimate: $out"
+grep -q 'trials_file=configs/round2/trials trials=14 workloads="spawn wake timer1ms echo64" reps=10 phases=2 est_s_per_host=66200 est_cost_usd=6.56 ' <<<"$out" || fail "round-2 estimate: $out"
 grep -q 'WORKLOADS:-spawn wake timer1ms echo64}' scripts/knob_sweep.sh && grep -q 'WARMUP_S:-1}' scripts/knob_sweep.sh || fail "plan and knob_sweep.sh defaults differ"
 # round 1: 78 trials x (2+3 + 2+20) x 4 reps x 1 phase = 8424 s; 2 hosts x 2.34 h x $1
 out=$(ROUND=1 PHASES=1 RUNS=4 HOSTS=2 HOURLY_USD=1 WARMUP_S=2 MEASURE_S=3 MEASURE_S_timer1ms=20 WORKLOADS="spawn timer1ms" $L plan)
