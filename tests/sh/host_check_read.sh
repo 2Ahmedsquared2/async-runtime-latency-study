@@ -23,4 +23,39 @@ sed -i.b 's/partition:root/partition:member/; s/^\(THREAD phase2 smol spawn x\) 
 echo "ALL CHECKS PASSED (8/8)" > "$d/gate.txt"; echo "sha=x exit=0" >> "$d/gate.txt"
 ! scripts/host_check.sh read gate "$d" > "$t/o" || fail "gate passed with no notifier.txt"   # its content: host_check_probe_env.sh
 grep -q "^PASS gate: local checks" "$t/o" || fail "gate: $(cat "$t/o")"
+
+# The CPU lists in notifier.txt come from the collected folder: never run as shell, and anything but digits, commas and dashes fails.
+notifier() { # PIN1 TOKIO TASKSET1: the three values, in 12 runs that ended with 0
+  local r
+  for r in glommio compio monoio busypoll smol; do printf '## %s-pin1 x\nnotifier_affinity=%s\nexit=0\n' "$r" "$1"; done
+  for r in tokio-base tokio-pinned; do printf '## %s x\nnotifier_affinity=%s\nexit=0\n' "$r" "$2"; done
+  for r in tokio-ct tokio-mt smol glommio compio; do printf '## %s-taskset1 x\nnotifier_affinity=%s\nexit=0\n' "$r" "$3"; done
+}
+notifier 0,2-7 0-7 1 > "$d/notifier.txt"
+scripts/host_check.sh read gate "$d" > "$t/o" || fail "good notifier.txt: $(cat "$t/o")"
+for v in "0'\$(touch $t/ran)'0" "0' ]; touch $t/ran; [ 'a" "\$(touch $t/ran)" '0;1' '0 2' x; do
+  notifier "$v" "$v" "$v" > "$d/notifier.txt"
+  ! scripts/host_check.sh read gate "$d" > "$t/o" 2>&1 || fail "gate passed with the CPU list $v"
+  [ ! -e "$t/ran" ] || fail "read ran a command from notifier.txt: $v"
+  [ "$(grep -c '^FAIL gate: ' "$t/o")" = 11 ] || fail "expected 11 FAIL lines for the CPU list $v: $(cat "$t/o")"
+done
+
+# A relative STATE_DIR is a folder of this checkout, not of the temp copy that the launcher runs from and that is then deleted.
+# A clone with a bare repository answering for the URL the host clones, and a fake `aws`: nothing reaches AWS.
+URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
+mkdir -p "$t/repo" "$t/bin"; cp -R scripts configs "$t/repo/"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+g() { git -C "$t/repo" -c user.name=t -c user.email=t@example.invalid "$@"; }
+git init -q --bare "$t/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$t/origin.git.insteadOf" "$URL"
+g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
+printf '#!/bin/sh\ncase "$1 $2" in "ssm get-parameter") echo ami ;; "ec2 run-instances") echo i-1 ;; *) exit 99 ;; esac\n' > "$t/bin/aws"
+chmod +x "$t/bin/aws"; export PATH="$t/bin:$PATH"
+[ "$(command -v aws)" = "$t/bin/aws" ] || fail "the fake aws is not first on PATH"
+unset AWS_ENV_FILE; export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
+for s in .round2 "$t/abs"; do
+  out=$(STATE_DIR=$s CONFIRM_LAUNCH=yes HOURLY_USD=0.357 "$t/repo/scripts/host_check.sh" launch gate 2>&1) || fail "launch with STATE_DIR=$s: $out"
+  case $s in /*) at=$s ;; *) at=$t/repo/$s ;; esac
+  n=0; for f in "$at"/*.state; do [ ! -s "$f" ] || n=$((n+1)); done
+  [ $n = 1 ] || fail "STATE_DIR=$s: $n state files left after the launch, not 1"
+done
 echo ok
