@@ -1,7 +1,8 @@
 # Round 3, round 4 and the comparison between runtimes: registration
 
-Written 2026-12-14 between 05:40Z and 06:00Z. Rounds 1 and 2 of the second run were launched at about 05:26Z and 05:36Z from
-commit `18e55e4` and are still measuring. No result file, index row or report of either round has been opened by the author of
+Written 2026-12-14 at about 05:38Z and first pushed at 05:38Z (the commit times in git are the record). Round 1 of the second
+run was launched at about 05:26Z and round 2 was being launched while this was written, both from
+commit `18e55e4` and both are still measuring. No result file, index row or report of either round has been opened by the author of
 this page, and none existed in full when it was written. What was known: the pilot read of the first round-2 run (base trials
 only, in `docs/round2-second-run.md`), and that two hosts of the same type can differ by up to 30% on the same program.
 
