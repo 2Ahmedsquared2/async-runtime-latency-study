@@ -1,5 +1,5 @@
 """B44: collected phase*.tgz to the analysis in one step; nothing is written outside the target and no tarball is touched."""
-import csv, hashlib, io, json, os, random, shutil, subprocess, sys, tarfile, tempfile, unittest
+import csv, glob, hashlib, io, json, os, random, shutil, subprocess, sys, tarfile, tempfile, unittest
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 H = "version label trial runtime workload rep settings p50_ns p99_ns p999_ns count host commit file".split()
 
@@ -79,6 +79,56 @@ class Unpack(unittest.TestCase):
         with open(f, "wb") as fh: fh.write(b[:len(b) // 2])
         p = self.unpack(); self.assertEqual(p.returncode, 1); self.assertIn(f, p.stderr); self.assertNotIn("Traceback", p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "unpacked", "host-0", "phase2")))
+
+    def cut(self, host, phase):
+        f = os.path.join(self.run_dir, host, f"{phase}.tgz"); b = open(f, "rb").read()
+        with open(f, "wb") as fh: fh.write(b[:len(b) // 2])
+
+    def verdict(self, *files):
+        """The verdict on what was unpacked (the command in round2_all.sh), or on the files given."""
+        fs = files or sorted(glob.glob(os.path.join(glob.escape(self.run_dir), "unpacked/host-*/phase*/results/round2/index.csv")))
+        p = subprocess.run([sys.executable, "scripts/round2_verdict.py", *fs, "--workloads", "spawn"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr); return p.stdout
+
+    def incomplete(self, text, missing, hosts):
+        self.assertEqual(text.splitlines()[0], f"# Round-2 verdicts per host: {hosts}, exploratory; INCOMPLETE RUN, missing: {missing}")
+        for w in ("confirmatory", "pre-registered:"): self.assertNotIn(w, text)
+        self.assertIn("EXPLORATORY", text); self.assertIn("| aws-unpinned | ", text)
+
+    def test_a_refused_host_is_named_by_the_verdict(self):
+        self.good("host-0", 1000); self.good("host-1", 2000); self.cut("host-1", "phase1"); self.assertEqual(self.unpack().returncode, 1)
+        o = self.verdict(); self.incomplete(o, "host-1", "2 hosts"); self.assertIn("Not given here: host-1.", o)
+
+    def test_a_refused_phase_is_named_by_the_verdict(self):
+        self.good("host-0", 1000); self.good("host-1", 2000); self.cut("host-1", "phase2"); self.assertEqual(self.unpack().returncode, 1)
+        o = self.verdict(); self.incomplete(o, "host-1 phase2.tgz", "2 hosts"); self.assertNotIn("Not given here", o); self.assertIn("## host-1", o)
+
+    def test_one_host_with_a_refused_phase_is_not_confirmatory(self):
+        self.good("host-0", 1000); self.cut("host-0", "phase2"); self.assertEqual(self.unpack().returncode, 1)
+        o = self.verdict(); self.incomplete(o, "host-0 phase2.tgz", "1 host"); self.assertNotIn("families", o)
+
+    def test_a_partial_host_is_named_by_the_verdict(self):
+        self.good("host-0", 1000); self.good("partial-host-1", 2000); self.assertEqual(self.unpack().returncode, 0)
+        self.incomplete(self.verdict(), "host-1", "2 hosts")
+
+    def test_the_files_of_a_partial_host_are_not_confirmatory(self):
+        f = os.path.join(self.run_dir, "partial-host-0", "phase1", "results", "round2", "index.csv"); os.makedirs(os.path.dirname(f))
+        with open(f, "wb") as fh: fh.write(text(index("aws-unpinned", 1000)))
+        self.incomplete(self.verdict(f), "part of host-0", "1 host")
+
+    def test_a_complete_run_prints_what_it_always_did(self):
+        self.good("host-0", 1000); self.assertEqual(self.unpack().returncode, 0)
+        plain = []
+        for p in ("phase1", "phase2"):  # the same files with no run folder around them
+            plain.append(os.path.join(self.d, "plain", p, "index.csv")); os.makedirs(os.path.dirname(plain[-1]))
+            shutil.copy(os.path.join(self.run_dir, "unpacked/host-0", p, "results/round2/index.csv"), plain[-1])
+        o = self.verdict(); self.assertEqual(o, self.verdict(*plain)); self.assertTrue(o.startswith("# Round-2 confirmatory verdicts (pre-registered: "))
+        self.good("host-1", 2000); self.assertEqual(self.unpack().returncode, 0); o = self.verdict()
+        self.assertEqual(o.splitlines()[0], "# Round-2 verdicts per host: 2 hosts, exploratory"); self.assertNotIn("INCOMPLETE", o)
+
+    def test_a_complete_host_with_an_older_partial_copy_is_complete(self):
+        self.good("host-0", 1000); self.good("partial-host-0", 1000); self.assertEqual(self.unpack().returncode, 0)
+        self.assertTrue(self.verdict().startswith("# Round-2 confirmatory verdicts"))
 
     def realistic(self):
         """A host's phase1.tgz of 100 JSON run files and their index.csv: (tarball, {member: bytes})."""
