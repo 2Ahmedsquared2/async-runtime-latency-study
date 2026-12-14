@@ -34,6 +34,14 @@ values of one setting, two different builds, flags that the runtime or the kerne
 choice of which one to drop is made by a person, written in the file with its reason, before launch. That choice may use the
 round-1 and round-2 reports and nothing else.
 
+**Two readings of the rule, fixed here at 05:46Z on 2026-12-14, still before any result of rounds 1 and 2 was read.**
+They came up while the script was written, from the trials files alone.
+- The same change under two trial names (round 1 `monoio-coop` and round 2 `monoio-coop-taskrun`; `monoio-defer` and
+  `monoio-defer-taskrun`; any other pair whose settings against the base are identical) is one knob measured in both rounds. It is
+  judged on round 2, as the rule says for a knob with the same name in both.
+- When several values of one setting pass and they come from different rounds, round 2 has two passes and round 1 one. "Most
+  cells" then counts cells of the unpinned pass only, which both rounds have. The tie rule uses the same cells.
+
 **Trials, per runtime that has at least one setting going on:**
 - `<runtime>-base`: the defaults, measured again on these hosts.
 - `<runtime>-all`: every setting that goes on, together.
