@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export AWS_ENV_FILE=/dev/null   # never read the private values of whoever runs this
 out=$(scripts/round2_launch.sh); grep -q "DRY RUN: nothing launched" <<<"$out"
 grep -q "Key=auto-terminate" <<<"$out"
 scripts/round2_budget_guard.sh 0 1 15 3600 >/dev/null            # $1 spent: ok
