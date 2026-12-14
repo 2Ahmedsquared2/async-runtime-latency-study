@@ -9,7 +9,9 @@ seeded shuffles); Holm over every contrast with
 Exit non-zero on: active knob without -base, two -base per runtime, bad/missing p99_ns (file:line), conflicting
 duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-commits). NOT RUN (0 knob runs), INSUFFICIENT DATA (<5 runs in an arm), INSUFFICIENT POWER (smallest attainable p > 0.05/m), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
-INCONCLUSIVE."""
+INCONCLUSIVE.
+Several hosts (files under host-<i>/ folders): each host is its own family with its own table, never pooled. That rule is not in the
+frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report."""
 import csv, itertools, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
@@ -90,6 +92,32 @@ def verdicts(fam, seed=SEED):
         else: r["verdict"] = "INCONCLUSIVE"
     return out
 
+def hosts(files):
+    """{file: name of the host-<i> folder it was collected into, "" when there is none}. Stops when two hosts could be mixed up."""
+    at = {}
+    for f in files:
+        p = os.path.dirname(os.path.abspath(f))
+        while p != os.path.dirname(p) and not re.fullmatch(r"host-\d+", os.path.basename(p)): p = os.path.dirname(p)
+        at[f] = p if p != os.path.dirname(p) else ""
+    dirs = sorted(set(at.values()))
+    if len(dirs) > 1 and ("" in dirs or len({os.path.basename(d) for d in dirs}) < len(dirs)):
+        sys.exit(f"error: cannot tell the hosts apart: give the files of one run, each inside its own host-<i> folder; got {', '.join(d or '(no host folder)' for d in dirs)}")
+    return {f: os.path.basename(d) for f, d in at.items()}
+
+def run_hosts(host):
+    """Names of the hosts of the whole run, from hosts(): those given and every host-<i> folder next to them."""
+    names = set(host.values())
+    for f, h in host.items():
+        p = os.path.dirname(os.path.abspath(f))
+        while h and os.path.basename(p) != h: p = os.path.dirname(p)
+        if h: names |= {e.name for e in os.scandir(os.path.dirname(p)) if e.is_dir() and re.fullmatch(r"host-\d+", e.name)}
+    return names
+
+def host_order(names): return sorted(set(names), key=lambda h: int(h[5:] or 0))
+
+ADDED = ("EXPLORATORY: the rule for several hosts (each host is its own family with its own table, never pooled) was added after the "
+         "pre-registration was frozen and is not part of it.")
+
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
 def main(a):
@@ -100,8 +128,10 @@ def main(a):
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
-    runs, seen, commits = {}, {}, {}
-    for f in [x for x in a if x.endswith(".csv") and x not in skip]:
+    by_host, commits = {}, {}
+    host = hosts([x for x in a if x.endswith(".csv") and x not in skip])
+    for f in host:
+        runs, seen = by_host.setdefault(host[f], ({}, {}))
         rd = csv.DictReader(open(f, newline=""))
         miss = [c for c in ("label", "trial", "workload", "rep", "p99_ns", "commit") if c not in (rd.fieldnames or [])]
         if miss: sys.exit(f"error: {f}: missing column(s) {', '.join(miss)}")
@@ -119,9 +149,24 @@ def main(a):
     mixed = {lb: c for lb, c in commits.items() if len(c) > 1}
     if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
     act, nr = contrasts(open(tf).read().splitlines())
-    want = opt(a, "--labels", None); labels = sorted(set(want.split()) | {k[0] for k in runs}) if want else (sorted({k[0] for k in runs}) or ["(none)"])
-    for lb in labels:
-        if want and not any(k[0] == lb for k in runs): print(f"warning: expected label {lb} has zero rows", file=sys.stderr)
+    by_host = {h: by_host[h][0] for h in host_order(by_host)} or {"": {}}; found = {k[0] for runs in by_host.values() for k in runs}
+    want = opt(a, "--labels", None); labels = sorted(set(want.split()) | found) if want else (sorted(found) or ["(none)"])
+    for h, runs in by_host.items():
+        for lb in labels:
+            if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
+    every = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
+    if n <= 1: t = "\n".join(report(by_host.popitem()[1], labels, act, nr, wls)) + "\n"
+    else:
+        t =(f"# Round-2 verdicts per host: {n} hosts, exploratory\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
+             f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
+        if left: t += f"Not given here: {', '.join(left)}.\n"
+        for h, runs in by_host.items(): t += f"\n## {h}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"
+    print(t)
+    if out:
+        os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
+
+def report(runs, labels, act, nr, wls):
+    """The lines of one family set: the whole input, or one host of it."""
     fam = {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; each knob vs its own runtime base; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
@@ -135,8 +180,6 @@ def main(a):
         for kn, bs in nr:
             for w in wls: L.append(f"| {lb} | {kn} | {bs} | {w} | 0/0 | - | - | - | NOT RUN |")
     if not runs: L += ["", "No measured rows: every cell is a PLACEHOLDER until measured."]
-    t = "\n".join(L) + "\n"; print(t)
-    if out:
-        os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
+    return L
 
 if __name__ == "__main__": main(sys.argv[1:])
