@@ -53,6 +53,20 @@ Round 1 uses the same times, unpinned only. The two runs are never pooled.
 - A round-2 winner measured again in round 3 is a check on a second machine. That is agreement or disagreement, not an
   estimate of the spread between hosts.
 
+## The wake notifier and a pinned tokio
+The `wake` workload has one extra thread, the notifier, that wakes the runtime. The rule (`src/placement.rs`): it may use the
+CPUs the process started with, minus the runtime's own. On the first check host, glommio, compio and smol pinned to CPU 1 kept
+it off CPU 1, while `tokio-pinned` let it use all eight. Looked at before round 1; nothing is changed, because:
+- `tokio-pinned` starts one worker per CPU, so no CPU is free of workers. The rule, given all eight, also falls back to all eight.
+- The code under test runs in `block_on` on the main thread, which is not pinned in `tokio-pinned` or in `tokio-base`. The
+  workers are not what is being woken.
+- By the code, the notifier has the same CPUs in `tokio-pinned` as in `tokio-base`, the only trial it is compared with. The
+  next host check tests this.
+
+What it does mean: `tokio-pinned` on `wake` shows what pinned, mostly idle workers do to an unpinned main thread. It is not "a
+pinned task", and is not set beside `glommio-pin1` or `compio-pin1`. A later trial that pins fewer tokio workers than there are
+CPUs would leave free ones; the rule must then count the workers' CPUs. No trial of rounds 1 and 2 does.
+
 ## Price of one host and of two
 Worked out at $0.357 per hour (us-east-1 list price, c7i.2xlarge); only the overhead per cell is measured (1 to 2 s).
 
