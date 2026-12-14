@@ -1,8 +1,10 @@
 #!/bin/bash
 # Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX ROUND PHASES, and the sweep settings that were set.
-# Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
+# Two phases: phase 1 (unpinned) -> reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
 # PHASES=1 stops after phase 1: upload, shutdown, no reboot. ROUND picks the trials file and results/round<N>.
-set -eux
+# No set -x, and --only-show-errors on every upload: this log is copied to the console output, and both would write the
+# bucket name and run id there.
+set -eu
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
 export ROUND=${ROUND:-2} PHASES=${PHASES:-2}
@@ -13,18 +15,19 @@ ENVF=/opt/round2.env
 upload() {
   # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
   tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
-  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
+  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" --only-show-errors && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
 # Per-trial upload: knob_sweep.sh calls this after each trial so a lost host loses at most one trial.
 # partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
+# Keys are trials/<label>/<trial>/<workload>/rep<n>.json; runs up to 2026-12-14 have trials/results/round<N>/<label>/...
 # An empty .err is not sent, so a good trial still costs two uploads.
 cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
 d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
-  [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
+  [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#*results/round$ROUND/}" --only-show-errors || true
 done
 # a failed tar is not sent: the good partial.tgz from the trial before stays
 cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt &&
@@ -38,7 +41,7 @@ finish() {
   mkdir -p /opt/b/results/round$ROUND; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
-  aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE" || true
+  aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE" --only-show-errors || true
   shutdown -h now
 }
 trap finish EXIT
@@ -58,9 +61,9 @@ source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
   echo "host_index=$HOST_INDEX sha=$GIT_SHA" > /tmp/STARTED; ok=0
-  for i in 1 2 3 4 5 6; do aws s3 cp /tmp/STARTED "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/STARTED" && { ok=1; break; }; sleep 10; done
+  for i in 1 2 3 4 5 6; do aws s3 cp /tmp/STARTED "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/STARTED" --only-show-errors && { ok=1; break; }; sleep 10; done
   [ $ok = 1 ] || { echo "round2: cannot write to the results bucket; stopping before the build" >&2; exit 3; }
-  dnf install -y git gcc python3 util-linux grubby
+  dnf install -y git gcc python3 util-linux
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.88.0}"
   source /root/.cargo/env
   # One command per line: under set -e a failure before the last && of a list does not stop the script.
@@ -78,13 +81,40 @@ if [ ! -f "$MARK" ]; then
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
-  grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
+  # shutdown -h +N does not survive the reboot. This unit sets the deadline again and needs nothing of phase 2: it starts early,
+  # stays on if the boot ends in emergency mode, and without a readable deadline it shuts down at once.
+  cat > /usr/local/bin/round2_deadline <<'DL'
+#!/bin/bash
+left=$(( $(cat /var/lib/round2.deadline || echo 0) - $(date +%s) ))
+[ "$left" -le 0 ] || sleep "$left"
+shutdown -h now
+DL
+  cat > /etc/systemd/system/round2-deadline.service <<'UNIT'
+[Unit]
+Description=shut the host down at the round2 deadline
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+IgnoreOnIsolate=yes
+[Service]
+ExecStart=/bin/bash /usr/local/bin/round2_deadline
+[Install]
+WantedBy=sysinit.target
+UNIT
+  systemctl enable round2-deadline.service
+  # Phase 2 runs in bench.slice, which owns the isolated CPUs; round2_host_tune.sh makes it a partition root.
+  # The sweep's own steps run there too, but only between trials.
+  cat > /etc/systemd/system/bench.slice <<UNIT
+[Slice]
+AllowedCPUs=$ISOLATE
+UNIT
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
 [Unit]
 Description=round2 phase 2
 After=network-online.target
 [Service]
 Type=oneshot
+Slice=bench.slice
 EnvironmentFile=$ENVF
 ExecStart=/bin/bash /opt/round2_user_data.sh
 [Install]
@@ -97,9 +127,7 @@ UNIT
   exit 0
 fi
 cd /opt/b
-if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
-  MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=$TRIALS_FILE LABEL=aws-pinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
-else
-  echo "host tune failed; pinned pass skipped" >&2
-fi
+# A failed tune ends here: finish writes its status in DONE and sends results.tgz, not the phase2.tgz that collect asks for.
+ISOLATED_CPUS=$ISOLATE PIN_CPUS=$PIN scripts/round2_host_tune.sh || { rc=$?; echo "host tune failed; pinned pass skipped" >&2; exit $rc; }
+MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=$TRIALS_FILE LABEL=aws-pinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
 PHASE_KEY=phase2  # finish (EXIT trap) uploads phase2.tgz and DONE

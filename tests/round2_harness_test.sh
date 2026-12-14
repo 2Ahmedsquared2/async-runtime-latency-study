@@ -139,7 +139,7 @@ grep -qx 'exit=0' $q/host/s3/DONE && [ -s $q/host/s3/phase1.tgz ] && [ ! -e $q/h
 ! grep -Eq '^(grubby|systemctl|reboot)' $q/host/cmds && grep -qx 'shutdown -h +30' $q/host/cmds && grep -qx 'shutdown -h now' $q/host/cmds || fail "PHASES=1 host ran: $(cat $q/host/cmds)"
 [ "$(sort $q/host/runs | uniq -c | awk '{print $1,$2,$3,$4}')" = $'6 spawn 2 7\n6 wake 2 7' ] || fail "values not passed to the sweep: $(cat $q/host/runs)"
 tar xzOf $q/host/s3/phase1.tgz results/round1/index.csv > $q/idx; [ "$(grep -c '^round1,aws-unpinned,.*,9$' $q/idx)" = 12 ] || fail "round1 rows: $(cat $q/idx)"
-grep -q '/host-0/trials/results/round1/aws-unpinned/tokio-mimalloc/spawn/rep1.json$' $q/aws.log || fail "trials not uploaded one by one"
+grep -q '/host-0/trials/aws-unpinned/tokio-mimalloc/spawn/rep1.json$' $q/aws.log || fail "trials not uploaded one by one"
 # collect: PHASES=1 needs no phase2.tgz and lands in results/round1; without phase1.tgz it fails
 col() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st RUN_ID=$id $q/repo/$L collect; }
 col >/dev/null && [ -s "$q/repo/results/round1/$id/host-0/phase1.tgz" ] || fail "collect PHASES=1"
