@@ -86,7 +86,10 @@ picks what is tried next. It is not a result, and nothing may be claimed from it
 - **Trade-off:** a knob that is BETTER on both hosts in one cell and WORSE anywhere stays out of round 3. The article lists it with
   both cells.
 - **Everything else stays at its default:** BETTER on one host only, INCONCLUSIVE, no difference, not run.
-- A knob measured in both rounds is judged on round 2, which has both passes.
+- A knob measured in both rounds (the same trial name in both trials files) is judged on round 2, which has both passes.
+- **Several values of one setting pass** (for example two worker counts of tokio): only one goes on. It is the value that is BETTER
+  on both hosts in the most cells. If that is a tie: for each value take the p99 ratio to its base in those cells, on the host where
+  the ratio is worse, and the value with the lowest such ratio goes on.
 - The rule is applied by hand from the report's tables, and the list of knobs is committed before round 3 is launched. If no knob
   goes on for a runtime, that runtime keeps its defaults and has no round 3.
 
