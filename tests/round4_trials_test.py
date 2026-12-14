@@ -1,6 +1,6 @@
 """scripts/round4_trials.py: what round 3 drops, which runtimes are valid, round 4's trials file and the comparison's (docs/round3-registration.md).
 Every run here is made up and every expected answer was worked out by hand from the page. No measured number is in here."""
-import math, os, sys
+import math, os, shutil, subprocess, sys
 import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import round2_verdict as v
@@ -58,16 +58,19 @@ class Case:
         r3.main(["make", "--round1-report", f"{d}/r1/report/VERDICTS.md", "--round1-trials", T1, "--round2-report", f"{d}/r2/report/VERDICTS.md", "--round2-trials", T2, "--out", str(self.t3)])
         if self.t3.exists(): run(d / "r3", 3, self.t3, DROP_EI1 if three is None else three, **k3 or {})
 
-    def go(self, verb, *extra, out=None):
-        self.n += 1; self.out, self.dec = out or self.d / f"out{self.n}", self.d / f"dec{self.n}.md"; self.cap.readouterr()
-        a = [verb, "--round1-run", f"{self.d}/r1", "--round2-run", f"{self.d}/r2", "--out", str(self.out), "--decisions", str(self.dec), *extra]
-        if self.t3.exists(): a += ["--round3-run", f"{self.d}/r3", "--round3-trials", str(self.t3)]
-        self.code = 0
-        try: r4.main(a)
+    def call(self, *a, out=None):
+        """round4_trials.py with exactly these arguments, and a new --out and --decisions."""
+        self.n += 1; self.out, self.dec = out or self.d / f"out{self.n}", self.d / f"dec{self.n}.md"; self.cap.readouterr(); self.code = 0
+        try: r4.main([*map(str, a), "--out", str(self.out), "--decisions", str(self.dec)])
         except SystemExit as e: self.code = e.code
         self.said = "".join(self.cap.readouterr()); self.text = self.out.read_text() if self.out.exists() else ""
         self.body = [l for l in self.text.splitlines() if not l.startswith("#") or l.startswith("# contrast: ")]; self.why = self.dec.read_text() if self.dec.exists() else ""
         return self
+
+    def go(self, verb, *extra, out=None):
+        a = [verb, "--round1-run", f"{self.d}/r1", "--round2-run", f"{self.d}/r2", *extra]
+        if self.t3.exists(): a += ["--round3-run", f"{self.d}/r3", "--round3-trials", str(self.t3)]
+        return self.call(*a, out=out)
 
     def four(self, planted=None, **kw):
         """Round 4 made and measured; then the comparison."""
@@ -259,3 +262,102 @@ def test_check_refuses_another_shape(case, tmp_path, kind, old, new):
     f.write_text(c.text); r4.main(["check", kind, str(f)]); f.write_text(c.text.replace(old, new))
     with pytest.raises(SystemExit) as e: r4.main(["check", kind, str(f)])
     assert e.value.code
+
+
+# --- a round that failed twice ("Which run counts" in the page) ---
+def half(d, name, *lost):
+    """A collected run in which the hosts in lost did not finish. It holds no result, because nobody may read one of it."""
+    for h in (0, 1):
+        p = d / name / (f"partial-host-{h}" if h in lost else f"host-{h}"); p.mkdir(parents=True)
+        for f in ("DONE", "phase1.tgz", *(() if h in lost else ("phase2.tgz",))): (p / f).write_text("x")
+    (d / name / "hosts_launched").write_text("2\n"); return str(d / name)
+
+
+def given(c, *rounds):
+    return [x for n in rounds for x in (f"--round{n}-run", f"{c.d}/r{n}", *((f"--round{n}-trials", getattr(c, f"t{n}")) if n > 2 else ()))]
+
+
+def failed(n, *runs, opened=False): return ["--failed-round", n, *(x for r in runs for x in ("--failed-run", r)), *(["--result-opened"] if opened else [])]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_a_round_that_failed_twice_means_every_runtime_at_its_defaults(case, n):
+    c = case(); a, b = half(c.d, "art2-a", 0), half(c.d, "art2-b", 0, 1); c.call("make-comparison", *given(c, *range(1, n)), *failed(n, a, b)); assert c.code == 0, c.said
+    assert [l.split("|")[0] for l in c.body if not l.startswith("#")] == ["compio-base", "glommio-base", "monoio-base", "smol-base", "tokio-base", "uring-base"]
+    assert sum(l.startswith("# contrast") for l in c.body) == 10
+    for rt in ("compio", "glommio", "monoio", "smol", "tokio", "uring"): assert f"- {rt}: defaults: round {n} failed: no run of it finished on both hosts" in c.why, c.why
+    assert "art2-a: host-0 did not finish" in c.why and "art2-b: host-0 did not finish, host-1 did not finish" in c.why and str(c.d) not in c.why + c.text
+    r4.main(["check", "comparison", str(c.out)])
+
+
+def test_one_failed_run_is_enough_only_when_a_result_of_it_was_opened(case):
+    c = case(); a = half(c.d, "art2-a", 1); c.call("make-comparison", *given(c, 1, 2), *failed(3, a)); c.refused("launched again")
+    c.call("make-comparison", *given(c, 1, 2), *failed(3, a, opened=True)); assert c.code == 0 and not c.finals() and "a result of art2-a was opened before it was launched again" in c.why, c.said
+
+
+def test_a_failed_round_that_did_not_fail_is_refused(case):
+    c = case(); a, b, whole = half(c.d, "a", 0), half(c.d, "b", 0), half(c.d, "whole"); ok = given(c, 1, 2)
+    for args, why in [((*ok, *failed(3, a, whole)), "whole finished on both hosts"), ((*ok, *failed(3, whole, opened=True)), "whole finished on both hosts"), ((*ok, *failed(3, a, a)), "one run given twice"),
+                      ((*ok, *failed(3, a, b, opened=True)), "--result-opened"), ((*ok, *failed(3)), "--failed-run"), ((*ok, "--failed-run", a), "--failed-round"), ((*ok, "--result-opened"), "--failed-round"),
+                      ((*given(c, 1), *failed(3, a, b)), "--round2-run"), ((*given(c, 1, 2, 3), *failed(3, a, b)), "--round3-run"), ((*given(c, 1, 2), *failed(4, a, b)), "round 3 is needed"), (given(c, 1), "--round2-run")]:
+        c.call("make-comparison", *args); c.refused(why)
+    c.call("make-round4", *ok, *failed(3, a, b)); assert c.code == 2 and not c.text and not c.why
+
+
+def test_a_round_that_was_not_needed_cannot_have_failed(case):
+    c = case(three={}); a, b = half(c.d, "a", 0), half(c.d, "b", 0)
+    c.call("make-comparison", *given(c, 1, 2, 3), *failed(4, a, b)); c.refused("there is no round 4")
+
+
+def test_round_1_counts_with_one_pass(case):
+    c = case(); a, b = half(c.d, "a", 0), half(c.d, "b"); (c.d / "b/host-0/phase2.tgz").unlink(); (c.d / "b/host-1/phase2.tgz").unlink()
+    c.call("make-comparison", *failed(1, a, b)); c.refused("b finished on both hosts")
+    c.call("make-comparison", *given(c, 1), *failed(2, a, b)); assert c.code == 0, c.said
+
+
+# --- the launcher: the real scripts in a git copy, with a stand-in for aws that writes down its calls ---
+class Launcher:
+    def __init__(self, top):
+        self.repo, self.log = top / "repo", top / "aws.log"; url = "https://github.com/2Ahmedsquared2/async-runtime-latency-study"
+        for d in ("scripts", "configs"): shutil.copytree(f"{ROOT}/{d}", self.repo / d, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.repo / "docs").mkdir(); shutil.copy(f"{ROOT}/docs/round3-registration.md", self.repo / "docs"); (top / "bin").mkdir(); aws = top / "bin/aws"
+        aws.write_text('#!/bin/sh\necho "$1 $2" >> "$AWS_LOG"\necho made-up\n'); aws.chmod(0o755)
+        self.env = {k: os.environ[k] for k in ("HOME", "TMPDIR") if k in os.environ}
+        self.env.update(PATH=f"{top}/bin{os.pathsep}{os.environ['PATH']}", AWS_LOG=str(self.log), AWS_ENV_FILE="/dev/null", AWS_ENDPOINT_URL="http://127.0.0.1:1", AWS_CONFIG_FILE="/dev/null",
+                        AWS_SHARED_CREDENTIALS_FILE="/dev/null", AWS_EC2_METADATA_DISABLED="true", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", CONFIRM_LAUNCH="yes", AWS_REGION="r",
+                        INSTANCE_PROFILE="p", RESULTS_BUCKET="b")
+        self.git("init", "-q", "--bare", str(top / "origin.git")); self.git("init", "-q"); self.git("remote", "add", "origin", url); self.git("config", f"url.{top}/origin.git.insteadOf", url)
+
+    def git(self, *a): subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *a], cwd=self.repo, env=self.env, check=True, capture_output=True)
+
+    def put(self, folder, trials, decisions=None):
+        (self.repo / "configs" / folder).mkdir(exist_ok=True); shutil.copy(trials, self.repo / "configs" / folder / "trials")
+        if decisions: shutil.copy(decisions, self.repo / "configs" / folder / "decisions.md")
+
+    def launch(self, rnd, **env):
+        self.git("add", "."); self.git("commit", "-qm", "t", "--allow-empty"); self.git("push", "-q", "origin", "HEAD:refs/heads/made-up"); self.log.write_text("")
+        p = subprocess.run(["bash", "scripts/round2_launch.sh", "launch"], cwd=self.repo, env={**self.env, "ROUND": rnd, **env}, capture_output=True, text=True)
+        return p.returncode, self.log.read_text().splitlines(), p.stderr
+
+
+def test_a_launch_of_round_4_and_of_the_comparison_takes_only_what_the_script_writes(case, tmp_path):
+    c = case(); (tmp_path / "git").mkdir(); l = Launcher(tmp_path / "git"); l.put("round3", c.t3); runs = {f"ROUND{n}_RUN": f"{c.d}/r{n}" for n in (1, 2, 3)}
+    c.four(); l.put("round4", c.t4, c.d / "dec1.md"); l.put("comparison", c.out, c.dec)
+    # an edit that check takes and the rule does not give: round 4 without the other setting's run, the comparison with another setting of round 1
+    for rnd, folder, name, env in (("4", "round4", "make-round4", runs), ("cmp", "comparison", "make-comparison", {**runs, "ROUND4_RUN": f"{c.d}/r4"})):
+        code, calls, err = l.launch(rnd, **env); assert code == 0 and calls.count("ec2 run-instances") == 2, err
+        f = l.repo / "configs" / folder / "trials"; good = f.read_text()
+        f.write_text(good.replace(ROUND4[1], f'tokio-final|{REL}|tokio-knob|{K}"event_interval":1}}')); assert f.read_text() != good
+        r4.main(["check", "round4" if rnd == "4" else "comparison", str(f)]); code, calls, err = l.launch(rnd, **env)
+        assert code == 1 and not calls and f"REFUSED: configs/{folder}/trials is not what scripts/round4_trials.py {name} writes from these reports" in err, err
+        f.write_text(good)
+    index = c.d / "r3/unpacked/host-1/phase2/results/round3/index.csv"; text = index.read_text(); assert text.endswith(",c\n"); index.write_text(text[:-2] + "d\n")   # the same numbers in another file
+    code, calls, err = l.launch("4", **runs); assert code == 1 and not calls and "configs/round4/trials is not what" in err, err
+
+
+def test_a_launch_of_the_comparison_after_a_round_that_failed_twice(case, tmp_path):
+    c = case(); (tmp_path / "git").mkdir(); l = Launcher(tmp_path / "git"); l.put("round3", c.t3); a, b = half(c.d, "art2-a", 0), half(c.d, "art2-b", 1)
+    c.call("make-comparison", *given(c, 1, 2), *failed(3, a, b)); assert c.code == 0, c.said
+    l.put("comparison", c.out, c.dec); env = {"ROUND1_RUN": f"{c.d}/r1", "ROUND2_RUN": f"{c.d}/r2"}
+    code, calls, err = l.launch("cmp", **env, FAILED_ROUND="3", FAILED_RUNS=f"{a} {b}"); assert code == 0 and calls.count("ec2 run-instances") == 2, err
+    code, calls, err = l.launch("cmp", **env); assert code == 1 and not calls and "round 3 is needed" in err, err
