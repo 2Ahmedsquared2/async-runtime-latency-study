@@ -1,11 +1,13 @@
 """scripts/publish_results.sh copies a collected run to a results branch, or refuses before it writes anything.
 Every run folder, and every private value planted in one, is made up. The values are put together from pieces, so that none of them
 stands in this file. No real collected run is read."""
-import gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest, zipfile
+import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import round1_report_test as collected
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import publish_results as script
 OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
 KINDS = {"round1": "r1", "round2": "r2", "comparison": "cmp"}
@@ -25,6 +27,12 @@ INTERNAL, PUBLIC = "made-up-name.example." + "compute.internal", "ec2" + f"-{DAS
 BUCKET = "-".join(["made", "up", "bucket", "name"])
 ACCESS_KEYS = ["".join([a, "IA", "MADEUP7", "MADEUP7", "XY"]) for a in ("AK", "AS")]
 TOKENS = ["-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----", "aws_secret" + "_access_key=made-up", "gh" + "p_" + "a1B2" * 9, "github" + "_pat_" + "a1B2" * 20]
+LABEL = "Secret" + "Access" + "Key"
+DASHED = "-".join(["1111", "2222", "3333"])
+SERIAL = "vol" + "0123456789abcdef0"
+MAC = ":".join(["0a", "1b", "2c", "3d", "4e", "5f"])
+LOGIN = "@".join(["someone", "made-up-mac"])
+PRIVATE = ["Made-Up-" + "Role", ":".join(["Made", "Up", "Profile"]), "made up" + "+key/pair", "made" + "?>?>?>" + "up"]   # the file for --private-values
 
 
 def write(path, text):
@@ -43,6 +51,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.d = os.path.realpath(t.name)
         self.dest = self.checkout("dest", "results-test"); self.make("round1", 1)
+        self.values = os.path.join(self.d, "values"); write(self.values, "\n".join(PRIVATE) + "\n"); os.chmod(self.values, 0o600)
 
     def checkout(self, name, branch, email=NOREPLY):
         d = os.path.join(self.d, name); subprocess.run(["git", "init", "-q", "-b", branch, d], check=True)
@@ -79,8 +88,17 @@ class Case(unittest.TestCase):
         with open(os.path.join(self.run_dir, name), "a") as fh: fh.write(text)
 
     def publish(self, *more, dest=None, state=True, env=None):
-        a = ["--state", self.state] if state else []
+        a = (["--state", self.state] if state else []) + (["--private-values", self.values] if self.values else [])
         return subprocess.run(["bash", SCRIPT, self.run_dir, dest or self.dest, *a, *more], cwd=self.d, capture_output=True, text=True, env=env)
+
+    def hook(self, name, body, dest=None):
+        f = os.path.join(dest or self.dest, ".git/hooks", name); write(f, "#!/bin/sh\nset -e\n" + body + "\n"); os.chmod(f, 0o755)
+
+    def fake_git(self, when, body):
+        """An environment whose `git` runs body once, right before the first `git -C DIR <when>`."""
+        bin_dir, done = os.path.join(self.d, "bin"), os.path.join(self.d, "fake-git-ran"); f = os.path.join(bin_dir, "git")
+        write(f, f'#!/bin/sh\nif [ "$3" = {when} ] && [ ! -e "{done}" ]; then : > "{done}"; {body}; fi\nexec "{shutil.which("git")}" "$@"\n'); os.chmod(f, 0o755)
+        return {**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
 
     def snapshot(self, d): return files(d), git(d, "rev-parse", "HEAD"), git(d, "status", "--porcelain", "--ignored")
 
@@ -278,6 +296,146 @@ class Private(Case):
         self.refused("partial-host-1/DONE", "bucket", secret=BUCKET, more=["--incomplete"])
 
 
+    def test_shapes_that_carry_no_usual_label(self):
+        """In a report, in the JSON file of a run, and in a file name."""
+        run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
+        for secret, kind in ((DASHED, "AWS account id"), (SERIAL, "AWS resource id"), (MAC, "MAC address"), (MAC.replace(":", "-").upper(), "MAC address"),
+                             (LOGIN, "user and host name"), (LABEL, "key or token"), ("_".join(["secret", "access", "key"]), "key or token")):
+            with self.subTest(kind):
+                self.put("report/VERDICTS.md", f"made up {secret}, x\n"); self.refused("report/VERDICTS.md:1", kind, secret=secret); self.put("report/VERDICTS.md", "x\n")
+                self.put(run, json.dumps({"x": f"_{secret}"})); self.refused("spawn/rep1.json:1", kind, secret=secret); self.put(run, "{}")
+                f = f"report/x-{secret}.md"; self.put(f, "x\n"); self.refused(kind + " in the file name", secret=secret); os.remove(os.path.join(self.run_dir, f))
+
+    def test_text_that_only_looks_like_one_of_those_shapes(self):
+        for text in ("2025-12-14-06-49-10", "06:49:10", "x @ 100", "rate@100", "a1111-2222-33334", "vol01234567+", "@media print", "access key"):
+            with self.subTest(text): self.assertEqual(script.findings({"report/x.md": text.encode()}, script.RULES), [])
+
+
+class PrivateValues(Case):
+    def rules(self): return script.private_rules(script.Path(self.values))
+
+    def test_every_form_of_every_value_is_found_and_never_shown(self):
+        def b64(v, before): return base64.b64encode(b"\xff" * before + v.encode() + b"\xff\xff").decode()
+        for n, v in enumerate(PRIVATE, 1):
+            bare = v.replace("-", "").replace(":", "")
+            forms = {"as it is": v, "bare": bare, "upper": v.upper(), "lower": v.lower(), "bare upper": bare.upper(), "reversed": v[::-1], "reversed bare": bare[::-1].lower(),
+                     "hex": v.encode().hex(), "hex upper": v.encode().hex().upper(), "hex of bare": bare.encode().hex(), "hex of lower": v.lower().encode().hex(), "hex with colons": v.encode().hex(":"),
+                     "url": urllib.parse.quote(v, safe=""), "url plus": urllib.parse.quote_plus(v), "url, every character": "".join(f"%{b:02x}" for b in v.encode()),
+                     **{f"base64 at {o}": b64(v, o) for o in range(4)}, **{f"base64 of bare at {o}": b64(bare, o) for o in range(3)}, **{f"base64 of upper at {o}": b64(v.upper(), o) for o in range(3)},
+                     **{f"url-safe base64 at {o}": base64.urlsafe_b64encode(b"\xfb\xff"[:o] + v.encode()).decode() for o in range(3)}}
+            for form, text in forms.items():
+                for name in ("report/x.md", "host-0/phase1/a/b/c/rep1.json"):
+                    with self.subTest(f"value {n}, {form}, {name}"):
+                        found = script.findings({name: f"clean\nx{text}x\n".encode()}, self.rules()); self.assertEqual(found, [f"{name}:2: private value (line {n} of the values file)"])
+
+    def test_a_clean_histogram_is_no_private_value(self):
+        self.assertEqual(script.findings({"x.json": (HEX + BASE64).encode()}, self.rules()), [])
+
+    def test_in_a_file_stops_the_publish(self):
+        for name in ("report/VERDICTS.md", self.at("aws-unpinned/tokio-base/spawn/rep1.json"), self.at("env.txt")):
+            with self.subTest(name):
+                self.put(name, f"x\n{PRIVATE[0].upper()}\n"); self.refused(name.replace("unpacked/", "").replace("results/round1/", "") + ":2: private value", secret=PRIVATE[0]); self.make("round1", 1)
+
+    def test_in_a_file_name_or_a_path(self):
+        for name in (f"report/{PRIVATE[0]}.md", f"report/{PRIVATE[0]}/x.md", self.at(f"aws-unpinned/{PRIVATE[0].lower()}/spawn/rep1.json")):
+            with self.subTest(name): self.put(name, "x\n"); self.refused("private value", "in the file name", secret=PRIVATE[0]); shutil.rmtree(self.run_dir); self.make("round1", 1)
+        self.put("report/made up+key/pair.md", "x\n"); self.refused("private value", "in the file name", secret="made up+key")   # over two parts of the path
+
+    def test_in_the_commit_message(self):
+        """The message has the round and the run id. The run id is in the path too, so a value that only the message has is used."""
+        write(self.values, "run " + self.id + ", 2 hosts\n"); self.refused("the commit message", "private value", secret="run " + self.id)
+
+    def test_in_the_reason_and_in_the_branch_name(self):
+        self.refused("NOTE.md", "private value", secret=PRIVATE[0], state=False, more=["--no-bucket-check", f"ask {PRIVATE[0]}"])
+        self.refused("branch", "private value", secret=PRIVATE[0], dest=self.checkout("named", f"results-{PRIVATE[0]}"))
+
+    def test_the_bucket_name_is_compared_in_the_same_forms(self):
+        for text in (BUCKET.replace("-", ""), BUCKET[::-1], base64.b64encode(b"x" + BUCKET.encode()).decode(), BUCKET.encode().hex()):
+            self.put("report/VERDICTS.md", text + "\n"); self.refused("report/VERDICTS.md:1: bucket name", secret=text)
+
+    def test_the_file_is_needed(self):
+        self.values = None; self.refused("--private-values")
+
+    def test_a_file_that_is_not_there_is_empty_or_is_not_text(self):
+        for text, says in (("", "empty"), (" \n\n", "empty"), (b"\xff\xfe\x00", "UTF-8"), ("xyz\n", "too short to compare: line 1"), ("fine-value\n\n-:-:-\n", "too short to compare: line 3")):
+            with self.subTest(says): write(self.values, text); self.refused("values file", says)
+        os.remove(self.values); self.refused("values file", "not there"); os.mkdir(self.values); self.refused("values file")
+
+    def test_a_file_that_others_can_read(self):
+        for mode in (0o640, 0o604, 0o644, 0o620): os.chmod(self.values, mode); self.refused("values file", "chmod 600", secret=PRIVATE[0])
+
+    def test_a_file_inside_a_checkout_also_behind_a_link_and_in_a_linked_worktree(self):
+        tree = os.path.join(self.d, "tree"); git(self.dest, "worktree", "add", "-q", "-b", "results-tree", tree); out = self.checkout("clean", "results-clean")
+        for d in (self.dest, os.path.join(self.dest, "a/b"), os.path.join(self.dest, ".git"), tree):
+            with self.subTest(d):
+                f = os.path.join(d, "values"); write(f, PRIVATE[0] + "\n"); os.chmod(f, 0o600); self.values = f; self.refused("values file", "git checkout", secret=PRIVATE[0], dest=out)
+                self.values = os.path.join(self.d, "link"); os.symlink(f, self.values); self.refused("values file", "git checkout", secret=PRIVATE[0], dest=out); os.remove(self.values)
+
+
+class LinearTime(unittest.TestCase):
+    def test_a_long_line_takes_well_under_a_second(self):
+        """Lines that made a rule start again at each character: 6 s for the first one before the rules were changed."""
+        for text in ("arn:a:" * 8000, "0123456789abcdef" * 3000, "a" * 24000 + ":" + "b" * 24000, "a:" * 5 + "g:" * 24000, ":" * 48000, "g:::1:" * 8000, "a@" * 24000, "a@" + "1" * 48000,
+                     "-----BEGIN " * 4400, "0a:" * 4 + "x" + "0a-" * 16000, "1111-2222-" * 4800, "%41" * 16000, "account" * 7000):
+            with self.subTest(text[:12]):
+                start = time.perf_counter(); script.findings({"report/x.md": text.encode()}, script.RULES); self.assertLess(time.perf_counter() - start, 0.8)
+
+    def test_an_account_number_far_behind_in_an_arn_is_still_seen(self):
+        self.assertIn("report/x.md:1: AWS account id", script.findings({"report/x.md": f"{'arn:a:' * 8000}{ACCOUNT}/x".encode()}, script.RULES))
+
+
+class Whole(Case):
+    """Whole publishes in a throwaway repo in which something changes files behind the script's back."""
+    def stopped(self, *says, secret=None, dest=None):
+        """The commit is there and is not undone, and the script says so."""
+        d = dest or self.dest; old = git(d, "rev-parse", "HEAD"); p = self.publish(dest=d); said = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, said); self.assertNotIn("Traceback", said); self.assertNotIn("Nothing was published", said); self.assertNotIn(" push origin ", said)
+        for s in ("STOPPED", "not undone", *says): self.assertIn(s, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), said.lower())
+        self.assertNotEqual(git(d, "rev-parse", "HEAD"), old); self.assertTrue(os.path.isfile(os.path.join(d, "results/round1", self.id, "NOTE.md"))); return p
+
+    def test_a_hook_that_adds_a_file(self):
+        self.hook("pre-commit", "echo x > added.txt; git add added.txt"); self.stopped("added.txt")
+
+    def test_a_hook_that_adds_a_file_with_a_private_name(self):
+        self.hook("pre-commit", f"echo x > '{PRIVATE[0]}'; git add ."); self.stopped("private value", secret=PRIVATE[0])
+
+    def test_a_hook_that_changes_a_file(self):
+        self.hook("pre-commit", f"echo {INSTANCE} >> results/round1/{self.id}/report/VERDICTS.md; git add results -f"); self.stopped("report/VERDICTS.md", secret=INSTANCE)
+
+    def test_a_hook_that_takes_a_file_out_or_makes_it_a_program(self):
+        f = f"results/round1/{self.id}/report/VERDICTS.md"
+        self.hook("pre-commit", f"git rm -q --cached {f}"); self.stopped("report/VERDICTS.md")
+        d = self.checkout("two", "results-two"); self.hook("pre-commit", f"git update-index --chmod=+x {f}", d); self.stopped("report/VERDICTS.md", dest=d)
+
+    def test_a_hook_that_changes_the_message(self):
+        self.hook("commit-msg", f'echo "by {EMAIL}" >> "$1"'); self.stopped("the commit message", secret=EMAIL)
+
+    def test_a_hook_that_makes_a_commit_of_its_own(self):
+        self.hook("post-commit", "[ -e .git/once ] && exit 0; : > .git/once; git commit -q --allow-empty -m more"); self.stopped("more than one commit")
+
+    def test_a_hook_that_changes_the_author(self):
+        self.hook("post-commit", f"[ -e .git/once ] && exit 0; : > .git/once; git commit -q --amend --no-edit --author 'x <{EMAIL}>'"); self.stopped("address", secret=EMAIL)
+
+    def test_a_hook_that_commits_and_then_fails(self):
+        self.hook("pre-commit", "[ -e .git/once ] && exit 0; : > .git/once; git commit -q -m other; exit 1"); self.stopped("git commit")
+
+    def test_a_hook_that_changes_nothing_is_no_problem(self):
+        self.hook("pre-commit", ": > .git/hook-ran"); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr); self.assertTrue(os.path.exists(os.path.join(self.dest, ".git/hook-ran")))
+
+    def test_a_source_file_changed_between_the_check_and_the_copy(self):
+        """The first git command comes after the check and before the copy. What is committed is what was checked."""
+        name = "host-1/phase1/env.txt"; source = os.path.join(self.run_dir, self.at("env.txt"))
+        with open(source) as fh: checked = fh.read()
+        p = self.publish(env=self.fake_git("rev-parse", f"echo {INSTANCE} >> '{source}'")); self.assertEqual(p.returncode, 0, p.stderr)
+        with open(source) as fh: self.assertIn(INSTANCE, fh.read())
+        base = f"results/round1/{self.id}"; self.assertEqual(git(self.dest, "show", f"HEAD:{base}/{name}"), checked); self.assertNotIn(INSTANCE, git(self.dest, "show", "HEAD"))
+        self.assertIn(f"{hashlib.sha256(checked.encode()).hexdigest()}  {name}\n", git(self.dest, "show", f"HEAD:{base}/SHA256SUMS"))
+
+    def test_a_copy_changed_before_git_takes_it(self):
+        copy = os.path.join(self.dest, "results/round1", self.id, "host-1/phase1/env.txt"); self.refused("env.txt", "byte for byte", secret=INSTANCE, env=self.fake_git("add", f"echo {INSTANCE} >> '{copy}'"))
+
+
 class Refused(Case):
     def test_a_destination_that_is_no_checkout(self):
         d = os.path.join(self.d, "plain"); os.mkdir(d); p = self.publish(dest=d); self.assertNotEqual(p.returncode, 0); self.assertIn("git checkout", p.stderr); self.assertEqual(files(d), [])
@@ -355,7 +513,7 @@ class Local(Case):
             write(os.path.join(bin_dir, name), f'#!/bin/sh\nprintf "%s\\n" "{name} $3" >> "{log}"\n' + (f'exec "{shutil.which("git")}" "$@"\n' if name == "git" else "")); os.chmod(os.path.join(bin_dir, name), 0o755)
         p = self.publish(env={**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}); self.assertEqual(p.returncode, 0, p.stderr)
         with open(log) as fh: called = set(fh.read().splitlines())
-        self.assertIn("git commit", called); self.assertLessEqual(called, {f"git {c}" for c in ("rev-parse", "symbolic-ref", "var", "ls-files", "diff", "add", "commit")})
+        self.assertIn("git commit", called); self.assertLessEqual(called, {f"git {c}" for c in ("rev-parse", "symbolic-ref", "var", "ls-files", "diff", "add", "commit", "diff-tree", "cat-file")})
 
 
 if __name__ == "__main__": unittest.main()
