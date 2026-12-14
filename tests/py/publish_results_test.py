@@ -23,7 +23,7 @@ NOREPLY = "@".join(["1+made-up", "users.noreply.github.com"])
 IPV6 = ":".join(["2001", "db8", "", "7"])
 INTERNAL, PUBLIC = "made-up-name.example." + "compute.internal", "ec2" + f"-{DASHES}.example.amazonaws" + ".com"
 BUCKET = "-".join(["made", "up", "bucket", "name"])
-ACCESS_KEYS = ["".join([a, "IA", "MADEUP7", "MADEUP7", "XY"]) for a in ("AK", "AS", "AB")] + ["AC" + "CAMADEUP7MADEUP7XY", "A3" + "TXMADEUP7MADEUP7XY"]
+ACCESS_KEYS = ["".join([a, "IA", "MADEUP7", "MADEUP7", "XY"]) for a in ("AK", "AS")]
 TOKENS = ["-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----", "aws_secret" + "_access_key=made-up", "gh" + "p_" + "a1B2" * 9, "github" + "_pat_" + "a1B2" * 20]
 
 

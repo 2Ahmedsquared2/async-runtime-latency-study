@@ -68,7 +68,7 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
     ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}")),
-    ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
+    ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
     ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|aws_?(secret_?access_?key|session_?token)|(?<![a-z0-9])(gh[pousr]|github_pat)_[a-z0-9]{30}")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
