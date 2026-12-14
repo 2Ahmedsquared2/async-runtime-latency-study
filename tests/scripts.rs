@@ -21,7 +21,6 @@ fn run(name: &str) {
 #[test] fn runner_order() { run("runner_order.sh"); }
 #[test] fn runner_matrix_cells() { run("runner_matrix_cells.sh"); }
 #[test] fn env_capture_no_ids() { run("env_capture_no_ids.sh"); }
-#[test] fn aws_run_terminates() { run("aws_run_terminates.sh"); }
 #[test] fn knob_sweep_index() { run("knob_sweep_index.sh"); }
 #[test] fn knob_sweep_skip_and_status() { run("knob_sweep_skip_and_status.sh"); }
 #[test] fn knob_sweep_missing_binary() { run("knob_sweep_missing_binary.sh"); }

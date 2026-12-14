@@ -17,7 +17,7 @@ PIN="taskset -c 1" scripts/run_matrix.sh      # pinned
 
 Knobs are environment variables: `RUNS`, `WARMUP_S`, `MEASURE_S`, `HOST_LABEL`, `PIN`, `SEED`. Output goes to `data/<host_label>/<pinned|unpinned>/` with `environment.json`, `order.txt`, `seed.txt`, `steal.csv` and one JSON per run. If it gets interrupted, run the same command again and it picks up where it stopped.
 
-`scripts/aws_run.sh` launches one on-demand instance that runs the matrix through `user_data.sh` and terminates itself.
+`scripts/round2_launch.sh` starts the AWS runs (`docs/round2-plan.md`). It prints a plan and launches nothing by default.
 
 ## Data
 
@@ -25,7 +25,6 @@ Knobs are environment variables: `RUNS`, `WARMUP_S`, `MEASURE_S`, `HOST_LABEL`, 
 
 ## Known limits
 
-- `aws_run.sh` doesn't bring results back yet. They sit in `/tmp/results.tgz` on the instance until it shuts down. This needs an S3 upload or an SSM pull before any AWS run is worth paying for.
 - The pinned variant only pins the whole process to a CPU set. Runtime worker threads aren't pinned one by one.
 - On Tokio, `timer100us` measures Tokio's timer granularity (about 1 ms), not a 100 us timer: Tokio rounds sleeps up to its 1 ms wheel tick, so read that cell as granularity overshoot, not runtime quality.
 - On smol, `spawn` and `fanout` cross threads: tasks go to the global executor's worker threads, so those cells include a cross-thread handoff that the single-threaded runtimes don't pay.

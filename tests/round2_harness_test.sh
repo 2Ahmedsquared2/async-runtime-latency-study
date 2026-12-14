@@ -152,4 +152,6 @@ rm $q/aws.log; env Q=$q PATH=$q/bin:$PATH RUN_ID=$id $L teardown >/dev/null
 [ "$(grep '^Name=' $q/aws.log)" = "Name=tag:run-id,Values=$id"$'\n''Name=instance-state-name,Values=pending,running,stopping,stopped' ] || fail "teardown filter: $(cat $q/aws.log)"
 ! grep -Eq 'tag:(project|round)' $q/aws.log && grep -qx inst-of-this-run $q/aws.log || fail "teardown: $(cat $q/aws.log)"
 rm -rf $q
+# B21, B22: the one script that starts a host is the launcher whose hosts have a deadline, a pinned commit and an upload
+[ "$(grep -l 'run-instances' scripts/*.sh)" = $L ] || fail "other launchers: $(grep -l 'run-instances' scripts/*.sh | tr '\n' ' ')"
 echo OK-ROUND1
