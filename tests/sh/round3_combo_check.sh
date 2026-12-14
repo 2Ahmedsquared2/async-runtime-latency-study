@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# scripts/round3_combo_check.sh with a fake binary: it runs every pair the table allows and one line with all settings that go
+# together, never a listed pair; it writes one CSV row per run and ends non-zero when an allowed pair is refused.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"; s="$root/scripts/round3_combo_check.sh"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/r3combo.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
+fail() { echo "FAIL: $1" >&2; exit 1; }
+cd "$tmp"; mkdir -p target/release target/release-mimalloc
+# The fake refuses as Linux 6.1 does: SQPOLL with COOP_TASKRUN. FAKE_REFUSE is a runtime it refuses when two keys are set.
+cat > target/release/async-runtime-latency <<'EOF'
+#!/usr/bin/env bash
+echo "$1|$2|$3|$4|${ARL_KNOBS:-}|${SMOL_THREADS:-}" >> "$FAKE_LOG"
+case "${ARL_KNOBS:-}" in *coop_taskrun*sqpoll*|*sqpoll*coop_taskrun*) echo "NOT RUN" >&2; exit 3 ;; esac
+case "$1|${ARL_KNOBS:-}" in "${FAKE_REFUSE:-none}|"*,*) echo "NOT RUN" >&2; exit 3 ;; esac
+[ "${FAKE_SILENT:-}" = 1 ] || echo '{}' > "$5"
+EOF
+chmod +x target/release/async-runtime-latency
+export FAKE_LOG="$tmp/log"
+
+# No binary of the mimalloc build: stop before the first run.
+rc=0; OUT=none.csv RUNTIMES=compio-knob bash "$s" > out 2>&1 || rc=$?
+[ "$rc" = 2 ] && [ ! -e none.csv ] && [ ! -e log ] || fail "missing binary: exit $rc, $(cat out)"
+cp target/release/async-runtime-latency target/release-mimalloc/
+
+# --plan counts and starts nothing.
+bash "$s" --plan > plan; [ ! -e log ] || fail "--plan started a run"
+grep -Eq '^[0-9]+ runs, about [0-9]+ s$' plan || fail "plan: $(cat plan)"
+
+OUT=ok.csv RUNTIMES="monoio-knob uring-fixed" bash "$s" > out 2>&1 || fail "all accepted, but: $(tail -3 out)"
+[ "$(head -1 ok.csv)" = "runtime,trial_a,trial_b,workload,exit,accepted|refused" ] || fail "header: $(head -1 ok.csv)"
+runs="$(sed -n 's/^\([0-9]*\) runs, about.*/\1/p' out)"
+[ "$runs" = "$(wc -l < log | tr -d ' ')" ] && [ "$runs" = "$(($(wc -l < ok.csv) - 1))" ] || fail "$runs runs announced, not as many started or written"
+[ "$(head -1 out)" = "$runs runs, about $runs s" ] || fail "the count is not printed first: $(head -1 out)"
+[ "$(grep -c '^monoio-knob,monoio-pin1,monoio-legacy,' ok.csv)" = 4 ] || fail "a pair does not run on the four workloads"
+! grep -E '^monoio-knob,(monoio-coop,monoio-defer|monoio-legacy,monoio-sqpoll1|monoio-pin1,monoio-pin3),' ok.csv || fail "a listed pair or two values of one setting were run"
+grep '^monoio-knob,monoio-sqpoll,\|,monoio-sqpoll,' ok.csv | grep -q monoio-pin1 || fail "a setting of round 2 only is not paired"
+[ "$(grep '^uring-fixed,' ok.csv)" = "uring-fixed,all,uring-regbuf,echo64,0,accepted" ] || fail "uring-fixed: $(grep '^uring-fixed,' ok.csv)"
+[ "$(grep -c '^monoio-knob,all,[a-z0-9+-]*,' ok.csv)" = 4 ] || fail "no line with all settings"
+grep '^monoio-knob,all,' ok.csv | grep -q 'monoio-singleissuer.*monoio-cq4096.*monoio-mimalloc' || fail "the line with all settings is not the largest set"
+grep -q '^monoio-knob|spawn|0|1|' log || fail "not started with no warm-up and 1 s"
+
+# An allowed pair that the kernel refuses: every run is still made, the exit is 1 and the pair is named.
+rc=0; OUT=bad.csv RUNTIMES=glommio-knob FAKE_REFUSE=glommio-knob bash "$s" > out 2>&1 || rc=$?
+[ "$rc" = 1 ] || fail "refused pair: exit $rc"
+grep -q '^glommio-knob,glommio-ring32,glommio-iomem2m,echo64,3,refused$' bad.csv || fail "no refused row"
+grep -q 'refused: glommio-knob glommio-ring32 glommio-iomem2m' out || fail "the refused pair is not named"
+[ "$(sed -n 's/^\([0-9]*\) runs, about.*/\1/p' out)" = "$(($(wc -l < bad.csv) - 1))" ] || fail "stopped at the first refusal"
+
+# Exit 0 without a result is not accepted; an old CSV is never written over; an unknown runtime is an error.
+rc=0; OUT=silent.csv RUNTIMES=uring-fixed FAKE_SILENT=1 bash "$s" > out 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q ',0,refused$' silent.csv || fail "a run without a result was accepted"
+rc=0; OUT=ok.csv bash "$s" > out 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "wrote over ok.csv"
+rc=0; OUT=x.csv RUNTIMES=nope bash "$s" > out 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "unknown runtime: exit $rc"
+echo "ok: round3_combo_check"
