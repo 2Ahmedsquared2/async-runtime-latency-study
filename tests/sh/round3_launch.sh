@@ -39,7 +39,7 @@ if os.path.exists(os.environ["Q"] + "/clash"): sys.exit("made-up reason: two val
 P
 file_of() { case $1 in cmp) echo configs/comparison/trials ;; *) echo "configs/round$1/trials" ;; esac; }
 B=target/release/async-runtime-latency
-good() { rm -f "$Q/clash"; cp "$Q/checker" "$CHECKER"
+good() { local r; rm -f "$Q/clash"; cp "$Q/checker" "$CHECKER"
   for r in 3 4 cmp; do mkdir -p "$(dirname "$R/$(file_of $r)")"
     printf '%s\n' '# made up' '# contrast: tokio-x|tokio-base' '# contrast: smol-base|tokio-base' "tokio-base|$B|tokio-knob|A=1" "tokio-x|$B|tokio-knob|A=2" "smol-base|$B|smol|" "# NOT RUN (made up): smol-off|$B|smol|" > "$R/$(file_of $r)"; done; }
 good
