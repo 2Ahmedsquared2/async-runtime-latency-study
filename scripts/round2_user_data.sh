@@ -11,24 +11,30 @@ MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
 upload() {
-  tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null
+  # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
+  tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
   for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
 # Per-trial upload: knob_sweep.sh calls this after each trial so a lost host loses at most one trial.
+# partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
+# An empty .err is not sent, so a good trial still costs two uploads.
 cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
 d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
-  [ -f "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
+  [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
 done
+# a failed tar is not sent: the good partial.tgz from the trial before stays
+cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt &&
+  aws s3 cp /tmp/partial.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/partial.tgz" --only-show-errors || true
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
 export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round$ROUND/status.txt
 # DONE is written from the EXIT trap, so a failed step (set -e) still produces results + DONE with its status.
 finish() {
-  rc=$?; set +e
+  rc=$?; set +e; trap '' TERM  # a deadline that comes now must not stop the upload and DONE
   mkdir -p /opt/b/results/round$ROUND; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
@@ -36,6 +42,7 @@ finish() {
   shutdown -h now
 }
 trap finish EXIT
+trap 'exit 143' TERM  # the deadline shutdown; without it DONE says exit=0 for a sweep that was cut off
 if [ ! -f "$MARK" ]; then
   date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"
   shutdown -h +${MAX_RUN_MIN:-600}
@@ -49,14 +56,26 @@ else
 fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
+  # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
+  echo "host_index=$HOST_INDEX sha=$GIT_SHA" > /tmp/STARTED; ok=0
+  for i in 1 2 3 4 5 6; do aws s3 cp /tmp/STARTED "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/STARTED" && { ok=1; break; }; sleep 10; done
+  [ $ok = 1 ] || { echo "round2: cannot write to the results bucket; stopping before the build" >&2; exit 3; }
   dnf install -y git gcc python3 util-linux grubby
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.88.0}"
   source /root/.cargo/env
-  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA" && [ "$(git rev-parse HEAD)" = "$GIT_SHA" ]
+  # One command per line: under set -e a failure before the last && of a list does not stop the script.
+  git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b
+  cd /opt/b
+  git checkout "$GIT_SHA"
+  head=$(git rev-parse HEAD)
+  [ "$head" = "$GIT_SHA" ]
   cargo build --release --locked
-  cargo build --release --locked --features mimalloc --target-dir target/mm-build && mkdir -p target/release-mimalloc && cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
-  mkdir -p results/round$ROUND; { echo "sha=$GIT_SHA"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
+  cargo build --release --locked --features mimalloc --target-dir target/mm-build
+  mkdir -p target/release-mimalloc
+  cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
+  mkdir -p results/round$ROUND; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
+  # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
@@ -72,7 +91,10 @@ ExecStart=/bin/bash /opt/round2_user_data.sh
 WantedBy=multi-user.target
 UNIT
   systemctl enable round2-phase2.service
-  touch "$MARK"; trap - EXIT; PHASE_KEY=phase1 upload; reboot; exit 0
+  # The trap stays until the upload is through: if it fails, finish writes DONE and shuts down instead of idling.
+  PHASE_KEY=phase1; upload
+  touch "$MARK"; trap - EXIT; reboot || finish
+  exit 0
 fi
 cd /opt/b
 if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
