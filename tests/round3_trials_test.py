@@ -154,6 +154,14 @@ def test_a_dropped_setting_drops_no_other_and_brings_no_value_back(tmp_path):
     assert m.fate("monoio-defer-taskrun").startswith("dropped, cannot be combined with monoio-sqpoll1") and m.fate("monoio-singleissuer").startswith("on"), (m.p, m.text)
 
 
+def test_links_are_followed_through_a_chain(tmp_path):
+    # singleissuer - defer-taskrun - coop-taskrun: the first and the last are linked only through the one in the middle, which has the most cells
+    two = {(k, w, "aws-unpinned"): both(.8) for k, n in (("monoio-defer-taskrun", 3), ("monoio-coop-taskrun", 2)) for w in WLS[:n]}
+    m = Made(tmp_path, {("monoio-singleissuer", "spawn"): both(.8)}, two); assert list(m.env) == ["monoio-base", "monoio-all"], (m.p, m.text)
+    assert '"defer_taskrun":true' in m.env["monoio-all"] and m.fate("monoio-defer-taskrun").startswith("on"), m.text
+    for k in ("monoio-singleissuer", "monoio-coop-taskrun"): assert m.fate(k).startswith("dropped, cannot be combined with monoio-defer-taskrun"), m.text
+
+
 def test_settings_of_two_rounds_that_cannot_be_combined_are_compared_on_the_unpinned_pass(tmp_path):
     # All cells: coop-taskrun has 3 against 2 of sqpoll1. Unpinned cells only: 1 against 2
     one = {("monoio-sqpoll1", "spawn"): both(.8), ("monoio-sqpoll1", "wake"): both(.8)}
@@ -290,6 +298,8 @@ tokio-all|{MIM}|tokio-knob|ARL_KNOBS={{"flavor":"multi_thread","event_interval":
     ("# contrast", f' #x|{REL}|tokio-knob|LD_PRELOAD=/tmp/x.so\n# contrast', "space"),              # a comment here, a trial for knob_sweep.sh
     ("# contrast", f"\t#x|{REL}|tokio-knob|\n# contrast", "space"), ("# contrast", "  \n# contrast", "space"),
     ("# contrast", " # contrast", "space"), ('"event_interval":1}\n', '"event_interval":1}\f# x\n', "character"),
+    ('"event_interval":1}\n', '"event_interval":1}\r#;PROBE_NEVER_REGISTERED=1\n', "carriage return"),      # one line for knob_sweep.sh, not two
+    ("# contrast", "# x\ry\n# contrast", "carriage return"), ("|tokio-base\n", "|tokio-base\r\n", "carriage return"),
     ("tokio-base|" + REL, "tokio-other|" + REL, "-base")])
 def test_check(tmp_path, old, new, why):
     f = tmp_path / "trials"; f.write_text(GOOD.replace(old, new, 1) if old else GOOD)

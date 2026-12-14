@@ -34,6 +34,7 @@ def parse(text, where):
     """{name: Trial} of the active lines."""
     out = {}
     for l in text.split("\n"):                                       # lines as knob_sweep.sh and the launcher read them
+        if "\r" in l: die(f"{where}: a carriage return, which ends a line for some readers and not for knob_sweep.sh: {l!r}")
         if l[:1].isspace(): die(f"{where}: a line that begins with a space, which would not be read as a comment or an empty line everywhere: {l!r}")
         if not l or l.startswith("#"): continue
         if not re.fullmatch(r"[ -~]+", l): die(f"{where}: a character that is not plain ASCII: {l!r}")
@@ -55,7 +56,7 @@ def parse(text, where):
     return out
 
 def read(path):
-    with open(path) as fh: return fh.read()
+    with open(path, newline="") as fh: return fh.read()              # a carriage return stays one, so parse() sees it
 
 def known(files):
     """The trials of the rounds already run, in order. One name means one line in all of them."""

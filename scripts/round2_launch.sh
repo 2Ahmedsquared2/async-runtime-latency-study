@@ -13,6 +13,8 @@
 #      ROUND (2; 1 = configs/round1/screening.trials, 3 and 4 = configs/round<N>/trials, cmp = configs/comparison/trials),
 #      rounds 3, 4 and cmp have registered numbers instead of the defaults here (registered, below), and a trials file that
 #      scripts/round3_trials.py must pass; with cmp, host i gets SEED+i, so each host has its own order
+#      ROUND1_REPORT, ROUND2_REPORT (launch of round 3 only): the committed VERDICTS.md of each round, as a path in the repository. The trials file and
+#      configs/round3/decisions.md must be what scripts/round3_trials.py make writes from them
 #      PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
@@ -84,13 +86,31 @@ trials_ready() { local why name="round $ROUND" py=scripts/round3_trials.py; [ "$
   python3 $py check "$TRIALS" >&2 || no "$py does not pass $TRIALS"; }
 # Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
 # decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
-as_registered() { local f page=docs/round3-registration.md line
-  for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py $page; do
+as_registered() { local f v page=docs/round3-registration.md line more=()
+  if [ "$ROUND" = 3 ]; then
+    for v in ROUND1_REPORT ROUND2_REPORT; do [ -n "${!v:-}" ] || no "set $v to the path of the committed VERDICTS.md of that round"; done
+    more=($DECISIONS "$ROUND1_REPORT" "$ROUND2_REPORT")
+  fi
+  for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
+    scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
-  done <<<"$DEVIATIONS"; }
+  done <<<"$DEVIATIONS"
+  [ "$ROUND" != 3 ] || made_again; }
+# Round 3: make runs again on the reports just compared with the commit, and only the "Made by" line may differ. Text after the decisions list is
+# taken, because the registration adds the numbers for round 4 there. A subshell, so that its trap leaves the one of the launch alone.
+DECISIONS=configs/round3/decisions.md
+made_again() ( py=scripts/round3_trials.py; d=$(mktemp -d "${TMPDIR:-/tmp}/made.XXXXXX"); trap 'rm -rf "$d"' EXIT
+  made_by() { LC_ALL=C sed 's/^\([#-]\) Made by scripts\/round3_trials\.py at commit .*$/\1 Made by/' "$1"; }
+  python3 $py make --round1-report "$ROUND1_REPORT" --round1-trials configs/round1/screening.trials --round2-report "$ROUND2_REPORT" \
+    --round2-trials configs/round2/trials --out "$d/trials" --decisions "$d/decisions" >&2 || no "$py make does not take these reports"
+  [ -f "$d/trials" ] && [ -f "$d/decisions" ] || no "$py make writes no trials file from these reports"
+  made_by "$d/trials" > "$d/want"; made_by "$TRIALS" > "$d/have"
+  diff "$d/have" "$d/want" >&2 || no "$TRIALS is not what $py make writes from these reports"
+  made_by "$d/decisions" > "$d/want"; made_by $DECISIONS | awk -v n="$(wc -l < "$d/want")" 'NR<=n' > "$d/have"
+  diff "$d/have" "$d/want" >&2 || no "$DECISIONS is not what $py make writes from these reports" )
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
 # Every message names the region: "nothing running" in the wrong one leaves the hosts running and paid for.
@@ -183,7 +203,7 @@ case "$VERB" in
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
       S=""; [ "$ROUND" != cmp ] || S=" SEED='$((SEED+i))'"
-      UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS$S"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
+      UD=$(mktemp "${TMPDIR:-/tmp}/user-data.XXXXXX"); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS$S"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
       id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
         --tag-specifications "ResourceType=instance,Tags=[{$TAGS},{Key=host-index,Value=$i}]" \

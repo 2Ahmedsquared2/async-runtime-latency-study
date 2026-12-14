@@ -69,8 +69,8 @@ class Path(unittest.TestCase):
         t = tempfile.TemporaryDirectory(); cls.addClassCleanup(t.cleanup); top = os.path.realpath(t.name); cls.copy = os.path.join(top, "repo")
         # Nothing of the caller's shell may change the plan or reach an account; the same names as in tests/sh/round3_launch.sh.
         drop = ("RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S MEASURE_S "
-                "MEASURE_S_timer1ms MEASURE_S_timer100us INSTANCE_PROFILE RESULTS_BUCKET RETRY_S STATE_DIR").split()
-        cls.env = {k: x for k, x in os.environ.items() if k not in drop and not k.startswith("AWS_")}
+                "MEASURE_S_timer1ms MEASURE_S_timer100us ROUND1_REPORT ROUND2_REPORT INSTANCE_PROFILE RESULTS_BUCKET RETRY_S STATE_DIR").split()
+        cls.env = {k: x for k, x in os.environ.items() if k not in drop and not k.startswith(("AWS_", "GIT_"))}
         cls.env.update(AWS_ENV_FILE="/dev/null", AWS_ENDPOINT_URL="http://127.0.0.1:1", AWS_CONFIG_FILE="/dev/null", AWS_SHARED_CREDENTIALS_FILE="/dev/null",
                        AWS_EC2_METADATA_DISABLED="true")
         for d in ("scripts", "configs"): shutil.copytree(os.path.join(r1.ROOT, d), os.path.join(cls.copy, d), ignore=shutil.ignore_patterns("__pycache__"))
@@ -141,6 +141,37 @@ class Path(unittest.TestCase):
         p = self.run_in_copy("scripts/round2_launch.sh", "plan", ROUND="3"); self.assertNotEqual(p.returncode, 0); self.assertNotIn("PLAN", p.stdout)
         self.assertIn("tokio-all holds tokio-ct and tokio-workers2: no effect: worker_threads does nothing on a current_thread runtime", p.stderr)
         self.assertIn("REFUSED: scripts/round3_trials.py does not pass configs/round3/trials", p.stderr)
+
+    def test_a_launch_takes_only_the_trials_file_that_make_writes(self):
+        """The real launcher and the real make in a git copy; the aws command is a stand-in that writes down its calls."""
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); top = os.path.realpath(t.name); repo, log = os.path.join(top, "repo"), os.path.join(top, "aws.log")
+        url, reports = "https://github.com/2Ahmedsquared2/async-runtime-latency-study", [f"results/round{n}/art2-r{n}-1-1/report/VERDICTS.md" for n in (1, 2)]
+        for d in ("scripts", "configs"): shutil.copytree(os.path.join(self.copy, d), os.path.join(repo, d), ignore=shutil.ignore_patterns("__pycache__"))
+        for f in reports: os.makedirs(os.path.dirname(os.path.join(repo, f))); shutil.copy(os.path.join(self.copy, f), os.path.join(repo, f))
+        os.makedirs(os.path.join(repo, "docs")); shutil.copy(os.path.join(r1.ROOT, "docs/round3-registration.md"), os.path.join(repo, "docs"))
+        shutil.copy(self.decisions, os.path.join(repo, "configs/round3/decisions.md")); os.makedirs(os.path.join(top, "bin"))
+        with open(os.path.join(top, "bin/aws"), "w") as fh: fh.write('#!/bin/sh\necho "$1 $2" >> "$AWS_LOG"\necho made-up\n')
+        os.chmod(os.path.join(top, "bin/aws"), 0o755)
+        env = {**self.env, "PATH": os.path.join(top, "bin") + os.pathsep + os.environ["PATH"], "AWS_LOG": log, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+               "ROUND": "3", "CONFIRM_LAUNCH": "yes", "AWS_REGION": "r", "INSTANCE_PROFILE": "p", "RESULTS_BUCKET": "b", "ROUND1_REPORT": reports[0], "ROUND2_REPORT": reports[1]}
+        def git(*a): subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *a], cwd=repo, env=env, check=True, capture_output=True)
+        def launch():
+            git("add", "."); git("commit", "-qm", "t", "--allow-empty"); git("push", "-q", "origin", "HEAD:refs/heads/made-up")
+            p = subprocess.run(["bash", "scripts/round2_launch.sh", "launch"], cwd=repo, env=env, capture_output=True, text=True); calls = []
+            if os.path.exists(log):
+                with open(log) as fh: calls = fh.read().splitlines()
+                os.remove(log)
+            return p, calls
+        git("init", "-q", "--bare", os.path.join(top, "origin.git")); git("init", "-q"); git("remote", "add", "origin", url); git("config", f"url.{top}/origin.git.insteadOf", url)
+        p, calls = launch(); self.assertEqual((p.returncode, calls.count("ec2 run-instances")), (0, 2), p.stderr)
+        # One setting out of the combination by hand: check takes the file, and the commit has it.
+        trials = os.path.join(repo, R3)
+        with open(trials) as fh: good = fh.read()
+        edited = good.replace(BODY[1], BODY[1].replace(',"worker_threads":2', "")); self.assertNotEqual(edited, good)
+        with open(trials, "w") as fh: fh.write(edited)
+        c = subprocess.run([sys.executable, "scripts/round3_trials.py", "check", R3], cwd=repo, env=env, capture_output=True, text=True); self.assertEqual(c.returncode, 0, c.stderr)
+        p, calls = launch(); self.assertEqual((p.returncode, calls), (1, []), p.stderr)
+        self.assertIn("REFUSED: configs/round3/trials is not what scripts/round3_trials.py make writes from these reports", p.stderr)
 
     def test_the_report_of_round_3_tests_the_contrasts_and_shows_what_was_planted(self):
         got, lines = r1.read(os.path.join(self.run3, "report/VERDICTS.md"), (0, 1, 2, 3))
