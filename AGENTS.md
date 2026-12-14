@@ -4,7 +4,7 @@ Public benchmark repo for an async Rust runtime latency study (tokio multi-threa
 
 ## Hard rules
 - No secrets, ever. Credentials come from the environment (OIDC role / SSO) or a gitignored `.env`; `.env.example` lists names only.
-- Never commit AWS account IDs, ARNs, instance/volume/AMI/security-group IDs, bucket names or IPs. `scripts/env_capture.sh` records only instance type, region and software/CPU facts.
+- Never commit AWS account IDs, ARNs, instance/volume/AMI/security-group IDs, bucket names or IPs. They live in `.env.aws` (gitignored), which `scripts/round2_launch.sh` reads (names in its header); call hosts `host-0`, `host-1`. `scripts/check_no_addresses.py` fails on an IPv4 address in a tracked file name or in a file under `results/` or `data/`. `scripts/env_capture.sh` records only instance type, region and software/CPU facts.
 - Install the hook before committing: `pre-commit install`. GitHub Actions is disabled (billing); there is no CI. Run `scripts/local-checks.sh` (clippy, release build, tests, smoke test, gitleaks on full history; gitleaks must be installed or the script fails) before every PR; a finding blocks merge.
 - Raw data is never edited by hand. Each file in `data/` is one process run.
 - Every AWS launch must terminate its instance (`aws_run.sh` uses an EXIT trap and shutdown-terminates).
