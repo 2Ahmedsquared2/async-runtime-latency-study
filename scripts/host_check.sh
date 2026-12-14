@@ -56,10 +56,18 @@ read)
   normal)
     is "DONE exit=0" "head -1 $d/DONE | grep -qx exit=0"
     is "no failed trial" "! grep -q ^FAILED $d/DONE"
-    is "units load without a message" "! grep -A1 'systemd-analyze verify' $b2 | grep -v '^##\|^rc=0\|^--'"
+    # Every line up to rc= counts. Left out: one notice about a unit of Amazon Linux itself, which systemd prints on every such host.
+    verify_clean() { awk '/^## /{v=/systemd-analyze verify/; n+=v; next} !v{next} /^rc=/{v=0; if($0=="rc=0") ok++; next}
+      /^\/usr\/lib\/systemd\/system\/acpid\.socket:[0-9]+: .* legacy directory \/var\/run\/,/{next} {bad=1} END{exit !(n && ok==n && !bad)}' "$b2"; }
+    # 1-3,5 becomes "1 2 3 5 ", sorted, each number once; nothing for a value that is not a CPU list.
+    cpu_set() { local v; v=$(sed -n "s/^$1//p" "$b2" 2>/dev/null) || true
+      [[ "$v" =~ ^[0-9]{1,4}(-[0-9]{1,4})?(,[0-9]{1,4}(-[0-9]{1,4})?)*$ ]] || return 0
+      tr , '\n' <<<"$v" | awk -F- '{for(i=$1+0;i<=$NF+0;i++) print i}' | sort -nu | tr '\n' ' '; }
+    is "units load without a message" verify_clean
     is "deadline unit active after the reboot" "grep -A1 'is-active round2-deadline' $b2 | grep -qx active"
     is "partition root" "grep -qx '.*bench.slice/cpuset.cpus.partition:root' $b2"
-    is "bench.slice has the isolated CPUs" "grep -qx \".*bench.slice/cpuset.cpus.effective:\$(sed -n 's/^ISOLATE=//p' $b2)\" $b2"
+    want=$(cpu_set ISOLATE=); have=$(cpu_set '.*bench.slice\/cpuset.cpus.effective:')
+    is "bench.slice has the isolated CPUs" '[ -n "$want" ] && [ "$want" = "$have" ]'
     is "idle states seen and off (a FAIL with no states listed means the type has none: the plan must then say so)" "grep -q 'state[1-9]*/disable:1' $b2"
     for r in phase1 phase2; do
       is "pinned and unpinned rows: $r.tgz holds 50 trials" "[ \$(tar tzf $d/$r.tgz | grep -c 'aws-$([ $r = phase1 ] && echo un)pinned/.*/rep1.json') = 50 ]"; done
