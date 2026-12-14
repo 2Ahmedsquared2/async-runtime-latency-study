@@ -217,7 +217,7 @@ t "values: the state file holds the budget and the rate in quotes" eval '[ $rc =
 ID=art2-r1-8-8; O=$Q/repo/results/round1/$ID
 printf 'RUN_ID=%s\nSTART=0\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' $ID > "$Q/st/$ID.state"
 reset; run collect RUN_ID=$ID
-t "B8 nothing uploaded: exit 2, no folder for the host" eval '[ $rc = 2 ] && [ -z "$(ls -A "$O")" ]'
+t "B8 nothing uploaded: exit 2, no folder for the host, only the count of hosts launched" eval '[ $rc = 2 ] && [ "$(ls -A "$O")" = hosts_launched ]'
 mkdir "$Q/s3/trials"; echo 1 > "$Q/s3/trials/x.json"
 reset; run collect RUN_ID=$ID
 t "B8 lost host: trials kept, marked partial, exit 2" eval '[ $rc = 2 ] && [ -s "$O/partial-host-0/trials/x.json" ] && [ ! -e "$O/host-0" ] && says "MISSING DONE"'
@@ -230,6 +230,13 @@ t "B8 complete host replaces the partial one" eval '[ $rc = 0 ] && [ -s "$O/host
 rm "$Q/s3/phase1.tgz" "$Q/s3/DONE"
 reset; run collect RUN_ID=$ID
 t "B8 a complete host is not replaced by a partial one" eval '[ $rc = 2 ] && [ -s "$O/host-0/phase1.tgz" ]'
+
+# ---- C3: collect writes how many hosts were launched, so one that uploaded nothing is not forgotten ----
+ID2=art2-r2-9-9; O=$Q/repo/results/round2/$ID2; mv "$Q/s3" "$Q/s3-all"; mkdir "$Q/s3"
+printf 'RUN_ID=%s\nSTART=0\nHOSTS=2\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=2\nPHASES=1\n' $ID2 > "$Q/st/$ID2.state"
+reset; run collect RUN_ID=$ID2
+t "C3 two hosts, nothing uploaded: the run folder says 2" eval '[ $rc = 2 ] && [ "$(cat "$O/hosts_launched")" = 2 ]'
+rm -r "$Q/s3"; mv "$Q/s3-all" "$Q/s3"
 
 # ---- private AWS values from a file: KEY=VALUE lines, never run, the environment wins, no value printed ----
 # All values are fake. "Zq" is in each one that must not show up in the output.

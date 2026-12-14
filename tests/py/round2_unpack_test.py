@@ -130,6 +130,45 @@ class Unpack(unittest.TestCase):
         self.good("host-0", 1000); self.good("partial-host-0", 1000); self.assertEqual(self.unpack().returncode, 0)
         self.assertTrue(self.verdict().startswith("# Round-2 confirmatory verdicts"))
 
+    def launched(self, n):
+        """The record that `collect` leaves in the run folder: how many hosts the launcher started."""
+        os.makedirs(self.run_dir, exist_ok=True)
+        with open(os.path.join(self.run_dir, "hosts_launched"), "w") as fh: fh.write(f"{n}\n")
+
+    def test_a_host_that_uploaded_nothing_is_named_by_the_verdict(self):
+        self.good("host-0", 1000); self.launched(2); self.assertEqual(self.unpack().returncode, 0)
+        o = self.verdict(); self.incomplete(o, "host-1", "2 hosts"); self.assertIn("Not given here: host-1.", o); self.assertIn("## host-0", o)
+        self.launched(3); self.incomplete(self.verdict(), "host-1, host-2", "3 hosts")
+
+    def test_the_files_of_a_partial_host_also_name_the_silent_one(self):
+        f = os.path.join(self.run_dir, "partial-host-0", "phase1", "results", "round2", "index.csv"); os.makedirs(os.path.dirname(f))
+        with open(f, "wb") as fh: fh.write(text(index("aws-unpinned", 1000)))
+        self.launched(1); self.incomplete(self.verdict(f), "part of host-0", "1 host")
+        self.launched(2); o = self.verdict(f); self.incomplete(o, "host-1, part of host-0", "2 hosts"); self.assertIn("## part of host-0", o)
+
+    def test_the_record_changes_nothing_when_every_host_is_there(self):
+        for n in (1, 2):
+            self.good(f"host-{n - 1}", 1000 * n); self.assertEqual(self.unpack().returncode, 0)
+            self.launched(n); withit = self.verdict(); os.remove(os.path.join(self.run_dir, "hosts_launched"))
+            self.assertEqual(withit, self.verdict()); self.assertNotIn("INCOMPLETE", withit)
+
+    def test_a_damaged_record_stops(self):
+        self.good("host-0", 1000); self.assertEqual(self.unpack().returncode, 0)
+        for bad in ("", "0", "two", "-1"):
+            self.launched(bad); f = os.path.join(self.run_dir, "unpacked/host-0/phase1/results/round2/index.csv")
+            p = subprocess.run([sys.executable, "scripts/round2_verdict.py", f, "--workloads", "spawn"], cwd=ROOT, capture_output=True, text=True)
+            for q in (p, self.all(self.run_dir)):
+                self.assertNotEqual(q.returncode, 0, bad); self.assertIn("hosts_launched", q.stderr); self.assertNotIn("Traceback", q.stderr)
+
+    def test_one_step_stops_and_names_a_host_that_uploaded_nothing(self):
+        self.launched(2); p = self.all(self.run_dir)  # no host at all: not a reason to plan a launch
+        self.assertNotEqual(p.returncode, 0, p.stdout); self.assertNotIn("DRY RUN", p.stdout)
+        for h in ("host-0", "host-1"): self.assertIn(f"{h}: launched, but", p.stderr)
+        self.good("host-0", 1000); p = self.all(self.run_dir)
+        self.assertNotEqual(p.returncode, 0, p.stdout); self.assertIn("host-1: launched, but", p.stderr); self.assertNotIn("host-0: ", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "report"))); self.incomplete(self.verdict(), "host-1", "2 hosts")
+        self.good("host-1", 2000); p = self.all(self.run_dir); self.assertEqual(p.returncode, 0, p.stderr)
+
     def realistic(self):
         """A host's phase1.tgz of 100 JSON run files and their index.csv: (tarball, {member: bytes})."""
         rng = random.Random(7); rows = index("aws-unpinned", 1000, range(1, 101)); files = {}
