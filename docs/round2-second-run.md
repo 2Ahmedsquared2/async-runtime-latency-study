@@ -78,8 +78,17 @@ What the article can say from that:
   differ, not how much they differ as a rule.
 - Absolute latencies are not compared between hosts or between rounds, since each round gets new hosts. Only ratios to a base
   measured on the same host in the same round are used.
-- Open: which setting goes on to round 3 when the two hosts disagree. No rule for it exists, here or in the script. It has to be
-  written down before round 3 starts.
+
+## Which settings go on to round 3
+Written on 2026-12-14, before any data of rounds 1 and 2 of the second run exist. The frozen text has no such rule. This one only
+picks what is tried next. It is not a result, and nothing may be claimed from it.
+- **Goes on:** a knob that is BETTER on both hosts for the same workload and the same pass, and WORSE in no cell on either host.
+- **Trade-off:** a knob that is BETTER on both hosts in one cell and WORSE anywhere stays out of round 3. The article lists it with
+  both cells.
+- **Everything else stays at its default:** BETTER on one host only, INCONCLUSIVE, no difference, not run.
+- A knob measured in both rounds is judged on round 2, which has both passes.
+- The rule is applied by hand from the report's tables, and the list of knobs is committed before round 3 is launched. If no knob
+  goes on for a runtime, that runtime keeps its defaults and has no round 3.
 
 ## The wake notifier and a pinned tokio
 The `wake` workload has one extra thread, the notifier, that wakes the runtime. The rule (`src/placement.rs`): it may use the
@@ -89,7 +98,7 @@ it off CPU 1, while `tokio-pinned` let it use all eight. Looked at before round 
 - The code under test runs in `block_on` on the main thread, which is not pinned in `tokio-pinned` or in `tokio-base`. The
   workers are not what is being woken.
 - By the code, the notifier has the same CPUs in `tokio-pinned` as in `tokio-base`, the only trial it is compared with. The
-  next host check tests this.
+  host check of 2026-12-14 measured it: CPUs 0 to 7 in both.
 
 What it does mean: `tokio-pinned` on `wake` shows what pinned, mostly idle workers do to an unpinned main thread. It is not "a
 pinned task", and is not set beside `glommio-pin1` or `compio-pin1`. A later trial that pins fewer tokio workers than there are
@@ -98,8 +107,10 @@ CPUs would leave free ones; the rule must then count the workers' CPUs. No trial
 ## Price of two hosts
 At $0.357 per hour and host (us-east-1 list price, c7i.2xlarge). Both hosts run at the same time.
 
-Rounds 1 and 2, from a dry run of the launch commands in `docs/round2-plan.md`. Hours and price are measuring time only; building
-and the steps between runs (1 to 2 s per cell, measured) come on top. A host ends itself at the deadline.
+Rounds 1 and 2, from a dry run of the launch commands in `docs/round2-plan.md`. Hours and price are measuring time only. The steps
+between runs come on top: 1.78 s per run, measured on 2026-12-14 on one host with short cells (49 gaps in each pass), not yet with
+30 s cells. That makes about 15.5 h per host for round 1 (3,120 runs) and about 4.9 h for round 2 (1,000 runs), plus a few minutes
+of setup: about $11.1 and $3.5 for both hosts. A host ends itself at the deadline.
 
 | Round | Trials | Measuring, per host | Both hosts | Deadline, per host | Most it can cost (both hosts up to the deadline) |
 |---|---|---|---|---|---|
