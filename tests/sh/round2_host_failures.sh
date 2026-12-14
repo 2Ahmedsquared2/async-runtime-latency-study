@@ -15,7 +15,7 @@ for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))
 # Stubs. Each logs one line to cmds, so the order of steps can be checked. FAIL is a pattern of calls that fail.
 # CUT is a call, or trial<n>, during which the whole host script gets SIGTERM, as in a shutdown at the deadline.
 # TAR_CUT is a pattern of tar calls that leave a cut-off archive, as on a full disk, once a partial.tgz is in the bucket.
-STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init taskset nproc"
+STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init taskset nproc sync"
 TAR=$(command -v tar); export TAR
 cat > "$q/bin/stub" <<'S'
 #!/bin/bash
@@ -28,7 +28,7 @@ case $me in
     if [ "$3" = --recursive ]; then cp -R "$H/s3/." "$5"; exit; fi
     k=${4#s3://b/r/host-0/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k"; [[ "$*" == *--only-show-errors* ]] || echo "upload: $3 to $4" ;;
   curl) echo : ;;
-  date) [ "$1" = -d ] && echo 9999999999 || echo "${NOW:-9999990000}" ;;
+  date) [ "$1" = -d ] && echo "${NEXT_DEADLINE:-9999999999}" || echo "${NOW:-9999990000}" ;;
   taskset) shift 2; exec "$@" ;;
   nproc) echo "${NPROC:-1}" ;;
   tee) cat ;;
@@ -174,6 +174,22 @@ deadline() { : > "$q/host/cmds"; [ -s "$d" ] && env Q="$q" PATH="$q/bin:$PATH" "
 mv "$q/host/var/lib/round2.deadline" "$q/keep"; [ "$(deadline)" = 'shutdown -h now;' ] || fail "B10: without a deadline file the unit ran: $(deadline)"
 mv "$q/keep" "$q/host/var/lib/round2.deadline"
 
+# An unplanned reboot during phase 1 also ends `shutdown -h +N`, and cloud-init does not run user-data again. So the unit is on,
+# and on the disk, before the first upload, also with PHASES=1. The deadline is a time of day: starting again does not move it.
+line() { grep -nE "$1" "$q/host/cmds" | head -1 | cut -d: -f1; }
+for p in 1 2; do
+  host PHASES=$p FAIL='^dnf'
+  [ "$(line '^systemctl enable round2-deadline[.]service')" -lt "$(line '^sync')" ] 2>/dev/null && [ "$(line '^sync')" -lt "$(line '^aws')" ] 2>/dev/null && [ -s "$u" ] \
+    || fail "B10: PHASES=$p: a reboot during phase 1 loses the deadline: $(tr '\n' ';' < "$q/host/cmds" | cut -c1-200)"
+  [ "$(deadline NOW=9999999000)" = 'sleep 999;shutdown -h now;' ] && [ "$(deadline NOW=9999999999)" = 'shutdown -h now;' ] \
+    || fail "B10: PHASES=$p: after a reboot during phase 1 the unit ran: $(deadline NOW=9999999000) and past the deadline: $(deadline NOW=9999999999)"
+  boot "$q/ud.local" PHASES=$p FAIL='^dnf' NEXT_DEADLINE=10000009999
+  [ "$(cat "$q/host/var/lib/round2.deadline")" = 9999999999 ] || fail "B10: PHASES=$p: a second start moved the deadline to $(cat "$q/host/var/lib/round2.deadline")"
+done
+host FAIL='^systemctl enable round2-deadline'
+done_is 9 && ran '^shutdown -h now$' && ! ran '^dnf' || fail "B10: worked on without the deadline unit: $(why)"
+sysfs; host PHASES=2
+
 # B15: the pinned pass runs in a cpuset partition of type root (load is balanced inside it), not on isolcpus CPUs (it is not).
 grep -qx 'Slice=bench.slice' "$units/round2-phase2.service" && grep -qx 'AllowedCPUs=1,3' "$units/bench.slice" 2>/dev/null || fail "B15: phase 2 does not run in a slice that owns the isolated CPUs"
 boot2
@@ -189,6 +205,13 @@ done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(grep -c '^taskset -c 1 .*asy
 untuned() { ! done_is 0 && [ -s "$q/host/s3/DONE" ] && ran '^shutdown -h now$' && [ ! -s "$q/host/runs" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && [ "$(collected 2)" = partial ]; }
 sysfs; host PHASES=2; rm "$part"; ln -s /dev/null "$part"; boot2
 untuned || fail "B14: a failed host tune looks finished: $(why); collect: $(collected 2)"
+# What the kernel says then, word for word: it starts with "root", so only an exact match will do.
+real=$(command -v cat); printf '#!/bin/bash\n[[ "$*" != *cpuset.cpus.partition ]] || { echo "root invalid (Cpu list in cpuset.cpus not exclusive)"; exit; }\nexec %s "$@"\n' "$real" > "$q/bin/cat"; chmod +x "$q/bin/cat"
+sysfs; host PHASES=2; boot2; rm "$q/bin/cat"
+untuned && grep -q 'not a partition root: root invalid' "$q/host/log" || fail "B15: a partition that reads 'root invalid' passed: $(why); collect: $(collected 2)"
+# A process outside the slice cannot have the isolated CPUs: taskset fails, and the tune with it.
+sysfs; host PHASES=2; boot2 FAIL='^taskset .*nproc'
+untuned || fail "B15: a pinned pass outside the partition was not noticed: $(why); collect: $(collected 2)"
 sysfs; host PHASES=2; boot2 NPROC=2
 untuned || fail "B14: pinned CPUs that are not usable were not noticed: $(why); collect: $(collected 2)"
 

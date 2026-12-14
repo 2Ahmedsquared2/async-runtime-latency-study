@@ -47,8 +47,30 @@ finish() {
 trap finish EXIT
 trap 'exit 143' TERM  # the deadline shutdown; without it DONE says exit=0 for a sweep that was cut off
 if [ ! -f "$MARK" ]; then
-  date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"
+  [ -s "$DEADLINE" ] || date -d "+${MAX_RUN_MIN:-600} min" +%s > "$DEADLINE"  # never moved once set
   shutdown -h +${MAX_RUN_MIN:-600}
+  # shutdown -h +N does not survive a reboot, planned or not. This unit sets the deadline again and needs nothing of phase 2: it starts early,
+  # stays on if the boot ends in emergency mode, and without a readable deadline it shuts down at once.
+  cat > /usr/local/bin/round2_deadline <<'DL'
+#!/bin/bash
+left=$(( $(cat /var/lib/round2.deadline || echo 0) - $(date +%s) ))
+[ "$left" -le 0 ] || sleep "$left"
+shutdown -h now
+DL
+  cat > /etc/systemd/system/round2-deadline.service <<'UNIT'
+[Unit]
+Description=shut the host down at the round2 deadline
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+IgnoreOnIsolate=yes
+[Service]
+ExecStart=/bin/bash /usr/local/bin/round2_deadline
+[Install]
+WantedBy=sysinit.target
+UNIT
+  systemctl enable round2-deadline.service
+  sync  # an unclean reboot must not lose it
   mkdir -p /opt
   { for v in RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX; do echo "$v=${!v}"; done; } > "$ENVF"
   cp "$0" /opt/round2_user_data.sh
@@ -81,27 +103,6 @@ if [ ! -f "$MARK" ]; then
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
-  # shutdown -h +N does not survive the reboot. This unit sets the deadline again and needs nothing of phase 2: it starts early,
-  # stays on if the boot ends in emergency mode, and without a readable deadline it shuts down at once.
-  cat > /usr/local/bin/round2_deadline <<'DL'
-#!/bin/bash
-left=$(( $(cat /var/lib/round2.deadline || echo 0) - $(date +%s) ))
-[ "$left" -le 0 ] || sleep "$left"
-shutdown -h now
-DL
-  cat > /etc/systemd/system/round2-deadline.service <<'UNIT'
-[Unit]
-Description=shut the host down at the round2 deadline
-DefaultDependencies=no
-Conflicts=shutdown.target
-Before=shutdown.target
-IgnoreOnIsolate=yes
-[Service]
-ExecStart=/bin/bash /usr/local/bin/round2_deadline
-[Install]
-WantedBy=sysinit.target
-UNIT
-  systemctl enable round2-deadline.service
   # Phase 2 runs in bench.slice, which owns the isolated CPUs; round2_host_tune.sh makes it a partition root.
   # The sweep's own steps run there too, but only between trials.
   cat > /etc/systemd/system/bench.slice <<UNIT
