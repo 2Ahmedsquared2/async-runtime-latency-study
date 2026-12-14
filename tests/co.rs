@@ -41,7 +41,7 @@ fn uneven_smol_records_every_scheduled_probe_on_a_stalled_runtime() {
 #[test]
 fn echo_tokio_is_closed_loop() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let h = rt.block_on(workloads::echo_tokio(64, Duration::from_millis(300)));
+    let h = rt.block_on(workloads::echo_tokio(64, Duration::ZERO, Duration::from_millis(300)));
     assert!(h.len() > 4000, "{} samples: still paced?", h.len());
 }
 
@@ -49,6 +49,6 @@ fn echo_tokio_is_closed_loop() {
 fn echo_smol_is_closed_loop() {
     let _turn = smol_global_executor();
     let ex = std::sync::Arc::new(smol::Executor::new());
-    let h = smol::block_on(ex.run(workloads::echo_smol(64, Duration::from_millis(300))));
+    let h = smol::block_on(ex.run(workloads::echo_smol(64, Duration::ZERO, Duration::from_millis(300))));
     assert!(h.len() > 4000, "{} samples: still paced?", h.len());
 }
