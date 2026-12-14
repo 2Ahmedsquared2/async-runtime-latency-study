@@ -43,6 +43,24 @@ fn table() -> Vec<(String, BTreeSet<String>, String)> {
         (f[0].to_string(), [f[1].to_string(), f[2].to_string()].into(), f[3].to_string())
     }).collect()
 }
+/// How many pairs there are to ask, counted another way than the loop below does: the number of settings comes from the text of the
+/// trials files (each env column that is not the base's, once), so a reader that loses trials gives another number. Every setting
+/// changes one key, so the pairs to leave out are those inside one key.
+fn pairs(all: &[Setting]) -> usize {
+    let two = |n: usize| n * n.saturating_sub(1) / 2;
+    let text = file("round1/screening.trials") + "\n" + &file("round2/trials");
+    let mut envs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for l in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (head, env) = l.rsplit_once('|').unwrap();
+        envs.entry(head.rsplit_once('|').unwrap().1).or_default().insert(env);
+    }
+    let mut keys: BTreeMap<(&str, &(&str, String)), usize> = BTreeMap::new();
+    for s in all {
+        assert_eq!(s.change.len(), 1, "{:?} changes more than one key: count its pairs in another way", s.names);
+        *keys.entry((&s.rt, s.change.keys().next().unwrap())).or_default() += 1;
+    }
+    envs.values().map(|e| two(e.len() - 1)).sum::<usize>() - keys.values().map(|&n| two(n)).sum::<usize>()
+}
 /// The exit code and the error text of the binary with both changes on top of the base.
 fn parse(n: usize, base: &Flat, a: &Setting, b: &Setting) -> (Option<i32>, String) {
     let mut all = base.clone();
@@ -86,6 +104,6 @@ fn every_pair_is_accepted_by_the_parser_or_is_in_the_table() {
     }
     for (r, t) in table.iter().enumerate() { if !seen.contains(&r) { bad.push(format!("a row that matches no pair: {t:?}")); } }
     println!("{asked} pairs asked, {} in the table", table.len());
-    assert!(asked > 100, "only {asked} pairs: the trials files were not read");
+    assert_eq!(asked, pairs(&all), "pairs asked, and pairs the trials files have");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
