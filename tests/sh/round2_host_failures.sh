@@ -1,0 +1,244 @@
+# round2_user_data.sh on a mock host: a step that fails must end in DONE with its exit status and a shutdown,
+# never in a silent carry-on or an idle host. Bug numbers: the 2026-12-13 audit.
+# The script under test shuts its host down. It runs here only as a copy with every path moved under $q and
+# every system command a stub; the checks before the first run stop the test if either is not so.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+q=$(mktemp -d "${TMPDIR:-/tmp}/r2host.XXXXXX"); trap 'rm -rf "$q"' EXIT
+bad=0; fail() { echo "FAIL: $*" >&2; bad=1; }
+die() { echo "STOP: $*" >&2; exit 1; }
+
+mkdir -p "$q/bin" "$q/repo"; cp -R scripts configs "$q/repo/"
+grep -E '^(tokio-base|tokio-mimalloc)[|]' configs/round1/screening.trials > "$q/repo/configs/round1/screening.trials"
+for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))" > "$q/sys/cpu$c/topology/thread_siblings_list"; done
+
+# Stubs. Each logs one line to cmds, so the order of steps can be checked. FAIL is a pattern of calls that fail.
+# CUT is a call, or trial<n>, during which the whole host script gets SIGTERM, as in a shutdown at the deadline.
+# TAR_CUT is a pattern of tar calls that leave a cut-off archive, as on a full disk, once a partial.tgz is in the bucket.
+STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init taskset nproc sync"
+TAR=$(command -v tar); export TAR
+cat > "$q/bin/stub" <<'S'
+#!/bin/bash
+me=${0##*/}; H=$Q/host
+case $me in date|rustc|tee|logger|tar|nproc) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
+[[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || exit 9
+[[ -z "${CUT:-}" || ! "$me $*" =~ $CUT ]] || kill -TERM -- "-$(cat "$H/pgid")"
+case $me in
+  aws) [ "$1 $2" = "s3 cp" ] || exit 9
+    if [ "$3" = --recursive ]; then cp -R "$H/s3/." "$5"; exit; fi
+    k=${4#s3://b/r/host-0/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k"; [[ "$*" == *--only-show-errors* ]] || echo "upload: $3 to $4" ;;
+  curl) echo : ;;
+  date) [ "$1" = -d ] && echo "${NEXT_DEADLINE:-9999999999}" || echo "${NOW:-9999990000}" ;;
+  taskset) shift 2; exec "$@" ;;
+  nproc) echo "${NPROC:-1}" ;;
+  tee) cat ;;
+  tar) if [[ -n "${TAR_CUT:-}" && -e "$H/s3/partial.tgz" && "$*" =~ $TAR_CUT ]]; then echo cut > "$2"; exit 2; fi
+    exec "$TAR" "$@" ;;
+  logger) cat > /dev/null ;;
+  git) case $1 in
+    clone) cp -R "$Q/repo" "$3"; echo default-branch > "$H/head" ;;
+    checkout) echo "$2" > "$H/head" ;;
+    rev-parse) cat "$H/head" ;;
+  esac ;;
+  cargo) d=target/release; [[ "$*" != *mm-build* ]] || d=target/mm-build/release
+    mkdir -p $d; cp "$Q/fakebin" $d/async-runtime-latency ;;
+esac
+S
+cat > "$q/fakebin" <<'B'
+#!/bin/bash
+echo "$1 $2" >> "$Q/host/runs"
+[ "${CUT:-}" != "trial$(wc -l < "$Q/host/runs" | tr -d ' ')" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
+echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
+B
+chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
+
+# The launcher's header, then the script with its absolute paths moved under $q/host.
+{ echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=30 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=1 WORKLOADS=spawn'
+  tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
+paths='/tmp/ /opt /var/lib/ /usr/local/bin/ /etc/ /root /dev/console'
+sedargs=(); for p in $paths; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
+sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
+
+# Safety: no absolute path is left outside $q, and every stub is the first hit on the PATH the script gets.
+left=$(tail -n +2 "$q/ud.local" | sed "s#$q##g" | grep -v '^ *#' | grep -oE '(^|[ "=>])/(tmp|opt|var|usr|etc|root|dev|sbin|bin)[^ ";]*' | grep -vE '/dev/null|/bin/bash' || true)
+[ -z "$left" ] || die "paths not moved to the mock host: $left"
+for c in $STUBS; do [ "$(PATH="$q/bin:$PATH" command -v "$c")" = "$q/bin/$c" ] || die "$c is not the stub"; done
+
+# host [VAR=value...]: one boot on an empty mock host; prints nothing, leaves cmds, runs, s3/ and log.
+host() {
+  rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
+  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
+  boot "$q/ud.local" PHASES=1 "$@"
+}
+boot() {
+  local ud=$1; shift
+  # from inside the mock host: a script that misses its cd must not write into this checkout
+  # set -m: the script gets its own process group, so that CUT reaches it and its children and not this test
+  (cd "$q/host"; set -m; env Q="$q" SYSFS_CPU="$q/sys" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$ud" < /dev/null > "$q/host/log" 2>&1 &
+    wait $!) 2>/dev/null || true
+}
+# collected PHASES: what the launcher's collect makes of the mock bucket: finished, partial or the exit status.
+mkdir -p "$q/col/.round2"; cp -R scripts "$q/col/"
+collected() {
+  local rc=0 out="$q/col/results/round1/r"; rm -rf "$q/col/results"
+  printf 'RUN_ID=r\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=%s\n' "$1" > "$q/col/.round2/r.state"
+  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=r STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 || rc=$?
+  if [ $rc = 0 ] && [ -s "$out/host-0/phase1.tgz" ]; then echo finished; elif [ $rc = 2 ] && [ ! -e "$out/host-0" ]; then echo partial; else echo "exit $rc"; fi
+}
+ran() { grep -Eq "$1" "$q/host/cmds"; }
+done_is() { [ "$(head -1 "$q/host/s3/DONE" 2>/dev/null)" = "exit=$1" ]; }
+why() { echo "DONE='$(head -1 "$q/host/s3/DONE" 2>/dev/null)' runs=$(wc -l < "$q/host/runs" | tr -d ' ') log: $(tail -2 "$q/host/log")"; }
+
+# A good PHASES=1 boot, so that the failures below are the injected ones.
+host
+done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
+tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt | grep -qx 'sha=abc' || fail "env.txt does not hold the measured commit"
+[ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
+
+# B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
+host FAIL='^git checkout'
+! ran '^cargo' && [ ! -s "$q/host/runs" ] || fail "B2: built or measured after a failed checkout: $(why)"
+done_is 9 && ran '^shutdown -h now$' || fail "B2: no DONE with the checkout's status: $(why)"
+host FAIL='^git clone'
+! ran '^cargo' && done_is 9 && ran '^shutdown -h now$' || fail "B2: failed clone: $(why)"
+
+# B3: the mimalloc build fails. The script stops there, with cargo's status, not later in the sweep.
+host FAIL='^cargo .*mimalloc'
+done_is 9 && ran '^shutdown -h now$' && ! grep -q 'missing binary' "$q/host/log" || fail "B3: carried on after a failed mimalloc build: $(why)"
+
+# B9: two phases. A good phase 1 reboots without DONE; when its upload or the reboot fails the host does not idle.
+host PHASES=2
+ran '^reboot' && [ -s "$q/host/s3/phase1.tgz" ] && [ ! -e "$q/host/s3/DONE" ] && ! ran '^shutdown -h now$' && [ -e "$q/host/var/lib/round2.phase1.done" ] || fail "B9: good phase 1: $(why)"
+host PHASES=2 FAIL='^aws .*phase1[.]tgz'
+done_is 1 && ran '^shutdown -h now$' && ! ran '^reboot' || fail "B9: host left idle after a failed phase-1 upload: $(why)"
+host PHASES=2 FAIL='^reboot'
+done_is 9 && ran '^shutdown -h now$' || fail "B9: host left idle after a failed reboot: $(why)"
+
+# B6: a bucket the host cannot write to is found before anything is installed or built; a short wait is ridden out.
+host
+[ "$(grep -nE '^aws s3 cp .*/host-0/STARTED' "$q/host/cmds" | head -1 | cut -d: -f1)" -lt "$(grep -n '^dnf' "$q/host/cmds" | head -1 | cut -d: -f1)" ] 2>/dev/null \
+  && [ -s "$q/host/s3/STARTED" ] || fail "B6: no STARTED marker before dnf install"
+host FAIL='^aws'
+! ran '^(dnf|git|cargo)' && [ ! -s "$q/host/runs" ] && ran '^shutdown -h now$' || fail "B6: worked on without a writable bucket: $(why)"
+[ "$(grep -cE '^aws s3 cp .*/STARTED' "$q/host/cmds")" -gt 1 ] || fail "B6: gave up on the bucket after one try"
+
+# B7: the machine goes down before the final upload. The index, status, order and env are already in the bucket.
+host FAIL='^aws .*/(phase1[.]tgz|DONE)'
+mkdir -p "$q/part"; tar xzf "$q/host/s3/partial.tgz" -C "$q/part" 2>/dev/null || true; p="$q/part/results/round1"
+[ "$(grep -c '^round1,' "$p/index.csv" 2>/dev/null)" = 2 ] && [ -e "$p/status.txt" ] && [ -s "$p/order-aws-unpinned-seed1.txt" ] && grep -qx 'sha=abc' "$p/env.txt" \
+  || fail "B7: without the final upload the bucket has only: $(cd "$q/host/s3" && find . -type f | tr '\n' ' ')"
+# the uploads take time between trials: an empty .err is not sent, so it is still two calls a trial
+[ "$(grep -cE '^aws .*/host-0/(trials/|partial[.]tgz)' "$q/host/cmds")" = 4 ] || fail "B7: uploads per trial: $(grep '^aws' "$q/host/cmds")"
+
+# A tar that fails must not replace the good partial.tgz, or pass a cut-off phase1.tgz for a finished host.
+host TAR_CUT='/partial[.]tgz'
+[ "$(tar xzOf "$q/host/s3/partial.tgz" results/round1/index.csv 2>/dev/null | grep -c '^round1,')" = 1 ] || fail "tar: a failed tar replaced the good partial.tgz"
+host TAR_CUT='/results[.]tgz'
+ran '^shutdown -h now$' && [ "$(collected 1)" = partial ] || fail "tar: a cut-off phase1.tgz was uploaded; collect: $(collected 1)"
+
+# F4 and the review of PR 72: with PHASES=1 only a sweep that ran to its end leaves the phase1.tgz that collect asks for.
+# One that ended early or was cut off leaves results.tgz and a status other than 0, and collect must not take it for a finished host.
+cp "$q/repo/configs/round1/screening.trials" "$q/keep"; echo 'gone|target/none/x|smol|' >> "$q/repo/configs/round1/screening.trials"
+host; cp "$q/keep" "$q/repo/configs/round1/screening.trials"
+early() { done_is "$1" && ran '^shutdown -h now$' && [ -s "$q/host/s3/results.tgz" ] && [ ! -e "$q/host/s3/phase1.tgz" ] && [ "$(collected 1)" = partial ]; }
+early 2 || fail "F4: a sweep that ended early looks finished: $(why); collect: $(collected 1)"
+host CUT=trial2
+[ "$(wc -l < "$q/host/runs")" -eq 2 ] && [ "$(tar xzOf "$q/host/s3/partial.tgz" results/round1/index.csv | grep -c '^round1,')" = 1 ] || die "the cut did not come during the second trial: $(why)"
+early 143 || fail "cut: a sweep cut off by the deadline looks finished: $(why); collect: $(collected 1)"
+host FAIL='^cargo'
+early 9 || fail "F4: a failed build looks like a phase 1: $(why); collect: $(collected 1)"
+# The sweep is through and the deadline comes during the last upload: the host still gets to DONE and the shutdown.
+host CUT='^aws .*/phase1[.]tgz'
+done_is 0 && ran '^shutdown -h now$' && [ "$(collected 1)" = finished ] || fail "cut: SIGTERM during the last upload: $(why); collect: $(collected 1)"
+
+# The second boot. boot2 [VAR=value...] starts the script that a good first boot left, on the same mock host, the way the
+# phase-2 unit does. The fake /sys has the mock CPUs 0 to 3 (cores 0,2 and 1,3) with three idle states each.
+sysfs() {
+  rm -rf "$q/sysfs"; mkdir -p "$q"/sysfs/{devices/virtual/workqueue,devices/system,fs/cgroup/bench.slice}; cp -R "$q/sys" "$q/sysfs/devices/system/cpu"
+  for c in 0 1 2 3; do for s in 0 1 2; do mkdir -p "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s"; echo 0 > "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s/disable"; done; done
+  echo f > "$q/sysfs/devices/virtual/workqueue/cpumask"; echo member > "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition"
+}
+boot2() { : > "$q/host/cmds"; : > "$q/host/runs"; boot "$q/host/opt/round2_user_data.sh" $(cat "$q/host/opt/round2.env") PHASES=2 "$@"; }
+units="$q/host/etc/systemd/system"; part="$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition"
+idle() { cat "$q/sysfs/devices/system/cpu/cpu$1"/cpuidle/state*/disable | tr -d '\n'; }
+
+# B10: the deadline has its own unit, on before the reboot, and it needs nothing of the phase-2 unit.
+sysfs; host PHASES=2; u="$units/round2-deadline.service"
+[ "$(grep -n '^systemctl enable round2-deadline.service' "$q/host/cmds" | cut -d: -f1)" -lt "$(grep -n '^reboot' "$q/host/cmds" | cut -d: -f1)" ] 2>/dev/null \
+  && [ -s "$u" ] && ! grep -q phase2 "$u" || fail "B10: no deadline unit of its own before the reboot"
+! ran '^grubby' && ! grep -v '^ *#' scripts/round2_user_data.sh | grep -q isolcpus || fail "B15: isolcpus is still set: $(grep '^grubby' "$q/host/cmds")"
+d="$(sed -n 's/^ExecStart=.bin.bash //p' "$u" 2>/dev/null || true)"
+deadline() { : > "$q/host/cmds"; [ -s "$d" ] && env Q="$q" PATH="$q/bin:$PATH" "$@" bash "$d" > /dev/null 2>&1 || true; tr '\n' ';' < "$q/host/cmds"; }
+[ "$(deadline NOW=9999999000)" = 'sleep 999;shutdown -h now;' ] || fail "B10: before the deadline the unit ran: $(deadline NOW=9999999000)"
+[ "$(deadline NOW=9999999999)" = 'shutdown -h now;' ] || fail "B10: past the deadline the unit ran: $(deadline NOW=9999999999)"
+mv "$q/host/var/lib/round2.deadline" "$q/keep"; [ "$(deadline)" = 'shutdown -h now;' ] || fail "B10: without a deadline file the unit ran: $(deadline)"
+mv "$q/keep" "$q/host/var/lib/round2.deadline"
+
+# An unplanned reboot during phase 1 also ends `shutdown -h +N`, and cloud-init does not run user-data again. So the unit is on,
+# and on the disk, before the first upload, also with PHASES=1. The deadline is a time of day: starting again does not move it.
+line() { grep -nE "$1" "$q/host/cmds" | head -1 | cut -d: -f1; }
+for p in 1 2; do
+  host PHASES=$p FAIL='^dnf'
+  [ "$(line '^systemctl enable round2-deadline[.]service')" -lt "$(line '^sync')" ] 2>/dev/null && [ "$(line '^sync')" -lt "$(line '^aws')" ] 2>/dev/null && [ -s "$u" ] \
+    || fail "B10: PHASES=$p: a reboot during phase 1 loses the deadline: $(tr '\n' ';' < "$q/host/cmds" | cut -c1-200)"
+  [ "$(deadline NOW=9999999000)" = 'sleep 999;shutdown -h now;' ] && [ "$(deadline NOW=9999999999)" = 'shutdown -h now;' ] \
+    || fail "B10: PHASES=$p: after a reboot during phase 1 the unit ran: $(deadline NOW=9999999000) and past the deadline: $(deadline NOW=9999999999)"
+  boot "$q/ud.local" PHASES=$p FAIL='^dnf' NEXT_DEADLINE=10000009999
+  [ "$(cat "$q/host/var/lib/round2.deadline")" = 9999999999 ] || fail "B10: PHASES=$p: a second start moved the deadline to $(cat "$q/host/var/lib/round2.deadline")"
+done
+host FAIL='^systemctl enable round2-deadline'
+done_is 9 && ran '^shutdown -h now$' && ! ran '^dnf' || fail "B10: worked on without the deadline unit: $(why)"
+sysfs; host PHASES=2
+
+# B15: the pinned pass runs in a cpuset partition of type root (load is balanced inside it), not on isolcpus CPUs (it is not).
+grep -qx 'Slice=bench.slice' "$units/round2-phase2.service" && grep -qx 'AllowedCPUs=1,3' "$units/bench.slice" 2>/dev/null || fail "B15: phase 2 does not run in a slice that owns the isolated CPUs"
+boot2
+done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(grep -c '^taskset -c 1 .*async-runtime-latency' "$q/host/cmds")" = 2 ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] && [ "$(collected 2)" = finished ] \
+  || fail "good phase 2: $(why); collect: $(collected 2)"
+[ "$(cat "$part")" = root ] || fail "B15: bench.slice is '$(cat "$part")', not a partition root"
+[ "$(cat "$q/sysfs/devices/virtual/workqueue/cpumask")" = 00000005 ] || fail "B15: unbound kernel work is not kept on CPUs 0,2: $(cat "$q/sysfs/devices/virtual/workqueue/cpumask")"
+# B16: every idle state but state0 (polling) is off on the CPU the benchmark runs on, and only there.
+[ "$(idle 0) $(idle 1) $(idle 2) $(idle 3)" = '000 011 000 000' ] || fail "B16: idle states off, CPU 0 to 3: $(idle 0) $(idle 1) $(idle 2) $(idle 3)"
+
+# B14: a tune that fails ends in a status other than 0 and no phase2.tgz, and collect does not take the host. Two ways to fail:
+# the kernel takes the write but the partition is not valid, and the pinned CPUs are not all usable.
+untuned() { ! done_is 0 && [ -s "$q/host/s3/DONE" ] && ran '^shutdown -h now$' && [ ! -s "$q/host/runs" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && [ "$(collected 2)" = partial ]; }
+sysfs; host PHASES=2; rm "$part"; ln -s /dev/null "$part"; boot2
+untuned || fail "B14: a failed host tune looks finished: $(why); collect: $(collected 2)"
+# What the kernel says then, word for word: it starts with "root", so only an exact match will do.
+real=$(command -v cat); printf '#!/bin/bash\n[[ "$*" != *cpuset.cpus.partition ]] || { echo "root invalid (Cpu list in cpuset.cpus not exclusive)"; exit; }\nexec %s "$@"\n' "$real" > "$q/bin/cat"; chmod +x "$q/bin/cat"
+sysfs; host PHASES=2; boot2; rm "$q/bin/cat"
+untuned && grep -q 'not a partition root: root invalid' "$q/host/log" || fail "B15: a partition that reads 'root invalid' passed: $(why); collect: $(collected 2)"
+# A process outside the slice cannot have the isolated CPUs: taskset fails, and the tune with it.
+sysfs; host PHASES=2; boot2 FAIL='^taskset .*nproc'
+untuned || fail "B15: a pinned pass outside the partition was not noticed: $(why); collect: $(collected 2)"
+sysfs; host PHASES=2; boot2 NPROC=2
+untuned || fail "B14: pinned CPUs that are not usable were not noticed: $(why); collect: $(collected 2)"
+
+# More than 32 CPUs: the workqueue mask is written in words of 32 bits.
+sysfs; for c in 32 33; do mkdir "$q/sysfs/devices/system/cpu/cpu$c"; done
+env Q="$q" PATH="$q/bin:$PATH" SYSFS="$q/sysfs" ISOLATED_CPUS=1-3,33 PIN_CPUS=1-2 NPROC=2 scripts/round2_host_tune.sh > /dev/null 2>&1 || true
+[ "$(cat "$q/sysfs/devices/virtual/workqueue/cpumask") $(idle 1) $(idle 2) $(idle 3)" = '00000001,00000001 011 011 000' ] || fail "B15: tune with CPU ranges: $(cat "$q/sysfs/devices/virtual/workqueue/cpumask") $(idle 1) $(idle 2) $(idle 3)"
+
+# B17: one key per trial, trials/<label>/<trial>/<workload>/rep<n>.json. Runs from before the fix have a longer key: collect still brings them.
+host; [ -s "$q/host/s3/trials/aws-unpinned/tokio-base/spawn/rep1.json" ] && [ ! -e "$q/host/s3/trials/results" ] || fail "B17: trial keys: $(cd "$q/host/s3" && find trials -type f | tr '\n' ' ')"
+old=trials/results/round1/aws-unpinned/tokio-base/spawn/rep1.json; mkdir -p "$(dirname "$q/host/s3/$old")"; echo '{}' > "$q/host/s3/$old"
+[ "$(collected 1)" = finished ] && [ -s "$q/col/results/round1/r/host-0/$old" ] || fail "B17: collect lost a trial with the old key"
+
+# B18: the log, which cloud-init copies to the console output, has no bucket name and no run id. Both boots.
+leak() { grep -E 's3://|(RESULTS_BUCKET|RUN_ID)=' "$q/host/log" | head -2; }
+[ -z "$(leak)" ] || fail "B18: first boot: $(leak)"
+sysfs; host PHASES=2; boot2; [ -z "$(leak)" ] || fail "B18: second boot: $(leak)"
+
+# B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
+printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec sleep 20\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$5"\n' > "$q/hang"; chmod +x "$q/hang"
+printf 'h|%s|hung|\nd|%s|deaf|\ng|%s|good|\n' "$q/hang" "$q/hang" "$q/hang" > "$q/trials"
+SECONDS=0
+TRIALS="$q/trials" LABEL=t RESULTS="$q/res" WORKLOADS=spawn REPS=1 WARMUP_S=0 MEASURE_S=1 TRIAL_GRACE_S=1 scripts/knob_sweep.sh > "$q/sweep.log" 2>&1 || fail "B4: sweep exit $?"
+# d is the one that ignores SIGTERM: after SIGKILL, timeout --foreground gives 137 on the Mac and 124 on the Linux check host
+[ $SECONDS -lt 18 ] || fail "B4: the sweep waited ${SECONDS}s for hung trials"
+grep -qx 'FAILED h/spawn/rep1 (stopped after 2s)' "$q/res/v1/status-t.txt" && grep -qxE 'FAILED d/spawn/rep1 [(](stopped after 2s|killed: over 2s, or out of memory)[)]' "$q/res/v1/status-t.txt" || fail "B4: status: $(cat "$q/res/v1/status-t.txt")"
+[ "$(grep -c '^v1,t,g,' "$q/res/v1/index.csv")" = 1 ] && [ "$(wc -l < "$q/res/v1/index.csv")" -eq 2 ] || fail "B4: index: $(cat "$q/res/v1/index.csv")"
+
+[ "$bad" = 0 ] || exit 1
+echo ok

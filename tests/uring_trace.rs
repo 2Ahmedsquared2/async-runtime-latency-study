@@ -4,8 +4,16 @@
 //! Skips (prints NOT RUN) when no C compiler or no io_uring; a skip is never a pass claim.
 use std::process::Command;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 
+/// Built once: the tests run in parallel, and a rebuild would rewrite the .so
+/// while another test's process is loading it.
 fn shim() -> Option<PathBuf> {
+    static SHIM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SHIM.get_or_init(build_shim).clone()
+}
+fn build_shim() -> Option<PathBuf> {
     let out = std::env::temp_dir().join(format!("uring_trace-{}.so", std::process::id()));
     let src = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/uring_trace/uring_setup_trace.c");
     let ok = Command::new("cc").args(["-shared", "-fPIC", "-O2", "-o"]).arg(&out).arg(src).arg("-ldl").status().map(|s| s.success()).unwrap_or(false);
@@ -13,7 +21,9 @@ fn shim() -> Option<PathBuf> {
 }
 fn run(rt: &str, knobs: &str, env: &[(&str, &str)]) -> Option<(std::process::Output, serde_json::Value)> {
     let so = shim()?;
-    let out = std::env::temp_dir().join(format!("ut-{}-{}-{}.json", rt, knobs.len(), std::process::id()));
+    // One file per run, not per knobs.len(): different knobs can have one length.
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let out = std::env::temp_dir().join(format!("ut-{}-{}-{}.json", rt, RUN.fetch_add(1, Relaxed), std::process::id()));
     let _ = std::fs::remove_file(&out);
     let mut c = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"));
     c.args([rt, "echo64", "0.02", "0.05", out.to_str().unwrap()]).env("ARL_KNOBS", knobs).env("LD_PRELOAD", &so);

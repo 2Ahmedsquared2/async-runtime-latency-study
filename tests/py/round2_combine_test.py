@@ -29,5 +29,11 @@ class T2(unittest.TestCase):
         self.assertNotIn("smol-t2", o)
         self.assertIn("smol-base|b|smol|", o)
 
+    def test_two_rows_for_one_pair_stop(self):
+        sys.path.insert(0, os.path.dirname(S)); import round2_combine as c
+        rows = [{"trial": "tokio-base", "workload": "spawn", "p99_ns": p} for p in (100, 50)]
+        with self.assertRaises(SystemExit) as e: c.winners({}, rows, 0.05, 2)
+        self.assertIn("tokio-base", str(e.exception)); self.assertIn("spawn", str(e.exception))
+
 if __name__ == "__main__":
     unittest.main()

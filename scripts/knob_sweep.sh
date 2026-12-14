@@ -9,6 +9,15 @@ set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
+# A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
+TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"
+# Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
+missing=0
+while IFS='|' read -r name bin _; do
+  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+  [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
+done < "$TRIALS"
+[ "$missing" = 0 ] || exit 2
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 # STATUS_FILE gets one "FAILED <trial>/<wl>/rep<k>" line per failed trial; the sweep still exits 0.
 # TRIAL_HOOK (optional) runs after every trial as: $TRIAL_HOOK <dir> <rep>; its failure never stops the sweep.
@@ -40,8 +49,13 @@ for c in "${order[@]}"; do
   mv="MEASURE_S_$wl"; ms="${!mv:-$MEASURE_S}"
   bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
+  lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; echo "FAILED $name/$wl/rep$r" >> "$STATUS_FILE"; hook "$d" "$r"; continue; }
+    timeout --foreground -k 5 "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
+  if [ "$rc" != 0 ]; then
+    why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
+    echo "trial $name/$wl/rep$r failed$why" >&2; echo "FAILED $name/$wl/rep$r$why" >> "$STATUS_FILE"; hook "$d" "$r"; continue
+  fi
   if ! read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f"); then
     echo "FAILED $name/$wl/rep$r (unreadable json)" >> "$STATUS_FILE"; hook "$d" "$r"; continue
   fi

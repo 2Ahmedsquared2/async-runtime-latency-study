@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Article 2 analysis: one command from run JSONs to stats + figures.
 
-Usage: analyze.py DATA_DIR [DATA_DIR...] [--out DIR] [--final-reps 30] [--seed N]
+Usage: analyze.py DATA_DIR [DATA_DIR...] [--out DIR] [--final-reps 30] [--seed N] [--label L] [--host H]
 
 Reads every <runtime>_<workload>_run<k>.json (harness output) under DATA_DIR(s).
 Per (runtime, workload) cell: median across runs of p50/p99/p99.9/max with a seeded
 bootstrap 95% CI of that median (n/a below 5 runs). A cell with fewer than
 --final-reps runs is marked PLACEHOLDER everywhere (tables, JSON, figure stamps):
 those numbers are pipeline checks, never results.
+Runs of one workload must share label, host, version, commit, machine and measure window, else the script stops and
+names what differs. --label and --host pick one of each (host = the host-<i> folder or index-host<i>.csv; label of a
+JSON run = its folder). p99.9 is n/a for a cell with a run under 100,000 samples.
 """
 import argparse, csv, glob, json, os, random, re, statistics
 import matplotlib.ticker
@@ -18,19 +21,52 @@ METRICS = ("p50", "p99", "p999", "max")
 PALETTE = {"tokio-mt": "#1b9e77", "tokio-ct": "#d95f02", "smol": "#7570b3",
            "monoio": "#e7298a", "compio": "#66a61e", "glommio": "#e6ab02"}
 
+MIN_P999 = 100000  # as round1_percentiles.py and round2_analysis.py
+SAME = {"_label": "label", "_host": "host", "version": "version", "commit": "commit", "host": "machine", "measure_s": "measure window (s)"}
+
+def host_of(f):
+    """host-0 from .../host-0/..., host1 from index-host1.csv, else ""."""
+    m = re.findall(r"(?:^|/)(host-?\d+)(?=/)", os.path.abspath(f)) or re.findall(r"^index-(host-?\d+)\.csv$", os.path.basename(f))
+    return m[-1] if m else ""
+
+def select(rows, label=None, host=None):
+    for k, want in (("_label", label), ("_host", host)):
+        if want is None: continue
+        have = sorted({r[k] for r in rows}); rows = [r for r in rows if r[k] == want]
+        if not rows: raise SystemExit(f"error: no run with {SAME[k]} {want!r}; found: {', '.join(x or '(none)' for x in have)}")
+    return rows
+
+def one_population(rows):
+    """Cells and their base arms are compared within a workload, so nothing but the trial may differ there."""
+    g, seen = {}, {}
+    for r in rows: g.setdefault(r["workload"], []).append(r)
+    for wl, rs in sorted(g.items()):
+        diff = [f"{name}: {', '.join(v or '(none)' for v in vs)}" for k, name in SAME.items() for vs in [sorted({str(r.get(k) or "") for r in rs})] if len(vs) > 1]
+        if diff: raise SystemExit(f"error: workload {wl} mixes runs that must not be pooled; {'; '.join(diff)}. Pick one with --label and --host, or pass a narrower DATA_DIR.")
+    for r in rows:
+        if r.get("_rep") is None: continue
+        k = (r["runtime"], r["workload"], str(r["_rep"]))
+        if k in seen: raise SystemExit(f"error: same run {k} twice: {seen[k]} and {r['_file']} (two hosts or two batches?)")
+        seen[k] = r["_file"]
+
 def load(dirs):
-    rows = []
+    rows, seen = [], set()
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, "**", "*_run*.json"), recursive=True)):
             if not re.search(r"_run\d+\.json$", f): continue
             with open(f) as fh: j = json.load(fh)
-            j["_file"] = f; rows.append(j)
+            j.update(_file=f, _host=host_of(f), _label=os.path.basename(os.path.dirname(os.path.abspath(f))), _rep=re.search(r"_run(\d+)\.json$", f).group(1)); rows.append(j)
         # index CSVs (round1/round2 AWS data of record): one row per run, cell = (trial, workload)
         for f in sorted(glob.glob(os.path.join(d, "**", "index*.csv"), recursive=True)):
             with open(f, newline="") as fh:
                 for r in csv.DictReader(fh):
                     if not r.get("p99_ns"): continue
-                    j = {"runtime": r["trial"], "workload": r["workload"], "_file": f}
+                    # phase2.tgz repeats the phase-1 rows: the same row in two index files is one run
+                    k = (host_of(f), *r.items())
+                    if k in seen: continue
+                    seen.add(k)
+                    j = {"runtime": r["trial"], "workload": r["workload"], "_file": f, "_host": host_of(f), "_label": r.get("label", ""), "_rep": r.get("rep"),
+                         **{c: r.get(c) for c in ("version", "commit", "host", "measure_s", "count")}}
                     for m in ("p50", "p99", "p999"):
                         if r.get(f"{m}_ns"): j[m] = float(r[f"{m}_ns"])
                     rows.append(j)
@@ -42,7 +78,7 @@ def boot_ci(v, rng, nb=5000):
     return m[int(.025 * nb)], m[int(.975 * nb) - 1]
 
 def summarise(rows, final_reps, seed=20261211):
-    g = {}
+    one_population(rows); g = {}
     for r in rows: g.setdefault((r["runtime"], r["workload"]), []).append(r)
     out = {}
     for k, rs in sorted(g.items()):
@@ -52,6 +88,7 @@ def summarise(rows, final_reps, seed=20261211):
             v = [float(r[m]) for r in rs if m in r]
             if not v: continue
             lo, hi = boot_ci(v, rng)
+            if m == "p999" and any(float(r.get("count") or 0) < MIN_P999 for r in rs): c["p999_low_samples"] = True; continue
             c[m] = {"median": statistics.median(v), "lo": lo, "hi": hi, "runs": v}
         out[k] = c
     return out
@@ -109,13 +146,13 @@ def figures(s, out):
     axs[0][0].set_yticks(range(len(rts)), rts, fontsize=8); axs[0][0].invert_yaxis()
     fig.tight_layout(); fig.savefig(os.path.join(out, "run_spread.png"), dpi=150); plt.close(fig)
 
-def write(s, out, final_reps):
+def write(s, out, final_reps, source=""):
     cells = list(s.values())
     json.dump({"final_reps": final_reps, "cells": cells}, open(os.path.join(out, "summary.json"), "w"), indent=1)
-    L = [f"# Article 2 summary\n", f"Cells with fewer than {final_reps} runs are **PLACEHOLDER** (pipeline check, not a result).\n",
+    L = [f"# Article 2 summary\n", f"Cells with fewer than {final_reps} runs are **PLACEHOLDER** (pipeline check, not a result).{source}\n",
          "| runtime | workload | runs | status | p50 us [CI] | p99 us [CI] | p99.9 us [CI] |", "|---|---|---|---|---|---|---|"]
     for c in cells:
-        f = lambda m: f"{us(c[m]['median'])} [{us(c[m]['lo'])}, {us(c[m]['hi'])}]" if m in c else "n/a"
+        f = lambda m: f"{us(c[m]['median'])} [{us(c[m]['lo'])}, {us(c[m]['hi'])}]" if m in c else "n/a (count<100000)" if c.get(f"{m}_low_samples") else "n/a"
         L.append(f"| {c['runtime']} | {c['workload']} | {c['n']} | {'PLACEHOLDER' if c['placeholder'] else 'final'} | {f('p50')} | {f('p99')} | {f('p999')} |")
     open(os.path.join(out, "summary.md"), "w").write("\n".join(L) + "\n")
 
@@ -138,7 +175,7 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
     and the threshold. Base arm with < final_reps runs -> PLACEHOLDER (threshold not yet from the 30-run baseline)."""
     import sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     import round2_verdict as v
-    g = {}
+    one_population(rows); g = {}
     for r in rows:
         if "p99" in r and r["p99"] > 0: g.setdefault((r["runtime"], r["workload"]), []).append(float(r["p99"]))
     fam = {}
@@ -190,11 +227,13 @@ def quickack_figure(qa, out):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("dirs", nargs="+"); a.add_argument("--out", default="results/article2")
-    a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211); o = a.parse_args()
+    a.add_argument("--final-reps", type=int, default=30); a.add_argument("--seed", type=int, default=20261211)
+    a.add_argument("--label"); a.add_argument("--host"); o = a.parse_args()
     rows = load(o.dirs)
     if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
-    os.makedirs(o.out, exist_ok=True); s = summarise(rows, o.final_reps, o.seed)
-    write(s, o.out, o.final_reps); figures(s, o.out)
+    rows = select(rows, o.label, o.host); s = summarise(rows, o.final_reps, o.seed); os.makedirs(o.out, exist_ok=True)
+    picked = [f"{k} {v}" for k, v in (("label", o.label), ("host", o.host)) if v is not None]
+    write(s, o.out, o.final_reps, f" Only {', '.join(picked)}." if picked else ""); figures(s, o.out)
     W = winners(rows, o.final_reps); json.dump(W, open(os.path.join(o.out, "winners.json"), "w"), indent=1)
     winners_figure(W, o.out)
     qp = os.path.join(o.dirs[0], "quickack_before_after.json")

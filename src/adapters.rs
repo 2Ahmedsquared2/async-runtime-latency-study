@@ -4,15 +4,20 @@
 //! keys are refused so a typo never silently measures the baseline.
 use hdrhistogram::Histogram;
 use serde_json::{Map, Value};
+use crate::workloads::{hist, record_ns};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Knobs = Map<String, Value>;
 pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
-fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
 fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
-    for key in k.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); } }
+    for (key, v) in k {
+        if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
+        // A value of the wrong type would be read as "not set" below and measure the baseline.
+        let ok = match key.as_str() { "driver" | "timer" => v.is_string(), "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(), _ => v.is_u64() };
+        if !ok { return Err(format!("unsupported value {key}={v}")); }
+    }
     Ok(())
 }
 fn num(k: &Knobs, n: &str) -> Option<u64> { k.get(n).and_then(Value::as_u64) }
@@ -30,15 +35,15 @@ fn pin(k: &Knobs) -> Result<(), String> {
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
     let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; }
     let mut h = hist(); let end = Instant::now() + $m;
-    while Instant::now() < end { let v: u64 = $body; h.record(v.max(1)).unwrap(); } h }}; }
+    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); } h }}; }
 
-/// Wake: one notifier thread stamps the time, then notifies (same as main.rs).
+/// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
 struct Notifier { ev: Arc<event_listener::Event>, stamp: Arc<AtomicU64>, base: Instant, tx: Option<std::sync::mpsc::Sender<()>>, th: Option<std::thread::JoinHandle<()>> }
 impl Notifier {
     fn new() -> Self {
         let ev = Arc::new(event_listener::Event::new()); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel::<()>(); let (e2, s2) = (ev.clone(), stamp.clone());
-        let th = std::thread::spawn(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
+        let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
         Notifier { ev, stamp, base, tx: Some(tx), th: Some(th) }
     }
     fn lag(&self) -> u64 { (self.base.elapsed().as_nanos() as u64).saturating_sub(self.stamp.load(Acquire)) }

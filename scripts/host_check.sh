@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Checks on a real host before a paid round: the Linux gate and the reboot checks of PR 75. Starts paid hosts, so only
+# with the same approval as scripts/round2_launch.sh, which it calls from a copy whose host script also loads
+# scripts/host_check_probe.sh. One small host per check; each ends itself.
+#   scripts/host_check.sh launch [check...]   default: all six, in parallel (needs CONFIRM_LAUNCH=yes, else a dry run)
+#   scripts/host_check.sh read <check> <dir>  judge a collected host folder: PASS or FAIL per line, exit 1 on a FAIL
+# gate      scripts/local-checks.sh on Linux
+# normal    a short round 2, both phases, through the real upload role; collect must exit 0
+# tunefail  the same with a failing host tune: DONE not 0, no phase2.tgz, collect exits 2
+# unclean   power-cut style reboot in phase 1: the host ends on the next boot
+# nophase2  planned reboot without the phase-2 unit: the host ends at the deadline
+# past      reboot with the deadline in the past: the host ends during the boot
+# For the last three, the instance state must read `terminated`, and its time is compared with the probe's deadline.
+# Env as for scripts/round2_launch.sh. State files go to STATE_DIR (.round2 here).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ALL="gate normal tunefail unclean nophase2 past"
+case "${1:-}" in
+launch)
+  shift; [ $# -gt 0 ] || set -- $ALL
+  sha=$(git rev-parse HEAD); export GIT_SHA=$sha STATE_DIR=${STATE_DIR:-$PWD/.round2}
+  raw=https://raw.githubusercontent.com/2Ahmedsquared2/async-runtime-latency-study/$sha/scripts/host_check_probe.sh
+  at='source /root/.cargo/env 2>/dev/null || true'
+  [ "$(grep -cxF "$at" scripts/round2_user_data.sh)" = 1 ] || { echo "REFUSED: the line to hook into is not in round2_user_data.sh once" >&2; exit 1; }
+  for c; do
+    case " $ALL " in *" $c "*) ;; *) echo "no check $c; one of: $ALL" >&2; exit 64 ;; esac
+    case $c in gate) m=90 ;; normal) m=60 ;; tunefail) m=45 ;; *) m=12 ;; esac
+    w=$(mktemp -d); mkdir "$w/scripts" "$w/configs"; cp scripts/round2_*.sh "$w/scripts/"; cp -R configs/. "$w/configs/"
+    echo "gitdir: $(git rev-parse --absolute-git-dir)" > "$w/.git"
+    awk -v at="$at" -v c="$c" -v u="$raw" '{print} $0==at {
+      print "[ -s /opt/probe.sh ] || curl -sSfL --retry 5 " u " -o /opt/probe.sh"; print "HOST_CHECK=${HOST_CHECK:-" c "}; . /opt/probe.sh"}' \
+      scripts/round2_user_data.sh > "$w/scripts/round2_user_data.sh"
+    echo "== $c"
+    rc=0; ( cd "$w"; export ROUND=2 PHASES=2 HOSTS=1 RUNS=1 WARMUP_S=1 MEASURE_S=3 MEASURE_S_timer1ms=5 MAX_RUN_MIN=$m BUDGET_USD=1
+      scripts/round2_launch.sh launch ) || rc=$?
+    rm -rf "$w"; [ $rc = 0 ] || { echo "$c: launch failed ($rc)" >&2; exit $rc; }
+  done ;;
+read)
+  c=${2:?check}; d=${3:?folder of one host}; bad=0
+  is() { if eval "$2" >/dev/null 2>&1; then echo "PASS $c: $1"; else echo "FAIL $c: $1"; bad=1; fi; }
+  b1=$d/probe-boot1.txt; b2=$d/probe-boot2.txt
+  case $c in
+  gate) is "local checks" "grep -q '^ALL CHECKS PASSED' $d/gate.txt && tail -1 $d/gate.txt | grep -q ' exit=0$'" ;;
+  normal)
+    is "DONE exit=0" "head -1 $d/DONE | grep -qx exit=0"
+    is "no failed trial" "! grep -q ^FAILED $d/DONE"
+    is "units load without a message" "! grep -A1 'systemd-analyze verify' $b2 | grep -v '^##\|^rc=0\|^--'"
+    is "deadline unit active after the reboot" "grep -A1 'is-active round2-deadline' $b2 | grep -qx active"
+    is "partition root" "grep -qx '.*bench.slice/cpuset.cpus.partition:root' $b2"
+    is "bench.slice has the isolated CPUs" "grep -qx \".*bench.slice/cpuset.cpus.effective:\$(sed -n 's/^ISOLATE=//p' $b2)\" $b2"
+    is "idle states seen and off (a FAIL with no states listed means the type has none: the plan must then say so)" "grep -q 'state[1-9]*/disable:1' $b2"
+    for r in phase1 phase2; do
+      is "pinned and unpinned rows: $r.tgz holds 50 trials" "[ \$(tar tzf $d/$r.tgz | grep -c 'aws-$([ $r = phase1 ] && echo un)pinned/.*/rep1.json') = 50 ]"; done
+    # A multi-thread runtime must use more than one CPU when pinned.
+    for r in "tokio-knob spawn" "smol spawn" "compio-knob wake" "glommio-knob wake" "monoio-knob wake"; do
+      is "$r, pinned: more than one CPU" "[ \$(grep '^THREAD phase2 $r ' $b2 | awk '{print \$NF}' | sort -u | wc -l) -gt 1 ]"; done
+    echo "cpuset and workqueue values, to read:"; grep -E '^(ISOLATE|PIN)=|effective|^[0-9a-f,]{2,}$' "$b2" || true ;;
+  tunefail)
+    is "DONE not 0" "! head -1 $d/DONE | grep -qx exit=0"; is "no phase2.tgz" "[ ! -e $d/phase2.tgz ]"; is "results.tgz kept" "[ -s $d/results.tgz ]" ;;
+  unclean|nophase2|past)
+    is "first boot seen" "[ -s $b1 ]"; echo "deadline: $(grep -h -A1 round2.deadline "$b1" "$b2" 2>/dev/null | grep -E '^[0-9]+$' | tail -1)"
+    if [ "$c" = nophase2 ]; then is "deadline unit active after the reboot" "grep -A1 'is-active round2-deadline' $b2 | grep -qx active"; fi
+    echo "the instance must read terminated; unclean and past: within 4 minutes of the reboot, nophase2: at the deadline" ;;
+  *) echo "no check $c" >&2; exit 64 ;;
+  esac
+  exit $bad ;;
+*) echo "usage: $0 launch [check...] | read <check> <dir>" >&2; exit 64 ;;
+esac

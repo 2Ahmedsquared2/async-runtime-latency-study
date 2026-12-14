@@ -1,0 +1,52 @@
+//! Where the `wake` notifier thread runs. One rule for every runtime: the cores the process
+//! could use at start, minus the runtime's own core. A new thread inherits the mask of the
+//! thread that starts it, so a notifier started from a pinned runtime thread would share its core.
+use std::sync::OnceLock;
+
+static START: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Cores for the notifier: `start` without `runtime`. When nothing is left (an unpinned
+/// runtime, or a process given one core by taskset) it stays on the start cores.
+pub fn notifier_cpus(start: &[usize], runtime: &[usize]) -> Vec<usize> {
+    let rest: Vec<usize> = start.iter().copied().filter(|c| !runtime.contains(c)).collect();
+    if rest.is_empty() { start.to_vec() } else { rest }
+}
+
+/// Keep the process's cores. Call first in `main`, before any pin and any other thread.
+pub fn remember_start_cpus() { START.get_or_init(current_cpus); }
+
+/// Start the notifier from the runtime's thread and place it with [`notifier_cpus`] before `body` runs.
+pub fn spawn_notifier<F: FnOnce() + Send + 'static>(body: F) -> std::thread::JoinHandle<()> {
+    let start = START.get().expect("remember_start_cpus() runs first in main");
+    let cpus = notifier_cpus(start, &current_cpus());
+    std::thread::spawn(move || {
+        set_cpus(&cpus);
+        if std::env::var_os("ARL_REPORT_THREADS").is_some() {
+            eprintln!("notifier_affinity={}", current_cpus().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","));
+        }
+        body()
+    })
+}
+
+/// A wrong placement would be measured as if it were the right one, so a failed call ends the run.
+fn refuse(call: &str) -> ! {
+    eprintln!("notifier placement: {call}: {}", std::io::Error::last_os_error());
+    std::process::exit(2)
+}
+
+fn current_cpus() -> Vec<usize> {
+    // SAFETY: zeroed cpu_set_t filled by sched_getaffinity for the calling thread.
+    let mut s: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut s) } != 0 { refuse("sched_getaffinity"); }
+    (0..libc::CPU_SETSIZE as usize).filter(|&i| unsafe { libc::CPU_ISSET(i, &s) }).collect()
+}
+
+fn set_cpus(cs: &[usize]) {
+    // SAFETY: zeroed cpu_set_t with indices read from a cpu_set_t, applied to the calling thread.
+    let r = unsafe {
+        let mut s: libc::cpu_set_t = std::mem::zeroed();
+        for &c in cs { libc::CPU_SET(c, &mut s); }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &s)
+    };
+    if r != 0 { refuse("sched_setaffinity"); }
+}
