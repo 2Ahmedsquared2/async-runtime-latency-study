@@ -151,6 +151,18 @@ They came up while the scripts were written. None was changed by a result.
    article does not rank those pairs there, for the reason in "The wake notifier and a pinned tokio" of
    `docs/round2-second-run.md`.
 
+## Settled at 05:57Z on 2026-12-14, still before any result of rounds 1 and 2 was read
+Three choices above were open until the project's owner confirmed them. They are confirmed as written, with no change:
+1. Runs per cell: 10 in round 3 and in round 4, 30 in the comparison between runtimes.
+2. Round 4 runs only for a runtime where round 3 dropped a setting. With nothing dropped there is no round 4.
+3. A setting that shows no visible effect inside the combination stays in.
+
+Also settled: the raw files of rounds 1 and 2 of the second run are published on a public branch, like the first run's, after
+a check that they hold no private value (bucket name, account or instance id, address, email).
+
+One number the launcher carries that is not a workload of these rounds: `timer100us` would be measured for 150 s, the value of
+rounds 1 and 2. It is not in the workload list above, so nothing here runs it.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 ```
 CONFIRM_LAUNCH=yes ROUND=3 scripts/round2_launch.sh launch
