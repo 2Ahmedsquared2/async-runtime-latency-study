@@ -21,5 +21,6 @@ sed -i.b 's/partition:root/partition:member/; s/^\(THREAD phase2 smol spawn x\) 
 [ "$(grep -c ^FAIL "$t/o")" = 2 ] || fail "expected two FAIL lines: $(cat "$t/o")"
 ! scripts/host_check.sh read tunefail "$d" >/dev/null || fail "tunefail passed on a good run"
 echo "ALL CHECKS PASSED (8/8)" > "$d/gate.txt"; echo "sha=x exit=0" >> "$d/gate.txt"
-scripts/host_check.sh read gate "$d" >/dev/null || fail "gate"
+! scripts/host_check.sh read gate "$d" > "$t/o" || fail "gate passed with no notifier.txt"   # its content: host_check_probe_env.sh
+grep -q "^PASS gate: local checks" "$t/o" || fail "gate: $(cat "$t/o")"
 echo ok
