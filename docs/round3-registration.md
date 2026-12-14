@@ -134,6 +134,23 @@ runtime is BETTER than every other on both hosts in every workload and pass; an 
 BETTER or WORSE on both hosts; anything where the hosts disagree, beyond both rows; anything about other machine types, real
 networks (every echo is over loopback) or open-loop load.
 
+## Four points made exact at 05:55Z on 2026-12-14, still before any result of rounds 1 and 2 was read
+They came up while the scripts were written. None was changed by a result.
+1. Validity condition 3, when round 3 dropped a setting: round 3 has no contrast of the final configuration against `base`, so
+   round 3 cannot judge it. Round 4 does (`final` against `base`). In round 3 the condition is only: `all` is not WORSE than
+   `base` on both hosts in any cell while nothing is dropped.
+2. Validity conditions 1 and 2 are not in a verdict report. A person checks them from the index and status files of both
+   rounds and writes the numbers in the decisions list. A runtime that fails one is put at its defaults by hand, with the
+   reason in that list.
+3. The comparison's trials file is made from the reports of round 3 and of round 4 (when there was one): a `final` that round 4
+   shows WORSE than `base` on both hosts in any cell is replaced by the defaults.
+4. A runtime whose final configuration is its defaults (no setting passed, or the points above) enters the pairs of final
+   configurations with its defaults, and the table marks it "defaults: tuning found nothing". "Never ranked against another
+   one's defaults" means: a runtime that has a tuned configuration is never represented by its defaults in those pairs.
+   The `wake` cells of the pinned pass for a pair of tokio with glommio or compio are tested like every other cell, but the
+   article does not rank those pairs there, for the reason in "The wake notifier and a pinned tokio" of
+   `docs/round2-second-run.md`.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 ```
 CONFIRM_LAUNCH=yes ROUND=3 scripts/round2_launch.sh launch
