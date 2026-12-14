@@ -17,6 +17,6 @@ TRIALS="$t/trials" WORKLOADS="spawn wake timer1ms echo64" REPS=1 RESULTS="$t/r" 
 [ ! -d "$t/r/v1/aws/u/spawn" ] && [ ! -d "$t/r/v1/aws/u/timer1ms" ] && [ ! -d "$t/r/v1/aws/u/wake" ]
 [ ! -s "$t/r/v1/aws/u/echo64/rep1.err" ]
 grep -q '^FAILED bad/' "$t/r/v1/status-aws.txt"
-! grep -q 'u/' "$t/r/v1/status-aws.txt"
+if grep -q 'u/' "$t/r/v1/status-aws.txt"; then echo "skipped uring-fixed cells are in the status file"; exit 1; fi
 [ "$(wc -l < "$t/hook.log")" -eq 9 ]   # u:1 + ok:4 + bad:4
 echo ok

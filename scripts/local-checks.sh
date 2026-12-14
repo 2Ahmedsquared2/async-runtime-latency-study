@@ -10,6 +10,31 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 gitleaks version
+if ! python3 -m pytest --version >/dev/null 2>&1; then
+  echo "ERROR: pytest is not installed; the gate runs the Python tests with it. Run: python3 -m pip install -r requirements-dev.txt" >&2
+  exit 1
+fi
+
+# Every shell test runs, found by glob so a new script cannot be forgotten. The first
+# failure stops the gate and names the script. (The tests/sh and round-2 scripts read
+# /proc and need util-linux, so this step is for the Linux check host.)
+run_shell_tests() {
+  local f
+  for f in tests/sh/*.sh tests/round2_*_test.sh; do
+    echo "--> $f"
+    bash "$f" || { echo "ERROR: shell test failed: $f" >&2; return 1; }
+  done
+}
+
+# results/ holds published numbers: the tests must leave its files and git status as they were.
+results_state() { git status --porcelain --untracked-files=all -- results; git diff HEAD -- results | cksum; }
+results_unchanged() {
+  [ "$(results_state)" = "$results_before" ] && return 0
+  echo "ERROR: the tests changed results/:" >&2
+  git status --short --untracked-files=all -- results >&2
+  return 1
+}
+results_before="$(results_state)"
 
 step cargo clippy --release --all-targets --locked -- -D warnings
 step cargo build --release --locked
@@ -17,9 +42,12 @@ step cargo test --release --locked
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
+step python3 -m pytest -q tests
+step run_shell_tests
+step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=5
+EXPECTED=8
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1

@@ -16,6 +16,6 @@ Public benchmark repo for an async Rust runtime latency study (tokio multi-threa
 - `scripts/aws_run.sh`, `scripts/user_data.sh` one-instance AWS run.
 
 ## Checks
-`scripts/local-checks.sh`, i.e. `cargo clippy --release --all-targets --locked -- -D warnings`, `cargo build --release --locked`, `cargo test --release --locked`, smoke test `./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 <tmpfile>`, `gitleaks detect --source . --config .gitleaks.toml --redact --no-banner`
+`scripts/local-checks.sh`, i.e. `cargo clippy --release --all-targets --locked -- -D warnings`, `cargo build --release --locked`, `cargo test --release --locked`, smoke test `./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 <tmpfile>`, `python3 -m pytest -q tests` (install `requirements-dev.txt`), every `tests/sh/*.sh` and `tests/round2_*_test.sh`, no change left under `results/`, `gitleaks detect --source . --config .gitleaks.toml --redact --no-banner`
 
 Tests: `tests/summary.rs` (percentiles, base64), `tests/scripts.rs` runs `tests/sh/*.sh` (run order, env recorder never emits IDs, AWS terminate-on-exit). Write the failing test first.
