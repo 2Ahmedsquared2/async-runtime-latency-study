@@ -1,5 +1,5 @@
 """B44: collected phase*.tgz to the analysis in one step; nothing is written outside the target and no tarball is touched."""
-import csv, hashlib, io, os, subprocess, sys, tarfile, tempfile, unittest
+import csv, hashlib, io, json, os, random, shutil, subprocess, sys, tarfile, tempfile, unittest
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 H = "version label trial runtime workload rep settings p50_ns p99_ns p999_ns count host commit file".split()
 
@@ -70,6 +70,32 @@ class Unpack(unittest.TestCase):
         with open(f, "wb") as fh: fh.write(b[:len(b) // 2])
         p = self.unpack(); self.assertEqual(p.returncode, 1); self.assertIn(f, p.stderr); self.assertNotIn("Traceback", p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "unpacked", "host-0", "phase2")))
+
+    def realistic(self):
+        """A host's phase1.tgz of 100 JSON run files and their index.csv: (tarball, {member: bytes})."""
+        rng = random.Random(7); rows = index("aws-unpinned", 1000, range(1, 101)); files = {}
+        for r in rows:
+            r[7:11] = rng.randrange(900, 1100), rng.randrange(4000, 9000), rng.randrange(20000, 90000), rng.randrange(400000, 600000)
+            files[f"results/round2/{r[-1]}"] = json.dumps(dict(zip(H, r))).encode()
+        files["results/round2/index.csv"] = text(rows)
+        return self.tgz("host-0", "phase1", [(n, b, tarfile.REGTYPE) for n, b in files.items()]), files
+
+    def test_one_flipped_byte_is_refused_wherever_it_is(self):
+        f, _ = self.realistic(); good = open(f, "rb").read(); n = len(good)
+        for at in (n // 8, n // 4, n // 2, 3 * n // 4, 7 * n // 8, n - 8, n - 1):  # the last two: checksum, length
+            with self.subTest(at=at, size=n):
+                left = os.path.join(self.run_dir, "unpacked"); shutil.rmtree(left, ignore_errors=True)
+                b = bytearray(good); b[at] ^= 0xFF
+                with open(f, "wb") as fh: fh.write(b)
+                before = self.state(); p = self.unpack()
+                self.assertEqual(p.returncode, 1, p.stdout); self.assertIn(f"{f}: damaged", p.stderr); self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(self.state(), before); self.assertFalse(os.path.lexists(left))
+
+    def test_a_good_tarball_unpacks_to_the_same_bytes(self):
+        _, files = self.realistic(); before = self.state(); p = self.unpack(); self.assertEqual(p.returncode, 0, p.stderr)
+        u = os.path.join(self.run_dir, "unpacked", "host-0", "phase1")
+        got = {os.path.relpath(os.path.join(d, x), u): open(os.path.join(d, x), "rb").read() for d, _, fs in os.walk(u) for x in fs}
+        got.pop(".tarball.sha256"); self.assertEqual(got, files); self.assertEqual(self.state(), before)
 
     def test_a_changed_tarball_is_not_mixed_with_the_old_unpacked_files(self):
         self.good("host-0", 1000); self.assertEqual(self.unpack().returncode, 0); self.good("host-0", 3000)
