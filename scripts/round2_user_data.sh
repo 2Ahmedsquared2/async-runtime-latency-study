@@ -1,14 +1,17 @@
 #!/bin/bash
-# Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX.
+# Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX ROUND PHASES, and the sweep settings that were set.
 # Two phases: phase 1 (unpinned) -> set isolcpus, reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
+# PHASES=1 stops after phase 1: upload, shutdown, no reboot. ROUND picks the trials file and results/round<N>.
 set -eux
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
+export ROUND=${ROUND:-2} PHASES=${PHASES:-2}
+TRIALS_FILE=configs/round2/trials; [ "$ROUND" != 1 ] || TRIALS_FILE=configs/round1/screening.trials
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
 upload() {
-  tar czf /tmp/results.tgz -C /opt/b results/round2 2>/dev/null
+  tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null
   for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
@@ -18,15 +21,15 @@ cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
 d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
-  [ -f "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round2/}" --only-show-errors || true
+  [ -f "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#/opt/b/results/round$ROUND/}" --only-show-errors || true
 done
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
-export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round2/status.txt
+export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round$ROUND/status.txt
 # DONE is written from the EXIT trap, so a failed step (set -e) still produces results + DONE with its status.
 finish() {
   rc=$?; set +e
-  mkdir -p /opt/b/results/round2; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
+  mkdir -p /opt/b/results/round$ROUND; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
   aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE" || true
@@ -52,8 +55,9 @@ if [ ! -f "$MARK" ]; then
   git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b && cd /opt/b && git checkout "$GIT_SHA" && [ "$(git rev-parse HEAD)" = "$GIT_SHA" ]
   cargo build --release --locked
   cargo build --release --locked --features mimalloc --target-dir target/mm-build && mkdir -p target/release-mimalloc && cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
-  mkdir -p results/round2; { echo "sha=$GIT_SHA"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round2/env.txt
-  TRIALS=configs/round2/trials MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  mkdir -p results/round$ROUND; { echo "sha=$GIT_SHA"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/round$ROUND/env.txt
+  TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
+  if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   grubby --update-kernel=ALL --args="isolcpus=$ISOLATE"
   cat > /etc/systemd/system/round2-phase2.service <<UNIT
@@ -72,7 +76,7 @@ UNIT
 fi
 cd /opt/b
 if ISOLATED_CPUS=$ISOLATE scripts/round2_host_tune.sh; then
-  MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=configs/round2/trials LABEL=aws-pinned VERSION=round2 REPS=${RUNS:-10} scripts/knob_sweep.sh
+  MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=$TRIALS_FILE LABEL=aws-pinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
 else
   echo "host tune failed; pinned pass skipped" >&2
 fi
