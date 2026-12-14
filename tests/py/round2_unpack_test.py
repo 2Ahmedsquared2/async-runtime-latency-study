@@ -45,6 +45,15 @@ class Unpack(unittest.TestCase):
             self.assertEqual(got, ["ok"] * 4, p.stdout); self.assertNotIn("DRY RUN", p.stdout); self.assertIn("## host-1", p.stdout)
         self.assertEqual(self.state(), before)
 
+    def test_a_tarball_without_an_index_stops_and_names_the_host(self):
+        for phases in (("phase1", "phase2"), ("phase2",)):
+            with self.subTest(phases):
+                shutil.rmtree(self.run_dir, ignore_errors=True); self.good("host-0", 1000); self.good("host-1", 2000)
+                for ph in phases: self.tgz("host-1", ph, [("results/round2/status.txt", b"exit=1", tarfile.REGTYPE)])
+                p = self.all(self.run_dir); self.assertNotEqual(p.returncode, 0, p.stdout)
+                for ph in phases: self.assertIn(f"host-1: no index.csv in {ph}.tgz", p.stderr)
+                self.assertNotIn("host-0", p.stderr); self.assertFalse(os.path.exists(os.path.join(self.run_dir, "report")))
+
     def test_phase1_rows_are_not_doubled_by_the_verdict_or_the_article(self):
         self.good("host-0", 1000); self.assertEqual(self.unpack().returncode, 0)
         u = os.path.join(self.run_dir, "unpacked", "host-0"); fs = [os.path.join(u, p, "results/round2/index.csv") for p in ("phase1", "phase2")]

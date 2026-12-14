@@ -9,8 +9,13 @@ d=${1:-results/round2}; shopt -s nullglob
 tgz=("$d"/host-*/phase*.tgz); runs=("$d"/*/host-*/phase*.tgz)
 if [ ${#tgz[@]} -gt 0 ]; then
   python3 scripts/round2_unpack.py "$d"
+  bad=0  # a host that is left out would make the report read as a run with fewer hosts
+  for t in "${tgz[@]}"; do
+    h=$(basename "$(dirname "$t")"); p=$(basename "$t" .tgz)
+    [ -f "$d/unpacked/$h/$p/results/round2/index.csv" ] || { echo "error: $h: no index.csv in $p.tgz" >&2; bad=1; }
+  done
+  [ $bad = 0 ] || exit 1
   f=("$d"/unpacked/host-*/phase*/results/round2/index.csv)
-  [ ${#f[@]} -gt 0 ] || { echo "error: no index.csv in the tarballs of $d" >&2; exit 1; }
 elif [ ${#runs[@]} -gt 0 ]; then
   echo "error: $d holds collected runs; pass one of them:" >&2
   for r in "${runs[@]}"; do dirname "$(dirname "$r")"; done | sort -u >&2; exit 64
