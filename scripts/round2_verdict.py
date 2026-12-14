@@ -140,6 +140,10 @@ def host_order(names): return sorted(set(names), key=lambda h: int(h[5:] or 0))
 ADDED = ("EXPLORATORY: the rule for several hosts (each host is its own family with its own table, never pooled) was added after the "
          "pre-registration was frozen and is not part of it.")
 
+def round_name(trials):
+    """For the titles: the trials file says which round it is."""
+    return "Round-1" if os.path.basename(os.path.dirname(os.path.abspath(trials))) == "round1" else "Round-2"
+
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
 def main(a):
@@ -180,10 +184,10 @@ def main(a):
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls)
-        if gone: L[:1] = [f"# Round-2 verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
+        if gone: L[:1] = [f"# {round_name(tf)} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
         t = "\n".join(L) + "\n"
     else:
-        t =(f"# Round-2 verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
+        t =(f"# {round_name(tf)} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
         for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"

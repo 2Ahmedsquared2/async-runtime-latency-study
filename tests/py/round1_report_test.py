@@ -92,7 +92,7 @@ class Round1(unittest.TestCase):
             want = {("aws-unpinned", k, w): word(PLANTED.get((k, w), (1, 1))[i]) if FULL or k.startswith("tokio-") else "NOT RUN" for k in knobs for w in WLS}
             if h == SKIPPED[0]: want["aws-unpinned", *SKIPPED[1:]] = "NOT RUN"
             self.assertEqual({k: c[-1] for k, c in got[h].items() if k in want}, want)
-            self.assertEqual({c[-1] for k, c in got[h].items() if k not in want}, {"NOT RUN"})   # the three trials no host can run
+            self.assertEqual({c[-1] for k, c in got[h].items() if k not in want}, {"NOT RUN"})   # the one trial that needs another build
             for (k, w), r in PLANTED.items(): self.assertAlmostEqual(float(got[h]["aws-unpinned", k, w][5].split()[0]), r[i], delta=.03)
 
     def test_a_failed_run_and_a_skipped_cell_are_counted(self):
