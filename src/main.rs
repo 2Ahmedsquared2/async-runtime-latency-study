@@ -17,6 +17,7 @@ async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     let end = Instant::now() + warm;
     while Instant::now() < end { op().await; }
+    wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut h = wl_lib::hist();
     let end = Instant::now() + meas;
     while Instant::now() < end { let ns = op().await; wl_lib::record_ns(&mut h, ns); }
@@ -28,7 +29,7 @@ macro_rules! workloads {
         match $wl {
             "spawn" => measure($w, $m, || async { let t = Instant::now(); $spawn(async {}).await; t.elapsed().as_nanos() as u64 }).await,
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
-                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }).await }
+                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS) }).await }
             "wake" => {
                 // Latency item 7: one long-lived notifier thread; it stamps the time, then
                 // notifies. The task reads the stamp after waking (no blocking recv on the executor).
@@ -237,6 +238,7 @@ fn main() {
         Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
         None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
     };
+    if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
