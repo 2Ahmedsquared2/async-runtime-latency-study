@@ -129,6 +129,7 @@ UNIT
 fi
 cd /opt/b
 # A failed tune ends here: finish writes its status in DONE and sends results.tgz, not the phase2.tgz that collect asks for.
-ISOLATED_CPUS=$ISOLATE PIN_CPUS=$PIN scripts/round2_host_tune.sh || { rc=$?; echo "host tune failed; pinned pass skipped" >&2; exit $rc; }
+# tune.txt, the settings read back, is in both.
+TUNE_FILE=results/round$ROUND/tune.txt ISOLATED_CPUS=$ISOLATE PIN_CPUS=$PIN scripts/round2_host_tune.sh || { rc=$?; echo "host tune failed; pinned pass skipped" >&2; exit $rc; }
 MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=$TRIALS_FILE LABEL=aws-pinned VERSION=round$ROUND REPS=${RUNS:-10} scripts/knob_sweep.sh
 PHASE_KEY=phase2  # finish (EXIT trap) uploads phase2.tgz and DONE

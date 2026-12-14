@@ -156,6 +156,8 @@ done_is 0 && ran '^shutdown -h now$' && [ "$(collected 1)" = finished ] || fail 
 sysfs() {
   rm -rf "$q/sysfs"; mkdir -p "$q"/sysfs/{devices/virtual/workqueue,devices/system,fs/cgroup/bench.slice}; cp -R "$q/sys" "$q/sysfs/devices/system/cpu"
   for c in 0 1 2 3; do for s in 0 1 2; do mkdir -p "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s"; echo 0 > "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s/disable"; done; done
+  for c in 0 1 2 3; do mkdir "$q/sysfs/devices/system/cpu/cpu$c/cpufreq"; echo powersave > "$q/sysfs/devices/system/cpu/cpu$c/cpufreq/scaling_governor"; done
+  echo 1,3 > "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.effective"
   echo f > "$q/sysfs/devices/virtual/workqueue/cpumask"; echo member > "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition"
 }
 boot2() { : > "$q/host/cmds"; : > "$q/host/runs"; boot "$q/host/opt/round2_user_data.sh" $(cat "$q/host/opt/round2.env") PHASES=2 "$@"; }
@@ -199,6 +201,15 @@ done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(grep -c '^taskset -c 1 .*asy
 [ "$(cat "$q/sysfs/devices/virtual/workqueue/cpumask")" = 00000005 ] || fail "B15: unbound kernel work is not kept on CPUs 0,2: $(cat "$q/sysfs/devices/virtual/workqueue/cpumask")"
 # B16: every idle state but state0 (polling) is off on the CPU the benchmark runs on, and only there.
 [ "$(idle 0) $(idle 1) $(idle 2) $(idle 3)" = '000 011 000 000' ] || fail "B16: idle states off, CPU 0 to 3: $(idle 0) $(idle 1) $(idle 2) $(idle 3)"
+# Tune record: what the host really had, read back after the writes, travels with the results.
+tuned() { tar xzOf "$q/host/s3/$1" results/round1/tune.txt 2>/dev/null | tr '\n' ';'; }
+want='tune_exit=0;isolated_cpus=1,3;pinned_cpus=1;partition=root;effective_cpus=1,3;workqueue_cpumask=00000005;idle_states_off=2 of 2 on the pinned CPUs;governors=performance x4;'
+[ "$(tuned phase2.tgz)" = "$want" ] || fail "tune record in phase2.tgz: '$(tuned phase2.tgz)'"
+# Writes that are lost: the record shows what is there, not what was asked for.
+sysfs; host PHASES=2; cpus="$q/sysfs/devices/system/cpu"; ln -sf /dev/null "$cpus/cpu1/cpuidle/state2/disable"; ln -sf /dev/null "$cpus/cpu0/cpufreq/scaling_governor"
+ln -sf /dev/null "$q/sysfs/devices/virtual/workqueue/cpumask"; rm "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.effective"; boot2
+want='tune_exit=0;isolated_cpus=1,3;pinned_cpus=1;partition=root;effective_cpus=unreadable;workqueue_cpumask=unreadable;idle_states_off=1 of 2 on the pinned CPUs;governors=performance x3,unreadable x1;'
+[ "$(tuned phase2.tgz)" = "$want" ] || fail "tune record is not read back: '$(tuned phase2.tgz)'"
 
 # B14: a tune that fails ends in a status other than 0 and no phase2.tgz, and collect does not take the host. Two ways to fail:
 # the kernel takes the write but the partition is not valid, and the pinned CPUs are not all usable.
@@ -209,6 +220,8 @@ untuned || fail "B14: a failed host tune looks finished: $(why); collect: $(coll
 real=$(command -v cat); printf '#!/bin/bash\n[[ "$*" != *cpuset.cpus.partition ]] || { echo "root invalid (Cpu list in cpuset.cpus not exclusive)"; exit; }\nexec %s "$@"\n' "$real" > "$q/bin/cat"; chmod +x "$q/bin/cat"
 sysfs; host PHASES=2; boot2; rm "$q/bin/cat"
 untuned && grep -q 'not a partition root: root invalid' "$q/host/log" || fail "B15: a partition that reads 'root invalid' passed: $(why); collect: $(collected 2)"
+[[ "$(tuned results.tgz)" = 'tune_exit=1;'*';partition=root invalid (Cpu list in cpuset.cpus not exclusive);'*'idle_states_off=0 of 2 on the pinned CPUs;governors=powersave x4;' ]] \
+  || fail "tune record of a failed tune in results.tgz: '$(tuned results.tgz)'"
 # A process outside the slice cannot have the isolated CPUs: taskset fails, and the tune with it.
 sysfs; host PHASES=2; boot2 FAIL='^taskset .*nproc'
 untuned || fail "B15: a pinned pass outside the partition was not noticed: $(why); collect: $(collected 2)"
