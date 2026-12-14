@@ -65,7 +65,7 @@ pub async fn play_tokio(
             .as_nanos()
             .saturating_sub(ev.offset_ns as u128) as u64;
         sink(ev);
-        h.record(late.max(1)).unwrap();
+        crate::workloads::record_ns(&mut h, late);
     }
     h
 }

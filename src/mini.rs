@@ -35,6 +35,17 @@ impl Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats { pub blocking_waits: u64, pub polls: u64, pub waker_allocs: u64 }
 
+/// Result of a syscall, read straight after it: an error is `Err` unless its errno is `harmless`.
+pub fn check_call(call: &str, r: i64, harmless: i32) -> Result<(), String> {
+    if r >= 0 { return Ok(()); }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(harmless) { Ok(()) } else { Err(format!("mini: {call}: {e}")) }
+}
+/// Ends the run on a failed call. Not a panic: `push` also runs on the notifier thread, where a
+/// panic would leave the measured task waiting for ever.
+fn must(call: &str, r: i64, harmless: i32) {
+    if let Err(e) = check_call(call, r, harmless) { eprintln!("{e}"); std::process::exit(2); }
+}
 const MAIN: usize = usize::MAX;
 
 struct Shared { ready: Mutex<VecDeque<usize>>, efd: RawFd, notified: AtomicBool, owner: std::thread::ThreadId, busy: bool }
@@ -44,7 +55,9 @@ impl Shared {
         if !self.busy && std::thread::current().id() != self.owner && !self.notified.swap(true, SeqCst) {
             let one: u64 = 1;
             // SAFETY: efd is a live eventfd owned by the runtime; writes 8 bytes from a live u64.
-            unsafe { libc::write(self.efd, &one as *const u64 as *const libc::c_void, 8) };
+            let r = unsafe { libc::write(self.efd, &one as *const u64 as *const libc::c_void, 8) };
+            // EAGAIN: the counter is full, so the eventfd is readable and the wake-up happens anyway.
+            must("eventfd write", r as i64, libc::EAGAIN);
         }
     }
 }
@@ -146,12 +159,16 @@ impl Runtime {
         if timeout != 0 { let mut s = c.stats.get(); s.blocking_waits += 1; c.stats.set(s); }
         // SAFETY: valid epfd and a live buffer of 64 events.
         let n = unsafe { libc::epoll_wait(c.epfd, evs.as_mut_ptr(), 64, timeout) };
+        // EINTR: a signal, no events; the caller's loop polls again.
+        must("epoll_wait", n as i64, libc::EINTR);
         for e in evs.iter().take(n.max(0) as usize) {
             let fd = e.u64 as RawFd;
             if fd == c.sh.efd {
                 let mut b = 0u64;
                 // SAFETY: reading 8 bytes into a live u64 from our eventfd.
-                unsafe { libc::read(fd, &mut b as *mut u64 as *mut libc::c_void, 8) };
+                let r = unsafe { libc::read(fd, &mut b as *mut u64 as *mut libc::c_void, 8) };
+                // EAGAIN: already drained.
+                must("eventfd read", r as i64, libc::EAGAIN);
                 c.sh.notified.store(false, SeqCst);
                 continue;
             }
@@ -224,7 +241,8 @@ fn register(fd: RawFd) -> std::io::Result<()> {
 fn deregister(fd: RawFd) {
     if let Some(c) = CUR.with(|c| c.borrow().clone()) {
         c.io.borrow_mut().remove(&fd);
-        // SAFETY: removing an fd we registered; errors ignored on teardown.
+        // SAFETY: removing an fd we registered. Errors ignored: the fd is closed straight after,
+        // which removes it as well.
         unsafe { libc::epoll_ctl(c.epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
     }
 }
