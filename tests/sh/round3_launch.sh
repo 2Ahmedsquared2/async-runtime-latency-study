@@ -69,14 +69,14 @@ for c in 3:r3:10:3840 4:r4:10:3840 cmp:cmp:30:11520; do
 done
 
 # ---- a number that differs is named, and the plan goes on ----
-reset; run plan ROUND=3 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
-for d in 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
+reset; run plan ROUND=3 INSTANCE_TYPE=c7i.large HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
+for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
   'MEASURE_S=3 (registered: 10)' 'WARMUP_S=2 (registered: 1)' 'SEED=9 (registered: 1)'; do
-  t "deviation: $d" grep -qxF "DEVIATION from the registration: $d" "$Q/err"
+  t "deviation: $d" grep -qxF "DEVIATION from the registration, round 3: $d" "$Q/err"
 done
-t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 8 ]'
+t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 9 ]'
 reset; run plan ROUND=cmp RUNS=10
-t "deviation: cmp has its own number of runs" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration: RUNS=10 (registered: 30)" "$Q/err"'
+t "deviation: cmp has its own number of runs" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round cmp: RUNS=10 (registered: 30)" "$Q/err"'
 for r in 1 2; do
   reset; run plan ROUND=$r RUNS=3 HOSTS=3 MEASURE_S_timer1ms=7
   t "round $r: no deviation line, no check of the trials file" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ] && [ ! -e "$Q/checked" ]'
@@ -91,6 +91,20 @@ for c in 3:1:1 4:1:1 cmp:1:2; do
   run status RUN_ID="$ID"; t "status $r" eval '[ $rc = 0 ] && grep -qx "done_hosts=2/2" "$Q/out"'
   run teardown RUN_ID="$ID"; t "teardown $r" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
 done
+# A deviation stops a launch, unless the registration page of the commit has the same line.
+page=$R/docs/round3-registration.md; mkdir -p "$R/docs"; [ -e "$page" ] || echo "made up" > "$page"
+no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF -- "$1" "$Q/err"; }
+save() { g add .; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD); }
+save page
+reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
+echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round cmp: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
+reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round cmp: SEED=40 (registered: 1)"
+echo "DEVIATION from the registration, round cmp: SEED=40 (registered: 1)" >> "$page"
+reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a line that is not in the commit does not count" no_host "REFUSED: docs/round3-registration.md is not the one in $SHA"
+save named
+for f in configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py; do
+  mkdir -p "$(dirname "$R/$f")"; cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=3
+  t "launch: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
 reset; launch ROUND=cmp SEED=40 HOSTS=3; t "cmp: SEED plus the host index" eval '[ "$(seed 0) $(seed 1) $(seed 2)" = "40 41 42" ]'
 reset; launch ROUND=1 PHASES=1 RUNS=1 HOSTS=2 WORKLOADS=spawn MEASURE_S=1 SEED=40; t "round 1: the same order on every host, as before" eval '[ "$(seed 0) $(seed 1)" = "40 40" ]'
 reset; launch ROUND=2 RUNS=1 WORKLOADS=spawn MEASURE_S=1; t "round 2: no SEED unless it is set, as before" eval '[ $rc = 0 ] && [ "$(seed 0)" = none ]'

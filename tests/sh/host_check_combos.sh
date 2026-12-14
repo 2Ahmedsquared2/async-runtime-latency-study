@@ -97,7 +97,7 @@ touch "$q/nobucket"; host; rm "$q/nobucket"
 
 # 4. read, against the real table: 1 file per part, exactly the rows this checkout expects.
 d=$q/r; mkdir "$d"; c=scripts/round3_combo_check.sh
-bash $c --expect > "$q/a"; bash $c --refused --expect > "$q/b"; { echo started; echo "sha=$sha exit=0"; } > "$q/c"
+bash $c --expect > "$q/a"; bash $c --refused --expect > "$q/b"; other=$sha; sha=$(git rev-parse HEAD); { echo started; echo "sha=$sha exit=0"; } > "$q/c"
 runs=$(bash $c --plan | sed -n 's/^\([0-9]*\) runs.*/\1/p'); [ "$runs" -gt 1000 ] || fail "only $runs runs planned"
 good() { cp "$q/a" "$d/allowed.csv"; cp "$q/b" "$d/refused.csv"; cp "$q/c" "$d/combos.txt"; }
 wrong=0
@@ -117,6 +117,7 @@ sed '2s/,[23],refused$/,0,accepted/' "$q/b" > "$d/refused.csv"; bad "a listed pa
 sed '2s/,[23],refused$/,124,refused/' "$q/b" > "$d/refused.csv"; bad "a listed pair that hung"
 cp "$q/b" "$d/allowed.csv"; bad "the wrong file"
 { echo started; echo "sha=$sha exit=1"; } > "$d/combos.txt"; bad "exit 1"
+{ echo started; echo "sha=$other exit=0"; } > "$d/combos.txt"; bad "another commit than this checkout"
 { echo "sha=$sha exit=0"; echo more; } > "$d/combos.txt"; bad "the end is not the last line"
 for v in "\$(touch $q/ran)" "'; touch $q/ran; '" "\`touch $q/ran\`"; do
   { cat "$q/a"; echo "$v,$v,$v,$v,$v,$v"; } > "$d/allowed.csv"; bad "a command in allowed.csv"
