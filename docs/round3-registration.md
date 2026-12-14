@@ -28,9 +28,11 @@ touches is then titled exploratory.
   runs echo64 only. p99.9 of timer1ms is printed as n/a (about 2,900 samples per run).
 - No run is left out because of its result. A failed run (a `FAILED` line in `status.txt`) is counted and reported, and its cell
   is tested with the runs it has; a cell with fewer than 5 runs on one side is not tested and is printed as INSUFFICIENT DATA, as the frozen script does.
-- **Which run counts:** the first run of a round. A run that did not finish on both hosts may be launched again, whole and on two
-  new hosts, only while nobody has opened a p99, an index row or a report of it; states, failure lines and logs may be read. The
-  new run then replaces it, and the article names both. Once a result of it was opened, it counts as it is.
+- **Which run counts:** the first run of a round that finished on both hosts. A run that did not is launched again, once, whole and
+  on two new hosts, and nobody opens a p99, an index row or a report of it before that; states, failure lines and logs may be read.
+  The new run replaces it, and the article names both. No choice is left in this: when the new run does not finish on both hosts
+  either, or a result of the first one was opened, the round counts as failed for every runtime (validity condition 1), no trials
+  file is made from it, and the comparison uses the defaults of every runtime.
 - Because every round has two hosts, `scripts/round2_verdict.py` titles each report "2 hosts, exploratory". The article uses the
   same words. "Both hosts agree" is the strongest thing any of these rounds can say.
 - Absolute latencies are not compared between rounds or between hosts. Only ratios within one host, one pass and one round.
@@ -237,6 +239,11 @@ index row or report of either round. The sentences above were changed in place; 
   twice; the group of a tokio trial; the words for WORSE; no winner across the two groups, which are not ranked; what the raw
   io_uring line is; the real numbers of candidate settings in place of "about 15"; the price.
 - **Launcher:** a DEVIATION line was printed and did not stop a launch.
+
+## Made exact at 07:38Z on 2026-12-14, before any report of rounds 1 and 2 was read
+One sentence still left a choice: a run that did not finish on both hosts "may" be launched again, while validity condition 1 sends
+every runtime to its defaults for the same run. Now it is launched again, once, and the defaults follow only when that fails too.
+Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
 
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 ```
