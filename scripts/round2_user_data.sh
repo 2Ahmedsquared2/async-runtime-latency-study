@@ -2,8 +2,8 @@
 # Round-2 instance bootstrap. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX ROUND PHASES, and the sweep settings that were set.
 # Two phases: phase 1 (unpinned) -> reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
 # PHASES=1 stops after phase 1: upload, shutdown, no reboot. ROUND picks the trials file and results/round<N>.
-# No set -x, and --only-show-errors on every upload: this log is copied to the console output, and both would write the
-# bucket name and run id there.
+# No set -x, and every upload goes through round2_put: this log is copied to the console output, and set -x or a message of
+# aws would write the bucket name and run id there.
 set -eu
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
@@ -12,10 +12,26 @@ TRIALS_FILE=configs/round2/trials; [ "$ROUND" != 1 ] || TRIALS_FILE=configs/roun
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
+# round2_put FILE KEY: the one way to the bucket, also for the trial hook. It needs PutObject and nothing else (no list, get or head).
+# What aws says on a failure holds the s3 URL, so only the kind of error is passed on.
+PUT=/usr/local/bin/round2_put
+cat > "$PUT" <<'PUTEOF'
+#!/bin/bash
+. /opt/round2.env 2>/dev/null || true
+e=$(aws s3 cp "$1" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/$2" --only-show-errors 2>&1 >/dev/null) && exit 0
+rc=$?; kind="unknown (aws exit $rc)"; re='An error occurred \(([A-Za-z0-9]{1,40})\) when calling'
+if [[ $e =~ $re ]]; then kind=${BASH_REMATCH[1]}
+elif [[ $e == *redentials* ]]; then kind=NoCredentials
+elif [[ $e == *onnect* ]]; then kind=ConnectionError
+fi
+echo "round2: upload of $2 failed: $kind" >&2
+exit 1
+PUTEOF
+chmod +x "$PUT"
 upload() {
   # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
   tar czf /tmp/results.tgz -C /opt/b results/round$ROUND 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
-  for i in 1 2 3; do aws s3 cp /tmp/results.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/${PHASE_KEY:-results}.tgz" --only-show-errors && return 0; sleep 5; done
+  for i in 1 2 3; do "$PUT" /tmp/results.tgz "${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
@@ -25,13 +41,13 @@ upload() {
 # An empty .err is not sent, so a good trial still costs two uploads.
 cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
-d=$1; r=$2; . /opt/round2.env 2>/dev/null || true
+d=$1; r=$2; PUT=/usr/local/bin/round2_put
 for x in "$d/rep$r.json" "$d/rep$r.err"; do
-  [ -s "$x" ] && aws s3 cp "$x" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/trials/${x#*results/round$ROUND/}" --only-show-errors || true
+  [ -s "$x" ] && "$PUT" "$x" "trials/${x#*results/round$ROUND/}" || true
 done
 # a failed tar is not sent: the good partial.tgz from the trial before stays
 cd /opt/b && tar czf /tmp/partial.tgz results/round$ROUND/{index.csv,status.txt,env.txt} results/round$ROUND/order-*.txt &&
-  aws s3 cp /tmp/partial.tgz "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/partial.tgz" --only-show-errors || true
+  "$PUT" /tmp/partial.tgz partial.tgz || true
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
 export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/round$ROUND/status.txt
@@ -41,7 +57,7 @@ finish() {
   mkdir -p /opt/b/results/round$ROUND; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
-  aws s3 cp /tmp/DONE "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/DONE" --only-show-errors || true
+  "$PUT" /tmp/DONE DONE || true
   shutdown -h now
 }
 trap finish EXIT
@@ -85,7 +101,7 @@ source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
   echo "host_index=$HOST_INDEX sha=$GIT_SHA" > /tmp/STARTED; ok=0
-  for i in 1 2 3 4 5 6; do aws s3 cp /tmp/STARTED "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/STARTED" --only-show-errors && { ok=1; break; }; sleep 10; done
+  for i in 1 2 3 4 5 6; do "$PUT" /tmp/STARTED STARTED && { ok=1; break; }; sleep 10; done
   [ $ok = 1 ] || { echo "round2: cannot write to the results bucket; stopping before the build" >&2; exit 3; }
   dnf install -y git gcc python3 util-linux
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION:-1.88.0}"

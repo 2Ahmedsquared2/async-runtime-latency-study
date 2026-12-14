@@ -21,7 +21,8 @@ cat > "$q/bin/stub" <<'S'
 #!/bin/bash
 me=${0##*/}; H=$Q/host
 case $me in date|rustc|tee|logger|tar|nproc) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
-[[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || exit 9
+[[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || { [ "$me" != aws ] ||
+  echo "${AWS_ERR:-upload failed: ../x to s3://b/r/host-0/x An error occurred (AccessDenied) when calling the PutObject operation: Access Denied}" >&2; exit 9; }
 [[ -z "${CUT:-}" || ! "$me $*" =~ $CUT ]] || kill -TERM -- "-$(cat "$H/pgid")"
 case $me in
   aws) [ "$1 $2" = "s3 cp" ] || exit 9
@@ -241,8 +242,22 @@ old=trials/results/round1/aws-unpinned/tokio-base/spawn/rep1.json; mkdir -p "$(d
 [ "$(collected 1)" = finished ] && [ -s "$q/col/results/round1/r/host-0/$old" ] || fail "B17: collect lost a trial with the old key"
 
 # B18: the log, which cloud-init copies to the console output, has no bucket name and no run id. Both boots.
-leak() { grep -E 's3://|(RESULTS_BUCKET|RUN_ID)=' "$q/host/log" | head -2; }
+leak() { grep -E 's3://|amazonaws|(RESULTS_BUCKET|RUN_ID)=' "$q/host/log" | head -2; }
 [ -z "$(leak)" ] || fail "B18: first boot: $(leak)"
+# The host's role may only put objects and abort an upload: every call is one local file to one key.
+host   # collect, above, logs its own calls
+ran '^aws' && ! grep '^aws' "$q/host/cmds" | grep -vqE '^aws s3 cp [^ :]+ s3://b/r/host-0/[^ ]+ --only-show-errors$' || fail "an upload step needs more than PutObject: $(grep '^aws' "$q/host/cmds")"
+# A failed upload says which file and what kind of error, and not the bucket, which is in the message of aws.
+said() { grep -qE "^round2: upload of $1 failed: $2\$" "$q/host/log" && [ -z "$(leak)" ]; }
+for k in STARTED phase1.tgz trials/aws-unpinned/tokio-base/spawn/rep1.json partial.tgz DONE; do
+  host FAIL="^aws .*/$k "; said "$k" AccessDenied || fail "failed upload of $k: $(leak) $(why)"
+done
+host FAIL='^aws .*/DONE' AWS_ERR='Could not connect to the endpoint URL: "https://b.s3.eu-west-1.amazonaws.com/r/host-0/DONE"'
+said DONE ConnectionError || fail "failed upload, no connection: $(leak) $(why)"
+host FAIL='^aws .*/DONE' AWS_ERR='upload failed: ../x to s3://b/r/host-0/DONE Unable to locate credentials'
+said DONE NoCredentials || fail "failed upload, no credentials: $(leak) $(why)"
+host FAIL='^aws .*/DONE' AWS_ERR='upload failed: ../x to s3://b/r/host-0/DONE (b) something new'
+said DONE 'unknown [(]aws exit 9[)]' || fail "failed upload, unknown error: $(leak) $(why)"
 sysfs; host PHASES=2; boot2; [ -z "$(leak)" ] || fail "B18: second boot: $(leak)"
 
 # B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
