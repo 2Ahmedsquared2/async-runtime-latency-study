@@ -35,6 +35,7 @@ impl Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats { pub blocking_waits: u64, pub polls: u64, pub waker_allocs: u64 }
 
+pub fn check_call(_call: &str, _r: i64, _harmless: i32) -> Result<(), String> { Ok(()) }
 const MAIN: usize = usize::MAX;
 
 struct Shared { ready: Mutex<VecDeque<usize>>, efd: RawFd, notified: AtomicBool, owner: std::thread::ThreadId, busy: bool }

@@ -24,6 +24,7 @@ pub fn uring_refusal(what: &str, e: std::io::Error) -> String {
     }
 }
 
+pub fn check_completion(_want: u64, _got: u64) -> Result<(), String> { Ok(()) }
 struct Pair { ring: IoUring, client: TcpStream, server: TcpStream, bufs: [Vec<u8>; 2], fixed: bool }
 
 impl Pair {

@@ -60,6 +60,11 @@ pub fn record_ns(h: &mut Histogram<u64>, ns: u64) {
     h.record(ns.clamp(1, TOP_NS)).unwrap();
 }
 
+/// Not yet implemented.
+pub fn timer_late_ns(elapsed: Duration, d: Duration, _early: &std::sync::atomic::AtomicU64) -> u64 {
+    elapsed.saturating_sub(d).as_nanos() as u64
+}
+
 /// Start smol's own threads: its pool starts on the first `spawn`, the `async-io` thread on the
 /// first use of the reactor. A thread inherits the mask of the thread that starts it, so call
 /// this before pinning the block_on thread.
