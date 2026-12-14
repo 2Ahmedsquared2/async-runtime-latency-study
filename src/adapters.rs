@@ -170,7 +170,7 @@ pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogr
         "wake" => {
             let flag = Arc::new(AtomicU64::new(0)); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
             let (tx, rx) = std::sync::mpsc::channel::<()>(); let (f2, s2) = (flag.clone(), stamp.clone());
-            let th = std::thread::spawn(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
+            let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
             let h = lp!(w, m, { flag.store(0, Release); tx.send(()).unwrap(); while flag.load(Acquire) == 0 { spin_loop() }
                 (base.elapsed().as_nanos() as u64).saturating_sub(stamp.load(Acquire)) });
             drop(tx); th.join().unwrap(); h
