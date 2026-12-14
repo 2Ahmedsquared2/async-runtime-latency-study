@@ -108,9 +108,11 @@ for r in 3 4 cmp; do f=$R/$(file_of $r)
     touch "$Q/clash";                                     try "a file the checker refuses, with its reason" 'made-up reason'
     rm "$CHECKER";                                        try "to go on without the checker" 'scripts/round3_trials.py is not there'
   done
-  # The host measures the file of GIT_SHA, not the one that was checked here.
+  # The host measures the file of GIT_SHA, not the one that was checked here. Like the other checks of the commit, this one
+  # comes after the plan is printed, so not `refused`: the exact message, and no aws call, host or state file.
   echo "tokio-y|$B|tokio-knob|A=3" >> "$f"; reset; launch ROUND=$r
-  t "launch $r: refuses a trials file that is not the one in the commit" refused 'REFUSED.*not the one in'; good
+  t "launch $r: refuses a trials file that is not the one in the commit" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] &&
+    grep -qxF "REFUSED: $(file_of $r) is not the one in $SHA; commit and push it" "$Q/err"'; good
 done
 for r in 5 0 33 r3 cmpx 3x '3;id' '3|cmp'; do reset; run plan ROUND="$r"; t "ROUND=$r is refused" eval '[ $rc = 64 ] && refused "bad ROUND"'; done
 for r in art2-r5-1-1 art2-cmp art2-cmp-1 'art2-cmp-*' art2-comparison-1-1 art2-r3 xart2-cmp-1-1; do
