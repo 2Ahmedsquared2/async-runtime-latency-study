@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Rounds 3, 4 and cmp (the comparison between runtimes) in scripts/round2_launch.sh, and their collect and report.
+# Runs on a Mac or Linux in a copy of the repository with made-up trials files, a fake `aws` and a fake scripts/round3_trials.py.
+# It never reaches AWS. Every check runs even after a failure.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
+  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET RETRY_S \
+  AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_IGNORE_CONFIGURED_ENDPOINT_URLS
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null AWS_ENV_FILE=/dev/null
+export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
+Q=$(mktemp -d "${TMPDIR:-/tmp}/round3.XXXXXX"); export Q; trap 'rm -rf "${Q:?}"' EXIT
+mkdir -p "$Q/bin" "$Q/st" "$Q/repo" "$Q/s3"
+bad=0
+t() { local name=$1; shift; if "$@"; then echo "ok   $name"; else echo "FAIL $name"; bad=1; fi; }
+
+# Fake EC2 and S3: the user-data of each host goes to $Q/ud-<n>; a download is a copy of $Q/s3.
+cat > "$Q/bin/aws" <<'A'
+#!/bin/bash
+echo "$*" >> "$Q/aws.log"
+case "$1 $2" in
+  "ssm get-parameter") echo ami ;;
+  "ec2 run-instances") n=$(ls "$Q" | grep -c '^ud-' || true); for a; do case "$a" in file://*) cp "${a#file://}" "$Q/ud-$n" ;; esac; done; echo "i-$n" ;;
+  "ec2 describe-instances") echo i-found ;;
+  "ec2 terminate-instances") ;;
+  "s3 ls") ;;
+  "s3 cp") mkdir -p "$5"; cp -R "$Q/s3/." "$5" ;;
+  *) exit 99 ;;
+esac
+A
+printf '#!/bin/sh\nexit 0\n' > "$Q/bin/sleep"; chmod +x "$Q/bin/aws" "$Q/bin/sleep"; export PATH="$Q/bin:$PATH"
+[ "$(command -v aws)" = "$Q/bin/aws" ] || { echo "the fake aws is not first on PATH"; exit 1; }
+
+cp -R scripts configs "$Q/repo/"; R=$Q/repo; L=$R/scripts/round2_launch.sh; CHECKER=$R/scripts/round3_trials.py
+cat > "$Q/checker" <<'P'
+import os, sys
+open(os.environ["Q"] + "/checked", "a").write(" ".join(sys.argv[1:]) + "\n")
+if os.path.exists(os.environ["Q"] + "/clash"): sys.exit("made-up reason: two values of one knob")
+P
+file_of() { case $1 in cmp) echo configs/comparison/trials ;; *) echo "configs/round$1/trials" ;; esac; }
+B=target/release/async-runtime-latency
+good() { local r; rm -f "$Q/clash"; cp "$Q/checker" "$CHECKER"
+  for r in 3 4 cmp; do mkdir -p "$(dirname "$R/$(file_of $r)")"
+    printf '%s\n' '# made up' '# contrast: tokio-x|tokio-base' '# contrast: smol-base|tokio-base' "tokio-base|$B|tokio-knob|A=1" "tokio-x|$B|tokio-knob|A=2" "smol-base|$B|smol|" "# NOT RUN (made up): smol-off|$B|smol|" > "$R/$(file_of $r)"; done; }
+good
+URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
+g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
+g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD)
+
+reset() { rm -f "$Q"/ud-* "$Q/checked" "$Q"/st/*.state; : > "$Q/aws.log"; }
+run() { local verb=$1; shift; rc=0; env STATE_DIR="$Q/st" "$@" bash "$L" "$verb" > "$Q/out" 2> "$Q/err" || rc=$?; }
+launch() { run launch AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes GIT_SHA="$SHA" "$@"; }
+run_id() { sed -n 's/^PLAN run_id=\([^ ]*\) .*/\1/p' "$Q/out"; }
+header() { sed -n 2p "$Q/ud-$1" 2>/dev/null || true; }
+seed() { bash -c "$(header "$1"); echo \"\${SEED:-none}\""; }
+deviations() { grep -c '^DEVIATION' "$Q/err" || true; }
+refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q '^PLAN' "$Q/out" && grep -Eq -- "$1" "$Q/err"; }
+
+# ---- defaults: the registered numbers of each round ----
+# 3 trials x (3x(1+10) + 1+30) = 192 s per repetition and phase
+for c in 3:r3:10:3840 4:r4:10:3840 cmp:cmp:30:11520; do
+  IFS=: read -r r id reps est <<< "$c"; reset; run plan ROUND=$r
+  t "plan $r: run id, tag, file, reps, phases, hosts, times" eval '[ $rc = 0 ] && [[ "$(run_id)" =~ ^art2-$id-[0-9]+-[0-9]+$ ]] && grep -q "Key=round,Value=$r}" "$Q/out" &&
+    grep -q "^PLAN .* hosts=2 .* runs/cell=$reps\$" "$Q/out" && grep -q "trials_file=$(file_of $r) trials=3 workloads=\"spawn wake timer1ms echo64\" reps=$reps phases=2 est_s_per_host=$est " "$Q/out"'
+  t "plan $r: no deviation, no aws call, the checker saw the file" eval '[ "$(deviations)" = 0 ] && [ ! -s "$Q/aws.log" ] && [ "$(cat "$Q/checked")" = "check $(file_of $r)" ]'
+  reset; run plan ROUND=$r RUNS=$reps PHASES=2 HOSTS=2 MEASURE_S_timer1ms=30 WORKLOADS="spawn wake timer1ms echo64"
+  t "plan $r: the registered numbers given by hand are no deviation" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ]'
+done
+
+# ---- a number that differs is named, and the plan goes on ----
+reset; run plan ROUND=3 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
+for d in 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
+  'MEASURE_S=3 (registered: 10)' 'WARMUP_S=2 (registered: 1)' 'SEED=9 (registered: 1)'; do
+  t "deviation: $d" grep -qxF "DEVIATION from the registration: $d" "$Q/err"
+done
+t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 8 ]'
+reset; run plan ROUND=cmp RUNS=10
+t "deviation: cmp has its own number of runs" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration: RUNS=10 (registered: 30)" "$Q/err"'
+for r in 1 2; do
+  reset; run plan ROUND=$r RUNS=3 HOSTS=3 MEASURE_S_timer1ms=7
+  t "round $r: no deviation line, no check of the trials file" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ] && [ ! -e "$Q/checked" ]'
+done
+
+# ---- launch: what the hosts get ----
+for c in 3:1:1 4:1:1 cmp:1:2; do
+  IFS=: read -r r s0 s1 <<< "$c"; reset; launch ROUND=$r
+  t "launch $r: two hosts, ROUND and the 30 s timer reach them" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] && header 0 | grep -q " ROUND=$r " && header 1 | grep -q " ROUND=$r " && header 1 | grep -q "MEASURE_S_timer1ms=.30."'
+  t "launch $r: seeds $s0 and $s1, each given once" eval '[ "$(seed 0)/$(seed 1)" = $s0/$s1 ] && [ "$(header 0 | grep -o " SEED=" | wc -l | tr -d " ")" = 1 ]'
+  ID=$(run_id); t "launch $r: the state file holds the round" grep -qx "ROUND=$r" "$Q/st/${ID:-none}.state"
+  run status RUN_ID="$ID"; t "status $r" eval '[ $rc = 0 ] && grep -qx "done_hosts=2/2" "$Q/out"'
+  run teardown RUN_ID="$ID"; t "teardown $r" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
+done
+reset; launch ROUND=cmp SEED=40 HOSTS=3; t "cmp: SEED plus the host index" eval '[ "$(seed 0) $(seed 1) $(seed 2)" = "40 41 42" ]'
+reset; launch ROUND=1 PHASES=1 RUNS=1 HOSTS=2 WORKLOADS=spawn MEASURE_S=1 SEED=40; t "round 1: the same order on every host, as before" eval '[ "$(seed 0) $(seed 1)" = "40 40" ]'
+reset; launch ROUND=2 RUNS=1 WORKLOADS=spawn MEASURE_S=1; t "round 2: no SEED unless it is set, as before" eval '[ $rc = 0 ] && [ "$(seed 0)" = none ]'
+
+# ---- refusals, before any aws call ----
+for r in 3 4 cmp; do f=$R/$(file_of $r)
+  for verb in plan launch; do
+    try() { reset; if [ $verb = plan ]; then run plan ROUND=$r; else launch ROUND=$r; fi; t "$verb $r: refuses $1" refused "$2"; good; }
+    rm "$f";                                              try "a missing trials file" 'has no trials file yet: write it with scripts/round3_trials.py after rounds 1 and 2 are read'
+    grep '^#' "$f" > "$Q/x"; cp "$Q/x" "$f";              try "a file with no active trial" 'no active trial'
+    grep -v '^# contrast' "$f" > "$Q/x"; cp "$Q/x" "$f";  try "a file with no contrast" 'no line .# contrast: '
+    echo '# contrast: tokio-gone|tokio-base' >> "$f";     try "a contrast of a trial that is not there" 'not an active trial.*tokio-gone'
+    echo '# contrast: tokio-x|smol-off' >> "$f";          try "a contrast against a trial that is not run" 'not an active trial.*smol-off'
+    echo '# contrast: tokio-x' >> "$f";                   try "a contrast with no reference" 'contrast.*tokio-x'
+    touch "$Q/clash";                                     try "a file the checker refuses, with its reason" 'made-up reason'
+    rm "$CHECKER";                                        try "to go on without the checker" 'scripts/round3_trials.py is not there'
+  done
+  # The host measures the file of GIT_SHA, not the one that was checked here. Like the other checks of the commit, this one
+  # comes after the plan is printed, so not `refused`: the exact message, and no aws call, host or state file.
+  echo "tokio-y|$B|tokio-knob|A=3" >> "$f"; reset; launch ROUND=$r
+  t "launch $r: refuses a trials file that is not the one in the commit" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] &&
+    grep -qxF "REFUSED: $(file_of $r) is not the one in $SHA; commit and push it" "$Q/err"'; good
+done
+for r in 5 0 33 r3 cmpx 3x '3;id' '3|cmp'; do reset; run plan ROUND="$r"; t "ROUND=$r is refused" eval '[ $rc = 64 ] && refused "bad ROUND"'; done
+for r in art2-r5-1-1 art2-cmp art2-cmp-1 'art2-cmp-*' art2-comparison-1-1 art2-r3 xart2-cmp-1-1; do
+  reset; run teardown AWS_REGION=r RUN_ID="$r"; t "teardown refuses the run id $r" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ]'
+done
+
+# ---- collect, then one command for the report. The two Python scripts are stand-ins that write down how they were called ----
+for s in analysis verdict; do printf 'import os, sys\nopen(os.environ["Q"] + "/%s", "w").write("\\n".join(sys.argv[1:] + [""]))\n' $s > "$R/scripts/round2_$s.py"; done
+args() { tr '\n' ' ' < "$Q/$1" 2>/dev/null || true; }
+for c in 3:r3:round3:10 4:r4:round4:10 cmp:cmp:comparison:30; do
+  IFS=: read -r r id dir reps <<< "$c"; ID=art2-$id-7-7; out=results/$dir/$ID; pack=$Q/pack-$r
+  rm -f "$Q/s3"/* "$Q/analysis" "$Q/verdict"; mkdir -p "$pack/results/$dir"; echo x > "$pack/results/$dir/index.csv"; touch "$Q/s3/DONE"
+  for p in 1 2; do tar czf "$Q/s3/phase$p.tgz" -C "$pack" results; done
+  printf 'RUN_ID=%s\nSTART=0\nHOSTS=2\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nAWS_REGION=r\nROUND=%s\nPHASES=2\n' $ID $r > "$Q/st/$ID.state"
+  run collect RUN_ID=$ID; t "collect $r: into $out" eval '[ $rc = 0 ] && [ -s "$R/$out/host-1/phase2.tgz" ] && [ "$(cat "$R/$out/hosts_launched")" = 2 ]'
+  rc=0; bash "$R/scripts/round2_all.sh" $out > "$Q/out" 2> "$Q/err" || rc=$?
+  i=""; for h in 0 1; do for p in 1 2; do i="$i$out/unpacked/host-$h/phase$p/results/$dir/index.csv "; done; done
+  t "report $r: the verdicts get its trials file and both labels" eval '[ $rc = 0 ] && [ "$(args verdict)" = "$i--labels aws-unpinned aws-pinned --trials $(file_of $r) --out $out/report " ]'
+  t "report $r: the percentiles get its trials file and $reps runs" eval '[ $rc = 0 ] && [ "$(args analysis)" = "$i--reps $reps --trials $(file_of $r) --out $out/report " ]'
+done
+rm -f "$Q/verdict"; mkdir -p "$R/mixed/host-0" "$R/mixed/host-1" "$R/odd/host-0" "$Q/pack-odd/results/round9"; echo x > "$Q/pack-odd/results/round9/index.csv"
+tar czf "$R/mixed/host-0/phase1.tgz" -C "$Q/pack-3" results; tar czf "$R/mixed/host-1/phase1.tgz" -C "$Q/pack-cmp" results; tar czf "$R/odd/host-0/phase1.tgz" -C "$Q/pack-odd" results
+for c in 'mixed:more than one round' 'odd:round9'; do
+  rc=0; bash "$R/scripts/round2_all.sh" ${c%%:*} > "$Q/out" 2> "$Q/err" || rc=$?
+  t "report: stops, ${c#*:}" eval '[ $rc = 1 ] && grep -q "${c#*:}" "$Q/err" && [ ! -e "$Q/verdict" ]'
+done
+
+# ---- a collected run is not offered to git ----
+for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 comparison/art2-cmp-1-1; do
+  t "gitignore: results/$f/" git check-ignore -q --no-index "results/$f/host-0/phase1.tgz"
+done
+t "gitignore: no tracked result is ignored" eval '[ -z "$(git ls-files -ci --exclude-standard -- results)" ]'
+
+[ $bad = 0 ] && echo OK-ROUND3-LAUNCH
+exit $bad

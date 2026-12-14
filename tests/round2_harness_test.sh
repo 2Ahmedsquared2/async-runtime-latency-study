@@ -96,7 +96,7 @@ grep -q 'trials_file=configs/round1/screening.trials trials=78 workloads="spawn 
 # an estimate longer than the on-box deadline is cut off: say so
 grep -q 'WARNING.*deadline' <<<"$(ROUND=1 MAX_RUN_MIN=10 $L plan 2>&1)" || fail "no warning when the estimate exceeds the deadline"
 # strict values: these end up in a root shell on the host
-for bad in ROUND=3 'ROUND=1;id' PHASES=0 PHASES=3 'MEASURE_S=1;id' MEASURE_S=0 MEASURE_S=1.5 'MEASURE_S_timer1ms=$(id)' MEASURE_S_timer100us=x WARMUP_S=-1 \
+for bad in ROUND=5 'ROUND=1;id' PHASES=0 PHASES=3 'MEASURE_S=1;id' MEASURE_S=0 MEASURE_S=1.5 'MEASURE_S_timer1ms=$(id)' MEASURE_S_timer100us=x WARMUP_S=-1 \
   'SEED=1 2' RUNS=x "WORKLOADS=spawn';id;'" 'WORKLOADS=spawn$IFS' 'WORKLOADS= ' $'WORKLOADS=spawn\nid' MAX_RUN_MIN=9 MAX_RUN_MIN=1h MAX_RUN_MIN=999999; do
   [ "$(rc_of env "$bad" $L plan)" = 64 ] || fail "accepted $bad"
 done
