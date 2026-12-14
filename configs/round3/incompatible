@@ -1,0 +1,22 @@
+# Pairs of settings of one runtime that scripts/round3_trials.py does not put in one combination: runtime|trial A|trial B|reason
+# runtime is the third column of the trials files. A trial stands for what it changes, so it also covers the same change under another name.
+# Only what this repo's own text says is listed, with where it says it.
+#
+# Not a pair of one runtime, so not checked here: on `wake`, tokio-pinned is not set beside glommio-pin1 or compio-pin1
+# (docs/round2-second-run.md, "The wake notifier and a pinned tokio"). That is for whoever writes the comparison between runtimes.
+tokio-knob|tokio-pinned|tokio-workers1|fewer tokio workers pinned than there are CPUs: the notifier rule does not count the workers' CPUs yet (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+tokio-knob|tokio-pinned|tokio-workers2|fewer tokio workers pinned than there are CPUs: the notifier rule does not count the workers' CPUs yet (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+tokio-knob|tokio-pinned|tokio-workers4|fewer tokio workers pinned than there are CPUs: the notifier rule does not count the workers' CPUs yet (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+monoio-knob|monoio-defer|monoio-singleissuer|defer_taskrun also sets SINGLE_ISSUER, so leaving single_issuer out changes nothing (configs/round2/trials, comment above monoio-defer-taskrun)
+# The legacy driver is epoll "instead of io_uring" (configs/round1/knobs.json, monoio legacy), so there is no ring for these to act on.
+monoio-knob|monoio-legacy|monoio-sqpoll|the legacy driver has no io_uring; SQPOLL is a flag of io_uring_setup(2) (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-sqpoll1|the legacy driver has no io_uring; SQPOLL is a flag of io_uring_setup(2) (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-sqpoll100|the legacy driver has no io_uring; SQPOLL is a flag of io_uring_setup(2) (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-coop|the legacy driver has no io_uring; COOP_TASKRUN is a flag of the ring (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-defer|the legacy driver has no io_uring; DEFER_TASKRUN is a flag of the ring (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-singleissuer|the legacy driver has no io_uring; SINGLE_ISSUER is a flag of io_uring_setup(2) (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-cq4096|the legacy driver has no io_uring, so no completion queue (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-entries64|the legacy driver has no io_uring, so no ring size (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-entries256|the legacy driver has no io_uring, so no ring size (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-entries4096|the legacy driver has no io_uring, so no ring size (configs/round1/knobs.json)
+monoio-knob|monoio-legacy|monoio-timerfd|the timerfd is read through the ring, which the legacy driver does not have (configs/round2/trials, comment on monoio-timer-fix)

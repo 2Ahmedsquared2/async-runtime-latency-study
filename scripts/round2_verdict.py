@@ -10,6 +10,8 @@ Exit non-zero on: active knob without -base, two -base per runtime, bad/missing 
 duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-commits). NOT RUN (0 knob runs), INSUFFICIENT DATA (<5 runs in an arm), INSUFFICIENT POWER (smallest attainable p > 0.05/m), BETTER (Holm p<0.05, ratio <= 0.90, CI upper < 1), WORSE (Holm p<0.05, ratio >= 1.10, CI lower > 1),
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
 INCONCLUSIVE.
+A trials file with "# contrast: A|B" lines (round 3, round 4, the comparison) is tested on exactly those pairs, A against B, in place of
+each knob against its base. The test, the margin and the Holm family (contrasts times workloads, per label and host) stay the same.
 Several hosts (files under host-<i>/ folders): each host is its own family with its own table, never pooled. That rule is not in the
 frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report.
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
@@ -24,8 +26,23 @@ def holm(ps):
         run = max(run, min(1.0, (m - r) * ps[i])); adj[i] = run
     return adj
 
+def explicit(lines):
+    """[(A, B)] of the "# contrast: A|B" lines: A is tested against the reference B. Empty when the file has none."""
+    on = {l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")}; out = []
+    for l in map(str.strip, lines):
+        if not re.match(r"#\s*contrast\s*:", l, re.I): continue
+        m = re.fullmatch(r"# contrast: ([^|\s]+)\|([^|\s]+)", l)
+        if not m: sys.exit(f"error: not of the form '# contrast: A|B': {l}")
+        for t in m.groups():
+            if t not in on: sys.exit(f"error: {l}: {t} is not an active trial of this file")
+        if m[1] == m[2]: sys.exit(f"error: {l}: a trial against itself")
+        if m.groups() in out: sys.exit(f"error: {l}: given twice")
+        out.append(m.groups())
+    return out
+
 def contrasts(lines):
     """Return ([(knob, base)] to test, [(knob, base)] planned but NOT RUN)."""
+    if pairs := explicit(lines): return pairs, []
     rows = []
     for l in lines:
         l = l.strip(); m = re.match(r"# NOT RUN[^:]*: (.*)", l)
@@ -140,9 +157,12 @@ def host_order(names): return sorted(set(names), key=lambda h: int(h[5:] or 0))
 ADDED = ("EXPLORATORY: the rule for several hosts (each host is its own family with its own table, never pooled) was added after the "
          "pre-registration was frozen and is not part of it.")
 
-def round_name(trials):
+EXPLICIT = "explicit contrasts from the trials file"
+
+def round_name(trials, pairs=False):
     """For the titles: the trials file says which round it is."""
-    return "Round-1" if os.path.basename(os.path.dirname(os.path.abspath(trials))) == "round1" else "Round-2"
+    d = os.path.basename(os.path.dirname(os.path.abspath(trials)))
+    return d.replace("round", "round-").capitalize() if pairs or d == "comparison" or re.fullmatch(r"round\d+", d) else "Round-2"
 
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
@@ -174,7 +194,7 @@ def main(a):
             runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(x)
     mixed = {lb: c for lb, c in commits.items() if len(c) > 1}
     if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
-    act, nr = contrasts(open(tf).read().splitlines())
+    lines = open(tf).read().splitlines(); act, nr = contrasts(lines); pairs = bool(explicit(lines)); name = round_name(tf, pairs)
     by_host = {h: by_host[h][0] for h in host_order(by_host)} or {"": {}}; found = {k[0] for runs in by_host.values() for k in runs}
     want = opt(a, "--labels", None); labels = sorted(set(want.split()) | found) if want else (sorted(found) or ["(none)"])
     for h, runs in by_host.items():
@@ -183,23 +203,25 @@ def main(a):
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
-        L = report(by_host.popitem()[1], labels, act, nr, wls)
-        if gone: L[:1] = [f"# {round_name(tf)} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
+        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs)
+        if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
+        elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
+        if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
         t = "\n".join(L) + "\n"
     else:
-        t =(f"# {round_name(tf)} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
+        t =(f"# {name} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\n{EXPLICIT.capitalize() + '.' + chr(10) if pairs else ''}The error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
-        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"
+        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs)[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
 
-def report(runs, labels, act, nr, wls):
+def report(runs, labels, act, nr, wls, pairs=False):
     """The lines of one family set: the whole input, or one host of it."""
     fam = {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
-         f"Metric p99 per run; each knob vs its own runtime base; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
+         f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
     for r in verdicts(fam):
         lb, kn, bs, w = r["key"]
