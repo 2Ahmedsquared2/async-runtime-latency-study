@@ -11,8 +11,10 @@ duplicate (label,trial,workload,rep), >1 commit per label (unless --allow-mixed-
 NO PRACTICAL DIFFERENCE (95% bootstrap CI of the ratio inside (0.90, 1.10)), SIGNIFICANT, BELOW MARGIN (Holm p<0.05, CI excludes 1),
 INCONCLUSIVE.
 Several hosts (files under host-<i>/ folders): each host is its own family with its own table, never pooled. That rule is not in the
-frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report."""
-import csv, itertools, math, os, random, re, statistics, sys
+frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report.
+A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
+say INCOMPLETE RUN and name it. A host that uploaded nothing has no folder after collect, so it cannot be seen here."""
+import csv, glob, itertools, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
 def holm(ps):
@@ -105,13 +107,22 @@ def hosts(files):
     return {f: os.path.basename(d) for f, d in at.items()}
 
 def run_hosts(host):
-    """Names of the hosts of the whole run, from hosts(): those given and every host-<i> folder next to them."""
-    names = set(host.values())
+    """From hosts(): (names of the hosts of the whole run, what is lost of the hosts given). The hosts are those given and every host-<i> and
+    partial-host-<i> folder next to them; for files under <run>/unpacked/ also those in <run>, where the collected tarballs are."""
+    names, lost = set(host.values()), set()
     for f, h in host.items():
         p = os.path.dirname(os.path.abspath(f))
-        while h and os.path.basename(p) != h: p = os.path.dirname(p)
-        if h: names |= {e.name for e in os.scandir(os.path.dirname(p)) if e.is_dir() and re.fullmatch(r"host-\d+", e.name)}
-    return names
+        if not h:
+            lost |= {"part of " + m for m in re.findall(r"/partial-(host-\d+)(?=/)", p + "/")}; continue
+        while os.path.basename(p) != h: p = os.path.dirname(p)
+        dirs = [os.path.dirname(p)]
+        if os.path.basename(dirs[0]) == "unpacked":
+            dirs.append(os.path.dirname(dirs[0]))
+            for t in glob.glob(os.path.join(glob.escape(os.path.join(dirs[1], h)), "phase*.tgz")):
+                name = os.path.basename(t)
+                if not glob.glob(os.path.join(glob.escape(os.path.join(p, name[:-4])), "results", "*", "index.csv")): lost.add(f"{h} {name}")
+        for d in dirs: names |= {m[1] for e in os.scandir(d) if e.is_dir() and (m := re.fullmatch(r"(?:partial-)?(host-\d+)", e.name))}
+    return names, sorted(lost)
 
 def host_order(names): return sorted(set(names), key=lambda h: int(h[5:] or 0))
 
@@ -154,10 +165,14 @@ def main(a):
     for h, runs in by_host.items():
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
-    every = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
-    if n <= 1: t = "\n".join(report(by_host.popitem()[1], labels, act, nr, wls)) + "\n"
+    every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
+    gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
+    if n <= 1:
+        L = report(by_host.popitem()[1], labels, act, nr, wls)
+        if gone: L[:1] = [f"# Round-2 verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
+        t = "\n".join(L) + "\n"
     else:
-        t =(f"# Round-2 verdicts per host: {n} hosts, exploratory\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
+        t =(f"# Round-2 verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
         for h, runs in by_host.items(): t += f"\n## {h}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"

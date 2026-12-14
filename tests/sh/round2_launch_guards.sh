@@ -151,7 +151,7 @@ reset; run plan INSTANCE_TYPE=c7i.4xlarge
 t "B5 another instance type needs its own HOURLY_USD" eval '[ $rc = 64 ] && says HOURLY_USD'
 reset; run plan INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=1
 t "B5 another instance type with its rate is planned" eval '[ $rc = 0 ] && says "rate=.1/h"'
-reset; echo "i-5 art2-r1-5-5" >> "$Q/live"; run teardown RUN_ID=art2-r1-5-5 INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=0
+reset; echo "i-5 art2-r1-5-5" >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5 INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=0
 t "B5 teardown never depends on the rate" eval '[ $rc = 0 ] && only_other_live'
 
 # ---- B13: a failed launch leaves nothing running ----
@@ -187,9 +187,9 @@ done
 printf 'RUN_ID=\\*\nSTART=0\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=1\nRESULTS_BUCKET=b\n' > "$Q/st/x.state"
 reset; run status RUN_ID=x
 t "B12 status (tears down over budget) refuses a wildcard from the state file" eval '[ $rc = 64 ] && no_aws && only_other_live'
-reset; printf 'i-5 art2-r1-5-5\ni-6 art2-r1-5-55\n' >> "$Q/live"; run teardown RUN_ID=art2-r1-5-5
+reset; printf 'i-5 art2-r1-5-5\ni-6 art2-r1-5-55\n' >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5
 t "B12 teardown ends its own run and no other" eval '[ $rc = 0 ] && [ "$(cut -d" " -f1 "$Q/live" | tr "\n" " ")" = "i-other i-6 " ]'
-reset; touch "$Q/lookup_fails"; run teardown RUN_ID=art2-r1-5-5
+reset; touch "$Q/lookup_fails"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5
 t "B12 teardown with a valid run-id still fails when the lookup fails" eval '[ $rc = 1 ] && says "DISCOVERY FAILED"'
 
 cp "$Q/st/x.state" "$Q/outside.state"
@@ -281,6 +281,34 @@ values "${GOOD[@]}"; reset; run teardown RUN_ID=art2-r1-5-5 AWS_ENV_FILE="$Q/val
 t "file: teardown uses its region" eval '[ $rc = 0 ] && [ "$(sort -u "$Q/regions")" = file-region ]'
 reset; run status RUN_ID="$ID" AWS_ENV_FILE="$Q/values"
 t "file: a run keeps the bucket it was started with" eval 'grep -q "s3 ls s3://b/" "$Q/aws.log" && ! grep -q file-bucket "$Q/aws.log"'
+
+# ---- the region of the run: kept in its state file, and it wins over the environment and the AWS env file ----
+in_region() { [ "$(sort -u "$Q/regions")" = "$1" ]; }
+values "${GOOD[@]}"
+reset; short AWS_REGION=eu-north-9; ID=$(run_id)
+t "region: the state file holds it" grep -qx AWS_REGION=eu-north-9 "$Q/st/$ID.state"
+for verb in status collect teardown; do
+  for e in AWS_REGION=other-1 AWS_ENV_FILE="$Q/values" AWS_REGION=; do
+    rm -f "$Q/regions"; echo "i-1 $ID" > "$Q/live"; run $verb RUN_ID="$ID" "$e"
+    t "region: $verb looks where the run is, with ${e%%=*}=${e##*[=/]}" in_region eu-north-9
+  done
+done
+t "region: teardown ended the host and says where" eval '[ $rc = 0 ] && [ ! -s "$Q/live" ] && says "terminated $ID in eu-north-9"'
+reset; run teardown RUN_ID=art2-r1-5-5
+t "region: teardown with no state file and no region is refused" eval '[ $rc = 64 ] && no_aws && says AWS_REGION'
+reset; run teardown RUN_ID=art2-r1-5-5 AWS_REGION=other-1
+t "region: teardown with no state file says where it looked" eval '[ $rc = 0 ] && in_region other-1 && says "nothing running for art2-r1-5-5 in other-1"'
+OLD=art2-r1-8-8   # a state file from before: no region in it
+reset; run status RUN_ID=$OLD AWS_REGION=other-1
+t "region: an old state file loads, the environment gives the region" eval 'says "^done_hosts=" && in_region other-1'
+reset; run teardown RUN_ID=$OLD
+t "region: teardown with an old state file and no region is refused" eval '[ $rc = 64 ] && no_aws && says AWS_REGION'
+for v in 'r;id' 'r r' '$(id)' R_1; do
+  reset; short AWS_REGION="$v"
+  t "region: launch refuses $v" eval '[ $rc = 64 ] && no_aws && says "bad AWS_REGION"'
+  reset; run teardown RUN_ID=art2-r1-5-5 AWS_REGION="$v"
+  t "region: teardown refuses $v" eval '[ $rc = 64 ] && no_aws && says "bad AWS_REGION"'
+done
 
 [ $bad = 0 ] && echo OK-LAUNCH-GUARDS
 exit $bad
