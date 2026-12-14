@@ -25,8 +25,11 @@ pub fn uring_refusal(what: &str, e: std::io::Error) -> String {
     }
 }
 
-pub fn check_completion(_want: u64, _got: u64) -> Result<(), String> { Ok(()) }
-struct Pair { ring: IoUring, client: TcpStream, server: TcpStream, bufs: [Vec<u8>; 2], fixed: bool }
+/// Each op carries its own number as `user_data`; a completion with another number is not its result.
+pub fn check_completion(want: u64, got: u64) -> Result<(), String> {
+    if got == want { Ok(()) } else { Err(format!("io_uring completion of op {got} while waiting for op {want}")) }
+}
+struct Pair { ring: IoUring, client: TcpStream, server: TcpStream, bufs: [Vec<u8>; 2], fixed: bool, seq: u64 }
 
 impl Pair {
     /// Submit one op and wait for its completion; returns the byte count.
@@ -40,6 +43,8 @@ impl Pair {
             (true, false) => opcode::Write::new(fd, p, l).build(),
             (false, false) => opcode::Read::new(fd, p, l).build(),
         };
+        self.seq += 1;
+        let e = e.user_data(self.seq);
         // SAFETY: the buffer lives in self.bufs (registered at index `side` when fixed) and
         // outlives the op, because we wait for its completion before returning.
         unsafe { self.ring.submission().push(&e).map_err(|_| "submission queue full".to_string())?; }
@@ -52,12 +57,14 @@ impl Pair {
                 Err(e) => { self.leak_bufs(); return Err(format!("submit: {e}")); }
             }
         };
+        // Not our completion: our op may still be in flight, as after a failed submit.
+        if let Err(e) = check_completion(self.seq, c.user_data()) { self.leak_bufs(); return Err(e); }
         let r = c.result();
         if r < 0 { return Err(format!("{} {}: {}", if write { "write" } else { "read" }, if self.fixed { "fixed" } else { "plain" }, std::io::Error::from_raw_os_error(-r))); }
         if r == 0 && len > 0 { return Err("peer closed".into()); }
         Ok(r as usize)
     }
-    /// An op may still be in flight after a failed submit/wait, and dropping the ring does not
+    /// An op may still be in flight after a failed submit/wait or a stranger's completion, and dropping the ring does not
     /// synchronously cancel it on every supported kernel: leak the buffers instead of freeing them.
     fn leak_bufs(&mut self) { for b in &mut self.bufs { std::mem::forget(std::mem::take(b)); } }
     fn all(&mut self, write: bool, side: usize, size: usize) -> Result<(), String> {
@@ -85,7 +92,7 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
     let (server, _) = l.accept().map_err(|e| e.to_string())?;
     for s in [&client, &server] { s.set_nodelay(nd).map_err(|e| e.to_string())?; }
     let ring = IoUring::new(entries).map_err(|e| uring_refusal("setup", e))?;
-    let mut p = Pair { ring, client, server, bufs: [vec![1u8; size], vec![0u8; size]], fixed };
+    let mut p = Pair { ring, client, server, bufs: [vec![1u8; size], vec![0u8; size]], fixed, seq: 0 };
     if fixed {
         let iov: Vec<libc::iovec> = p.bufs.iter_mut().map(|b| libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() }).collect();
         // SAFETY: the iovecs point into p.bufs, which are never reallocated and outlive the ring's use of them.
