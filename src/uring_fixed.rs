@@ -15,6 +15,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use crate::adapters::Knobs;
+use crate::workloads::{hist, record_ns};
 
 /// Only EINVAL/EPERM/ENOSYS mean the kernel refused (exit 3, NOT RUN); anything else is a plain error.
 pub fn uring_refusal(what: &str, e: std::io::Error) -> String {
@@ -90,7 +91,7 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
         // SAFETY: the iovecs point into p.bufs, which are never reallocated and outlive the ring's use of them.
         unsafe { p.ring.submitter().register_buffers(&iov) }.map_err(|e| uring_refusal("register_buffers", e))?;
     }
-    let mut h = Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+    let mut h = hist();
     let end = Instant::now() + w;
     while Instant::now() < end { p.round_trip(size)?; }
     let end = Instant::now() + m;
@@ -99,7 +100,7 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
         seq = seq.wrapping_add(1); p.bufs[0].fill(seq);
         let t = Instant::now(); p.round_trip(size)?; let v = t.elapsed().as_nanos() as u64;
         if p.bufs[0][0] != seq || p.bufs[0][size - 1] != seq { return Err("echo payload mismatch".into()); }
-        h.record(v.max(1)).map_err(|e| e.to_string())?;
+        record_ns(&mut h, v);
     }
     if fixed { let _ = p.ring.submitter().unregister_buffers(); }
     Ok(h)
