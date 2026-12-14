@@ -1,5 +1,5 @@
 use hdrhistogram::Histogram;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,17 @@ pub fn hist() -> Histogram<u64> {
 /// reaches about 68.7 s, so 62 s would be kept as 62 s and 70 s as the top.
 pub fn record_ns(h: &mut Histogram<u64>, ns: u64) {
     h.record(ns.clamp(1, TOP_NS)).unwrap();
+}
+
+/// Timer wake-ups before the requested time, in the recorded part of the run (`early_wakeups` in
+/// the JSON of timer cells). Set to 0 after the warm-up.
+pub static EARLY_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+
+/// How late a timer of `d` fired. An early one is recorded as 0 (kept as 1 ns by [`record_ns`]),
+/// the same as one exactly on time, so it is also counted in `early`.
+pub fn timer_late_ns(elapsed: Duration, d: Duration, early: &AtomicU64) -> u64 {
+    if elapsed < d { early.fetch_add(1, Ordering::Relaxed); }
+    elapsed.saturating_sub(d).as_nanos() as u64
 }
 
 /// Start smol's own threads: its pool starts on the first `spawn`, the `async-io` thread on the
