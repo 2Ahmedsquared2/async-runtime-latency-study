@@ -8,7 +8,7 @@ unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN
   MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # If the fake `aws` ever went missing, the real one would find no account and no endpoint.
-unset RETRY_S AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_IGNORE_CONFIGURED_ENDPOINT_URLS
+unset AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET AWS_ENV_FILE RETRY_S AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_IGNORE_CONFIGURED_ENDPOINT_URLS
 export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 Q=$(mktemp -d "${TMPDIR:-/tmp}/launch-guards.XXXXXX"); export Q; trap 'rm -rf "$Q"' EXIT
 mkdir -p "$Q/bin" "$Q/st" "$Q/repo" "$Q/s3"
@@ -24,7 +24,7 @@ t() { local name=$1; shift; if "$@"; then ok "$name"; else no "$name"; fi; }
 # $Q/ctrl_c_again: so does the first wait of the cleanup. $Q/s3-done/host-<i>: that host has uploaded DONE.
 cat > "$Q/bin/aws" <<'A'
 #!/bin/bash
-echo "$*" >> "$Q/aws.log"
+echo "$*" >> "$Q/aws.log"; echo "${AWS_REGION:-none}" >> "$Q/regions"
 [ "$AWS_ENDPOINT_URL $AWS_CONFIG_FILE $AWS_SHARED_CREDENTIALS_FILE" = "http://127.0.0.1:1 /dev/null /dev/null" ] || exit 98
 take() { local n; n=$(cat "$Q/$1" 2>/dev/null || echo 0); [ "$n" -gt 0 ] || return 1; echo $((n-1)) > "$Q/$1"; }
 case "$1 $2" in
@@ -70,7 +70,7 @@ g commit -q --allow-empty -m 'local only'; LOCAL=$(g rev-parse HEAD)
 
 L=$Q/repo/scripts/round2_launch.sh
 OTHER="i-other art2-r2-1700000000-11"                     # a live host of an earlier run: nothing here may touch it
-reset() { rm -f "$Q"/{n,ud,aws.log,lag,lookup_fails,term_fails,fail_at,orphan,kill,ctrl_c,ctrl_c_again,pid,sleeps}; : > "$Q/aws.log"; echo "$OTHER" > "$Q/live"; }
+reset() { rm -f "$Q"/{regions,n,ud,aws.log,lag,lookup_fails,term_fails,fail_at,orphan,kill,ctrl_c,ctrl_c_again,pid,sleeps}; : > "$Q/aws.log"; echo "$OTHER" > "$Q/live"; }
 # run VERB [NAME=value ...]: output in $Q/out, exit status in $rc
 run() { local verb=$1; shift; rc=0; env STATE_DIR="$Q/st" "$@" bash -c 'echo $$ > "$Q/pid"; exec "$0" "$1"' "$L" "$verb" > "$Q/out" 2>&1 || rc=$?; }
 launch() { run launch AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes GIT_SHA="$PUSHED" ROUND=1 PHASES=1 "$@"; }
@@ -230,6 +230,57 @@ t "B8 complete host replaces the partial one" eval '[ $rc = 0 ] && [ -s "$O/host
 rm "$Q/s3/phase1.tgz" "$Q/s3/DONE"
 reset; run collect RUN_ID=$ID
 t "B8 a complete host is not replaced by a partial one" eval '[ $rc = 2 ] && [ -s "$O/host-0/phase1.tgz" ]'
+
+# ---- private AWS values from a file: KEY=VALUE lines, never run, the environment wins, no value printed ----
+# All values are fake. "Zq" is in each one that must not show up in the output.
+values() { printf '%s\n' "$@" > "$Q/values"; }
+from_file() { run launch CONFIRM_LAUNCH=yes GIT_SHA="$PUSHED" ROUND=1 PHASES=1 RUNS=1 WORKLOADS=spawn MEASURE_S=1 AWS_ENV_FILE="$Q/values" "$@"; }
+used() { [ "$rc" = 0 ] && [ "$(sort -u "$Q/regions")" = "$1" ] && grep -q -- "--iam-instance-profile Name=$2 " "$Q/aws.log" && grep -q "RESULTS_BUCKET=$3 " "$Q/ud"; }
+silent_refusal() { [ "$rc" = 64 ] && no_aws && only_other_live && says "$1" && ! says Zq; }
+GOOD=('# a note' '' AWS_REGION=file-region INSTANCE_PROFILE=file-profile RESULTS_BUCKET=file-bucket AWS_ACCOUNT_ID=000000000000 HOST_ADDRESSES=a,b INSTANCE_IDS=)
+values "${GOOD[@]}"
+reset; from_file
+t "file: launch takes region, profile and bucket from it" used file-region file-profile file-bucket
+reset; from_file AWS_REGION=env-region INSTANCE_PROFILE=env-profile RESULTS_BUCKET=env-bucket
+t "file: the environment wins" used env-region env-profile env-bucket
+reset; from_file RESULTS_BUCKET=env-bucket
+t "file: the environment wins name by name" used file-region file-profile env-bucket
+reset; from_file RESULTS_BUCKET=
+t "file: a name set empty in the environment is not filled in" eval '[ $rc != 0 ] && no_aws && says RESULTS_BUCKET'
+printf 'AWS_REGION=file-region\r\nINSTANCE_PROFILE=file-profile\r\nRESULTS_BUCKET=file-bucket' > "$Q/values"
+reset; from_file
+t "file: CRLF line ends and no newline at the end" used file-region file-profile file-bucket
+values AWS_REGION= INSTANCE_PROFILE=file-profile RESULTS_BUCKET=file-bucket
+reset; from_file
+t "file: a value left empty counts as not set" eval '[ $rc != 0 ] && no_aws && says AWS_REGION'
+for l in 'RESULTS_BUCKET=$(touch "$Q/ran")Zq' 'RESULTS_BUCKET=`touch "$Q/ran"`Zq' 'RESULTS_BUCKET=Zq; touch "$Q/ran"' 'RESULTS_BUCKET="Zq"' 'touch "$Q/ran" Zq' \
+  'export AWS_REGION=Zq' ' AWS_REGION=Zq' 'AWS_REGION =Zq' PATH=/Zq BASH_ENV=/Zq HOURLY_USD=0Zq CONFIRM_LAUNCH=Zq; do
+  values '# first line' "$l"; reset; from_file AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
+  t "file: refuses the line $l" eval 'silent_refusal "line 2" && [ ! -e "$Q/ran" ]'
+done
+values AWS_REGION=Zqa AWS_REGION=Zqb; reset; from_file
+t "file: refuses a name given twice" silent_refusal 'line 2'
+K40=Zq$(printf 'x%.0s' {1..38}); KID=$(printf 'Q%.0s' {1..16})   # made here, so that no key-shaped text is in this file
+for l in AWS_ACCESS_KEY_ID=Zq AWS_SECRET_ACCESS_KEY=Zq AWS_SESSION_TOKEN=Zq AWS_SECURITY_TOKEN=Zq 'aws_secret_access_key = Zq' '# AWS_SECRET_ACCESS_KEY=Zq' \
+  '"SecretAccessKey": "Zq"' "INSTANCE_PROFILE=AKIA$KID" "# ASIA$KID" "INSTANCE_PROFILE=$K40"; do
+  values "${GOOD[@]}" "$l"
+  for verb in launch plan status collect teardown; do
+    reset; run $verb RUN_ID=art2-r1-5-5 CONFIRM_LAUNCH=yes AWS_ENV_FILE="$Q/values"
+    t "file: $verb refuses a key or token (${l%%[=:]*})" eval 'silent_refusal "access key, secret key or session token" && ! says "$KID"'
+  done
+done
+values "${GOOD[@]}" RESULTS_BUCKET_=Zq; reset; run teardown RUN_ID=art2-r1-5-5 AWS_ENV_FILE="$Q/values"
+t "file: teardown stops at a bad line before any aws call" silent_refusal 'line 9'
+values AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=Zq_not_a_bucket; reset; from_file
+t "file: a bucket name that cannot be one is refused, not printed" silent_refusal 'bad RESULTS_BUCKET'
+for f in "$Q/no-such-file" "$Q"; do
+  reset; from_file AWS_ENV_FILE="$f" AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
+  t "file: refuses AWS_ENV_FILE that is ${f##"$Q"/}" eval '[ $rc = 64 ] && no_aws'
+done
+values "${GOOD[@]}"; reset; run teardown RUN_ID=art2-r1-5-5 AWS_ENV_FILE="$Q/values"
+t "file: teardown uses its region" eval '[ $rc = 0 ] && [ "$(sort -u "$Q/regions")" = file-region ]'
+reset; run status RUN_ID="$ID" AWS_ENV_FILE="$Q/values"
+t "file: a run keeps the bucket it was started with" eval 'grep -q "s3 ls s3://b/" "$Q/aws.log" && ! grep -q file-bucket "$Q/aws.log"'
 
 [ $bad = 0 ] && echo OK-LAUNCH-GUARDS
 exit $bad

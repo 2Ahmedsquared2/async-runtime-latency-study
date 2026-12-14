@@ -10,6 +10,7 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 gitleaks version
+python3 scripts/check_no_addresses.py   # first, because it is quick; a finding stops the script
 if ! python3 -m pytest --version >/dev/null 2>&1; then
   echo "ERROR: pytest is not installed; the gate runs the Python tests with it. Run: python3 -m pip install -r requirements-dev.txt" >&2
   exit 1

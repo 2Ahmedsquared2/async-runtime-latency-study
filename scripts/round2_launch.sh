@@ -10,6 +10,8 @@
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials), PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
+#      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
+#      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
 #      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,7 +19,32 @@ VERB=${1:-plan}
 INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
-check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { echo "bad $1: '${!1}'" >&2; exit 64; }; }
+check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { [ "$1" = RESULTS_BUCKET ] && echo "bad $1" >&2 || echo "bad $1: '${!1}'" >&2; exit 64; }; }   # the bucket name is private
+# Private AWS values from a file of KEY=VALUE lines. The file is never run, a name set in the environment wins, and no
+# message prints a value or a name that is not known, because output ends up in logs.
+env_file() { local LC_ALL=C f=${AWS_ENV_FILE:-.env.aws} line k v n=0 seen=" " skip='^[[:space:]]*(#|$)'
+  bad_file() { echo "REFUSED: AWS env file: $1" >&2; exit 64; }
+  [ -e "$f" ] || [ -n "${AWS_ENV_FILE:-}" ] || return 0
+  [ -r "$f" ] && [ ! -d "$f" ] || bad_file "cannot be read"
+  # Credentials by name, also in a comment or in another format, or by shape: a key id, or 40 and more characters of base64.
+  if grep -Eiq "(access_?key|secret|session_?token|security_?token)[a-z_]*[\"'[:space:]]*[=:]" "$f" ||
+     grep -Eq '(^|[^A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}|[A-Za-z0-9/+]{40}' "$f"; then
+    bad_file "it holds an access key, secret key or session token; take it out, credentials come from the AWS profile"
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1)); line=${line%$'\r'}; [[ ! "$line" =~ $skip ]] || continue
+    k=${line%%=*}; v=${line#*=}
+    case $k in
+      AWS_REGION|INSTANCE_PROFILE|RESULTS_BUCKET|AWS_ACCOUNT_ID|HOST_ADDRESSES|INSTANCE_IDS) [ "$k" != "$line" ] || bad_file "line $n is not KEY=VALUE" ;;
+      *) bad_file "line $n is not KEY=VALUE with a known name" ;;
+    esac
+    [[ "$seen" != *" $k "* ]] || bad_file "line $n gives $k again"
+    seen="$seen$k "
+    case $k in AWS_ACCOUNT_ID|HOST_ADDRESSES|INSTANCE_IDS) continue ;; esac   # kept there for people, not used here
+    [[ "$v" =~ ^[A-Za-z0-9._+=,@-]*$ ]] || bad_file "line $n: $k has a character that is not allowed (no quotes, no spaces)"
+    [ -z "$v" ] || [ -n "${!k+set}" ] || export "$k=$v"
+  done < "$f"; }
+env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; }   # older state files have neither
 # EC2 filter values take * and ?: let through only a run-id written below.
@@ -34,7 +61,7 @@ terminate() { local left="$*" id next
   done
   echo "TERMINATE FAILED for run-id $RUN_ID:$left; end it by hand" >&2; return 1; }
 # After a failed launch: end the ids we have, then look for a host whose id never came back. Tags show up late in
-# EC2, so every lookup is made, also after one that found nothing (same reason as the retries in aws_run.sh).
+# EC2, so every lookup is made, also after one that found nothing.
 # Nothing may stop this: not a second Ctrl-C, and not the message below when Ctrl-C has also ended the `tee` it goes to.
 # The aws calls inherit the ignored signals.
 undo_launch() { trap '' INT TERM HUP PIPE; local bad=0 ids looked
