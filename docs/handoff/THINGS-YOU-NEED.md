@@ -16,7 +16,7 @@ The repo stores no secrets. Copy `.env.example` to `.env` (gitignored) and fill 
 
 | Name | What it is for | Where you get it |
 |---|---|---|
-| AWS credentials (an SSO profile via `aws configure sso`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) | Lets `aws_run.sh` and `round2_launch.sh` start, check and terminate EC2 instances and read/write S3 | AWS console, IAM Identity Center (SSO) or IAM, console.aws.amazon.com |
+| AWS credentials (an SSO profile via `aws configure sso`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) | Lets `round2_launch.sh` start, check and terminate EC2 instances and read/write S3 | AWS console, IAM Identity Center (SSO) or IAM, console.aws.amazon.com |
 | `AWS_REGION` | Region for instances and results bucket (`.env.example` says `us-east-1`; one earlier batch ran in Tokyo, `ap-northeast-1`) | Your choice, AWS console |
 | `INSTANCE_PROFILE` | Name of the EC2 instance profile (IAM role) the benchmark box runs with: needs SSM access and write access to the results bucket | AWS console, IAM, Roles |
 | `RESULTS_BUCKET` | S3 bucket where each host uploads its results (`s3://<bucket>/<run_id>/host-<i>/`) | AWS console, S3 |
