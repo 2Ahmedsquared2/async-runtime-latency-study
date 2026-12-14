@@ -10,6 +10,7 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 gitleaks version
+python3 scripts/check_no_addresses.py   # first, because it is quick; a finding stops the script
 
 step cargo clippy --release --all-targets --locked -- -D warnings
 step cargo build --release --locked
