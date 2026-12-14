@@ -183,8 +183,10 @@ for p in 1 2; do
   host PHASES=$p FAIL='^dnf'
   [ "$(line '^systemctl enable round2-deadline[.]service')" -lt "$(line '^sync')" ] 2>/dev/null && [ "$(line '^sync')" -lt "$(line '^aws')" ] 2>/dev/null && [ -s "$u" ] \
     || fail "B10: PHASES=$p: a reboot during phase 1 loses the deadline: $(tr '\n' ';' < "$q/host/cmds" | cut -c1-200)"
-  [ "$(deadline NOW=9999999000)" = 'sleep 999;shutdown -h now;' ] && [ "$(deadline NOW=9999999999)" = 'shutdown -h now;' ] \
-    || fail "B10: PHASES=$p: after a reboot during phase 1 the unit ran: $(deadline NOW=9999999000) and past the deadline: $(deadline NOW=9999999999)"
+  # Nothing goes on after such a reboot, so the host does not stay up until the deadline. On the first boot the unit is not started.
+  [ "$(deadline NOW=9999999000)" = 'shutdown -h now;' ] && [ "$(deadline NOW=9999999999)" = 'shutdown -h now;' ] \
+    || fail "reboot in phase 1, PHASES=$p: the host stays up: $(deadline NOW=9999999000) and past the deadline: $(deadline NOW=9999999999)"
+  ! grep -Eq '^systemctl .*(start|--now)' "$q/host/cmds" || fail "PHASES=$p: the deadline unit is started on the first boot"
   boot "$q/ud.local" PHASES=$p FAIL='^dnf' NEXT_DEADLINE=10000009999
   [ "$(cat "$q/host/var/lib/round2.deadline")" = 9999999999 ] || fail "B10: PHASES=$p: a second start moved the deadline to $(cat "$q/host/var/lib/round2.deadline")"
 done

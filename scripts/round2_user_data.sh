@@ -53,7 +53,9 @@ if [ ! -f "$MARK" ]; then
   # stays on if the boot ends in emergency mode, and without a readable deadline it shuts down at once.
   cat > /usr/local/bin/round2_deadline <<'DL'
 #!/bin/bash
-left=$(( $(cat /var/lib/round2.deadline || echo 0) - $(date +%s) ))
+# Runs only after a reboot. Without the phase-1 mark that reboot was not ours and nothing goes on: do not pay for an idle host.
+[ -e /var/lib/round2.phase1.done ] || { echo "round2: reboot during phase 1; shutting down"; shutdown -h now; exit; }
+left=$(($(cat /var/lib/round2.deadline || echo 0) - $(date +%s) ))
 [ "$left" -le 0 ] || sleep "$left"
 shutdown -h now
 DL
