@@ -101,7 +101,7 @@ done
 grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 MAX_RUN_MIN=540 $L plan)" || fail "MAX_RUN_MIN=540 refused"
 grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 $L plan)" || fail "default deadline is not the budget's"
 # a launch against a mock aws, from a copy of the repo cut to three trials
-q=$(mktemp -d); mkdir -p $q/repo $q/bin $q/st $q/host/{opt,var/lib,usr/local/bin,root/.cargo,tmp,s3}; cp -R scripts configs $q/repo/
+q=$(mktemp -d); mkdir -p $q/repo $q/bin $q/st $q/host/{opt,etc/systemd/system,var/lib,usr/local/bin,root/.cargo,tmp,s3}; cp -R scripts configs $q/repo/
 grep -E '^(tokio-base|tokio-mimalloc|smol-base)[|]' configs/round1/screening.trials > $q/repo/configs/round1/screening.trials
 cat > $q/bin/aws <<'A'
 #!/bin/bash
@@ -123,7 +123,7 @@ out=$(launch ROUND=1 PHASES=1 RUNS=2 WORKLOADS="spawn wake" MEASURE_S=7 WARMUP_S
 id=$(sed -n 's/^PLAN run_id=\([^ ]*\) .*/\1/p' <<<"$out"); [ -s "$q/st/$id.state" ] && [ -s $q/ud ] || fail "mock launch: $out"
 grep -qx ROUND=1 "$q/st/$id.state" && grep -qx PHASES=1 "$q/st/$id.state" || fail "ROUND/PHASES not in the state file"
 # run that user-data with its paths moved under $q/host and the system commands stubbed
-for c in dnf grubby systemctl reboot shutdown; do printf '#!/bin/sh\necho "%s $*" >> "$Q/host/cmds"\n' $c > $q/bin/$c; done
+for c in dnf grubby systemctl reboot shutdown sync; do printf '#!/bin/sh\necho "%s $*" >> "$Q/host/cmds"\n' $c > $q/bin/$c; done
 printf '#!/bin/sh\necho :\n' > $q/bin/curl; printf '#!/bin/sh\necho 9999999999\n' > $q/bin/date; printf '#!/bin/sh\necho rustc\n' > $q/bin/rustc; touch $q/host/root/.cargo/env
 printf '#!/bin/sh\ncase $1 in clone) cp -R "$Q/repo" "$3" ;; rev-parse) echo abc ;; esac\n' > $q/bin/git
 cat > $q/bin/cargo <<'C'
@@ -132,14 +132,14 @@ d=target/release; [[ "$*" != *mm-build* ]] || d=target/mm-build/release
 mkdir -p $d; printf '#!/bin/sh\necho "$2 $3 $4" >> "$Q/host/runs"\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' > $d/async-runtime-latency; chmod +x $d/async-runtime-latency
 C
 chmod +x $q/bin/*
-sed -e "s#/tmp/#$q/host/tmp/#g" -e "s#/opt/#$q/host/opt/#g" -e "s#/var/lib/#$q/host/var/lib/#g" -e "s#/usr/local/bin/#$q/host/usr/local/bin/#g" -e "s#/root#$q/host/root#g" $q/ud > $q/ud.local
-host() { rm -rf $q/host/opt/* $q/host/s3/* $q/host/cmds $q/host/runs; env Q=$q PATH=$q/bin:$PATH bash $q/ud.local >$q/ud.log 2>&1 || true; }
+sed -e "s#/tmp/#$q/host/tmp/#g" -e "s#/opt/#$q/host/opt/#g" -e "s#/etc/#$q/host/etc/#g" -e "s#/var/lib/#$q/host/var/lib/#g" -e "s#/usr/local/bin/#$q/host/usr/local/bin/#g" -e "s#/root#$q/host/root#g" $q/ud > $q/ud.local
+host() { rm -rf $q/host/opt/* $q/host/var/lib/* $q/host/s3/* $q/host/cmds $q/host/runs; env Q=$q PATH=$q/bin:$PATH bash $q/ud.local >$q/ud.log 2>&1 || true; }
 host
 grep -qx 'exit=0' $q/host/s3/DONE && [ -s $q/host/s3/phase1.tgz ] && [ ! -e $q/host/s3/phase2.tgz ] || fail "PHASES=1 host: $(tail -5 $q/ud.log)"
-! grep -Eq '^(grubby|systemctl|reboot)' $q/host/cmds && grep -qx 'shutdown -h +30' $q/host/cmds && grep -qx 'shutdown -h now' $q/host/cmds || fail "PHASES=1 host ran: $(cat $q/host/cmds)"
+[ "$(grep -E '^(grubby|systemctl|reboot)' $q/host/cmds)" = 'systemctl enable round2-deadline.service' ] && grep -qx 'shutdown -h +30' $q/host/cmds && grep -qx 'shutdown -h now' $q/host/cmds || fail "PHASES=1 host ran: $(cat $q/host/cmds)"
 [ "$(sort $q/host/runs | uniq -c | awk '{print $1,$2,$3,$4}')" = $'6 spawn 2 7\n6 wake 2 7' ] || fail "values not passed to the sweep: $(cat $q/host/runs)"
 tar xzOf $q/host/s3/phase1.tgz results/round1/index.csv > $q/idx; [ "$(grep -c '^round1,aws-unpinned,.*,9$' $q/idx)" = 12 ] || fail "round1 rows: $(cat $q/idx)"
-grep -q '/host-0/trials/results/round1/aws-unpinned/tokio-mimalloc/spawn/rep1.json$' $q/aws.log || fail "trials not uploaded one by one"
+grep -q '/host-0/trials/aws-unpinned/tokio-mimalloc/spawn/rep1.json$' $q/aws.log || fail "trials not uploaded one by one"
 # collect: PHASES=1 needs no phase2.tgz and lands in results/round1; without phase1.tgz it fails
 col() { env Q=$q PATH=$q/bin:$PATH STATE_DIR=$q/st RUN_ID=$id $q/repo/$L collect; }
 col >/dev/null && [ -s "$q/repo/results/round1/$id/host-0/phase1.tgz" ] || fail "collect PHASES=1"
@@ -152,4 +152,6 @@ rm $q/aws.log; env Q=$q PATH=$q/bin:$PATH RUN_ID=$id $L teardown >/dev/null
 [ "$(grep '^Name=' $q/aws.log)" = "Name=tag:run-id,Values=$id"$'\n''Name=instance-state-name,Values=pending,running,stopping,stopped' ] || fail "teardown filter: $(cat $q/aws.log)"
 ! grep -Eq 'tag:(project|round)' $q/aws.log && grep -qx inst-of-this-run $q/aws.log || fail "teardown: $(cat $q/aws.log)"
 rm -rf $q
+# B21, B22: the one script that starts a host is the launcher whose hosts have a deadline, a pinned commit and an upload
+[ "$(grep -l 'run-instances' scripts/*.sh)" = $L ] || fail "other launchers: $(grep -l 'run-instances' scripts/*.sh | tr '\n' ' ')"
 echo OK-ROUND1

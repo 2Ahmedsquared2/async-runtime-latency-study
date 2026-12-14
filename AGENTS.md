@@ -7,13 +7,13 @@ Public benchmark repo for an async Rust runtime latency study (tokio multi-threa
 - Never commit AWS account IDs, ARNs, instance/volume/AMI/security-group IDs, bucket names or IPs. `scripts/env_capture.sh` records only instance type, region and software/CPU facts.
 - Install the hook before committing: `pre-commit install`. GitHub Actions is disabled (billing); there is no CI. Run `scripts/local-checks.sh` (clippy, release build, tests, smoke test, gitleaks on full history; gitleaks must be installed or the script fails) before every PR; a finding blocks merge.
 - Raw data is never edited by hand. Each file in `data/` is one process run.
-- Every AWS launch must terminate its instance (`aws_run.sh` uses an EXIT trap and shutdown-terminates).
+- Every AWS launch must terminate its instance (`round2_launch.sh` sets shutdown-terminates and an on-box deadline).
 
 ## Layout
 - `src/lib.rs` histogram summary + base64; `src/main.rs` one binary: `<runtime> <workload> <warmup_s> <measure_s> <out.json>`, writes percentiles + base64 HdrHistogram V2.
 - `scripts/run_matrix.sh` randomized-order matrix, records CPU steal per run.
 - `scripts/env_capture.sh` environment metadata.
-- `scripts/aws_run.sh`, `scripts/user_data.sh` one-instance AWS run.
+- `scripts/round2_launch.sh`, `scripts/round2_user_data.sh` AWS runs: launcher and host script.
 
 ## Checks
 `scripts/local-checks.sh`, i.e. `cargo clippy --release --all-targets --locked -- -D warnings`, `cargo build --release --locked`, `cargo test --release --locked`, smoke test `./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 <tmpfile>`, `gitleaks detect --source . --config .gitleaks.toml --redact --no-banner`
