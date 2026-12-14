@@ -18,7 +18,8 @@ ALL="gate normal tunefail unclean nophase2 past"
 case "${1:-}" in
 launch)
   shift; [ $# -gt 0 ] || set -- $ALL
-  sha=$(git rev-parse HEAD); export GIT_SHA=$sha STATE_DIR=${STATE_DIR:-$PWD/.round2}
+  sha=$(git rev-parse HEAD); export GIT_SHA=$sha STATE_DIR=${STATE_DIR:-.round2}
+  case $STATE_DIR in /*) ;; *) STATE_DIR=$PWD/$STATE_DIR ;; esac   # the launcher runs from a temp copy that is deleted
   raw=https://raw.githubusercontent.com/2Ahmedsquared2/async-runtime-latency-study/$sha/scripts/host_check_probe.sh
   at='source /root/.cargo/env 2>/dev/null || true'
   [ "$(grep -cxF "$at" scripts/round2_user_data.sh)" = 1 ] || { echo "REFUSED: the line to hook into is not in round2_user_data.sh once" >&2; exit 1; }
@@ -43,13 +44,15 @@ read)
   gate)
     is "local checks" "grep -q '^ALL CHECKS PASSED' $d/gate.txt && tail -1 $d/gate.txt | grep -q ' exit=0$'"
     n=$d/notifier.txt
-    cpus_of() { awk -v r="$1" '/^## /{k=$2} k==r && sub(/^notifier_affinity=/,"")' "$n" 2>/dev/null || true; }
+    # The value goes through eval in is(): only a CPU list gets there. Anything else counts as no list, which fails each check below.
+    cpus_of() { local LC_ALL=C v; v=$(awk -v r="$1" '/^## /{k=$2} k==r && sub(/^notifier_affinity=/,"")' "$n" 2>/dev/null) || true
+      [[ ! "$v" =~ ^[0-9,-]+$ ]] || echo "$v"; }
     is "notifier step: all 12 runs ended with 0" "[ \$(grep -cx exit=0 $n) = 12 ]"
     for r in glommio compio monoio busypoll smol; do
-      a=$(cpus_of $r-pin1); is "$r pinned to CPU 1: the notifier may not use it ($a)" "[ -n '$a' ] && [[ ',$a,' != *,1,* ]]"; done
-    a=$(cpus_of tokio-base); b=$(cpus_of tokio-pinned); is "tokio pinned: the notifier has the same CPUs as in its base ($b)" "[ -n '$a' ] && [ '$a' = '$b' ]"
+      a=$(cpus_of $r-pin1); is "$r pinned to CPU 1: the notifier may not use it (${a:-no CPU list})" "[ -n '$a' ] && [[ ',$a,' != *,1,* ]]"; done
+    a=$(cpus_of tokio-base); b=$(cpus_of tokio-pinned); is "tokio pinned: the notifier has the same CPUs as in its base (${b:-no CPU list})" "[ -n '$a' ] && [ '$a' = '$b' ]"
     for r in tokio-ct tokio-mt smol glommio compio; do
-      a=$(cpus_of $r-taskset1); is "$r on one CPU: so is the notifier ($a)" "[ '$a' = 1 ]"; done ;;
+      a=$(cpus_of $r-taskset1); is "$r on one CPU: so is the notifier (${a:-no CPU list})" "[ '$a' = 1 ]"; done ;;
   normal)
     is "DONE exit=0" "head -1 $d/DONE | grep -qx exit=0"
     is "no failed trial" "! grep -q ^FAILED $d/DONE"
