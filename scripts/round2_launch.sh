@@ -12,9 +12,13 @@
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials, 3 and 4 = configs/round<N>/trials, cmp = configs/comparison/trials),
 #      rounds 3, 4 and cmp have registered numbers instead of the defaults here (registered, below), and a trials file that
-#      scripts/round3_trials.py must pass; with cmp, host i gets SEED+i, so each host has its own order
+#      scripts/round3_trials.py (round 3) or scripts/round4_trials.py (4, cmp) must pass; with cmp, host i gets SEED+i, so each host has its own order
 #      ROUND1_REPORT, ROUND2_REPORT (launch of round 3 only): the committed VERDICTS.md of each round, as a path in the repository. The trials file and
 #      configs/round3/decisions.md must be what scripts/round3_trials.py make writes from them
+#      ROUND1_RUN to ROUND4_RUN (launch of round 4 and cmp): the folder of each run before it, collected and with its report. The trials file and
+#      decisions.md beside it must be what scripts/round4_trials.py writes from them; the decisions list has the sha256 of each file it read.
+#      cmp: leave ROUND3_RUN or ROUND4_RUN out when there was no such round. After a round that failed: FAILED_ROUND=N and
+#      FAILED_RUNS="<run> <run>", or one run and FAILED_OPENED=yes when a result of it was opened before it was launched again
 #      PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
@@ -71,11 +75,14 @@ load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STA
 check_run_id() { check RUN_ID 'art2-(r[1-4]|cmp)-[0-9]+-[0-9]+'; }
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-4]|cmp)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
-  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;; esac; }
-# Rounds 3, 4 and cmp: the trials file is written after rounds 1 and 2 are read, and the report needs its contrasts.
-trials_ready() { local why name="round $ROUND" py=scripts/round3_trials.py; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
+  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;; esac
+  # rounds 3, 4 and cmp: the script that writes the trials file, its verb, what its check is told, and the decisions list
+  DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/round4_trials.py MAKE=make-round$ROUND KIND=round$ROUND
+  case $ROUND in 3) MAKER=scripts/round3_trials.py MAKE=make KIND="" ;; cmp) MAKE=make-comparison KIND=comparison ;; esac; }
+# Rounds 3, 4 and cmp: the trials file is written after the rounds before it are read, and the report needs its contrasts.
+trials_ready() { local why name="round $ROUND" py=$MAKER after="the rounds before it"; [ "$ROUND" != 3 ] || after="rounds 1 and 2"; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
   no() { echo "REFUSED: $1" >&2; exit 1; }
-  [ -f "$TRIALS" ] || no "$name has no trials file yet: write it with $py after rounds 1 and 2 are read ($TRIALS)"
+  [ -f "$TRIALS" ] || no "$name has no trials file yet: write it with $py after $after are read ($TRIALS)"
   why=$(awk -F'|' '/^# contrast: / {sub(/^# contrast: /, ""); c[++k]=$0; next} $1=="" || /^#/ {next} {on[$1]; n++}
     END{ if(!n) {print "no active trial"; exit}
       if(!k) {print "no line \"# contrast: <trial>|<reference trial>\", which the report needs"; exit}
@@ -83,13 +90,25 @@ trials_ready() { local why name="round $ROUND" py=scripts/round3_trials.py; [ "$
         for(j=1;j<=2;j++) if(!(p[j] in on)) {print "a contrast with a name that is not an active trial: " p[j]; exit} } }' "$TRIALS")
   [ -z "$why" ] || no "$TRIALS has $why"
   [ -f $py ] || no "$py is not there, and it has to check $TRIALS"
-  python3 $py check "$TRIALS" >&2 || no "$py does not pass $TRIALS"; }
+  python3 $py check $KIND "$TRIALS" >&2 || no "$py does not pass $TRIALS"; }
 # Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
 # decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
-as_registered() { local f v page=docs/round3-registration.md line more=()
+as_registered() { local f v n runs page=docs/round3-registration.md line more=($DECISIONS); FROM=()
   if [ "$ROUND" = 3 ]; then
     for v in ROUND1_REPORT ROUND2_REPORT; do [ -n "${!v:-}" ] || no "set $v to the path of the committed VERDICTS.md of that round"; done
-    more=($DECISIONS "$ROUND1_REPORT" "$ROUND2_REPORT")
+    more+=("$ROUND1_REPORT" "$ROUND2_REPORT")
+    FROM=(--round1-report "$ROUND1_REPORT" --round1-trials configs/round1/screening.trials --round2-report "$ROUND2_REPORT" --round2-trials configs/round2/trials)
+  else
+    more+=($MAKER)
+    for n in 1 2 3 4; do v=ROUND${n}_RUN; [ $n != "$ROUND" ] || break
+      if [ -z "${!v:-}" ]; then [ "$ROUND" = cmp ] || no "set $v to the folder of that run"; continue; fi   # cmp: the script knows which rounds it needs
+      FROM+=(--round$n-run "${!v}"); [ $n -lt 3 ] || more+=(configs/round$n/trials)
+    done
+    if [ "$ROUND" = cmp ]; then
+      [ -z "${FAILED_ROUND:-}" ] || FROM+=(--failed-round "$FAILED_ROUND")
+      IFS=' ' read -r -a runs <<<"${FAILED_RUNS:-}"; for f in ${runs[@]+"${runs[@]}"}; do FROM+=(--failed-run "$f"); done
+      [ "${FAILED_OPENED:-no}" != yes ] || FROM+=(--result-opened)
+    fi
   fi
   for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
     scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do
@@ -98,19 +117,17 @@ as_registered() { local f v page=docs/round3-registration.md line more=()
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
   done <<<"$DEVIATIONS"
-  [ "$ROUND" != 3 ] || made_again; }
-# Round 3: make runs again on the reports just compared with the commit, and only the "Made by" line may differ. Text after the decisions list is
-# taken, because the registration adds the numbers for round 4 there. A subshell, so that its trap leaves the one of the launch alone.
-DECISIONS=configs/round3/decisions.md
-made_again() ( py=scripts/round3_trials.py; d=$(mktemp -d "${TMPDIR:-/tmp}/made.XXXXXX"); trap 'rm -rf "$d"' EXIT
-  made_by() { LC_ALL=C sed 's/^\([#-]\) Made by scripts\/round3_trials\.py at commit .*$/\1 Made by/' "$1"; }
-  python3 $py make --round1-report "$ROUND1_REPORT" --round1-trials configs/round1/screening.trials --round2-report "$ROUND2_REPORT" \
-    --round2-trials configs/round2/trials --out "$d/trials" --decisions "$d/decisions" >&2 || no "$py make does not take these reports"
-  [ -f "$d/trials" ] && [ -f "$d/decisions" ] || no "$py make writes no trials file from these reports"
+  made_again; }
+# The script that made the trials file runs again on the same reports or runs, and only the "Made by" line may differ. Text after the decisions
+# list of round 3 is taken, because the registration adds numbers there. A subshell, so that its trap leaves the one of the launch alone.
+made_again() ( py="$MAKER $MAKE"; by=$MAKER; [ "$ROUND" = 3 ] || by=$py; d=$(mktemp -d "${TMPDIR:-/tmp}/made.XXXXXX"); trap 'rm -rf "$d"' EXIT
+  made_by() { LC_ALL=C sed 's|^\([#-]\) Made by '"$by"' at commit .*$|\1 Made by|' "$1"; }
+  python3 $py ${FROM[@]+"${FROM[@]}"} --out "$d/trials" --decisions "$d/decisions" >&2 || no "$py does not take these reports"
+  [ -f "$d/trials" ] && [ -f "$d/decisions" ] || no "$py writes no trials file from these reports"
   made_by "$d/trials" > "$d/want"; made_by "$TRIALS" > "$d/have"
-  diff "$d/have" "$d/want" >&2 || no "$TRIALS is not what $py make writes from these reports"
-  made_by "$d/decisions" > "$d/want"; made_by $DECISIONS | awk -v n="$(wc -l < "$d/want")" 'NR<=n' > "$d/have"
-  diff "$d/have" "$d/want" >&2 || no "$DECISIONS is not what $py make writes from these reports" )
+  diff "$d/have" "$d/want" >&2 || no "$TRIALS is not what $py writes from these reports"
+  made_by "$d/decisions" > "$d/want"; made_by $DECISIONS | awk -v n="$(wc -l < "$d/want")" -v r="$ROUND" 'r!="3" || NR<=n' > "$d/have"
+  diff "$d/have" "$d/want" >&2 || no "$DECISIONS is not what $py writes from these reports" )
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
 # Every message names the region: "nothing running" in the wrong one leaves the hosts running and paid for.

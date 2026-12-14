@@ -2,6 +2,8 @@
 """What round 3 decides, round 4's trials file and the comparison's. Every rule is in docs/round3-registration.md; nothing is decided by hand.
 Usage: round4_trials.py make-round4     --round1-run D1 --round2-run D2 [--round3-run D3] --out FILE --decisions FILE.md
        round4_trials.py make-comparison (the same) [--round4-run D4]
+       round4_trials.py make-comparison (the runs before round N) --failed-round N --failed-run F1 --failed-run F2 --out FILE --decisions FILE.md
+                        (every runtime at its defaults: neither run of round N finished on both hosts; or one run and --result-opened)
        round4_trials.py check round4|comparison FILE          (exit 0, or the reason on stderr)
 D<n> is a run folder after `collect` and scripts/round2_all.sh: hosts_launched, host-<i>/, unpacked/ and report/VERDICTS.md (round 2: the
 verdicts written there with --out). Round 3 is left out only when no setting went on, and round 4 only when there was none; the script works out
@@ -59,6 +61,27 @@ def read_run(d, n, trials, used):
                 failed[lb, m[1], m[2]] += 1
         out[h] = Run(two, failed)
     return out
+
+def not_finished(d, n):
+    """The hosts of a collected run that did not finish. It looks at file names only: nobody reads a result of such a run."""
+    got = r3.read(os.path.join(d, "hosts_launched")).strip(); need = ("DONE", "phase1.tgz") if n == 1 else ("DONE", "phase1.tgz", "phase2.tgz")
+    if got != "2": die(f"round {n}: hosts_launched says {got}; the rule needs two hosts")
+    return [h for h in HOSTS if os.path.exists(os.path.join(d, f"partial-{h}")) or not all(os.path.exists(os.path.join(d, h, f)) for f in need)]
+
+def failed_round(a):
+    """(why, lines) when a round counts as failed for every runtime ("Which run counts" in the page), or None."""
+    runs, n = a.failed_run or [], a.failed_round
+    if n is None:
+        if runs or a.result_opened: die("--failed-run and --result-opened need --failed-round")
+        return None
+    if len(runs) != (1 if a.result_opened else 2): die("give --failed-run twice, because a run that did not finish is launched again once, or one --failed-run with --result-opened when a result of it was opened")
+    if len({os.path.realpath(d) for d in runs}) != len(runs): die("--failed-run: one run given twice")
+    out = []
+    for d in runs:
+        name, lost = os.path.basename(os.path.normpath(d)), not_finished(d, n)
+        if not lost: die(f"{name} finished on both hosts, so round {n} did not fail")
+        out.append(f"round {n}, {name}: {', '.join(f'{h} did not finish' for h in lost)}")
+    return f"round {n} failed: " + (f"a result of {name} was opened before it was launched again" if a.result_opened else "no run of it finished on both hosts"), out
 
 def read_report(d, n, trials_file, used):
     f = os.path.join(d, "report", "VERDICTS.md"); used.append((f"round {n} report", f)); used.append((f"round {n} trials", trials_file))
@@ -158,13 +181,20 @@ def make(a):
     for f in (a.out, a.decisions):
         if os.path.exists(f): die(f"{f} exists; move it away first, so that an old file is never taken for a new one")
     if os.path.abspath(a.out) == os.path.abspath(a.decisions): die("--out and --decisions are one file")
+    gone = failed_round(a); end = a.failed_round or 5                                                             # end: the round that failed
+    for n in (1, 2, 3, 4):
+        d = getattr(a, f"round{n}_run", None)
+        if n < min(end, 3) and not d: die(f"--round{n}-run is needed")
+        if n >= end and d: die(f"--round{n}-run is given, but round {end} failed, and nothing is made from it or from a round after it")
     trials = r3.known([a.round1_trials, a.round2_trials]); ch = r3.settings(trials); base = r3.bases(trials, "rounds 1 and 2"); table = r3.incompatible(trials)
-    reports = {f"round {n}": read_report(d, n, f, used) for n, d, f in ((1, a.round1_run, a.round1_trials), (2, a.round2_run, a.round2_trials))}
-    fates, on = r3.judge(trials, reports, table); say_ += by_name_only(trials, reports, fates, on, table)
+    reports = {f"round {n}": read_report(d, n, f, used) for n, d, f in ((1, a.round1_run, a.round1_trials), (2, a.round2_run, a.round2_trials)) if d}
+    fates, on = r3.judge(trials, reports, table) if len(reports) == 2 else ({}, [])
+    if fates: say_ += by_name_only(trials, reports, fates, on, table)
     line = lambda b, name, ks: r3.line(f"{short(b)}-{name}", b, r3.combine(ks, ch)); mine = {rt: [k for k in on if trials[k].rt == rt] for rt in base}
     state = {rt: ("defaults", [], "no setting went on to round 3") for rt in base}; rows = []                       # {runtime: (word, settings, why)}
-    if bool(on) != bool(a.round3_run): die("round 3 is needed: settings went on to it; give --round3-run" if on else "a round-3 run is given, but no setting went on to round 3")
-    if on:
+    if end == 3 and not on: die("no setting went on to round 3, so there is no round 3 that can have failed")
+    if end != 3 and bool(on) != bool(a.round3_run): die("round 3 is needed: settings went on to it; give --round3-run" if on else "a round-3 run is given, but no setting went on to round 3")
+    if on and end != 3:
         body, want = [], []
         for rt, ks in mine.items():
             if not ks: continue
@@ -196,8 +226,9 @@ def make(a):
     for rt in four:
         b = base[rt]; s = short(b); body += [b.raw, line(b, "final", state[rt][1]), line(b, "all", mine[rt])]; want += [f"{s}-final|{s}-base", f"{s}-final|{s}-all"]
     if cmp_:
-        if bool(four) != bool(a.round4_run): die(f"round 4 is needed for {', '.join(short(base[rt]) for rt in four)}: give --round4-run" if four else "a round-4 run is given, but there is no round 4")
-        if four:
+        if end == 4 and not four: die("there is no round 4, so it cannot have failed")
+        if end != 4 and bool(four) != bool(a.round4_run): die(f"round 4 is needed for {', '.join(short(base[rt]) for rt in four)}: give --round4-run" if four else "a round-4 run is given, but there is no round 4")
+        if four and end != 4:
             same_file(a.round4_trials, body, want, 4); trials4 = r3.parse(r3.read(a.round4_trials), a.round4_trials); read_report(a.round4_run, 4, a.round4_trials, used); run4 = read_run(a.round4_run, 4, trials4, used)
             for rt in four:
                 s = short(base[rt]); ok, l = condition1(rt, 4, run4, trials4); rep4 = against(a.round4_run, f"{s}-final", f"{s}-base"); worse = cells(rep4, "WORSE"); bad = []
@@ -206,6 +237,8 @@ def make(a):
                 if not ok: bad.append("condition 1 (no errors) does not hold in round 4: " + "; ".join(x for x in l if not x.endswith(": holds")))
                 state[rt] = ("defaults", [], "; ".join(bad)) if bad else ("tuned", state[rt][1], state[rt][2] + "; round 4 kept the rest")
                 if bad: say_.append(f"!!! {s} goes to its DEFAULTS after round 4: {'; '.join(bad)}")
+        if gone:
+            state = {rt: ("defaults", [], gone[0]) for rt in base}; dec += gone[1]; say_.append(f"!!! every runtime goes to its DEFAULTS: {gone[0]}")
         final, body, table_ = {}, [], []
         for s in (*RUNTIMES, RAW):
             b = next(x for x in base.values() if short(x) == s); word, ks, _ = state[b.rt]; final[s] = f"{s}-final" if word == "tuned" else f"{s}-base"
@@ -246,9 +279,11 @@ def main(argv):
     p = argparse.ArgumentParser(allow_abbrev=False); sub = p.add_subparsers(dest="verb", required=True)
     for verb in ("make-round4", "make-comparison"):
         m = sub.add_parser(verb, allow_abbrev=False)
-        for o in ("--round1-run", "--round2-run", "--out", "--decisions"): m.add_argument(o, required=True)
-        m.add_argument("--round3-run")
-        if verb == "make-comparison": m.add_argument("--round4-run")
+        for o in ("--out", "--decisions"): m.add_argument(o, required=True)
+        for o in ("--round1-run", "--round2-run", "--round3-run"): m.add_argument(o)
+        m.set_defaults(failed_round=None, failed_run=None, result_opened=False)
+        if verb == "make-comparison":
+            m.add_argument("--round4-run"); m.add_argument("--failed-round", type=int, choices=(1, 2, 3, 4)); m.add_argument("--failed-run", action="append"); m.add_argument("--result-opened", action="store_true")
         for n, f in ((1, r3.KNOWN[0]), (2, r3.KNOWN[1]), *((n, os.path.join(r3.ROOT, "configs", f"round{n}", "trials")) for n in (3, 4))): m.add_argument(f"--round{n}-trials", default=f)
     c = sub.add_parser("check"); c.add_argument("kind", choices=("round4", "comparison")); c.add_argument("file"); a = p.parse_args(argv)
     try: make(a) if a.verb != "check" else check(a.kind, r3.read(a.file), a.file, r3.known(r3.KNOWN))
