@@ -142,11 +142,11 @@ def test_the_same_change_under_two_names_is_said(tmp_path):
 
 
 def bundles(d, *lines):
-    for n, x in (("1", lines), ("2", ())): (d / f"t{n}").write_text("\n".join([f"tokio-base|{REL}|tokio-knob|ARL_KNOBS={{}}", *x]) + "\n")
+    for n, x in (("1", lines), ("2", [f"tokio-z|{REL}|tokio-knob|ARL_KNOBS={{\"z\":1}}"])): (d / f"t{n}").write_text("\n".join([f"tokio-base|{REL}|tokio-knob|ARL_KNOBS={{}}", *x]) + "\n")
     return {"t1": str(d / "t1"), "t2": str(d / "t2")}
 
 
-def test_settings_that_cannot_be_merged_are_refused(tmp_path, monkeypatch):
+def test_settings_that_cannot_be_merged_are_refused(tmp_path):
     on = {("tokio-x", "spawn"): both(.8), ("tokio-y", "spawn"): both(.8)}
     k = lambda b, e: f"|{b}|tokio-knob|ARL_KNOBS={e}"
     Made(tmp_path, on, **bundles(tmp_path, "tokio-x" + k(REL, '{"a":1,"b":1}'), "tokio-y" + k(REL, '{"a":2}'))).refused("tokio-x", "tokio-y", "different values")
