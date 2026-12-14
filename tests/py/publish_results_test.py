@@ -84,8 +84,8 @@ class Case(unittest.TestCase):
 
     def snapshot(self, d): return files(d), git(d, "rev-parse", "HEAD"), git(d, "status", "--porcelain", "--ignored")
 
-    def refused(self, *says, secret=None, more=(), dest=None, state=True):
-        d = dest or self.dest; before = self.snapshot(d); p = self.publish(*more, dest=d, state=state); said = p.stdout + p.stderr
+    def refused(self, *says, secret=None, more=(), dest=None, state=True, env=None):
+        d = dest or self.dest; before = self.snapshot(d); p = self.publish(*more, dest=d, state=state, env=env); said = p.stdout + p.stderr
         self.assertNotEqual(p.returncode, 0, said); self.assertNotIn("Traceback", said)
         for s in says: self.assertIn(s, p.stderr)
         if secret: self.assertNotIn(secret.lower(), said.lower())
@@ -336,6 +336,10 @@ class Refused(Case):
     def test_a_commit_that_fails_leaves_nothing(self):
         hook = os.path.join(self.dest, ".git/hooks/pre-commit"); write(hook, "#!/bin/sh\nexit 1\n"); os.chmod(hook, 0o755); self.refused("git commit")
 
+    def test_a_git_add_that_stages_something_else(self):
+        bin_dir = os.path.join(self.d, "bin"); f = os.path.join(bin_dir, "git"); write(f, f'#!/bin/sh\n[ "$3" = add ] || exec "{shutil.which("git")}" "$@"\n'); os.chmod(f, 0o755)
+        self.refused("git add did not stage exactly the new files", env={**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]})
+
 
 class Local(Case):
     def test_the_word_push_is_only_printed_and_there_is_no_network_in_the_script(self):
@@ -343,7 +347,7 @@ class Local(Case):
         for f in OWN:
             with open(f) as fh: text = fh.read()
             self.assertEqual([l for l in text.splitlines() if re.search(r"(?i)(?<![a-z])push", l) and not l.strip().startswith('print(')], [], f)
-            self.assertIsNone(re.search(r"(?<![a-z])(curl|wget|ssh|scp|rsync|gh|fetch|pull|urlopen|requests|socket|http\.client|urllib\.request|boto3)(?![a-z])", text), f)
+            self.assertIsNone(re.search(r"(?<![a-z])(curl|wget|ssh|scp|rsync|gh(?!\[)|fetch|pull|urlopen|requests|socket|http\.client|urllib\.request|boto3)(?![a-z])", text), f)
 
     def test_it_calls_only_local_git_commands(self):
         bin_dir, log = os.path.join(self.d, "bin"), os.path.join(self.d, "log")

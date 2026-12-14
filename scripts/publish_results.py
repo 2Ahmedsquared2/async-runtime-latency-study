@@ -3,20 +3,23 @@
 
 RUN      results/<round dir>/<run id>, after `round2_launch.sh collect` and round2_all.sh (it needs unpacked/ and report/)
 CHECKOUT a git checkout on a branch whose name starts with results-
-Written: CHECKOUT/results/<round dir>/<run id>/ with host-<i>/phase<n>/, report/, hosts_launched and NOTE.md.
+Written: CHECKOUT/results/<round dir>/<run id>/ with host-<i>/phase<n>/, report/, hosts_launched, NOTE.md and SHA256SUMS.
 
 Every file is read once into memory, checked (name and contents), and only then are those same bytes written. A finding names the file,
-the line and the kind, never the value. The kinds are in RULES. Not seen: a value that is encoded (base64, compressed).
+the line and the kind, never the value. The kinds are in RULES. No archive is opened and none is published: the tarballs stay behind, and
+one among the files to publish is refused like every file that is not plain text. Not seen: a value that is encoded (base64).
 docs/publishing-results.md says how to use it and what to do after a refusal."""
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html
 import io
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -61,15 +64,20 @@ def pattern(regex: str) -> Callable[[str], bool]:
 RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("host address", lambda text: has_address(text.encode("utf-8", "surrogateescape"))),   # the rule of check_no_addresses.py
     ("IPv6 address", has_ipv6),
-    ("AWS account id", pattern(r"(account[_-]?id\W{0,4}|arn:[a-z0-9-]+:[^\s\"']*)(?<!\d)\d{12}(?!\d)")),
+    ("AWS account id", pattern(r"((account|owner)[\s_-]?(id|number)?\W{0,4}|arn:[a-z0-9-]+:[^\s\"']*)(?<!\d)\d{4}(-?)\d{4}\4\d{4}(?!\d)|([\"'])\d{12}\5")),
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
-    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|ami|sg|subnet|vpc|eni)-[0-9a-f]{8}")),
+    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}")),
     ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
+    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|aws_?(secret_?access_?key|session_?token)|(?<![a-z0-9])gh[pousr]_[a-z0-9]{30}")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
+    ("internal host name", pattern(r"[a-z0-9]\.(internal|local|lan|corp|intranet|home\.arpa)(?![\w-])")),
     ("bucket URL", pattern(r"s3[an]?://[a-z0-9]")),
 ]
+# An account id with no label looks like a measured count. No file name holds such a count, and no file but these kinds does.
+BARE_ID = ("12-digit number", pattern(r"(?<![a-z0-9.])\d{12}(?![a-z0-9])"))
+WITH_COUNTS = (".json", ".csv", ".svg")
 
 
 def bucket_rule(name: str) -> tuple[str, Callable[[str], bool]]:
@@ -94,10 +102,12 @@ def shown(name: str, rules: list[tuple[str, Callable[[str], bool]]]) -> str:
 
 
 def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], bool]]]) -> list[str]:
-    found = []
+    found, strict = [], [*rules, BARE_ID]
     for name, data in sorted(files.items()):
-        path = shown(name, rules)
-        found += [f"{path}: {k} in the file name" for k in kinds(name, rules)]
+        path = shown(name, strict)
+        found += [f"{path}: {k} in the file name" for k in kinds(name, strict)]
+        if not name.isprintable():
+            found.append(f"{path}: a character that is not printable in the file name")
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -107,7 +117,7 @@ def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], boo
             continue
         first: dict[str, int] = {}
         for number, line in enumerate(text.split("\n"), 1):
-            for kind in kinds(line, rules):
+            for kind in kinds(line, rules if name.endswith(WITH_COUNTS) else strict):
                 first.setdefault(kind, number)
         found += [f"{path}:{number}: {kind}" for kind, number in first.items()]
     return found
@@ -159,9 +169,11 @@ class Run:
                 raise Refused(f"{at.relative_to(self.folder).as_posix()} is a link")
         for name in tree(top):
             path = top / name
-            if not keep(name) or (name.endswith(".err") and not path.is_symlink() and path.stat().st_size == 0):
+            if path.is_symlink():   # before keep: the name of a linked folder says nothing about the raw files behind it
+                self.links.append(f"{target}/{name}")
+            elif not keep(name) or (name.endswith(".err") and path.stat().st_size == 0):
                 self.left_out += 1
-            elif path.is_symlink() or not path.is_file():
+            elif not path.is_file():
                 self.links.append(f"{target}/{name}")
             else:
                 self.files[f"{target}/{name}"] = path.read_bytes()
@@ -232,7 +244,12 @@ class Run:
                 f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n\n"
                 "`host-<i>/phase<n>/` has the raw files of each host: one JSON file per run, `index.csv`, the order of the runs, and the state\n"
                 "of the host. The last phase repeats the rows of the one before it. `report/` was made from them by `scripts/round2_all.sh`.\n"
-                "Left out: the tarballs these files came in, and empty `.err` files.\n")
+                "Left out: the tarballs these files came in, and empty `.err` files. Every file is here byte for byte as it was collected;\n"
+                "`shasum -a 256 -c SHA256SUMS`, run in this folder, checks that.\n")
+
+
+def checksums(files: dict[str, bytes]) -> bytes:
+    return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())).encode()
 
 
 def bucket_name(state: Path, run_id: str) -> str:
@@ -254,7 +271,8 @@ class Checkout:
         top = self.git("rev-parse", "--show-toplevel", may_fail=True).rstrip("\n")
         if not folder.is_dir() or not top or Path(top).resolve() != folder:
             raise Refused("the destination is not the top folder of a git checkout")
-        if not self.git("symbolic-ref", "--quiet", "--short", "HEAD", may_fail=True).startswith("results-"):
+        self.branch = self.git("symbolic-ref", "--quiet", "--short", "HEAD", may_fail=True).strip()
+        if not self.branch.startswith("results-"):
             raise Refused("the destination is not on a branch whose name starts with results-")
         if self.git("diff", "--cached", "--name-only"):
             raise Refused("the destination has staged changes: commit or unstage them first")
@@ -289,6 +307,11 @@ class Checkout:
             staged = self.git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1]
             if sorted(staged) != sorted(f"{base}/{name}" for name in files):
                 raise Refused("git add did not stage exactly the new files")
+            stored = dict(reversed(line.split("\t", 1)) for line in self.git("ls-files", "-s", "-z", "--", base).split("\0")[:-1])
+            for name, data in files.items():   # core.autocrlf or a filter can change what git stores
+                blob = stored[f"{base}/{name}"].split()[1]
+                if hashlib.new("sha1" if len(blob) == 40 else "sha256", b"blob %d\0" % len(data) + data).hexdigest() != blob:
+                    raise Refused(f"git would not store {name} byte for byte: set core.autocrlf to false in the destination and look at .gitattributes")
             self.git("commit", "-q", "-m", message)
         except BaseException:
             self.git("reset", "-q", "--", base, may_fail=True)
@@ -323,12 +346,17 @@ def publish(args: argparse.Namespace) -> None:
     if found:
         more = [f"and {len(found) - MOST_FINDINGS} more"] if len(found) > MOST_FINDINGS else []
         raise Refused("\n  ".join([f"{len(found)} finding(s), the values are not shown:", *found[:MOST_FINDINGS], *more]))
+    files["SHA256SUMS"] = checksums(files)
     dest = Checkout(args.checkout.resolve())
+    if bad := kinds(dest.branch, [*rules, BARE_ID]):
+        raise Refused(f"the name of the destination's branch holds a private value: {', '.join(bad)}")
     dest.check_free(base)
     state = ", incomplete" if run.missing else ""
     dest.commit(base, files, f"results: {run.round}, run {run.id}, {run.hosts} host{'s' if run.hosts > 1 else ''}{state}")
     print(f"{dest.folder / base}\n{len(files)} files in one local commit; {run.left_out} others of the unpacked run left out.")
-    print("Nothing was pushed. Read the commit (git show) before a person sends it.")
+    at = f"git -C {shlex.quote(str(dest.folder))}"
+    print(f"Nothing was pushed. First read the commit:\n  {at} show --stat\n  {at} show")
+    print(f"Then a person, and nobody else, runs:\n  {at} push origin {shlex.quote(dest.branch)}:{shlex.quote(dest.branch)}")
 
 
 def main() -> int:
