@@ -3,7 +3,8 @@
 # HOST_CHECK comes from the launcher on the first boot and from /opt/host_check after it. See scripts/host_check.sh.
 [ -s /opt/host_check ] || echo "$HOST_CHECK" > /opt/host_check
 HOST_CHECK=$(cat /opt/host_check)
-probe_put() { aws s3 cp "$1" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/$2" --only-show-errors 2>/dev/null || echo "probe: upload of $2 failed"; }
+probe_send() { aws s3 cp "$1" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/$2" --only-show-errors 2>/dev/null; }
+probe_put() { probe_send "$@" || echo "probe: upload of $2 failed"; }
 # Where the `wake` notifier runs on this kernel: one short run per runtime, with the CPUs each thread may use and is on.
 # `host_check.sh read gate` judges it. The tokio pair shows that a pinned tokio and its base give the notifier the same CPUs.
 notifier_step() (
@@ -80,6 +81,29 @@ U
       echo "sha=$(git rev-parse HEAD) exit=$rc" >> /tmp/gate.txt; probe_put /tmp/gate.txt gate.txt
       notifier_step > /tmp/notifier.txt 2>&1 || true; probe_put /tmp/notifier.txt notifier.txt
       exit $rc ;;
+    combos)
+      log=/tmp/combos.txt; echo "combos: started $(date +%s)" > $log
+      # Up to a minute, as in the host script: without the bucket nothing would be left of three paid hours.
+      for i in 1 2 3 4 5 6; do ! probe_send $log combos.txt || break; [ $i != 6 ] || { echo "probe: cannot write to the bucket; stopping before the build" >&2; exit 3; }; sleep 10; done
+      # What there is so far, every half minute and once more when the deadline ends the host. A copy, because the files grow.
+      send() { for f in allowed.csv refused.csv combos.txt; do [ ! -s /tmp/$f ] || { cp /tmp/$f /tmp/sent; probe_put /tmp/sent $f; }; done; }
+      trap 'send; exit 143' TERM
+      # The same two builds as in the host script. The clean environment is for the same reason as above.
+      ( dnf install -y -q git gcc python3 util-linux
+        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"; . /root/.cargo/env
+        git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b; cd /opt/b; git checkout "$GIT_SHA"
+        head=$(git rev-parse HEAD); [ "$head" = "$GIT_SHA" ]
+        cargo build --release --locked
+        cargo build --release --locked --features mimalloc --target-dir target/mm-build
+        mkdir -p target/release-mimalloc; cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
+        bad=0
+        for part in refused allowed; do   # the short one first
+          o=--refused; [ $part = refused ] || o=""
+          echo "== $part"; env -i HOME=/root PATH="$PATH" LANG=C.UTF-8 OUT=/tmp/$part.csv bash scripts/round3_combo_check.sh $o || bad=$?
+        done
+        echo "sha=$head exit=$bad"; exit $bad ) >> $log 2>&1 & p=$!
+      while kill -0 $p 2>/dev/null; do send; sleep 30; done
+      rc=0; wait $p || rc=$?; send; exit $rc ;;
     unclean)   # no phase-1 mark: the next boot must end at once
       sync; sleep 45; sync; echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger; sleep 60 ;;
     nophase2)  # no phase-2 unit: the host must still end at the deadline

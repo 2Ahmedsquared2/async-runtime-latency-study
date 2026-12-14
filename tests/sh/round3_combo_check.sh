@@ -11,6 +11,7 @@ cat > target/release/async-runtime-latency <<'EOF'
 #!/usr/bin/env bash
 echo "$1|$2|$3|$4|${ARL_KNOBS:-}|${SMOL_THREADS:-}" >> "$FAKE_LOG"
 case "${ARL_KNOBS:-}" in *coop_taskrun*sqpoll*|*sqpoll*coop_taskrun*) echo "NOT RUN" >&2; exit 3 ;; esac
+case "${ARL_KNOBS:-}" in *legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*legacy*issuer*|*issuer*legacy*|*legacy*entries*|*entries*legacy*|*legacy*timer*|*timer*legacy*|*sqpoll*defer*|*defer*sqpoll*) [ "${FAKE_TAKE:-}" = 1 ] || { echo "cannot" >&2; exit 2; } ;; esac
 case "$1|${ARL_KNOBS:-}" in "${FAKE_REFUSE:-none}|"*,*) echo "NOT RUN" >&2; exit 3 ;; esac
 [ "${FAKE_SILENT:-}" = 1 ] || echo '{}' > "$5"
 EOF
@@ -45,6 +46,29 @@ rc=0; OUT=bad.csv RUNTIMES=glommio-knob FAKE_REFUSE=glommio-knob bash "$s" > out
 grep -q '^glommio-knob,glommio-ring32,glommio-iomem2m,echo64,3,refused$' bad.csv || fail "no refused row"
 grep -q 'refused: glommio-knob glommio-ring32 glommio-iomem2m' out || fail "the refused pair is not named"
 [ "$(sed -n 's/^\([0-9]*\) runs, about.*/\1/p' out)" = "$(($(wc -l < bad.csv) - 1))" ] || fail "stopped at the first refusal"
+
+runs="$(($(wc -l < bad.csv) - 1))"
+# After the last workload of a pair one line says that the pair is done, so a log that was cut off says how far it came.
+grep -Eq "^\\[$runs/$runs, [0-9]+ s\\] done: glommio-knob all " out || fail "no line for the last pair: $(tail -3 out)"
+[ "$(grep -c '\] done: ' out)" = "$((runs / 4))" ] || fail "not one line per pair"
+
+# --expect prints the file that a run gives when the table is right, and starts nothing.
+before="$(wc -l < log)"; RUNTIMES="monoio-knob uring-fixed" bash "$s" --expect > want.csv
+cmp want.csv ok.csv || fail "--expect is not the CSV of a run in which all went as the table says"
+
+# --refused runs the listed pairs whose reason says that the code (exit 2) or the kernel (exit 3) refuses them, and no other.
+[ "$(wc -l < log)" = "$before" ] || fail "--expect started a run"
+OUT=ref.csv bash "$s" --refused > out 2>&1 || fail "all listed pairs refused, but: $(tail -3 out)"
+bash "$s" --refused --expect > want.csv; cmp want.csv ref.csv || fail "--refused --expect is not the CSV of the run"
+rows="$(grep -cE '^[^#]*\|the (code|kernel) refuses it' "$root/configs/round3/incompatible")"
+[ "$rows" -gt 0 ] && [ "$(($(wc -l < ref.csv) - 1))" = "$((rows * 4))" ] || fail "$rows listed pairs to refuse, but $(($(wc -l < ref.csv) - 1)) runs"
+grep -q '^monoio-knob,monoio-sqpoll,monoio-coop,spawn,3,refused$' ref.csv || fail "no kernel row"
+grep -q '^monoio-knob,monoio-legacy,monoio-timerfd,echo64,2,refused$' ref.csv || fail "no code row"
+! grep -q '^tokio-knob' ref.csv || fail "a pair that is listed for another reason was run"
+rc=0; OUT=taken.csv FAKE_TAKE=1 bash "$s" --refused > out 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q '^monoio-knob,monoio-legacy,monoio-timerfd,echo64,0,accepted$' taken.csv || fail "a listed pair was taken: exit $rc"
+grep -q 'not as the table says: monoio-knob monoio-legacy monoio-timerfd' out || fail "the pair that was taken is not named"
+rc=0; bash "$s" --nope > out 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "unknown option: exit $rc"
 
 # Exit 0 without a result is not accepted; an old CSV is never written over; an unknown runtime is an error.
 rc=0; OUT=silent.csv RUNTIMES=uring-fixed FAKE_SILENT=1 bash "$s" > out 2>&1 || rc=$?
