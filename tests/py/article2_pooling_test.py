@@ -93,5 +93,17 @@ class P999(Data):
     def test_exactly_100000_keeps_p999(self):
         self.assertEqual(self.cell(rows(1000, count=100000))[("tokio-base", "spawn")]["p999"]["median"], 5000)
 
+    def test_blanking_p999_leaves_every_other_number_alone(self):
+        # all metrics of a cell share one random stream. With few runs two streams can give the same interval by chance,
+        # so: 60 spread-out runs, and several cells (each cell has its own stream)
+        def cells(count):
+            rs = [{"runtime": "smol", "workload": wl, "count": count, "p50": 100 + i * i, "p99": 1000 + i ** 3, "p999": 5000 + i ** 3, "max": 9000 + i ** 4}
+                  for wl in ("echo64", "spawn", "timer1ms", "wake") for i in range(60)]
+            return analyze.summarise(rs, 5)
+        short, full = cells(99999), cells(100000)
+        for k in full:
+            self.assertNotIn("p999", short[k]); self.assertIn("p999", full[k])
+            self.assertEqual({m: short[k][m] for m in ("p50", "p99", "max")}, {m: full[k][m] for m in ("p50", "p99", "max")}, k)
+
 
 if __name__ == "__main__": unittest.main()
