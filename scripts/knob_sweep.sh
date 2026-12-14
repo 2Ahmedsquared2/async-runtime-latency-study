@@ -12,8 +12,10 @@ WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}";
 # A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
 TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"
 # Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
+# A line that begins with white space is refused, also a comment or an empty one, as scripts/round3_trials.py does.
 missing=0
 while IFS='|' read -r name bin _; do
+  [[ "$name" != [[:space:]]* ]] || { echo "$TRIALS: a line that begins with a space: $name" >&2; missing=1; continue; }
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
   [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
 done < "$TRIALS"

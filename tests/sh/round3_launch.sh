@@ -31,7 +31,7 @@ A
 printf '#!/bin/sh\nexit 0\n' > "$Q/bin/sleep"; chmod +x "$Q/bin/aws" "$Q/bin/sleep"; export PATH="$Q/bin:$PATH"
 [ "$(command -v aws)" = "$Q/bin/aws" ] || { echo "the fake aws is not first on PATH"; exit 1; }
 
-cp -R scripts configs "$Q/repo/"; R=$Q/repo; L=$R/scripts/round2_launch.sh; CHECKER=$R/scripts/round3_trials.py
+cp -R scripts configs "$Q/repo/"; mkdir "$Q/repo/docs"; cp docs/round3-registration.md "$Q/repo/docs/"; R=$Q/repo; L=$R/scripts/round2_launch.sh; CHECKER=$R/scripts/round3_trials.py
 cat > "$Q/checker" <<'P'
 import os, sys
 open(os.environ["Q"] + "/checked", "a").write(" ".join(sys.argv[1:]) + "\n")
@@ -92,10 +92,9 @@ for c in 3:1:1 4:1:1 cmp:1:2; do
   run teardown RUN_ID="$ID"; t "teardown $r" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
 done
 # A deviation stops a launch, unless the registration page of the commit has the same line.
-page=$R/docs/round3-registration.md; mkdir -p "$R/docs"; [ -e "$page" ] || echo "made up" > "$page"
+page=$R/docs/round3-registration.md
 no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF -- "$1" "$Q/err"; }
 save() { g add .; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD); }
-save page
 reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
 echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round cmp: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
 reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round cmp: SEED=40 (registered: 1)"

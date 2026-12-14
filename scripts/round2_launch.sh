@@ -26,12 +26,13 @@ cd "$(dirname "$0")/.."
 VERB=${1:-plan}
 INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
 # A number of the registration: used when NAME is not set, and named (after the checks below) when NAME is set to something else.
+# A launch stops at such a line unless the registration page names it (as_registered).
 DEVIATIONS=""
-registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration: $1=${!1} (registered: $2)"$'\n'; }
+registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration, round $ROUND: $1=${!1} (registered: $2)"$'\n'; }
 case "$VERB:${ROUND:-2}" in plan:[34]|launch:[34]|plan:cmp|launch:cmp)
   n=10; [ "$ROUND" != cmp ] || n=30
   registered RUNS $n; registered PHASES 2; registered HOSTS 2; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
-  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1 ;;
+  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
 esac
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
@@ -81,6 +82,15 @@ trials_ready() { local why name="round $ROUND" py=scripts/round3_trials.py; [ "$
   [ -z "$why" ] || no "$TRIALS has $why"
   [ -f $py ] || no "$py is not there, and it has to check $TRIALS"
   python3 $py check "$TRIALS" >&2 || no "$py does not pass $TRIALS"; }
+# Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
+# decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
+as_registered() { local f page=docs/round3-registration.md line
+  for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py $page; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done
+  while IFS= read -r line; do
+    [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
+  done <<<"$DEVIATIONS"; }
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
 # Every message names the region: "nothing running" in the wrong one leaves the hosts running and paid for.
@@ -166,8 +176,7 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
-    # The host measures the file of that commit, not the one checked above.
-    case $ROUND in [12]) ;; *) git show "$GIT_SHA:$TRIALS" 2>/dev/null | cmp -s - "$TRIALS" || { echo "REFUSED: $TRIALS is not the one in $GIT_SHA; commit and push it" >&2; exit 1; } ;; esac
+    case $ROUND in [12]) ;; *) as_registered ;; esac
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""

@@ -68,7 +68,8 @@ sed -E "s#(^|[^A-Za-z0-9_./-])/(tmp|opt|etc|root|usr/local/bin)(/|[^A-Za-z0-9])#
 host() { rm -rf "$q/h" "$q"/s3/* "$q/runs" "$q/uploads" "$q/cloned"; mkdir -p "$q"/h/{tmp,opt,etc/systemd/system,usr/local/bin,root/.cargo}; echo : > "$q/h/root/.cargo/env"
   rc=0; ( cd "$q"; export PATH="$q/bin:$PATH" HOME="$q/h/root" HOST_CHECK=combos RESULTS_BUCKET=b RUN_ID=r HOST_INDEX=0 GIT_SHA=$sha RUST_VERSION=1 RUNTIMES=glommio-knob
     set -m; bash -eu "$q/probe" & echo $! > "$q/pid"; wait $! ) > "$q/log" 2>&1 || rc=$?; }
-r() { "$q/repo/scripts/host_check.sh" read combos "$q/s3" > "$q/o" 2>&1; }   # the judge of the same small checkout
+mkdir "$q/g"; printf '#!/bin/sh\necho %s\n' $sha > "$q/g/git"; chmod +x "$q/g/git"   # the small checkout is no git repository: this says its commit
+r() { PATH="$q/g:$PATH" "$q/repo/scripts/host_check.sh" read combos "$q/s3" > "$q/o" 2>&1; }   # the judge of the same small checkout
 
 host; [ $rc = 0 ] || fail "the probe ended with $rc: $(tail -5 "$q/log" "$q/h/tmp/combos.txt")"
 for f in combos.txt allowed.csv refused.csv; do [ -s "$q/s3/$f" ] || fail "$f was not uploaded"; done
