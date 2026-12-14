@@ -161,8 +161,8 @@ EXPLICIT = "explicit contrasts from the trials file"
 
 def round_name(trials, pairs=False):
     """For the titles: the trials file says which round it is."""
-    if pairs: return os.path.basename(os.path.dirname(os.path.abspath(trials))).replace("round", "round-").capitalize()
-    return "Round-1" if os.path.basename(os.path.dirname(os.path.abspath(trials))) == "round1" else "Round-2"
+    d = os.path.basename(os.path.dirname(os.path.abspath(trials)))
+    return d.replace("round", "round-").capitalize() if pairs or d == "comparison" or re.fullmatch(r"round\d+", d) else "Round-2"
 
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
@@ -205,6 +205,7 @@ def main(a):
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs)
         if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
+        elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
         if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
         t = "\n".join(L) + "\n"
     else:

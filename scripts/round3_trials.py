@@ -10,7 +10,7 @@ It reads the Markdown tables of VERDICTS.md. Every knob of the trials file must 
 A setting is what a trial changes against its runtime's base: keys of ARL_KNOBS, other variables, the binary. It is never split.
 Exit 2 and no trials file: a report that cannot carry the rule, or settings that cannot be combined (also configs/round3/incompatible).
 The script does not choose between two such settings; --drop takes one out by hand and the reason goes into the file."""
-import argparse, collections, datetime, hashlib, itertools, json, os, re, subprocess, sys
+import argparse, collections, datetime, hashlib, itertools, json, math, os, re, subprocess, sys
 import round2_verdict as v
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KNOWN = [os.path.join(ROOT, "configs", r) for r in ("round1/screening.trials", "round2/trials")]
@@ -18,6 +18,9 @@ INCOMPATIBLE = os.path.join(ROOT, "configs", "round3", "incompatible")
 BINARIES = ("target/release/async-runtime-latency", "target/release-mimalloc/async-runtime-latency")
 TIE = ("Interpretation, not in the rule's words: when two values of one setting are BETTER on both hosts in equally many cells, each value "
        "counts with its highest p99 ratio over those cells, taken on the host where the ratio is worse; the lowest of these goes on.")
+READINGS = ("Two readings, fixed in docs/round3-registration.md before any result was read: the same change under two trial names is one knob, judged on "
+            "round 2; values of one setting from different rounds are compared on the cells of the unpinned pass only, also in a tie.")
+UNPINNED = "aws-unpinned"                                        # the pass that rounds 1 and 2 both have
 Trial = collections.namedtuple("Trial", "name rt flat raw")     # flat: {("binary"|"knob"|"env", key): value as text}
 
 class Fate:
@@ -121,16 +124,26 @@ def fate(cells, judged):
     return Fate("default", f"BETTER in no cell{bad}", judged)
 
 def judge(trials, reports, drops={}):
-    """({knob: Fate}, the knobs that go on). A knob that round 2 ran is judged on round 2 only."""
+    """({knob: Fate}, the knobs that go on). A knob that round 2 ran is judged on round 2 only, also when round 1 ran it under another name."""
     one, two = reports["round 1"], reports["round 2"]; ch = settings(trials); ran = lambda r, k: any(x != "NOT RUN" for hs in r[k].values() for x, _ in hs)
     in_two = {k for k in two if k not in one or k in ch and ran(two, k)}
     fates = {k: fate(two[k], "round 2") if k in in_two else fate(one[k], "round 1") for k in [*one, *(k for k in two if k not in one)]}
     fates = {k: fates[k] for k in [*(k for k in ch if k in fates), *(k for k in fates if k not in ch)]}
-    groups = {}
+    change = lambda k: (trials[k].rt, frozenset(ch[k].items())); later = {change(k): k for k in reversed([*two]) if k in ch and k in in_two}
+    same = {k: later[change(k)] for k in one if k in ch and k not in in_two and change(k) in later}                        # round 1's name: round 2's
+    for k, o in same.items(): fates[k] = Fate(f"same knob as {o}", f"one change under two names, measured in both rounds; judged once, on round 2, as {o}", "round 2")
+    for k, o in same.items(): fates[o].why += f". The same change as {k} of round 1, which is not judged by itself"
+    drops = {same.get(k, k): why for k, why in drops.items()}; groups = {}
     for k in ch:
         if k in fates and fates[k].word == "on": groups.setdefault((trials[k].rt, frozenset(ch[k])), []).append(k)
     on, unused = [], dict(drops)
     for g in groups.values():
+        if len({fates[k].judged for k in g}) > 1:
+            for k in g:
+                f = fates[k]; hits = [hs for (lb, _), hs in (two if k in in_two else one)[k].items() if lb == UNPINNED and all(x == "BETTER" for x, _ in hs)]
+                f.cells, f.ratio = len(hits), max((x for hs in hits for _, x in hs), default=math.inf)
+                f.why += f". Compared with a value from another round, so on the unpinned pass only: {f.cells} such cell(s)"
+            if not any(fates[k].cells for k in g): die(f"{' and '.join(g)} are values of one setting from different rounds, and none is BETTER in a cell labelled {UNPINNED}")
         best = min((-fates[k].cells, fates[k].ratio) for k in g); top = [k for k in g if (-fates[k].cells, fates[k].ratio) == best]
         for k in g:
             if k not in top: fates[k].word = f"lost the tie to {top[0]}"
@@ -139,9 +152,6 @@ def judge(trials, reports, drops={}):
         if len(left) > 1: die(f"{' and '.join(left)} are values of one setting and tie in cells and in the ratio as printed; take one out with --drop <trial> --drop-reason <why>")
         on += left
     if unused: die(f"--drop {', '.join(unused)}: does not go on, so there is nothing to drop")
-    for k in on:
-        twins = [o for o in fates if o != k and o in ch and trials[o].rt == trials[k].rt and ch[o] == ch[k]]
-        for o in twins: fates[k].why += f". The same change as {o}, which is judged by itself on {fates[o].judged}: {fates[o].word}, {fates[o].why}"
     return fates, sorted(on, key=list(ch).index)
 
 def combine(names, ch):
@@ -196,7 +206,7 @@ def make(a):
     commit = subprocess.run(["git", "-C", ROOT, "describe", "--always", "--dirty", "--abbrev=40", "--exclude", "*"], capture_output=True, text=True).stdout.strip() or "unknown"
     made = [f"Made by scripts/round3_trials.py at commit {commit}, {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}.",
             *(f"{n} report: sha256 {x}" for n, x in sha.items())]
-    rule = ['The rule is "Which settings go on to round 3" in docs/round2-second-run.md. It picks what is tried next; it is not a result.', TIE]
+    rule = ['The rule is "Which settings go on to round 3" in docs/round2-second-run.md. It picks what is tried next; it is not a result.', TIE, READINGS]
     if body:
         head = ["Round 3 trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *rule, *quiet, *(f"knob {k}: {f.word}: {f.why}" for k, f in fates.items())]
         text = "\n".join([f"# {l}" for l in head] + body) + "\n"; check(text, "the file made", trials)
