@@ -32,7 +32,11 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
     };
     for (k, v) in s {
         match k.as_str() {
-            "flavor" | "pinned" | "pinned_cores" | "cfg" => {}
+            "flavor" => {} // read above
+            // Applied by the caller or below; a wrong type falls to the error, it would be read as "not set".
+            "pinned" if v.is_boolean() => {}
+            "pinned_cores" if v.is_u64() => {}
+            "cfg" if v.is_string() => {}
             "nodelay" if v.is_boolean() => {} // applied by the echo workload (workloads::NODELAY)
             "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }
