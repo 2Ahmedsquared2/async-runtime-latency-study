@@ -15,6 +15,12 @@ touches is then titled exploratory.
 - Test, effect, interval, margin and verdict words: those of `docs/round2-preregistration.md`. One process run's p99 is the unit;
   the effect is the ratio of median p99; a two-sided permutation test on mean log p99; Holm within one label of one host at 0.05;
   a seeded bootstrap interval; BETTER needs a ratio of 0.90 or less, WORSE 1.10 or more. Seed 20261211.
+- A **cell** is one workload in one pass, so a report has eight per contrast and host (two for the raw io_uring pair). BETTER and
+  WORSE are the words the report prints, nothing else. "On both hosts" means in the same cell on host-0 and on host-1. A cell
+  that is NOT RUN, INSUFFICIENT DATA or INSUFFICIENT POWER on a host is neither BETTER nor WORSE there.
+- "Runtime" in the rules below means the third column of the trials files, so the raw io_uring pair goes through rounds 3 and 4
+  like a runtime. Only the comparison treats it differently.
+- The run order has seed 1 on both hosts in rounds 3 and 4, and seed 1 plus the host's number in the comparison.
 - Two hosts, c7i.2xlarge, each with the full set of trials. Hosts are never pooled, and one host is never tested against the other.
 - Both passes on each host: `aws-unpinned`, a reboot, then `aws-pinned`. The pinned pass always runs second, so pinned against
   unpinned is described, never tested.
@@ -22,6 +28,9 @@ touches is then titled exploratory.
   runs echo64 only. p99.9 of timer1ms is printed as n/a (about 2,900 samples per run).
 - No run is left out because of its result. A failed run (a `FAILED` line in `status.txt`) is counted and reported, and its cell
   is tested with the runs it has; a cell with fewer than 5 runs on one side is not tested and is printed as INSUFFICIENT DATA, as the frozen script does.
+- **Which run counts:** the first run of a round. A run that did not finish on both hosts may be launched again, whole and on two
+  new hosts, only while nobody has opened a p99, an index row or a report of it; states, failure lines and logs may be read. The
+  new run then replaces it, and the article names both. Once a result of it was opened, it counts as it is.
 - Because every round has two hosts, `scripts/round2_verdict.py` titles each report "2 hosts, exploratory". The article uses the
   same words. "Both hosts agree" is the strongest thing any of these rounds can say.
 - Absolute latencies are not compared between rounds or between hosts. Only ratios within one host, one pass and one round.
@@ -29,18 +38,42 @@ touches is then titled exploratory.
 ## Round 3: the settings together, then each left out once
 **Which settings:** the rule "Which settings go on to round 3" in `docs/round2-second-run.md`, applied by
 `scripts/round3_trials.py` to the reports of rounds 1 and 2. The script's list of every knob and its fate is committed with the
-trials file before round 3 is launched. Nobody edits the trials file by hand. If two settings that go on cannot be combined (two
-values of one setting, two different builds, flags that the runtime or the kernel refuses together), the script refuses, and the
-choice of which one to drop is made by a person, written in the file with its reason, before launch. That choice may use the
-round-1 and round-2 reports and nothing else.
+trials file before round 3 is launched. Nobody edits the trials file by hand, and nobody drops a setting by hand. Before the launch
+the script is run again on the same reports, and every line but the "Made by" line has to be the same.
+
+**The reports it takes:** complete ones only. Round 1: both hosts, the unpinned pass. Round 2: both hosts, both passes. Each with
+the four workloads and every trial of its trials file. From any other report the script makes nothing, and without both reports
+there is no round 3.
+
+**Several values of one setting:** one goes on, by the rule in `docs/round2-second-run.md`, whose words mean this: each value has
+its number of cells that are BETTER on both hosts, and its worst ratio, the highest p99 ratio to its base over those cells and
+both hosts, as printed in the report (three digits). The most cells wins; on a tie, the lowest worst ratio; on an exact tie, the
+trial name that comes first in the alphabet (byte order).
+
+**Two settings that go on but cannot be combined:** the same three steps decide which one stays: the most cells that are BETTER on
+both hosts, then the lowest worst ratio, then the name that comes first in the alphabet. In full, for one runtime: the one value
+per setting is chosen first; what is left is put in the order of those three steps; from the top down, a setting stays when it can
+be combined with every setting that already stays, and is dropped when it cannot. A setting that was dropped drops no other. A
+value that lost to another value of its setting does not come back when the winner is dropped.
+Two settings cannot be combined when they need different values of one option or different builds, or when the pair is in
+`configs/round3/incompatible`. Each dropped setting is named in the trials file, in the decisions list and in the article, with
+the one it lost to and the reason they cannot be combined.
+
+**The table of pairs:** if the Linux combination check (`scripts/round3_combo_check.sh`) shows a pair that cannot run and that the
+table does not have, the table gets that pair, in a commit that names the check, and the rule above decides. No other reason adds a
+pair, no pair is taken out, and the table does not change after round 3 is launched.
 
 **Two readings of the rule, fixed here at 05:46Z on 2026-12-14, still before any result of rounds 1 and 2 was read.**
 They came up while the script was written, from the trials files alone.
 - The same change under two trial names (round 1 `monoio-coop` and round 2 `monoio-coop-taskrun`; `monoio-defer` and
   `monoio-defer-taskrun`; any other pair whose settings against the base are identical) is one knob measured in both rounds. It is
-  judged on round 2, as the rule says for a knob with the same name in both.
+  judged on round 2, as the rule says for a knob with the same name in both. "Measured in both rounds" means an active line in both
+  trials files, under one name or two. If every run of it failed in round 2, it is "not run" there and stays at its default,
+  whatever round 1 shows.
 - When several values of one setting pass and they come from different rounds, round 2 has two passes and round 1 one. "Most
-  cells" then counts cells of the unpinned pass only, which both rounds have. The tie rule uses the same cells.
+  cells" then counts cells of the unpinned pass only, which both rounds have. The tie rule uses the same cells. The same holds for
+  settings that cannot be combined: when the settings of one runtime that are linked by such pairs were judged on different
+  rounds, all of them are put in order on the unpinned pass only. A setting with no such cell comes after every one that has one.
 
 **Trials, per runtime that has at least one setting going on:**
 - `<runtime>-base`: the defaults, measured again on these hosts.
@@ -63,14 +96,15 @@ make a verdict impossible at the family sizes expected here (under 200 tests per
 
 **What round 3 decides** (a rule for what is measured next, like the round-3 rule itself; not a result):
 - A setting X is **dropped** from a runtime's final configuration when `all-no-X` is BETTER than `all` on both hosts in at least
-  one cell (same workload, same pass) and WORSE than `all` on both hosts in none.
+  one cell (same workload, same pass) and WORSE than `all` on both hosts in none. Each setting is judged by its own contrast
+  alone, and all that meet this are dropped together. WORSE on one host only does not keep a setting in; the article prints it.
 - A setting whose removal is BETTER in one cell on both hosts and WORSE in another on both hosts is a trade-off: it stays in,
   and the article prints both cells.
 - Everything else stays in: also a setting that shows no effect inside the combination. Round 3 cannot show that it does nothing,
   only that we could not see what it does.
-- The final configuration of a runtime is `all` minus the dropped settings. If `all` is WORSE than `base` on both hosts in any
-  cell and no setting is dropped by the rule above, that runtime's final configuration is its defaults, and the article says
-  that the settings did not combine.
+- The final configuration of a runtime is `all` minus the dropped settings, also when `all` is BETTER than `base` in no cell. If no
+  setting stays, it is the defaults. If `all` is WORSE than `base` on both hosts in any cell and no setting is dropped by the rule
+  above, that runtime's final configuration is its defaults, and the article says that the settings did not combine.
 
 **What round 3 may claim:** "On both machines we measured, the combination changed p99 by this much against the defaults", per
 cell, with both ratios and both intervals; and for a setting, what leaving it out did. **What it may not claim:** that the
@@ -81,56 +115,77 @@ with new runs, so its `all` against `base` numbers do not carry that bias, and t
 round 3 or later, never from the round that picked it.
 
 ## Round 4: only if rounds 2 and 3 are valid, and only if something was dropped
-Round 4 measures the final configuration when it is not one that round 3 already measured.
+Round 4 measures a final configuration that came out of dropping a setting. It is decided for each runtime by itself.
 
 **Round 4 is run for a runtime when** round 3 dropped at least one of its settings and at least one stays. Then
 `<runtime>-final` equals no round-3 trial unless exactly one setting was dropped (then it is that `all-no-X`, and round 4 still
 runs, because that trial was picked for looking good and needs new runs). Trials: `<runtime>-base`, `<runtime>-final`, and
 `<runtime>-all` again. Contrasts: `final` against `base`, and `final` against `all`. 10 runs, two hosts, both passes.
-A runtime with nothing dropped has no round 4: its final configuration is `all`, already measured in round 3.
+A runtime with nothing dropped has no round 4: its final configuration is `all`, already measured in round 3. A runtime with every
+setting dropped has none either: its final configuration is its defaults.
+After round 4 the final configuration is `final`, with one exception: when `final` is WORSE than `base` on both hosts in any cell,
+or the runtime fails condition 1 below in round 4, it is the defaults. `final` against `all` is printed and changes nothing.
 
-**Rounds 2 and 3 are valid when all of these hold; otherwise the work stops at round 3**, the article says which condition
-failed, and the comparison uses defaults for the runtime concerned:
-1. No errors: both hosts finished both passes, the index has the planned number of rows per host, and no trial of that runtime
-   has more than one failed run in any cell.
-2. Stable variance: for that runtime's `base` trial, the spread of p99 between runs (the interquartile range of log p99) in
-   round 3 is at most twice that of the same trial, pass, workload and host index in round 2, in at least three of the four
-   workloads. Hosts are new in each round, so this is a coarse check for a broken host, not a test.
-3. No regressions: `all` is not WORSE than `base` on both hosts in any cell, after the dropped settings are taken out
-   (judged on the `all-no-X` trial when one setting was dropped, otherwise this waits for round 4 itself, and a `final` that is
-   WORSE than `base` on both hosts in any cell goes back to defaults).
+**Rounds 2 and 3 are valid for a runtime when all of these hold; otherwise that runtime's work stops at round 3**, it has no round
+4, the article says which condition failed, and the comparison uses its defaults, also when round 3 dropped nothing:
+1. No errors, in round 2 and in round 3: `collect` took both hosts as complete (a host that did not finish both passes fails this
+   for every runtime); on each host, the index rows of that runtime plus its `FAILED` lines are the planned number (trials times
+   workloads times 10 runs times 2 passes); and no trial of that runtime, whether its setting went on or not, has more than one
+   failed run in any cell of any host.
+2. Stable variance: for that runtime's `base` trial, the spread of p99 between runs (the interquartile range of the natural log of
+   p99, third minus first quartile, as Python's `statistics.quantiles(x, n=4, method="inclusive")` gives them, not rounded) in
+   round 3 is at most twice that of the same trial, pass, workload and host index in round 2. This has to hold on each host and in
+   each pass, in at least three of the four workloads (for the raw io_uring pair: in echo64). A cell with fewer than 5 runs in
+   either round does not hold. Hosts are new in each round, so this is a coarse check for a broken host, not a test.
+3. No regressions, in round 3: `all` is not WORSE than `base` on both hosts in any cell. This is asked only when round 3 dropped
+   nothing. When it dropped a setting, round 4 judges `final` against `base` in its place, as said above.
 
 ## The comparison between runtimes
 **Configurations:** for each of tokio, smol, monoio, compio and glommio: its defaults (`<runtime>-base`) and its final
 configuration (`<runtime>-final`, left out when it is the defaults). The raw io_uring pair is not a runtime: it is printed for
-echo64 as a reference line and is in no test. Our own runtime is not in this comparison; it is measured later by the same rules.
+echo64 as a reference line and is in no test. It has the same one or two trials (`uring-base`, `uring-final`), and the line is the
+median p99 of each, per host and pass. Our own runtime is not in this comparison; it is measured later by the same rules.
+The comparison changes no configuration: a `final` that is WORSE than its `base` here is printed and stays.
 
 **Runs and hosts:** 30 runs per cell, two hosts, both passes, the four workloads, the times above. Each host has its own run
 order (seed plus the host's number). At 30 against 30 the permutation test is no longer exact; it uses 20,000 seeded draws,
 whose smallest p is about 0.00005.
 
+**Price, corrected:** `docs/round2-second-run.md` forecast 6.1 h per host and $4.4, for 5 configurations. There can be 10, two per
+runtime. One configuration is 60 runs of each workload per host: 64 s of warm-up and measuring plus four steps of 1.78 s, so 1.19 h.
+Ten are 11.9 h, and the raw pair adds 0.2 h per trial. That makes 12.1 to 12.3 h per host and **$8.6 to $8.8 for both hosts** at
+$0.357 per hour, plus a few minutes of setup. It fits the launcher's limit of 18.9 h per host at $15. This is a forecast, not a rule.
+
 **What is compared with what** (same host, same pass, same workload):
 1. Every pair of runtimes at their final configurations. 2. Every pair at their defaults. 3. Each runtime's final configuration
 against its own defaults. Holm's family is all of these times the workloads, within one label of one host.
+In a pair of runtimes, A (the one above the line) is the runtime whose name comes first in the alphabet: compio, glommio, monoio,
+smol, tokio. In 3, A is the final configuration. A pair of two trials that is in both 1 and 2, because both runtimes ended at their
+defaults, is tested and counted once. A runtime whose final configuration is its defaults has no contrast in 3.
 
 **A fair comparison means all of this:**
 - One commit, one lock file, one compiler, the same build profile and allocator for every runtime, unless the allocator is itself
   a setting in that runtime's final configuration, which is then said in the table.
 - Every runtime is measured on the same two hosts, in the same pass, in one randomised order that mixes the runtimes, so no
   runtime has the machine at a better hour.
-- Every runtime got the same tuning effort: the same number of candidate settings in round 1 (about 15), the same rule to go on,
-  the same rounds. Tuned is compared with tuned and default with default. A tuned runtime is never ranked against another one's
+- Every runtime got nearly the same tuning effort: 14 candidate settings in round 1 for tokio and compio, 15 for smol, monoio and
+  glommio; round 2 ran again or added 1 for tokio, smol and compio, 4 for monoio and none for glommio; the same rule to go on.
+  The article prints these numbers. Tuned is compared with tuned and default with default. A tuned runtime is never ranked against another one's
   defaults.
 - The same workload code, load and measured time, and the same pinning rule in the pinned pass.
 - Runtimes that run the measured task on one thread (monoio, compio, glommio, tokio `current_thread`) and those that hand it
   between threads (multi-threaded tokio, smol) are printed in two groups. Pairs inside a group are ranked. A pair across the
-  groups is printed with its ratio and the note that the two differ in design, not only in speed.
+  groups is printed with its ratio and the note that the two differ in design, not only in speed; it is not ranked. The group of a
+  tokio trial follows its own `flavor`, so tokio's defaults and its final configuration can be in different groups; smol is in the
+  second group with any number of threads.
 - All latencies are closed-loop service times: the next request waits for the last answer. The article uses those words and
   does not call them response times under load.
 
-**What the comparison may claim:** "A was at least 10% faster than B at p99 on this workload, on both machines we measured, in
-this pass", for a pair that is BETTER on both hosts. **What it may not claim:** a single winner over all workloads unless one
-runtime is BETTER than every other on both hosts in every workload and pass; an order between two runtimes whose pair is not
+**What the comparison may claim:** "A's p99 was at least 10% lower than B's on this workload, on both machines we measured, in
+this pass", for a ranked pair that is BETTER on both hosts, and "A's p99 was at least 10% higher than B's", in the same words, for
+one that is WORSE on both. A comes before B in the order in the first case and after it in the second. **What it may not claim:** a
+single winner over all workloads, unless one runtime of a group comes before every other one of that group in every workload and
+both passes, and then the claim names the group; a winner across the groups; an order between two runtimes whose pair is not
 BETTER or WORSE on both hosts; anything where the hosts disagree, beyond both rows; anything about other machine types, real
 networks (every echo is over loopback) or open-loop load.
 
@@ -140,8 +195,9 @@ They came up while the scripts were written. None was changed by a result.
    round 3 cannot judge it. Round 4 does (`final` against `base`). In round 3 the condition is only: `all` is not WORSE than
    `base` on both hosts in any cell while nothing is dropped.
 2. Validity conditions 1 and 2 are not in a verdict report. A person checks them from the index and status files of both
-   rounds and writes the numbers in the decisions list. A runtime that fails one is put at its defaults by hand, with the
-   reason in that list.
+   rounds and writes every number they compare, not only the ones that fail, in the decisions list, before round 4 or the
+   comparison is launched. A runtime that fails one is put at its defaults, with the reason in that list. The person has no choice
+   in this: the numbers decide.
 3. The comparison's trials file is made from the reports of round 3 and of round 4 (when there was one): a `final` that round 4
    shows WORSE than `base` on both hosts in any cell is replaced by the defaults.
 4. A runtime whose final configuration is its defaults (no setting passed, or the points above) enters the pairs of final
@@ -163,14 +219,34 @@ a check that they hold no private value (bucket name, account or instance id, ad
 One number the launcher carries that is not a workload of these rounds: `timer100us` would be measured for 150 s, the value of
 rounds 1 and 2. It is not in the workload list above, so nothing here runs it.
 
+## Made exact at 06:49Z on 2026-12-14, before any report of rounds 1 and 2 was read
+A review of this page looked for anything that could still be chosen after the data. The author of these changes opened no result,
+index row or report of either round. The sentences above were changed in place; git has the old text. What changed:
+- **Settings that cannot be combined:** a person chose which one to drop. Now a rule does, with the steps already used for two values
+  of one setting. Nothing is dropped by hand.
+- **Last step of a tie:** was open. Now the name that comes first in the alphabet. "The worse ratio" is now the highest over the
+  counted cells and both hosts, as the script already had it.
+- **Table of pairs:** when it may change was not said.
+- **Reports:** "complete" is now spelled out, and which run of a round counts.
+- **Same setting in both rounds, no run in round 2:** it stays at its default, under one name or two.
+- **Round 3:** "cell", "both hosts" and untested cells are defined; several settings are dropped together; what happens when none stays.
+- **Round 4:** it is decided per runtime; what its result changes. Validity condition 1 counted failed runs and also asked for every
+  row, which cannot both hold: rows plus failed runs are now the planned number. Condition 2 names the quartile method, and that each
+  host and each pass has to hold. Condition 3 had two readings; the one in "Four points" is now the only one.
+- **Comparison:** which runtime is above the line (0.90 and 1.10 are not mirror images, so it matters); pairs that would be tested
+  twice; the group of a tokio trial; the words for WORSE; no winner across the two groups, which are not ranked; what the raw
+  io_uring line is; the real numbers of candidate settings in place of "about 15"; the price.
+- **Launcher:** a DEVIATION line was printed and did not stop a launch.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 ```
 CONFIRM_LAUNCH=yes ROUND=3 scripts/round2_launch.sh launch
 CONFIRM_LAUNCH=yes ROUND=4 scripts/round2_launch.sh launch
 CONFIRM_LAUNCH=yes ROUND=cmp scripts/round2_launch.sh launch
 ```
-The launcher carries the numbers above as each round's defaults and prints a DEVIATION line for any that is overridden. It
-refuses a trials file that `scripts/round3_trials.py check` does not accept. Each round ends with the closing list of
+The launcher carries the numbers above as each round's defaults and prints a DEVIATION line for any that is overridden. It refuses
+to launch with such a line, unless this page, in the commit that is launched, has the same line on a line of its own, with the time
+and the reason next to it. It refuses a trials file that `scripts/round3_trials.py check` does not accept. Each round ends with the closing list of
 `docs/round2-second-run.md`.
 
 ## Known limits, said before the data

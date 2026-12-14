@@ -22,6 +22,10 @@ t=$(mktemp -d); mkdir -p $t/bin; printf '#!/bin/sh\necho "$@" > "$TASKSET_LOG"\n
 printf '#!/bin/sh\nfor a; do f=$a; done\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$f"\n' > $t/fake; chmod +x $t/fake
 printf 'x|%s|rt|A=1;B=2\n' "$t/fake" > $t/trials
 PATH=$t/bin:$PATH TASKSET_LOG=$t/log PIN_CPUS=2-5 TRIALS=$t/trials LABEL=pin RESULTS=$t/res WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null
+# a line that begins with a space is refused before the first run, as in round3_trials.py check
+for l in " #y|$t/fake|rt|A=1" "$(printf '\t')#y|$t/fake|rt|A=1" "  "; do { cat "$t/trials"; printf '%s\n' "$l"; } > "$t/spaced"; rc=0
+  PATH=$t/bin:$PATH TASKSET_LOG=$t/log TRIALS=$t/spaced LABEL=sp RESULTS=$t/res-sp WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null 2>"$t/sp.err" || rc=$?
+  [ "$rc" = 2 ] && [ ! -e "$t/res-sp" ] && grep -q 'begins with a space' "$t/sp.err" || { echo "knob_sweep took a line that begins with a space"; exit 1; }; done
 grep -q '^-c 2-5' $t/log && [ "$(wc -l < $t/res/v1/index.csv)" -eq 2 ] || { echo "pinned phase did not run"; exit 1; }
 if grep -q 'busy_poll=50' scripts/round2_host_tune.sh; then echo "busy_poll=50 is back"; exit 1; fi
 grep -q 'DONE' scripts/round2_launch.sh

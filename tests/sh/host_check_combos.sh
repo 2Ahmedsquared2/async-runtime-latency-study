@@ -68,7 +68,8 @@ sed -E "s#(^|[^A-Za-z0-9_./-])/(tmp|opt|etc|root|usr/local/bin)(/|[^A-Za-z0-9])#
 host() { rm -rf "$q/h" "$q"/s3/* "$q/runs" "$q/uploads" "$q/cloned"; mkdir -p "$q"/h/{tmp,opt,etc/systemd/system,usr/local/bin,root/.cargo}; echo : > "$q/h/root/.cargo/env"
   rc=0; ( cd "$q"; export PATH="$q/bin:$PATH" HOME="$q/h/root" HOST_CHECK=combos RESULTS_BUCKET=b RUN_ID=r HOST_INDEX=0 GIT_SHA=$sha RUST_VERSION=1 RUNTIMES=glommio-knob
     set -m; bash -eu "$q/probe" & echo $! > "$q/pid"; wait $! ) > "$q/log" 2>&1 || rc=$?; }
-r() { "$q/repo/scripts/host_check.sh" read combos "$q/s3" > "$q/o" 2>&1; }   # the judge of the same small checkout
+mkdir "$q/g"; printf '#!/bin/sh\necho %s\n' $sha > "$q/g/git"; chmod +x "$q/g/git"   # the small checkout is no git repository: this says its commit
+r() { PATH="$q/g:$PATH" "$q/repo/scripts/host_check.sh" read combos "$q/s3" > "$q/o" 2>&1; }   # the judge of the same small checkout
 
 host; [ $rc = 0 ] || fail "the probe ended with $rc: $(tail -5 "$q/log" "$q/h/tmp/combos.txt")"
 for f in combos.txt allowed.csv refused.csv; do [ -s "$q/s3/$f" ] || fail "$f was not uploaded"; done
@@ -97,7 +98,7 @@ touch "$q/nobucket"; host; rm "$q/nobucket"
 
 # 4. read, against the real table: 1 file per part, exactly the rows this checkout expects.
 d=$q/r; mkdir "$d"; c=scripts/round3_combo_check.sh
-bash $c --expect > "$q/a"; bash $c --refused --expect > "$q/b"; { echo started; echo "sha=$sha exit=0"; } > "$q/c"
+bash $c --expect > "$q/a"; bash $c --refused --expect > "$q/b"; other=$sha; sha=$(git rev-parse HEAD); { echo started; echo "sha=$sha exit=0"; } > "$q/c"
 runs=$(bash $c --plan | sed -n 's/^\([0-9]*\) runs.*/\1/p'); [ "$runs" -gt 1000 ] || fail "only $runs runs planned"
 good() { cp "$q/a" "$d/allowed.csv"; cp "$q/b" "$d/refused.csv"; cp "$q/c" "$d/combos.txt"; }
 wrong=0
@@ -117,6 +118,7 @@ sed '2s/,[23],refused$/,0,accepted/' "$q/b" > "$d/refused.csv"; bad "a listed pa
 sed '2s/,[23],refused$/,124,refused/' "$q/b" > "$d/refused.csv"; bad "a listed pair that hung"
 cp "$q/b" "$d/allowed.csv"; bad "the wrong file"
 { echo started; echo "sha=$sha exit=1"; } > "$d/combos.txt"; bad "exit 1"
+{ echo started; echo "sha=$other exit=0"; } > "$d/combos.txt"; bad "another commit than this checkout"
 { echo "sha=$sha exit=0"; echo more; } > "$d/combos.txt"; bad "the end is not the last line"
 for v in "\$(touch $q/ran)" "'; touch $q/ran; '" "\`touch $q/ran\`"; do
   { cat "$q/a"; echo "$v,$v,$v,$v,$v,$v"; } > "$d/allowed.csv"; bad "a command in allowed.csv"

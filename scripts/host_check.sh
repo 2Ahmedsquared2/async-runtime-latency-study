@@ -66,6 +66,7 @@ read)
     t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
     is "the host ran to the end, exit 0" 'tail -1 "$d/combos.txt" | grep -Eqx "sha=[0-9a-f]{40} exit=0"'
     echo "commit on the host: $({ tail -1 "$d/combos.txt" 2>/dev/null || true; } | sed -nE 's/^sha=([0-9a-f]{40}) exit=[0-9]+$/\1/p')"
+    is "that commit is the one of this checkout" '[ "$(tail -1 "$d/combos.txt" | cut -d" " -f1)" = "sha=$(git rev-parse HEAD)" ]'
     for part in allowed refused; do
       o=--refused; [ $part = refused ] || o=""; f=$d/$part.csv; [ -f "$f" ] || f=/dev/null
       RUNTIMES="" bash scripts/round3_combo_check.sh $o --expect > "$t/want" || { echo "FAIL combos: this checkout gives no plan"; exit 1; }
