@@ -225,5 +225,15 @@ def test_without_contrast_lines_the_report_is_the_same_bytes_as_before(tmp_path)
     # The fixture is what the script printed at d8766f4, before it knew contrast lines
     d = os.path.join(ROOT, "tests", "fixtures", "round2_verdict")
     for hosts in (1, 2):
-        o = made_up(str(tmp_path / str(hosts)), hosts, PLAIN); assert o.returncode == 0, o.stderr
+        o = made_up(str(tmp_path / str(hosts)), hosts, PLAIN, "round2"); assert o.returncode == 0, o.stderr
         with open(f"{d}/no_contrasts_{hosts}_host.md") as fh: assert o.stdout == fh.read()
+
+
+def test_every_round_has_its_own_title_without_contrast_lines_too(tmp_path):
+    import round2_analysis as an
+    for rnd, title in (("round1", "Round-1"), ("round2", "Round-2"), ("round3", "Round-3"), ("round4", "Round-4"), ("comparison", "Comparison"), ("other", "Round-2")):
+        o = made_up(str(tmp_path / rnd / "2"), 2, PLAIN, rnd); assert o.stdout.startswith(f"# {title} verdicts per host: 2 hosts, exploratory\n"), o.stdout + o.stderr
+        o = made_up(str(tmp_path / rnd / "1"), 1, PLAIN, rnd).stdout.splitlines()[0]
+        # One host: rounds 1 and 2 print the frozen heading; a later round is not what was pre-registered there
+        assert o == (f"# {title} verdicts" if title[-1] not in "12" else "# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)"), o
+        assert an.round_name(f"configs/{rnd}/trials") == title

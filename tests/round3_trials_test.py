@@ -136,9 +136,49 @@ def test_incompatible_pair_is_refused_and_drop_resolves_it(tmp_path):
     assert "by hand" in m.fate("tokio-pinned") and "made up" in m.fate("tokio-pinned") and "made up" in m.dec.read_text()
 
 
-def test_the_same_change_under_two_names_is_said(tmp_path):
-    m = Made(tmp_path, {("monoio-coop", "spawn"): both(.8)}, {("monoio-coop-taskrun", "spawn"): ((W, 1.2), (N, 1))})
-    assert '"coop_taskrun":true' in m.env["monoio-all"] and "same change as monoio-coop-taskrun" in m.fate("monoio-coop"), m.text
+@pytest.mark.parametrize("old, new", [("monoio-coop", "monoio-coop-taskrun"), ("monoio-defer", "monoio-defer-taskrun")])
+def test_the_same_change_under_two_names_is_judged_on_round_2(tmp_path, old, new):
+    # Round 2 says WORSE, so the round-1 name does not go on either
+    m = Made(tmp_path, {**GQI, (old, "spawn"): both(.8)}, {(new, "spawn"): ((W, 1.2), (N, 1))}); assert m.p.returncode == 0, m.p.stderr
+    assert "monoio-all" not in m.env and m.fate(new).startswith("default") and old in m.fate(new), m.text
+    assert new in m.fate(old) and not m.fate(old).startswith("on"), m.text
+    dec = m.dec.read_text(); assert f"| {old} | round 2 | same knob as {new} |" in dec and f"| {new} | round 2 | default |" in dec, dec
+
+
+def test_the_same_change_under_two_names_goes_on_once(tmp_path):
+    # Round 2 says BETTER and round 1 WORSE: one setting goes on, under the name of round 2, and has no leave-one-out of its twin
+    two = {("monoio-coop-taskrun", "spawn"): both(.8)}
+    m = Made(tmp_path, {("monoio-coop", "spawn"): ((W, 1.3), (W, 1.3))}, two); assert list(m.env) == ["monoio-base", "monoio-all"], (m.p, m.text)
+    (tmp_path / "b").mkdir(); m = Made(tmp_path / "b", {("monoio-coop", "spawn"): both(.8), ("monoio-nodelayoff", "echo64"): both(.8)}, two)
+    assert list(m.env) == ["monoio-base", "monoio-all", "monoio-all-no-monoio-nodelayoff", "monoio-all-no-monoio-coop-taskrun"], (m.p, m.text)
+    (tmp_path / "c").mkdir(); m = Made(tmp_path / "c", GQI, two, "--drop", "monoio-coop", "--drop-reason", "made up")       # either name takes it out
+    assert "monoio-all" not in m.env and m.fate("monoio-coop-taskrun").startswith("dropped by hand"), (m.p, m.text)
+
+
+def test_values_from_different_rounds_are_compared_on_the_unpinned_pass(tmp_path):
+    # All cells: sqpoll has 3 against 2 of sqpoll1. Unpinned cells only: 1 against 2, so sqpoll1 goes on
+    one = {("monoio-sqpoll1", "spawn"): both(.8), ("monoio-sqpoll1", "wake"): both(.8)}
+    two = {("monoio-sqpoll", "spawn", "aws-unpinned"): both(.5), ("monoio-sqpoll", "spawn", "aws-pinned"): both(.5), ("monoio-sqpoll", "wake", "aws-pinned"): both(.5)}
+    m = Made(tmp_path, one, two); assert '"sqpoll_idle_ms":1}' in m.env["monoio-all"], (m.p, m.text)
+    assert m.fate("monoio-sqpoll").startswith("lost the tie to monoio-sqpoll1") and "unpinned pass" in m.fate("monoio-sqpoll") and "round3-registration.md" in m.text, m.text
+    # A value that passed in the pinned pass only has no cell that counts
+    (tmp_path / "b").mkdir(); m = Made(tmp_path / "b", {("monoio-sqpoll1", "spawn"): both(.8)}, {("monoio-sqpoll", w, "aws-pinned"): both(.5) for w in WLS})
+    assert '"sqpoll_idle_ms":1}' in m.env["monoio-all"], (m.p, m.text)
+
+
+def test_the_tie_rule_between_rounds_uses_the_unpinned_cells(tmp_path):
+    # One unpinned cell each. sqpoll is .7 there and .89 in the pinned pass, which does not count against it
+    m = Made(tmp_path, {("monoio-sqpoll1", "spawn"): both(.8)}, {("monoio-sqpoll", "spawn", "aws-unpinned"): both(.7), ("monoio-sqpoll", "spawn", "aws-pinned"): both(.89)})
+    assert '"sqpoll_idle_ms":0}' in m.env["monoio-all"], (m.p, m.text)
+
+
+def test_values_from_one_round_still_count_both_passes(tmp_path):
+    k = lambda n, x: f'tokio-{n}|{REL}|tokio-knob|ARL_KNOBS={{"z":{x}}}'; base = f"tokio-base|{REL}|tokio-knob|ARL_KNOBS={{}}"
+    (tmp_path / "t1").write_text(f"{base}\n{k('y', 9)}\n"); (tmp_path / "t2").write_text(f"{base}\n{k('p', 1)}\n{k('q', 2)}\n")
+    two = {("tokio-p", "spawn", "aws-unpinned"): both(.5), ("tokio-q", "spawn", "aws-pinned"): both(.8), ("tokio-q", "wake", "aws-pinned"): both(.8)}
+    Made(tmp_path, None, two, t1=str(tmp_path / "t1"), t2=str(tmp_path / "t2"))                      # only for its two reports: check refuses the made-up z
+    fates, on = r3.judge(r3.known([tmp_path / "t1", tmp_path / "t2"]), {"round 1": r3.read_report(tmp_path / "r1.md", tmp_path / "t1", "1"), "round 2": r3.read_report(tmp_path / "r2.md", tmp_path / "t2", "2")})
+    assert on == ["tokio-q"], fates
 
 
 def bundles(d, *lines):
