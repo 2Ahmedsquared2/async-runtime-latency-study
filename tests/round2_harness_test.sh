@@ -56,7 +56,7 @@ echo OK-A4
 m=$(mktemp -d); mkdir -p $m/bin $m/st $m/scripts; cp scripts/round2_launch.sh $m/scripts/   # collect writes under its own repo, so run a copy
 printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/r.state
 printf '#!/bin/sh\nexit 255\n' > $m/bin/aws; chmod +x $m/bin/aws
-if PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh teardown >$m/td 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
+if PATH=$m/bin:$PATH STATE_DIR=$m/st AWS_REGION=r RUN_ID=art2-r2-1-1 scripts/round2_launch.sh teardown >$m/td 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
 grep -q 'DISCOVERY FAILED' $m/td || { echo "teardown failed before the lookup: $(cat $m/td)"; exit 1; }
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
 if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
@@ -157,7 +157,7 @@ rm $q/host/s3/phase1.tgz; [ "$(rc_of col)" = 2 ] || fail "collect ok without pha
 echo 'smol-old|target/mimalloc/async-runtime-latency|smol|' >> $q/repo/configs/round1/screening.trials
 host; grep -qx 'exit=2' $q/host/s3/DONE && [ ! -e $q/host/runs ] && grep -qx 'shutdown -h now' $q/host/cmds || fail "host pre-flight: $(cat $q/host/s3/DONE)"
 # teardown selects by run-id only: hosts of other setups also carry project=art2
-rm $q/aws.log; env Q=$q PATH=$q/bin:$PATH RUN_ID=$id $L teardown >/dev/null
+rm $q/aws.log; env Q=$q PATH=$q/bin:$PATH AWS_REGION=r RUN_ID=$id $L teardown >/dev/null
 [ "$(grep '^Name=' $q/aws.log)" = "Name=tag:run-id,Values=$id"$'\n''Name=instance-state-name,Values=pending,running,stopping,stopped' ] || fail "teardown filter: $(cat $q/aws.log)"
 ! grep -Eq 'tag:(project|round)' $q/aws.log && grep -qx inst-of-this-run $q/aws.log || fail "teardown: $(cat $q/aws.log)"
 rm -rf $q

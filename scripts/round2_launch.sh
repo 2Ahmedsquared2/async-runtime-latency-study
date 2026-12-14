@@ -6,20 +6,25 @@
 #   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/; an incomplete one goes to partial-host-<i>/ (exit 2)
 #   teardown        terminate every instance tagged with RUN_ID
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
-# Env: AWS_REGION, INSTANCE_PROFILE, RESULTS_BUCKET, INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
+# Env: AWS_REGION (launch, and teardown with no state file; a run keeps the region in its state file, and that one wins),
+#      INSTANCE_PROFILE, RESULTS_BUCKET (best in AWS_REGION, see below), INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials), PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
 #      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
 #      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED
+# A bucket in another region than AWS_REGION: the host and collect then rely on the aws CLI following S3's redirect to the
+# bucket's region. Its fallback is HeadBucket, which the write-only role of the host may not call, so uploads can fail; the
+# STARTED upload shows that before anything is built. Transfer between regions costs money. Not tested on AWS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
 INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
-check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { [ "$1" = RESULTS_BUCKET ] && echo "bad $1" >&2 || echo "bad $1: '${!1}'" >&2; exit 64; }; }   # the bucket name is private
+check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { case $1 in RESULTS_BUCKET|AWS_REGION) echo "bad $1" >&2 ;; *) echo "bad $1: '${!1}'" >&2 ;; esac; exit 64; }; }   # those two can come from the private file
+use_region() { [ -n "${AWS_REGION:-}" ] || return 0; check AWS_REGION '[a-z0-9-]{1,40}'; export AWS_REGION; }
 # Private AWS values from a file of KEY=VALUE lines. The file is never run, a name set in the environment wins, and no
 # message prints a value or a name that is not known, because output ends up in logs.
 env_file() { local LC_ALL=C f=${AWS_ENV_FILE:-.env.aws} line k v n=0 seen=" " skip='^[[:space:]]*(#|$)'
@@ -46,13 +51,16 @@ env_file() { local LC_ALL=C f=${AWS_ENV_FILE:-.env.aws} line k v n=0 seen=" " sk
   done < "$f"; }
 env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
-load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; }   # older state files have neither
+load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
 check_run_id() { check RUN_ID 'art2-r[12]-[0-9]+-[0-9]+'; }
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
-teardown() { ids=$(ids_by_tag) || { echo "DISCOVERY FAILED for run-id $RUN_ID: cannot confirm teardown" >&2; return 1; }; [ -n "$ids" ] && [ "$ids" != None ] || { echo "nothing running for $RUN_ID"; return 0; }
-  terminate $ids && echo "terminated $RUN_ID"; }
+# Every message names the region: "nothing running" in the wrong one leaves the hosts running and paid for.
+teardown() { local where=${AWS_REGION:-the AWS default region}
+  ids=$(ids_by_tag) || { echo "DISCOVERY FAILED for run-id $RUN_ID in $where: cannot confirm teardown" >&2; return 1; }
+  [ -n "$ids" ] && [ "$ids" != None ] || { echo "nothing running for $RUN_ID in $where"; return 0; }
+  terminate $ids && echo "terminated $RUN_ID in $where"; }
 # One id per call: EC2 refuses a whole call when it does not know one of the ids yet.
 terminate() { local left="$*" id next
   for _ in 1 2 3 4 5; do
@@ -130,7 +138,7 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
-    check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
+    use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
@@ -143,8 +151,8 @@ case "$VERB" in
       [ -n "$id" ] && [ "$id" != None ] || { echo "host $i: run-instances gave no id" >&2; exit 1; }
       IDS="$IDS $id"; rm -f "$UD"
     done
-    printf "RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD='%s'\nBUDGET_USD='%s'\nRESULTS_BUCKET=%s\nROUND=%s\nPHASES=%s\n" \
-      "$RUN_ID" "$(date +%s)" "$HOSTS" "$HOURLY_USD" "$BUDGET_USD" "$RESULTS_BUCKET" "$ROUND" "$PHASES" > "$STATE_DIR/$RUN_ID.state"
+    printf "RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD='%s'\nBUDGET_USD='%s'\nRESULTS_BUCKET=%s\nAWS_REGION=%s\nROUND=%s\nPHASES=%s\n" \
+      "$RUN_ID" "$(date +%s)" "$HOSTS" "$HOURLY_USD" "$BUDGET_USD" "$RESULTS_BUCKET" "$AWS_REGION" "$ROUND" "$PHASES" > "$STATE_DIR/$RUN_ID.state"
     trap - EXIT
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
@@ -169,6 +177,9 @@ case "$VERB" in
     done
     echo "collected into $out"; exit $((miss*2)) ;;
   teardown)
-    : "${RUN_ID:?set RUN_ID}"; check_run_id; teardown ;;
+    : "${RUN_ID:?set RUN_ID}"; check_run_id; f="$STATE_DIR/$RUN_ID.state"
+    if [ -f "$f" ]; then r=$(sed -n 's/^AWS_REGION=//p' "$f"); AWS_REGION=${r:-${AWS_REGION:-}}; fi   # only this line: teardown must not depend on the rest
+    [ -n "${AWS_REGION:-}" ] || { echo "set AWS_REGION: no state file names the region of $RUN_ID" >&2; exit 64; }
+    use_region; teardown ;;
   *) echo "usage: $0 [plan|launch|status|collect|teardown]" >&2; exit 64 ;;
 esac
