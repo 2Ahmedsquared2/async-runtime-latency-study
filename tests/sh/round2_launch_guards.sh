@@ -180,7 +180,7 @@ run status RUN_ID="$ID"
 t "status: one of two hosts done, both still up, exit 0" eval '[ $rc = 0 ] && says "^done_hosts=1/2\$" && [ "$(grep -c " $ID\$" "$Q/live")" = 2 ]'
 
 # ---- B12: only a run-id this launcher writes reaches the filter ----
-for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r3-1-1' 'r' $'art2-r2-1-1\n*'; do
+for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'r' $'art2-r2-1-1\n*'; do
   reset; run teardown RUN_ID="$r"
   t "B12 teardown refuses $(printf %q "$r")" eval '[ $rc = 64 ] && no_aws && only_other_live'
 done
