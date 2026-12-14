@@ -31,10 +31,11 @@ class DuplicateRows(unittest.TestCase):
         for f in ("a", "b"): self.index(f, [row(r, 1000 + r) for r in range(1, 6)])
         self.assertEqual(self.cell([os.path.join(self.d, f) for f in ("a", "b")])["n"], 5)
 
-    def test_rows_that_differ_are_all_kept(self):
-        # round 1 is two hosts with the same rep numbers; how hosts combine is a method decision, not de-duplication
+    def test_rows_that_differ_are_all_loaded_but_never_pooled(self):
+        # round 1 is two hosts with the same rep numbers: de-duplication keeps both, and B41 refuses to pool them in one cell
         for f, base in (("host1", 1000), ("host2", 2000)): self.index(f, [row(r, base + r) for r in range(1, 6)])
-        self.assertEqual(self.cell([self.d])["n"], 10)
+        rows = analyze.load([self.d]); self.assertEqual(len(rows), 10)
+        with self.assertRaises(SystemExit): analyze.summarise(rows, 10)
 
 
 if __name__ == "__main__": unittest.main()
