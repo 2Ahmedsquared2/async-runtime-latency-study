@@ -1,7 +1,8 @@
 # Round 2, second run: what changes, and why
 
-Written 2026-12-14, before anyone analysed the first round-2 run (finished 2026-12-14 00:21Z) and before the second run
-is launched. `docs/round2-preregistration.md` stays as it is. This page is the registration of the second run: the same
+Written 2026-12-14 04:38Z, before the second run is launched. The first round-2 run finished at 00:21Z that day and its raw
+files have been on a public branch since 00:24Z; no analysis of them is on record. (`results/round2/report` on that branch is
+the empty placeholder of 2026-12-10, not a report of the run.) The pilot read at the end was added after this page was pushed. `docs/round2-preregistration.md` stays as it is. This page is the registration of the second run: the same
 rules, with the differences below. Nothing here may change after the second run starts.
 
 Not a perfectly blind start: on 2026-12-13 at about 17:40Z, two result files of the first run (`tokio-mimalloc` and
@@ -80,3 +81,26 @@ As a pilot: "before the fixes, not comparable". Its use is limited now, so that 
 4. The run's key prefix goes on the upload role's deny list.
 5. `teardown`, then read back that nothing with the run's tag is left.
 6. Hours and dollars are written next to the forecast.
+
+## Pilot read of the first run, added 2026-12-14 after the page above was pushed
+**Pilot, before the fixes, not comparable.** Base trials only; no knob was compared with its base. Nothing above changes.
+
+- **Failures:** none. Each of the two hosts has 340 unpinned and 340 pinned runs, every file readable, every error file empty.
+- **Samples:** the 240 s timer1ms base runs hold at least 106,603 samples (tokio, unpinned). Scaled to 30 s that is about 13,300
+  for tokio and 28,500 for smol: somewhat fewer than the local figures above.
+- **Spread between runs (sd of log p99, 10 runs):**
+
+| Workload | Pinned | Unpinned |
+|---|---|---|
+| echo64 | 0.002 to 0.023 | 0.002 to 0.077 |
+| spawn | 0.002 to 0.017 | 0.003 to 0.028 |
+| wake | 0.002 to 0.012 | 0.028 to 0.160 |
+| timer1ms, host 0 | 0.013 to 0.194 | 0.024 to 0.203 |
+| timer1ms, host 1 | 0.002 to 0.020 | 0.003 to 0.018 |
+
+- **Two hosts of the same type differ.** Median p99 of the same base trial, host 1 over host 0: 0.97 to 1.09 for echo64 and spawn,
+  0.99 to 1.23 for wake, 0.89 to 1.30 for timer1ms. On timer1ms host 0 was also up to about 15 times noisier. Why is not known.
+
+What follows for the second run: on a host like host 0, most timer1ms cells cannot resolve a 10% difference; on one like host 1
+they can, at least at 240 s (at 30 s it is not measured). With one host, which of the two we get is luck. Absolute timer1ms
+and wake numbers from one host must not be printed as "c7i.2xlarge" numbers. This supports two hosts for the comparison.
