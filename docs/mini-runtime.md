@@ -5,6 +5,8 @@ They show direction and size of effects on this host; they are not the study's f
 
 ## Design steps (cumulative; `MINI_STEP=n`, code in `src/mini.rs`, tests in `tests/mini.rs`)
 
+Since PR 83, `src/mini.rs` checks the results of three system calls (`epoll_wait`, eventfd read and write) inside the timed part. The numbers below were measured before that.
+
 | Step | One change vs previous step | Mechanism hypothesis |
 |---|---|---|
 | s1 | Baseline design: single-thread FIFO run queue (one lock per batch), edge-triggered epoll I/O driver, binary-heap timers, park in `epoll_wait` when idle (eventfd for cross-thread wakes), unpinned | Reference point |
