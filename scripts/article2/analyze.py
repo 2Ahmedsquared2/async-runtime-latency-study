@@ -87,8 +87,8 @@ def summarise(rows, final_reps, seed=20261211):
         for m in METRICS:
             v = [float(r[m]) for r in rs if m in r]
             if not v: continue
-            if m == "p999" and any(float(r.get("count") or 0) < MIN_P999 for r in rs): c["p999_low_samples"] = True; continue
             lo, hi = boot_ci(v, rng)
+            if m == "p999" and any(float(r.get("count") or 0) < MIN_P999 for r in rs): c["p999_low_samples"] = True; continue
             c[m] = {"median": statistics.median(v), "lo": lo, "hi": hi, "runs": v}
         out[k] = c
     return out
