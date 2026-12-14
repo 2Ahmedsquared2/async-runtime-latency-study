@@ -12,29 +12,29 @@ B, W, N = "BETTER", "WORSE", "NO PRACTICAL DIFFERENCE"
 REL, MIM = "target/release/async-runtime-latency", "target/release-mimalloc/async-runtime-latency"
 
 
-def report(path, trials, planted, labels, hosts=2, gone="", empty=()):
+def report(path, trials, planted, labels, hosts=2, gone="", empty=(), wls=WLS, without=(), names=None):
     """planted: {(knob, workload) or (knob, workload, label): ((verdict, ratio) on host-0, the same on host-1)}. empty: (host, label) without runs."""
-    act, nr = v.contrasts(open(trials).read().splitlines())
+    act, nr = v.contrasts(open(trials).read().splitlines()); act = [x for x in act if x[0] not in without]
     L = [f"# Round-x verdicts per host: {hosts} hosts, exploratory{gone}", ""]
     for h in range(hosts):
-        L += [f"## host-{h}", "", "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
+        L += [f"## {names[h] if names else f'host-{h}'}", "", "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
         for lb in labels:
             for k, b in act:
-                for w in WLS:
+                for w in wls:
                     c = planted.get((k, w, lb), planted.get((k, w)) if lb == labels[0] else None)
                     verdict, x = c[h] if c else (N, 1.0)
                     L.append(f"| {lb} | {k} | {b} | {w} | 0/0 | - | - | - | NOT RUN |" if (h, lb) in empty else
                              f"| {lb} | {k} | {b} | {w} | 10/10 | {x:.3f} [{x - .01:.3f}, {x + .01:.3f}] | 0.0000 | 0.0001 (9) | {verdict} |")
-            L += [f"| {lb} | {k} | {b} | {w} | 0/0 | - | - | - | NOT RUN |" for k, b in nr for w in WLS]
+            L += [f"| {lb} | {k} | {b} | {w} | 0/0 | - | - | - | NOT RUN |" for k, b in nr for w in wls]
         L.append("")
     path.write_text("\n".join(L) + "\n"); return str(path)
 
 
 class Made:
-    def __init__(self, d, one=None, two=None, *extra, t1=T1, t2=T2, kw1={}, kw2={}):
+    def __init__(self, d, one=None, two=None, *extra, t1=T1, t2=T2, l1=("aws-unpinned",), l2=("aws-pinned", "aws-unpinned"), kw1={}, kw2={}):
         self.out, self.dec = d / "round3" / "trials", d / "decisions.md"
-        a = ["make", "--round1-report", report(d / "r1.md", t1, one or {}, ["aws-unpinned"], **kw1), "--round1-trials", t1,
-             "--round2-report", report(d / "r2.md", t2, two or {}, ["aws-pinned", "aws-unpinned"], **kw2), "--round2-trials", t2,
+        a = ["make", "--round1-report", report(d / "r1.md", t1, one or {}, l1, **kw1), "--round1-trials", t1,
+             "--round2-report", report(d / "r2.md", t2, two or {}, l2, **kw2), "--round2-trials", t2,
              "--out", str(self.out), "--decisions", str(self.dec), *extra]
         self.p = subprocess.run([sys.executable, ROOT + "/scripts/round3_trials.py", *a], capture_output=True, text=True)
         self.text = self.out.read_text() if self.out.exists() else ""
@@ -95,13 +95,15 @@ def test_a_tie_is_decided_by_the_worst_cell_on_the_worse_host(tmp_path):
     # workers1 has the lowest single ratio; its worst cell on the worse host is .85, that of workers2 is .80
     cells = {("tokio-workers1", "spawn"): both(.40), ("tokio-workers1", "wake"): both(.60, .85), ("tokio-workers2", "spawn"): both(.80, .70), ("tokio-workers2", "wake"): both(.79)}
     m = Made(tmp_path, cells); assert '"worker_threads":2}' in m.env["tokio-all"], m.text
-    assert "nterpretation" in m.text and "nterpretation" in m.dec.read_text()
+    assert "highest p99 ratio over those cells and both hosts" in m.text and r3.TIE in m.dec.read_text()
 
 
-def test_an_exact_tie_is_refused_and_drop_resolves_it(tmp_path):
-    cells = {("tokio-workers1", "spawn"): both(.8), ("tokio-workers2", "spawn"): both(.8)}
-    Made(tmp_path, cells).refused("tokio-workers1", "tokio-workers2", "--drop")
-    m = Made(tmp_path, cells, None, "--drop", "tokio-workers1", "--drop-reason", "made up"); assert '"worker_threads":2}' in m.env["tokio-all"], m.p
+def test_an_exact_tie_goes_to_the_first_name_in_the_alphabet(tmp_path):
+    m = Made(tmp_path, {("tokio-workers1", "spawn"): both(.8), ("tokio-workers2", "spawn"): both(.8)})
+    assert '"worker_threads":1}' in m.env["tokio-all"] and m.fate("tokio-workers2").startswith("lost the tie to tokio-workers1"), (m.p, m.text)
+    # compio-ei256 is before compio-ei8 in the alphabet and after it in the trials file
+    (tmp_path / "b").mkdir(); m = Made(tmp_path / "b", {("compio-ei8", "spawn"): both(.8), ("compio-ei256", "wake"): both(.7, .8)})
+    assert '"event_interval":256}' in m.env["compio-all"], (m.p, m.text)
 
 
 def test_no_winner_writes_no_trials_file(tmp_path):
@@ -126,14 +128,50 @@ def test_three_winners_give_leave_one_out_lines(tmp_path):
     c = subprocess.run([sys.executable, "scripts/round3_trials.py", "check", str(m.out)], cwd=ROOT, capture_output=True, text=True); assert c.returncode == 0, c.stderr
 
 
-def test_incompatible_pair_is_refused_and_drop_resolves_it(tmp_path):
-    cells = {("tokio-pinned", "spawn"): both(.8), ("tokio-workers2", "spawn"): both(.8)}
-    Made(tmp_path, cells).refused("tokio-pinned", "tokio-workers2", "fewer tokio workers", "--drop")
-    Made(tmp_path, cells, None, "--drop", "tokio-pinned").refused("--drop-reason")
-    Made(tmp_path, cells, None, "--drop", "tokio-ei1", "--drop-reason", "x").refused("tokio-ei1")
-    m = Made(tmp_path, cells, None, "--drop", "tokio-pinned", "--drop-reason", "made up\n# contrast: x|y")
-    assert m.p.returncode == 0 and "pinned" not in m.env["tokio-all"] and m.links == ["tokio-all|tokio-base"], (m.p, m.text)
-    assert "by hand" in m.fate("tokio-pinned") and "made up" in m.fate("tokio-pinned") and "made up" in m.dec.read_text()
+PIN, WK, CT = "tokio-pinned", "tokio-workers2", "tokio-ct"
+
+
+@pytest.mark.parametrize("cells, stays, out", [
+    ({(PIN, "spawn"): both(.8), (PIN, "wake"): both(.8), (WK, "spawn"): both(.5)}, PIN, WK),                    # most cells
+    ({(WK, "spawn"): both(.8), (WK, "wake"): both(.8), (PIN, "spawn"): both(.5)}, WK, PIN),
+    ({(PIN, "spawn"): both(.5, .85), (WK, "spawn"): both(.8)}, WK, PIN),                                         # tie: the worse host
+    ({(PIN, "spawn"): both(.8), (WK, "wake"): both(.7, .8)}, PIN, WK)])                                          # exact tie: the alphabet
+def test_of_two_settings_that_cannot_be_combined_the_rule_keeps_one(tmp_path, cells, stays, out):
+    m = Made(tmp_path, {**cells, **GQI}); assert m.p.returncode == 0, m.p
+    assert set(m.env) == {"tokio-base", "tokio-all", "tokio-all-no-tokio-gqi1", f"tokio-all-no-{stays}"}, m.text
+    assert m.fate(stays).startswith("on") and m.fate(out).startswith(f"dropped, cannot be combined with {stays}"), m.text
+    assert "fewer tokio workers" in m.fate(out) and f"| {out} | round 1 | dropped, cannot be combined with {stays} |" in m.dec.read_text()
+
+
+def test_a_dropped_setting_drops_no_other_and_brings_no_value_back(tmp_path):
+    # ct (3 cells) takes out pinned (2 cells); pinned and workers2 also clash, and workers2 clashes with ct. workers1 lost to workers2 first
+    cells = {**{(CT, w): both(.8) for w in WLS[:3]}, **{(PIN, w): both(.8) for w in WLS[:2]}, (WK, "spawn"): both(.7), ("tokio-workers1", "spawn"): both(.75)}
+    m = Made(tmp_path, cells); assert list(m.env) == ["tokio-base", "tokio-all"] and "current_thread" in m.env["tokio-all"], (m.p, m.text)
+    assert m.fate(PIN).startswith("dropped") and m.fate(WK).startswith("dropped") and m.fate("tokio-workers1").startswith("lost the tie to tokio-workers2")
+    # a chain: sqpoll1 takes out defer, and singleissuer, which clashes with defer alone, stays
+    (tmp_path / "b").mkdir(); n = {"monoio-sqpoll1": 3, "monoio-singleissuer": 1}
+    m = Made(tmp_path / "b", {(k, w): both(.8) for k, c in n.items() for w in WLS[:c]}, {("monoio-defer-taskrun", w, "aws-unpinned"): both(.8) for w in WLS[:2]})
+    assert m.fate("monoio-defer-taskrun").startswith("dropped, cannot be combined with monoio-sqpoll1") and m.fate("monoio-singleissuer").startswith("on"), (m.p, m.text)
+
+
+def test_settings_of_two_rounds_that_cannot_be_combined_are_compared_on_the_unpinned_pass(tmp_path):
+    # All cells: coop-taskrun has 3 against 2 of sqpoll1. Unpinned cells only: 1 against 2
+    one = {("monoio-sqpoll1", "spawn"): both(.8), ("monoio-sqpoll1", "wake"): both(.8)}
+    two = {("monoio-coop-taskrun", "spawn", "aws-unpinned"): both(.5), **{("monoio-coop-taskrun", w, "aws-pinned"): both(.5) for w in WLS[:2]}}
+    m = Made(tmp_path, one, two); assert '"sqpoll_idle_ms":1}' in m.env["monoio-all"], (m.p, m.text)
+    # Both of round 2: both passes count
+    (tmp_path / "b").mkdir(); m = Made(tmp_path / "b", None, {**two, **{("monoio-sqpoll", w, "aws-unpinned"): both(.5) for w in WLS[:2]}})
+    assert '"coop_taskrun":true}' in m.env["monoio-all"], (m.p, m.text)
+
+
+def test_there_is_no_drop_by_hand(tmp_path):
+    m = Made(tmp_path, THREE, None, "--drop", "tokio-ei1", "--drop-reason", "I like it less"); assert m.p.returncode == 2 and not m.text, m.p
+
+
+@pytest.mark.parametrize("old, new", [("monoio-legacy", "monoio-legacy"), ("monoio-coop", "monoio-coop-taskrun")])
+def test_a_knob_with_no_run_in_round_2_stays_at_its_default_under_one_name_or_two(tmp_path, old, new):
+    m = Made(tmp_path, {**GQI, (old, "spawn"): both(.5)}, {(new, w, lb): (("NOT RUN", 1),) * 2 for w in WLS for lb in ("aws-pinned", "aws-unpinned")})
+    assert "monoio-all" not in m.env and m.fate(new).startswith("default: not run") and f"| {new} | round 2 | default |" in m.dec.read_text(), (m.p, m.text)
 
 
 @pytest.mark.parametrize("old, new", [("monoio-coop", "monoio-coop-taskrun"), ("monoio-defer", "monoio-defer-taskrun")])
@@ -151,8 +189,6 @@ def test_the_same_change_under_two_names_goes_on_once(tmp_path):
     m = Made(tmp_path, {("monoio-coop", "spawn"): ((W, 1.3), (W, 1.3))}, two); assert list(m.env) == ["monoio-base", "monoio-all"], (m.p, m.text)
     (tmp_path / "b").mkdir(); m = Made(tmp_path / "b", {("monoio-coop", "spawn"): both(.8), ("monoio-nodelayoff", "echo64"): both(.8)}, two)
     assert list(m.env) == ["monoio-base", "monoio-all", "monoio-all-no-monoio-nodelayoff", "monoio-all-no-monoio-coop-taskrun"], (m.p, m.text)
-    (tmp_path / "c").mkdir(); m = Made(tmp_path / "c", GQI, two, "--drop", "monoio-coop", "--drop-reason", "made up")       # either name takes it out
-    assert "monoio-all" not in m.env and m.fate("monoio-coop-taskrun").startswith("dropped by hand"), (m.p, m.text)
 
 
 def test_values_from_different_rounds_are_compared_on_the_unpinned_pass(tmp_path):
@@ -177,20 +213,16 @@ def test_values_from_one_round_still_count_both_passes(tmp_path):
     (tmp_path / "t1").write_text(f"{base}\n{k('y', 9)}\n"); (tmp_path / "t2").write_text(f"{base}\n{k('p', 1)}\n{k('q', 2)}\n")
     two = {("tokio-p", "spawn", "aws-unpinned"): both(.5), ("tokio-q", "spawn", "aws-pinned"): both(.8), ("tokio-q", "wake", "aws-pinned"): both(.8)}
     Made(tmp_path, None, two, t1=str(tmp_path / "t1"), t2=str(tmp_path / "t2"))                      # only for its two reports: check refuses the made-up z
-    fates, on = r3.judge(r3.known([tmp_path / "t1", tmp_path / "t2"]), {"round 1": r3.read_report(tmp_path / "r1.md", tmp_path / "t1", "1"), "round 2": r3.read_report(tmp_path / "r2.md", tmp_path / "t2", "2")})
+    fates, on = r3.judge(r3.known([tmp_path / "t1", tmp_path / "t2"]), {"round 1": r3.read_report(tmp_path / "r1.md", tmp_path / "t1", "round 1"), "round 2": r3.read_report(tmp_path / "r2.md", tmp_path / "t2", "round 2")})
     assert on == ["tokio-q"], fates
 
 
-def bundles(d, *lines):
-    for n, x in (("1", lines), ("2", [f"tokio-z|{REL}|tokio-knob|ARL_KNOBS={{\"z\":1}}"])): (d / f"t{n}").write_text("\n".join([f"tokio-base|{REL}|tokio-knob|ARL_KNOBS={{}}", *x]) + "\n")
-    return {"t1": str(d / "t1"), "t2": str(d / "t2")}
-
-
-def test_settings_that_cannot_be_merged_are_refused(tmp_path):
-    on = {("tokio-x", "spawn"): both(.8), ("tokio-y", "spawn"): both(.8)}
-    k = lambda b, e: f"|{b}|tokio-knob|ARL_KNOBS={e}"
-    Made(tmp_path, on, **bundles(tmp_path, "tokio-x" + k(REL, '{"a":1,"b":1}'), "tokio-y" + k(REL, '{"a":2}'))).refused("tokio-x", "tokio-y", "different values")
-    Made(tmp_path, on, **bundles(tmp_path, "tokio-x" + k(MIM, '{"a":1}'), "tokio-y" + k("target/other/bin", "{}"))).refused("tokio-x", "tokio-y", "different binaries")
+def test_settings_that_need_different_values_or_builds_are_not_combined(tmp_path):
+    t = lambda n, b, e: r3.Trial(f"tokio-{n}", "tokio-knob", {("binary", ""): b, **{("knob", k): x for k, x in e.items()}}, "")
+    for x, y, why in ((t("x", REL, {"a": "1", "b": "1"}), t("y", REL, {"a": "2"}), "different values"), (t("x", MIM, {"a": "1"}), t("y", "target/other/bin", {}), "different binaries")):
+        one = {k: {("aws-unpinned", "spawn"): [(B, r)] * 2} for k, r in (("tokio-x", .8), ("tokio-y", .7))}
+        fates, on = r3.judge({k.name: k for k in (t("base", REL, {}), x, y)}, {"round 1": one, "round 2": {}})
+        assert on == ["tokio-y"] and fates["tokio-x"].word == "dropped, cannot be combined with tokio-y" and why in fates["tokio-x"].why, fates["tokio-x"].why
 
 
 def test_reports_that_cannot_carry_the_rule_are_refused(tmp_path):
@@ -204,9 +236,20 @@ def test_reports_that_cannot_carry_the_rule_are_refused(tmp_path):
     assert p.returncode == 2 and "rows" in p.stderr and not m.out.exists(), p
 
 
-def test_an_existing_trials_file_is_not_overwritten(tmp_path):
-    m = Made(tmp_path, GQI); assert m.out.exists()
+@pytest.mark.parametrize("kw, why", [
+    ({"l2": ["aws-unpinned"]}, "round 2: the report has the labels aws-unpinned"), ({"l2": ["aws-pinned"]}, "round 2: the report has the labels"),
+    ({"l2": ["phase1", "phase2"]}, "round 2: the report has the labels"), ({"l1": ["aws-pinned"]}, "round 1: the report has the labels"),
+    ({"l1": ["aws-pinned", "aws-unpinned"]}, "round 1: the report has the labels"),
+    ({"kw2": {"wls": ["spawn", "wake"]}}, "round 2: host-0: the rows"), ({"kw1": {"wls": WLS[:3]}}, "round 1: host-0: the rows"), ({"kw1": {"wls": [*WLS, "echo4k"]}}, "round 1: host-0: the rows"),
+    ({"kw2": {"without": ["monoio-sqpoll"]}}, "round 2: host-0: the rows"), ({"kw1": {"names": ["host-0", "host-2"]}}, "round 1: the rule needs the tables of host-0 and host-1")])
+def test_a_report_that_is_not_complete_for_its_round_is_refused(tmp_path, kw, why):
+    m = Made(tmp_path, GQI, {("compio-sqpoll", "spawn"): both(.7)}, **kw); m.refused(why); assert not m.dec.exists()
+
+
+def test_an_existing_file_is_not_overwritten(tmp_path):
+    m = Made(tmp_path, GQI); assert m.out.exists(); dec = m.dec.read_text()
     n = Made(tmp_path); assert n.p.returncode == 2 and "exists" in n.p.stderr and n.text == m.text
+    m.out.unlink(); Made(tmp_path).refused("decisions.md exists"); assert m.dec.read_text() == dec
 
 
 def test_a_report_of_the_verdict_script_is_read(tmp_path):
@@ -244,6 +287,9 @@ tokio-all|{MIM}|tokio-knob|ARL_KNOBS={{"flavor":"multi_thread","event_interval":
     ('"event_interval":1', '"event_interval":3', "event_interval"),
     ('"event_interval":1', '"worker_threads":2,"pinned":true', "tokio-pinned"),
     ('{"flavor":"multi_thread"}', '{}', "tokio-base"),
+    ("# contrast", f' #x|{REL}|tokio-knob|LD_PRELOAD=/tmp/x.so\n# contrast', "space"),              # a comment here, a trial for knob_sweep.sh
+    ("# contrast", f"\t#x|{REL}|tokio-knob|\n# contrast", "space"), ("# contrast", "  \n# contrast", "space"),
+    ("# contrast", " # contrast", "space"), ('"event_interval":1}\n', '"event_interval":1}\f# x\n', "character"),
     ("tokio-base|" + REL, "tokio-other|" + REL, "-base")])
 def test_check(tmp_path, old, new, why):
     f = tmp_path / "trials"; f.write_text(GOOD.replace(old, new, 1) if old else GOOD)
