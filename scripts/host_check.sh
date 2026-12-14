@@ -4,7 +4,7 @@
 # scripts/host_check_probe.sh. One small host per check; each ends itself.
 #   scripts/host_check.sh launch [check...]   default: all six, in parallel (needs CONFIRM_LAUNCH=yes, else a dry run)
 #   scripts/host_check.sh read <check> <dir>  judge a collected host folder: PASS or FAIL per line, exit 1 on a FAIL
-# gate      scripts/local-checks.sh on Linux
+# gate      scripts/local-checks.sh on Linux, and where each runtime's wake notifier runs
 # normal    a short round 2, both phases, through the real upload role; collect must exit 0
 # tunefail  the same with a failing host tune: DONE not 0, no phase2.tgz, collect exits 2
 # unclean   power-cut style reboot in phase 1: the host ends on the next boot
@@ -40,7 +40,16 @@ read)
   is() { if eval "$2" >/dev/null 2>&1; then echo "PASS $c: $1"; else echo "FAIL $c: $1"; bad=1; fi; }
   b1=$d/probe-boot1.txt; b2=$d/probe-boot2.txt
   case $c in
-  gate) is "local checks" "grep -q '^ALL CHECKS PASSED' $d/gate.txt && tail -1 $d/gate.txt | grep -q ' exit=0$'" ;;
+  gate)
+    is "local checks" "grep -q '^ALL CHECKS PASSED' $d/gate.txt && tail -1 $d/gate.txt | grep -q ' exit=0$'"
+    n=$d/notifier.txt
+    cpus_of() { awk -v r="$1" '/^## /{k=$2} k==r && sub(/^notifier_affinity=/,"")' "$n" 2>/dev/null || true; }
+    is "notifier step: all 12 runs ended with 0" "[ \$(grep -cx exit=0 $n) = 12 ]"
+    for r in glommio compio monoio busypoll smol; do
+      a=$(cpus_of $r-pin1); is "$r pinned to CPU 1: the notifier may not use it ($a)" "[ -n '$a' ] && [[ ',$a,' != *,1,* ]]"; done
+    a=$(cpus_of tokio-base); b=$(cpus_of tokio-pinned); is "tokio pinned: the notifier has the same CPUs as in its base ($b)" "[ -n '$a' ] && [ '$a' = '$b' ]"
+    for r in tokio-ct tokio-mt smol glommio compio; do
+      a=$(cpus_of $r-taskset1); is "$r on one CPU: so is the notifier ($a)" "[ '$a' = 1 ]"; done ;;
   normal)
     is "DONE exit=0" "head -1 $d/DONE | grep -qx exit=0"
     is "no failed trial" "! grep -q ^FAILED $d/DONE"

@@ -4,6 +4,25 @@
 [ -s /opt/host_check ] || echo "$HOST_CHECK" > /opt/host_check
 HOST_CHECK=$(cat /opt/host_check)
 probe_put() { aws s3 cp "$1" "s3://$RESULTS_BUCKET/$RUN_ID/host-$HOST_INDEX/$2" --only-show-errors 2>/dev/null || echo "probe: upload of $2 failed"; }
+# Where the `wake` notifier runs on this kernel: one short run per runtime, with the CPUs each thread may use and is on.
+# `host_check.sh read gate` judges it. The tokio pair shows that a pinned tokio and its base give the notifier the same CPUs.
+notifier_step() (
+  set +e; b=target/release/async-runtime-latency; echo "cpus=$(nproc)"
+  wk() {
+    local n=$1 p s; shift; echo "## $n $*"
+    timeout 15 env ARL_REPORT_THREADS=1 "$@" wake 0.2 2 /tmp/notifier.json 2>&1 & p=$!; sleep 1
+    for s in /proc/"$(pgrep -P $p | head -1)"/task/*; do
+      echo "thread $(cat "$s/comm") allowed=$(awk '/Cpus_allowed_list/{print $2}' "$s/status") cpu=$(awk '{print $39}' "$s/stat")"; done 2>/dev/null
+    wait $p; echo "exit=$?"
+  }
+  for r in glommio compio monoio; do wk $r-pin1 'ARL_KNOBS={"pin_core":1}' $b $r-knob; done
+  wk busypoll-pin1 'ARL_KNOBS={"pin_core":1}' $b busypoll
+  wk smol-pin1 ARL_SMOL_PIN_CORE=1 $b smol
+  wk tokio-base 'ARL_KNOBS={"flavor":"multi_thread"}' $b tokio-knob
+  wk tokio-pinned 'ARL_KNOBS={"flavor":"multi_thread","pinned":true}' $b tokio-knob
+  for r in tokio-ct tokio-mt smol; do wk $r-taskset1 taskset -c 1 $b $r; done
+  for r in glommio compio; do wk $r-taskset1 'ARL_KNOBS={}' taskset -c 1 $b $r-knob; done
+)
 if [ ! -f /etc/systemd/system/host-check.service ]; then
   # Runs on every boot, in system.slice: writes what it sees to probe-boot<n>.txt and sends it every 30 s.
   cat > /usr/local/bin/host_check_watch <<'W'
@@ -56,8 +75,11 @@ U
       git clone https://github.com/2Ahmedsquared2/async-runtime-latency-study /opt/b; cd /opt/b; git checkout "$GIT_SHA"
       rustup component add clippy
       python3.11 -m venv /opt/venv; /opt/venv/bin/pip -q install -r requirements-dev.txt; export PATH=/opt/venv/bin:$PATH
-      rc=0; scripts/local-checks.sh > /tmp/gate.txt 2>&1 || rc=$?; echo "sha=$(git rev-parse HEAD) exit=$rc" >> /tmp/gate.txt
-      probe_put /tmp/gate.txt gate.txt; exit $rc ;;
+      # Clean environment: this shell exports STATUS_FILE, TRIAL_HOOK and the short-run settings, and the tests would use them.
+      rc=0; env -i HOME=/root PATH="$PATH" LANG=C.UTF-8 scripts/local-checks.sh > /tmp/gate.txt 2>&1 || rc=$?
+      echo "sha=$(git rev-parse HEAD) exit=$rc" >> /tmp/gate.txt; probe_put /tmp/gate.txt gate.txt
+      notifier_step > /tmp/notifier.txt 2>&1 || true; probe_put /tmp/notifier.txt notifier.txt
+      exit $rc ;;
     unclean)   # no phase-1 mark: the next boot must end at once
       sync; sleep 45; sync; echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger; sleep 60 ;;
     nophase2)  # no phase-2 unit: the host must still end at the deadline
