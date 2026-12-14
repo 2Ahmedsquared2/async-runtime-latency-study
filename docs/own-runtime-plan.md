@@ -20,6 +20,9 @@ cell, so these are directions, not results:
 - pinning alone and cached wakers made no clear difference;
 - its win over the no-runtime floor on echo is a harness difference (one thread against two), not a win.
 
+There is also an older prototype, `ours` (`src/tpc.rs`: thread per core, busy-poll, no echo). It has been out of scope since
+`docs/knob-sweep-plan.md`. One of the two is deleted before building starts, so that only one is measured.
+
 ## What each round decides
 | Question | Decided by | If yes | If no |
 |---|---|---|---|
