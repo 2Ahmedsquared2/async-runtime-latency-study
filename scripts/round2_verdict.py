@@ -13,7 +13,8 @@ INCONCLUSIVE.
 Several hosts (files under host-<i>/ folders): each host is its own family with its own table, never pooled. That rule is not in the
 frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report.
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
-say INCOMPLETE RUN and name it. A host that uploaded nothing has no folder after collect, so it cannot be seen here."""
+say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
+hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen."""
 import csv, glob, itertools, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
@@ -106,14 +107,24 @@ def hosts(files):
         sys.exit(f"error: cannot tell the hosts apart: give the files of one run, each inside its own host-<i> folder; got {', '.join(d or '(no host folder)' for d in dirs)}")
     return {f: os.path.basename(d) for f, d in at.items()}
 
+def launched(run):
+    """Names of the hosts launched, from the count that collect wrote in the run folder; none when there is no such file."""
+    f = os.path.join(run, "hosts_launched")
+    if not os.path.exists(f): return set()
+    with open(f) as fh: n = fh.read().strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", n): sys.exit(f"error: {f} is not a number of hosts")
+    return {f"host-{i}" for i in range(int(n))}
+
 def run_hosts(host):
-    """From hosts(): (names of the hosts of the whole run, what is lost of the hosts given). The hosts are those given and every host-<i> and
-    partial-host-<i> folder next to them; for files under <run>/unpacked/ also those in <run>, where the collected tarballs are."""
+    """From hosts(): (names of the hosts of the whole run, what is lost of the hosts given). The hosts are those given, every host-<i> and
+    partial-host-<i> folder next to them, and those that were launched; for files under <run>/unpacked/ also those in <run>, where the
+    collected tarballs are."""
     names, lost = set(host.values()), set()
     for f, h in host.items():
         p = os.path.dirname(os.path.abspath(f))
         if not h:
-            lost |= {"part of " + m for m in re.findall(r"/partial-(host-\d+)(?=/)", p + "/")}; continue
+            for m in re.finditer(r"/partial-(host-\d+)(?=/)", p + "/"): lost.add("part of " + m[1]); names |= launched(p[:m.start()]) - {m[1]}
+            continue
         while os.path.basename(p) != h: p = os.path.dirname(p)
         dirs = [os.path.dirname(p)]
         if os.path.basename(dirs[0]) == "unpacked":
@@ -121,7 +132,7 @@ def run_hosts(host):
             for t in glob.glob(os.path.join(glob.escape(os.path.join(dirs[1], h)), "phase*.tgz")):
                 name = os.path.basename(t)
                 if not glob.glob(os.path.join(glob.escape(os.path.join(p, name[:-4])), "results", "*", "index.csv")): lost.add(f"{h} {name}")
-        for d in dirs: names |= {m[1] for e in os.scandir(d) if e.is_dir() and (m := re.fullmatch(r"(?:partial-)?(host-\d+)", e.name))}
+        for d in dirs: names |= launched(d) | {m[1] for e in os.scandir(d) if e.is_dir() and (m := re.fullmatch(r"(?:partial-)?(host-\d+)", e.name))}
     return names, sorted(lost)
 
 def host_order(names): return sorted(set(names), key=lambda h: int(h[5:] or 0))
@@ -175,7 +186,7 @@ def main(a):
         t =(f"# Round-2 verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\nThe error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
-        for h, runs in by_host.items(): t += f"\n## {h}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"
+        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls)[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)

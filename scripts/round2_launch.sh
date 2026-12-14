@@ -3,7 +3,8 @@
 #   plan (default)  print plan and cost; touches nothing
 #   launch          start HOSTS instances (needs CONFIRM_LAUNCH=yes AND Ahmed's approval, AWS-1), write state, return
 #   status          instance states, per-host DONE, budget summed across hosts; over budget -> teardown
-#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/; an incomplete one goes to partial-host-<i>/ (exit 2)
+#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/; an incomplete one goes to partial-host-<i>/ (exit 2);
+#                   the number of hosts launched goes to hosts_launched there
 #   teardown        terminate every instance tagged with RUN_ID
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
 # Env: AWS_REGION (launch, and teardown with no state file; a run keeps the region in its state file, and that one wins),
@@ -164,6 +165,7 @@ case "$VERB" in
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
     load_state; out="results/round$ROUND/$RUN_ID"; mkdir -p "$out"; miss=0
+    echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"
     for ((i=0; i<HOSTS; i++)); do
       stg="$out/.staging-host-$i"; rm -rf "$stg"; mkdir -p "$stg"
