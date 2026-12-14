@@ -7,11 +7,13 @@ Written: CHECKOUT/results/<round dir>/<run id>/ with host-<i>/phase<n>/, report/
 
 Every file is read once into memory, checked (name and contents), and only then are those same bytes written. A finding names the file,
 the line and the kind, never the value. The kinds are in RULES. No archive is opened and none is published: the tarballs stay behind, and
-one among the files to publish is refused like every file that is not plain text. Not seen: a value that is encoded (base64).
+one among the files to publish is refused like every file that is not plain text. Encoded values (base64, hex) are seen only for what is
+in the --private-values file. After the commit, what git has is compared with what was checked, since a hook can change a commit.
 docs/publishing-results.md says how to use it and what to do after a refusal."""
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
 import html
@@ -26,6 +28,7 @@ import sys
 import urllib.parse
 from collections import Counter
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
 from check_no_addresses import has_address
@@ -37,17 +40,27 @@ KEEP = re.compile(r"(index\.csv|(status|env|tune)\.txt|order-[^/]*\.txt|[^/]+/[^
 KEEP_PARTIAL = re.compile(r"(DONE|STARTED|trials/(.+/)?rep\d+\.(json|err))", re.DOTALL)
 MOST_FINDINGS = 40
 NO_REPLY = "@users.noreply.github.com"
+SHORTEST = 4   # characters of a private value; a shorter one is in every histogram
 
 
 class Refused(Exception):
     """Its text is printed, so it never holds a value that was found."""
 
 
+class Stopped(Exception):
+    """The commit was made and is not what was checked. It stays, so nothing here may say that nothing was published."""
+
+
+# The rules look at lines of any length, so none of them may start a long search again at each character.
 def has_ipv6(text: str) -> bool:
-    for run in re.findall(r"[0-9A-Za-z_]*:[0-9A-Za-z_:]*:[0-9A-Za-z_:]*", text):
+    for run in re.findall(r"[0-9A-Za-z_:]+", text):
         groups = run.split(":")   # "addr:2001:..." and "a::b::c" are no address as a whole: try every stretch of groups
-        for i in range(len(groups)):
-            for j in range(i + 3, min(i + 9, len(groups)) + 1):
+        for i in range(len(groups) - 2):
+            for j in range(i + 1, min(i + 9, len(groups)) + 1):
+                if not re.fullmatch(r"[0-9A-Fa-f]{0,4}", groups[j - 1]):
+                    break
+                if j < i + 3 or not any(groups[i:j]) or (j != i + 8 and "" not in groups[i:j]):   # fewer than 8 groups need a "::"
+                    continue
                 try:
                     found = ipaddress.IPv6Address(":".join(groups[i:j]))
                 except ValueError:
@@ -57,6 +70,18 @@ def has_ipv6(text: str) -> bool:
     return False
 
 
+ACCOUNT_ID = re.compile(r"(account|owner)[\s_-]?(id|number)?\W{0,4}\d{12}(?!\d)|([\"'])\d{12}\3|(?<!\d)\d{4}-\d{4}-\d{4}(?!\d)", re.IGNORECASE)
+ARN_START = re.compile(r"arn:[a-z0-9-]+:", re.IGNORECASE)
+TWELVE = re.compile(r"(?<!\d)\d{12}(?!\d)")
+
+
+def has_account(text: str) -> bool:
+    """With a label, in quotes, written with hyphens, or anywhere behind the start of an ARN."""
+    if ACCOUNT_ID.search(text):
+        return True
+    return any((arn := ARN_START.search(word)) and TWELVE.search(word, arn.end()) for word in re.split(r"[\s\"']+", text))
+
+
 def pattern(regex: str) -> Callable[[str], bool]:
     return lambda text: re.search(regex, text, re.IGNORECASE) is not None
 
@@ -64,13 +89,15 @@ def pattern(regex: str) -> Callable[[str], bool]:
 RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("host address", lambda text: has_address(text.encode("utf-8", "surrogateescape"))),   # the rule of check_no_addresses.py
     ("IPv6 address", has_ipv6),
-    ("AWS account id", pattern(r"((account|owner)[\s_-]?(id|number)?\W{0,4}|arn:[a-z0-9-]+:[^\s\"']*)(?<!\d)\d{4}(-?)\d{4}\4\d{4}(?!\d)|([\"'])\d{12}\5")),
+    ("AWS account id", has_account),
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
-    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}")),
+    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}|vol[0-9a-f]{17}")),   # the last: a volume's serial number
+    ("MAC address", pattern(r"(?<![0-9a-f])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")),
     ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
-    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|aws_?(secret_?access_?key|session_?token)|(?<![a-z0-9])(gh[pousr]|github_pat)_[a-z0-9]{30}")),
+    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]|github_pat)_[a-z0-9]{30}")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
+    ("user and host name", pattern(r"[a-z0-9._%+-]@[a-z0-9-]*[a-z]")),   # also with no dot; "100@200" is neither
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
     ("internal host name", pattern(r"[a-z0-9]\.(internal|local|lan|corp|intranet|home\.arpa)(?![\w-])")),
     ("bucket URL", pattern(r"s3[an]?://[a-z0-9]")),
@@ -80,8 +107,47 @@ BARE_ID = ("12-digit number", pattern(r"(?<![a-z0-9.])\d{12}(?![a-z0-9])"))
 WITH_COUNTS = (".json", ".csv", ".svg")
 
 
-def bucket_rule(name: str) -> tuple[str, Callable[[str], bool]]:
-    return "bucket name", lambda text: name.lower() in text.lower()
+@lru_cache(maxsize=8)   # one line is compared with every value
+def bare(text: str) -> str:
+    return re.sub("[-:]", "", text.lower())
+
+
+def value_rule(kind: str, value: str) -> tuple[str, Callable[[str], bool]]:
+    """Finds the value in any letter case, with or without hyphens and colons, reversed, in hex, URL-encoded and in base64."""
+    spellings = {form for v in (value, re.sub("[-:]", "", value)) for form in (v, v.lower(), v.upper())}
+    plain = {bare(value), bare(value)[::-1], bare(urllib.parse.quote_plus(value))}   # %xx is read by views(), a "+" for a space is not
+    plain |= {v.encode().hex() for v in spellings}
+    encoded = set()
+    for data in (v.encode() for v in spellings):
+        for before in range(3):   # bytes in front of the value in its group of three: they change the first characters, what follows changes the last
+            whole = base64.b64encode(bytes(before) + data)[(0, 2, 3)[before]:(before + len(data)) * 8 // 6].decode()
+            encoded |= {whole, whole.replace("+", "-").replace("/", "_")}
+    return kind, lambda text: any(p in bare(text) for p in plain) or any(e in text for e in encoded)
+
+
+def private_rules(path: Path) -> list[tuple[str, Callable[[str], bool]]]:
+    """One rule per line of the file. No message holds a value or the path, which can have a user name in it."""
+    try:
+        path = path.resolve(strict=True)
+        if not path.is_file():
+            raise Refused("the private values file is not a regular file")
+        with open(path, "rb") as fh:
+            about, data = os.fstat(fh.fileno()), fh.read()
+    except OSError:
+        raise Refused("the private values file is not there or cannot be read") from None
+    if about.st_mode & 0o077 or about.st_uid != os.getuid():
+        raise Refused("the private values file is open to other users: it has to be yours, with chmod 600")
+    if any(os.path.lexists(folder / ".git") for folder in path.parents):
+        raise Refused("the private values file is inside a git checkout: keep it outside every repository")
+    try:
+        lines = [line.strip() for line in data.decode("utf-8-sig").split("\n")]
+    except UnicodeDecodeError:
+        raise Refused("the private values file is not plain UTF-8 text") from None
+    if not any(lines):
+        raise Refused("the private values file is empty")
+    if short := [str(n) for n, line in enumerate(lines, 1) if line and len(bare(line)) < SHORTEST]:
+        raise Refused(f"the private values file has a value of fewer than {SHORTEST} letters and digits, too short to compare: line {', '.join(short)}")
+    return [value_rule(f"private value (line {n} of the values file)", line) for n, line in enumerate(lines, 1) if line]
 
 
 def views(line: str) -> set[str]:
@@ -97,8 +163,10 @@ def kinds(line: str, rules: list[tuple[str, Callable[[str], bool]]]) -> list[str
 
 def shown(name: str, rules: list[tuple[str, Callable[[str], bool]]]) -> str:
     """The path, on one line, without the parts of it that hold a private value."""
-    parts = [f"<hidden: {', '.join(k)}>" if (k := kinds(p, rules)) else p for p in name.split("/")]
-    return "/".join(parts).encode("ascii", "backslashreplace").decode().replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
+    path = "/".join(f"<hidden: {', '.join(k)}>" if (k := kinds(p, rules)) else p for p in name.split("/"))
+    if kinds(path, rules):   # a value that goes over more than one part
+        path = f"<hidden: {', '.join(kinds(name, rules))}>"
+    return path.encode("ascii", "backslashreplace").decode().replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
 
 
 def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], bool]]]) -> list[str]:
@@ -276,16 +344,23 @@ class Checkout:
             raise Refused("the destination is not on a branch whose name starts with results-")
         if self.git("diff", "--cached", "--name-only"):
             raise Refused("the destination has staged changes: commit or unstage them first")
-        for who in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
-            if not re.search(re.escape(NO_REPLY) + r"> \d+ [+-]\d+$", self.git("var", who).strip()):
+        self.people = [self.git("var", who).strip().rsplit(" ", 2)[0] for who in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")]   # without the time
+        for who in self.people:
+            if not who.endswith(NO_REPLY + ">"):
                 raise Refused("the commit would carry an email address that is not GitHub's no-reply one: set user.email in the destination")
 
-    def git(self, *args: str, may_fail: bool = False) -> str:
+    def raw(self, *args: str, may_fail: bool = False, given: bytes = b"") -> bytes:
         env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
-        done = subprocess.run(["git", "-C", str(self.folder), *args], capture_output=True, check=False, env=env)
+        done = subprocess.run(["git", "-C", str(self.folder), *args], input=given, capture_output=True, check=False, env=env)
         if done.returncode and not may_fail:
             raise Refused(f"git {args[0]} failed in the destination")   # its own message can hold a path or a hook's output
-        return "" if done.returncode else os.fsdecode(done.stdout)
+        return b"" if done.returncode else done.stdout
+
+    def git(self, *args: str, may_fail: bool = False) -> str:
+        return os.fsdecode(self.raw(*args, may_fail=may_fail))
+
+    def head(self) -> str:
+        return self.git("rev-parse", "--verify", "--quiet", "HEAD", may_fail=True).strip()
 
     def check_free(self, base: str) -> None:
         at = self.folder
@@ -296,8 +371,8 @@ class Checkout:
         if os.path.lexists(self.folder / base) or self.git("ls-files", "--", base):
             raise Refused(f"{base} is already there: a run is never mixed or overwritten")
 
-    def commit(self, base: str, files: dict[str, bytes], message: str) -> None:
-        top = self.folder / base
+    def commit(self, base: str, files: dict[str, bytes], message: str, show: Callable[[str], str]) -> None:
+        top, before = self.folder / base, self.head()
         new = [p for p in top.parents if not p.exists()]
         try:
             for name, data in files.items():
@@ -314,19 +389,54 @@ class Checkout:
                     raise Refused(f"git would not store {name} byte for byte: set core.autocrlf to false in the destination and look at .gitattributes")
             self.git("commit", "-q", "-m", message)
         except BaseException:
+            if self.head() != before:   # a hook made a commit and then failed, or the script was interrupted just after its own
+                raise Stopped(f"git commit did not end well, and the branch has a new commit (it was at {before or 'no commit'})") from None
             self.git("reset", "-q", "--", base, may_fail=True)
             shutil.rmtree(top, ignore_errors=True)
             for folder in new:
                 if folder.is_dir():
                     folder.rmdir()
             raise
+        try:
+            wrong = self.differences(before, {f"{base}/{name}": data for name, data in files.items()}, stored, message, show)
+        except Exception:
+            wrong = ["it could not be read back"]
+        if wrong:
+            more = [f"and {len(wrong) - MOST_FINDINGS} more"] if len(wrong) > MOST_FINDINGS else []
+            raise Stopped("\n  ".join(["the new commit is not what was checked. A hook of the destination can do that:", *wrong[:MOST_FINDINGS], *more,
+                                       f"(the branch was at {before or 'no commit'})"]))
+
+    def differences(self, before: str, files: dict[str, bytes], stored: dict[str, str], message: str, show: Callable[[str], str]) -> list[str]:
+        """What HEAD has or lacks, compared with the files, the message and the people that were checked."""
+        head, _, text = self.git("cat-file", "commit", "HEAD").partition("\n\n")
+        wrong = []
+        if re.findall(r"^parent (\S+)$", head, re.MULTILINE) != [before] * bool(before):
+            wrong.append("there is more than one commit, or it stands on another one than before")
+        if self.git("symbolic-ref", "--quiet", "--short", "HEAD", may_fail=True).strip() != self.branch:
+            wrong.append("the destination is on another branch now")
+        if text.rstrip("\n") != message:
+            wrong.append("the commit message is another one")
+        if [who.rsplit(" ", 2)[0] for who in re.findall(r"^(?:author|committer) (.*)$", head, re.MULTILINE)] != self.people:
+            wrong.append("the name or the address of the author or committer is another one")
+        fields = self.git("diff-tree", "-r", "--no-renames", "-z", *([before, "HEAD"] if before else ["--root", "--no-commit-id", "HEAD"])).split("\0")
+        got = {name: about.split() for about, name in zip(fields[::2], fields[1::2])}   # name -> old mode, new mode, old id, new id, what happened
+        wrong += [f"{show(name)}: was not checked" for name in sorted(got.keys() - files.keys())]
+        wrong += [f"{show(name)}: is not in the commit" for name in sorted(files.keys() - got.keys())]
+        both = sorted(files.keys() & got.keys())
+        reply = io.BytesIO(self.raw("cat-file", "--batch", given="".join(f"{got[name][3]}\n" for name in both).encode()))
+        for name in both:
+            kind, size = reply.readline().split()[1:]
+            data = reply.read(int(size) + 1)[:-1]
+            if kind != b"blob" or data != files[name] or got[name][1] != stored[name].split()[0]:
+                wrong.append(f"{show(name)}: is not the file that was checked")
+        return wrong
 
 
 def publish(args: argparse.Namespace) -> None:
+    rules = [*RULES, *private_rules(args.private_values)]
     run = Run(args.run.resolve())
-    rules = list(RULES)
     if args.state:
-        rules.append(bucket_rule(bucket_name(args.state, run.id)))
+        rules.append(value_rule("bucket name", bucket_name(args.state, run.id)))
         checked = "compared with every file, not found"
     elif args.no_bucket_check and (reason := " ".join(args.no_bucket_check.split())):
         checked = f"NOT compared with the files. Reason given: {reason}"
@@ -347,12 +457,14 @@ def publish(args: argparse.Namespace) -> None:
         more = [f"and {len(found) - MOST_FINDINGS} more"] if len(found) > MOST_FINDINGS else []
         raise Refused("\n  ".join([f"{len(found)} finding(s), the values are not shown:", *found[:MOST_FINDINGS], *more]))
     files["SHA256SUMS"] = checksums(files)
+    message = f"results: {run.round}, run {run.id}, {run.hosts} host{'s' if run.hosts > 1 else ''}{', incomplete' if run.missing else ''}"
+    if bad := kinds(message, [*rules, BARE_ID]):
+        raise Refused(f"the commit message holds a private value: {', '.join(bad)}")
     dest = Checkout(args.checkout.resolve())
     if bad := kinds(dest.branch, [*rules, BARE_ID]):
         raise Refused(f"the name of the destination's branch holds a private value: {', '.join(bad)}")
     dest.check_free(base)
-    state = ", incomplete" if run.missing else ""
-    dest.commit(base, files, f"results: {run.round}, run {run.id}, {run.hosts} host{'s' if run.hosts > 1 else ''}{state}")
+    dest.commit(base, files, message, lambda name: shown(name, [*rules, BARE_ID]))
     print(f"{dest.folder / base}\n{len(files)} files in one local commit; {run.left_out} others of the unpacked run left out.")
     at = f"git -C {shlex.quote(str(dest.folder))}"
     print(f"Nothing was pushed. First read the commit:\n  {at} show --stat\n  {at} show")
@@ -366,11 +478,16 @@ def main() -> int:
     bucket = p.add_mutually_exclusive_group()
     bucket.add_argument("--state", type=Path, help="state file of the run (.round2/<run id>.state), for the bucket name")
     bucket.add_argument("--no-bucket-check", metavar="REASON", help="go on without the bucket name; the reason goes into NOTE.md")
+    p.add_argument("--private-values", type=Path, required=True, metavar="FILE",
+                   help="your own private values, one per line, in a file outside every repository that only you can read (chmod 600)")
     p.add_argument("--incomplete", action="store_true", help="publish a run with a missing host or phase, and say so in NOTE.md")
     try:
         publish(p.parse_args())
     except Refused as e:
         print(f"REFUSED: {e}\nNothing was published.", file=sys.stderr)
+        return 1
+    except Stopped as e:
+        print(f"STOPPED: {e}\nThe commit is in the destination and was not undone. Do not push it. Look at it and at the hooks, then start again from a fresh checkout.", file=sys.stderr)
         return 1
     except Exception as e:   # its text could hold a value from a file or a file name
         print(f"error: {type(e).__name__}; nothing was published", file=sys.stderr)
