@@ -260,10 +260,10 @@ host FAIL='^aws .*/DONE' AWS_ERR='upload failed: ../x to s3://b/r/host-0/DONE (b
 said DONE 'unknown [(]aws exit 9[)]' || fail "failed upload, unknown error: $(leak) $(why)"
 sysfs; host PHASES=2; boot2; [ -z "$(leak)" ] || fail "B18: second boot: $(leak)"
 
-# Rounds 3, 4 and cmp: each has its own trials file and results folder, in both boots, and what comes back goes through collect and the
+# Rounds 3, 4, 5 and cmp: each has its own trials file and results folder, in both boots, and what comes back goes through collect and the
 # real report scripts. The tmp folder of each is the one of the mock host.
 cp -R configs "$q/col/"; line3='target/release/async-runtime-latency|tokio-knob|A=1'
-for c in 3:round3 4:round4 cmp:comparison; do
+for c in 3:round3 4:round4 5:round5 cmp:comparison; do
   r=${c%%:*}; dir=${c#*:}; tf=configs/$dir/trials; UD=$q/ud.$dir; sed "s/ ROUND=1 / ROUND=$r /" "$q/ud.local" > "$UD"
   for w in repo col; do mkdir -p "$q/$w/configs/$dir"; printf '%s\n' "# contrast: tokio-$dir|tokio-base" "tokio-base|$line3" "tokio-$dir|$line3" > "$q/$w/$tf"; done
   sysfs; host PHASES=2; part1=$(tar tzf "$q/host/s3/phase1.tgz" 2>/dev/null || true); boot2

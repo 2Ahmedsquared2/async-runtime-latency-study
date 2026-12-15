@@ -239,3 +239,29 @@ def test_check_takes_what_the_script_made_and_refuses_the_rest(case, capsys):
                           (tk("tokio-best-event-interval-3", event_interval=3, global_queue_interval=127), tk("tokio-best-event-interval-3", event_interval=3, global_queue_interval=11), "one setting"),
                           ("# contrast: tokio-best|tokio-base", "", "contrasts")):
         bad = case.d / "bad"; bad.write_text(case.text.replace(old, new)); refused(lambda: ft.main([*map(str, ["check", "round4", bad, "--round3-trials", case.d / "t3"])]), capsys, why)
+
+
+# --- the launcher: the real scripts in a git copy, with a stand-in for aws that writes down its calls ---
+def test_a_launch_of_round_4_and_5_takes_only_what_the_script_writes(case, tmp_path):
+    import shutil
+    from round4_trials_test import Launcher
+    c = case.four(R3()); out4, dec4 = c.out, c.dec; c = case.five(R4()); out5, dec5 = c.out, c.dec
+    top = tmp_path / "git"; top.mkdir(); l = Launcher(top); l.put("round3", case.d / "t3"); l.put("round4", out4, dec4); l.put("round5", out5, dec5)
+    env = {"4": {"ROUND3_RUN": f"{case.d}/r3"}, "5": {"ROUND4_RUN": f"{case.d}/r4"}}
+    for rnd in ("4", "5"):
+        code, calls, err = l.launch(rnd, **env[rnd]); assert code == 0 and calls.count("ec2 run-instances") == 2, err
+    # an edit that check takes and the rule does not give: another neighbour value, one setting off the middle setup
+    for rnd, old, new in (("4", '"event_interval":42', '"event_interval":40'), ("5", '"event_interval":5', '"event_interval":4')):
+        f = l.repo / "configs" / f"round{rnd}" / "trials"; good = f.read_text(); f.write_text(good.replace(old, new)); assert f.read_text() != good
+        more = ["--round4-trials", str(l.repo / "configs/round4/trials")] if rnd == "5" else []
+        ft.main(["check", f"round{rnd}", str(f), "--round3-trials", str(l.repo / "configs/round3/trials"), *more])
+        code, calls, err = l.launch(rnd, **env[rnd]); assert code == 1 and not calls and f"REFUSED: configs/round{rnd}/trials is not what scripts/finetune_trials.py make-round{rnd} writes from these reports" in err, err
+        f.write_text(good)
+    # the file of the other round, no finished run before it, a run that misses a host
+    g4, g5 = l.repo / "configs/round4/trials", l.repo / "configs/round5/trials"; a, b = g4.read_text(), g5.read_text()
+    g4.write_text(b); code, calls, err = l.launch("4", **env["4"]); assert code == 1 and not calls, err; g4.write_text(a)
+    g5.write_text(a); code, calls, err = l.launch("5", **env["5"]); assert code == 1 and not calls, err; g5.write_text(b)
+    for rnd, v in (("4", "ROUND3_RUN"), ("5", "ROUND4_RUN")):
+        code, calls, err = l.launch(rnd, **{v: ""}); assert code == 1 and not calls and f"REFUSED: set {v}" in err, err
+    for n, rnd in ((3, "4"), (4, "5")):
+        shutil.rmtree(case.d / f"r{n}/unpacked/host-1"); code, calls, err = l.launch(rnd, **env[rnd]); assert code == 1 and not calls and "does not take these reports" in err, err

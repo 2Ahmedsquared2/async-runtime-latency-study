@@ -340,24 +340,15 @@ class Launcher:
         return p.returncode, self.log.read_text().splitlines(), p.stderr
 
 
-def test_a_launch_of_round_4_and_of_the_comparison_takes_only_what_the_script_writes(case, tmp_path):
+def test_the_comparison_is_not_launched_for_now_whatever_the_runs_are(case, tmp_path):
+    # its setups still follow the older rule (docs/feedback-rounds.md, "Comparison"); round 4 is launched with scripts/finetune_trials.py, see finetune_trials_test.py
     c = case(); (tmp_path / "git").mkdir(); l = Launcher(tmp_path / "git"); l.put("round3", c.t3); runs = {f"ROUND{n}_RUN": f"{c.d}/r{n}" for n in (1, 2, 3)}
-    c.four(); l.put("round4", c.t4, c.d / "dec1.md"); l.put("comparison", c.out, c.dec)
-    # an edit that check takes and the rule does not give: round 4 without the other setting's run, the comparison with another setting of round 1
-    for rnd, folder, name, env in (("4", "round4", "make-round4", runs), ("cmp", "comparison", "make-comparison", {**runs, "ROUND4_RUN": f"{c.d}/r4"})):
-        code, calls, err = l.launch(rnd, **env); assert code == 0 and calls.count("ec2 run-instances") == 2, err
-        f = l.repo / "configs" / folder / "trials"; good = f.read_text()
-        f.write_text(good.replace(ROUND4[1], f'tokio-final|{REL}|tokio-knob|{K}"event_interval":1}}')); assert f.read_text() != good
-        r4.main(["check", "round4" if rnd == "4" else "comparison", str(f)]); code, calls, err = l.launch(rnd, **env)
-        assert code == 1 and not calls and f"REFUSED: configs/{folder}/trials is not what scripts/round4_trials.py {name} writes from these reports" in err, err
-        f.write_text(good)
-    index = c.d / "r3/unpacked/host-1/phase2/results/round3/index.csv"; text = index.read_text(); assert text.endswith(",c\n"); index.write_text(text[:-2] + "d\n")   # the same numbers in another file
-    code, calls, err = l.launch("4", **runs); assert code == 1 and not calls and "configs/round4/trials is not what" in err, err
+    c.four(); l.put("comparison", c.out, c.dec)
+    code, calls, err = l.launch("cmp", **runs, ROUND4_RUN=f"{c.d}/r4"); assert code == 1 and not calls and "the comparison (cmp) cannot be started yet" in err and "older rule" in err, err
 
 
-def test_a_launch_of_the_comparison_after_a_round_that_failed_twice(case, tmp_path):
+def test_a_launch_of_the_comparison_after_a_round_that_failed_twice_is_refused_for_now(case, tmp_path):
     c = case(); (tmp_path / "git").mkdir(); l = Launcher(tmp_path / "git"); l.put("round3", c.t3); a, b = half(c.d, "art2-a", 0), half(c.d, "art2-b", 1)
     c.call("make-comparison", *given(c, 1, 2), *failed(3, a, b)); assert c.code == 0, c.said
     l.put("comparison", c.out, c.dec); env = {"ROUND1_RUN": f"{c.d}/r1", "ROUND2_RUN": f"{c.d}/r2"}
-    code, calls, err = l.launch("cmp", **env, FAILED_ROUND="3", FAILED_RUNS=f"{a} {b}"); assert code == 0 and calls.count("ec2 run-instances") == 2, err
-    code, calls, err = l.launch("cmp", **env); assert code == 1 and not calls and "round 3 is needed" in err, err
+    code, calls, err = l.launch("cmp", **env, FAILED_ROUND="3", FAILED_RUNS=f"{a} {b}"); assert code == 1 and not calls and "the comparison (cmp) cannot be started yet" in err, err
