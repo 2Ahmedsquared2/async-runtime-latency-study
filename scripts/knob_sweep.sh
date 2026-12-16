@@ -3,12 +3,30 @@
 # TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional).
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
+# A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
+# samples); each row records the measure_s used and the sha256 of the binary that ran.
 set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
+# A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
+TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"
+# Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
+missing=0
+while IFS='|' read -r name bin _; do
+  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+  [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
+done < "$TRIALS"
+[ "$missing" = 0 ] || exit 2
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
-[ -f "$idx" ] || echo "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file" > "$idx"
+# STATUS_FILE gets one "FAILED <trial>/<wl>/rep<k>" line per failed trial; the sweep still exits 0.
+# TRIAL_HOOK (optional) runs after every trial as: $TRIAL_HOOK <dir> <rep>; its failure never stops the sweep.
+STATUS_FILE="${STATUS_FILE:-$RESULTS/$VERSION/status-$LABEL.txt}"; : >> "$STATUS_FILE"
+hook() { [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$1" "$2" || echo "trial hook failed for $1 rep$2" >&2; }
+hdr="version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
+[ -f "$idx" ] || echo "$hdr" > "$idx"
+# Review r1 (PR #40): never append 19-column rows under an older header.
+[ "$(head -1 "$idx")" = "$hdr" ] || { echo "index header mismatch in $idx: use a new VERSION or move the old index" >&2; exit 2; }
 host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' | tr ',' ' ' | sed 's/^ //' || echo unknown)"
 # Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
 commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -16,18 +34,34 @@ commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 cells=()
 while IFS='|' read -r name bin rt envs; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
-  for wl in $WORKLOADS; do for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
+  for wl in $WORKLOADS; do
+    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
+    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
+    for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"
-mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -v s="$SEED" 'BEGIN{srand(s)}{print rand()"\t"$0}' | sort -n | cut -f2-)
+# Randomised complete blocks: block r runs every trial x workload once (rep r), each block
+# shuffled from one seeded stream; the seed is in the order file name and every index row.
+mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3-)
 printf '%s\n' "${order[@]}" > "$RESULTS/$VERSION/order-$LABEL-seed$SEED.txt"
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
+  mv="MEASURE_S_$wl"; ms="${!mv:-$MEASURE_S}"
+  bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
+  lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$MEASURE_S" "$f" ) >/dev/null 2>"$d/rep$r.err" || { echo "trial $name/$wl/rep$r failed" >&2; continue; }
-  read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f")
+    timeout --foreground -k 5 "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
+  if [ "$rc" != 0 ]; then
+    why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
+    echo "trial $name/$wl/rep$r failed$why" >&2; echo "FAILED $name/$wl/rep$r$why" >> "$STATUS_FILE"; hook "$d" "$r"; continue
+  fi
+  if ! read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f"); then
+    echo "FAILED $name/$wl/rep$r (unreadable json)" >> "$STATUS_FILE"; hook "$d" "$r"; continue
+  fi
   s="${envs//\"/\"\"}"
-  echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f" >> "$idx"
+  echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f,$ms,$bsha,$(( n >= 100000 ? 1 : 0 )),$r,$SEED" >> "$idx"
+  hook "$d" "$r"
 done
-echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx"
+echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx; $(grep -c ^FAILED "$STATUS_FILE" || true) failed (see $STATUS_FILE)"
+exit 0

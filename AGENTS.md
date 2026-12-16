@@ -9,7 +9,7 @@ Layout:
 - `src/lib.rs` histogram summary + base64; `src/main.rs` one binary: `<runtime> <workload> <warmup_s> <measure_s> <out.json>`, writes percentiles + base64 HdrHistogram V2.
 - `scripts/run_matrix.sh` randomized-order matrix, records CPU steal per run.
 - `scripts/env_capture.sh` environment metadata.
-- `scripts/aws_run.sh`, `scripts/user_data.sh` one-instance AWS run.
+- `scripts/round2_launch.sh`, `scripts/round2_user_data.sh` AWS runs: launcher and host script.
 - Raw data is never edited by hand. Each file in `data/` is one process run.
 
 ## 2. Secrets and config
@@ -18,6 +18,7 @@ Layout:
 
 ## 3. No infrastructure identifiers
 - Never commit AWS account IDs, ARNs, instance/volume/AMI/security-group IDs, IAM names, bucket names, IPs or hostnames. Use placeholders (123456789012, 192.0.2.x).
+- They live in `.env.aws` (gitignored), which `scripts/round2_launch.sh` reads (names in its header); call hosts `host-0`, `host-1`. `scripts/check_no_addresses.py` fails on an IPv4 address in a tracked file name or in a file under `results/` or `data/`.
 - `scripts/env_capture.sh` records only instance type, region and software/CPU facts.
 
 ## 4. gitleaks before every commit
@@ -30,11 +31,11 @@ Layout:
 
 ## 6. Tests first
 - Write the failing test first, then the code. Every bug fix gets a regression test. Never skip, delete or weaken a test or check to go green.
-- Tests: `tests/summary.rs` (percentiles, base64), `tests/scripts.rs` runs `tests/sh/*.sh` (run order, env recorder never emits IDs, AWS terminate-on-exit).
+- Tests: `tests/summary.rs` (percentiles, base64), `tests/scripts.rs` runs `tests/sh/*.sh` (run order, env recorder never emits IDs, round-2 launch guards, no addresses).
 
 ## 7. Error handling and input validation
 - Validate CLI arguments (runtime, workload, durations, output path) and reject bad input with a clear error. No silent `unwrap` on external input; no swallowed errors in scripts (`set -euo pipefail`).
-- Every AWS launch must terminate its instance (`aws_run.sh` uses an EXIT trap and shutdown-terminates). Never log secrets or personal data.
+- Every AWS launch must terminate its instance (`round2_launch.sh` sets shutdown-terminates and an on-box deadline). Never log secrets or personal data.
 
 ## 8. Dependencies
 - Add a crate only if needed; check maintenance, licence, advisories. Commit `Cargo.lock` and build with `--locked`. If GitHub Actions is re-enabled, pin actions to full commit SHAs.
@@ -59,6 +60,8 @@ cargo clippy --release --all-targets --locked -- -D warnings
 cargo build --release --locked
 cargo test --release --locked
 ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 <tmpfile>   # smoke test
+python3 -m pytest -q tests        # install requirements-dev.txt
+# every tests/sh/*.sh and tests/round2_*_test.sh; no change left under results/
 gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
 ```
 

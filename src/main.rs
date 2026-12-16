@@ -11,37 +11,25 @@ use async_runtime_latency::workloads as wl_lib;
 use hdrhistogram::Histogram;
 use std::time::{Duration, Instant};
 
-fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
-
 static NOTIFIER_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram<u64>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     let end = Instant::now() + warm;
     while Instant::now() < end { op().await; }
-    let mut h = hist();
+    wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut h = wl_lib::hist();
     let end = Instant::now() + meas;
-    while Instant::now() < end { let ns = op().await; h.record(ns.max(1)).unwrap(); }
+    while Instant::now() < end { let ns = op().await; wl_lib::record_ns(&mut h, ns); }
     h
 }
 
-fn cpus_of_current() -> Vec<usize> {
-    // SAFETY: zeroed cpu_set_t filled by sched_getaffinity for the calling thread.
-    let mut s: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut s) } != 0 { return vec![]; }
-    (0..libc::CPU_SETSIZE as usize).filter(|&i| unsafe { libc::CPU_ISSET(i, &s) }).collect()
-}
-fn set_cpus(cs: &[usize]) {
-    // SAFETY: zeroed cpu_set_t with valid indices, applied to the calling thread.
-    unsafe { let mut s: libc::cpu_set_t = std::mem::zeroed(); for &c in cs { libc::CPU_SET(c, &mut s); }
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &s); }
-}
 macro_rules! workloads {
     ($spawn:path, $detach:path, $sleep:expr, $listener:ty, $stream:ty, $rt:expr, $wl:expr, $w:expr, $m:expr) => {{
         match $wl {
             "spawn" => measure($w, $m, || async { let t = Instant::now(); $spawn(async {}).await; t.elapsed().as_nanos() as u64 }).await,
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
-                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }).await }
+                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS) }).await }
             "wake" => {
                 // Latency item 7: one long-lived notifier thread; it stamps the time, then
                 // notifies. The task reads the stamp after waking (no blocking recv on the executor).
@@ -51,12 +39,8 @@ macro_rules! workloads {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let (ev2, st2) = (ev.clone(), stamp.clone());
                 NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // CI/CD r1 (PR #26): never inherit a single-core pin from the runtime thread;
-                // move the notifier to the other cores so it does not share the runtime's core.
-                let parent = cpus_of_current();
-                let th = std::thread::spawn(move || {
-                    if parent.len() == 1 { let all: Vec<usize> = (0..std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).filter(|c| *c != parent[0]).collect(); if !all.is_empty() { set_cpus(&all); } }
-                    if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_affinity={}", cpus_of_current().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")); }
+                // CI/CD r1 (PR #26): never inherit a single-core pin from the runtime thread.
+                let th = async_runtime_latency::placement::spawn_notifier(move || {
                     for () in rx {
                     st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
@@ -69,15 +53,15 @@ macro_rules! workloads {
                 let size = if w == "echo64" { 64 } else { 4096 };
                 let l = <$listener>::bind("127.0.0.1:0").await.unwrap();
                 let addr = l.local_addr().unwrap();
-                $detach(async move { let (mut s, _) = l.accept().await.unwrap(); let mut b = vec![0u8; size];
+                $detach(async move { let (mut s, _) = l.accept().await.unwrap(); let _ = s.set_nodelay(true); let mut b = vec![0u8; size];
                     loop { if read_exact(&mut s, &mut b).await.is_err() { break; } if write_all(&mut s, &b).await.is_err() { break; } } });
                 let c = <$stream>::connect(addr).await.unwrap();
                 let _ = c.set_nodelay(true);
-                let mut b = vec![1u8; size];
-                let c = std::cell::RefCell::new(c);
-                measure($w, $m, || { let mut cc = c.borrow_mut(); let bb = &mut b as *mut Vec<u8>; async move {
-                    let b = unsafe { &mut *bb };
-                    let t = Instant::now(); write_all(&mut *cc, b).await.unwrap(); read_exact(&mut *cc, b).await.unwrap(); t.elapsed().as_nanos() as u64 } }).await
+                // One cell for both: a second op while one runs panics here instead of sharing the buffer.
+                let io = std::cell::RefCell::new((c, vec![1u8; size]));
+                measure($w, $m, || { let mut io = io.borrow_mut(); async move {
+                    let (c, b) = &mut *io;
+                    let t = Instant::now(); write_all(c, b).await.unwrap(); read_exact(c, b).await.unwrap(); t.elapsed().as_nanos() as u64 } }).await
             }
             other => panic!("unknown workload {other} for {}", $rt),
         }
@@ -113,12 +97,15 @@ async fn ours_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { tpc::
 fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::spawn_local(f).expect("tpc slab full")); }
 
 fn main() {
+    async_runtime_latency::placement::remember_start_cpus();
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
+    refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
+    if rt == "smol" { smol_env(); }
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
@@ -147,13 +134,12 @@ fn main() {
             let size = if wl == "echo64" { 64 } else { 4096 };
             let mut builder = if rt == "tokio-mt" { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
             builder.enable_all().build().unwrap().block_on(async {
-                let _ = wl_lib::echo_tokio(size, w).await;
-                wl_lib::echo_tokio(size, m).await
+                wl_lib::echo_tokio(size, w, m).await
             })
         }
         ("smol", "echo64" | "echo4k") => {
             let size = if wl == "echo64" { 64 } else { 4096 };
-            smol::block_on(async { let _ = wl_lib::echo_smol(size, w).await; wl_lib::echo_smol(size, m).await })
+            smol::block_on(wl_lib::echo_smol(size, w, m))
         }
         ("smol", "fanout64") => smol::block_on(async {
             let _ = wl_lib::fanout_smol(64, w).await;
@@ -189,7 +175,7 @@ fn main() {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
                 "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
-                    r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
+                    r.block_on(wl_lib::echo_tokio(size, w, m)) }
                 _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
             }
         }
@@ -208,7 +194,7 @@ fn main() {
                 "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
                 "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
-                    r.block_on(async { let _ = wl_lib::echo_tokio(size, w).await; wl_lib::echo_tokio(size, m).await }) }
+                    r.block_on(wl_lib::echo_tokio(size, w, m)) }
                 _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
             }
         }
@@ -235,12 +221,14 @@ fn main() {
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
-        ("glommio-knob" | "monoio-knob" | "compio-knob" | "busypoll", _) => {
+        ("glommio-knob" | "monoio-knob" | "compio-knob" | "uring-fixed" | "busypoll", _) => {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
-            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, _ => async_runtime_latency::adapters::busypoll };
-            let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(2) });
-            tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, "uring-fixed" => async_runtime_latency::adapters::uring_fixed, _ => async_runtime_latency::adapters::busypoll };
+            let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
+            let mut meta = serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() });
+            if let Some(p) = async_runtime_latency::adapters::take_uring_probe() { meta["uring_probe"] = p; }
+            tuned_meta = Some(meta);
             h
         }
         (other, _) => panic!("unknown runtime {other}"),
@@ -250,8 +238,48 @@ fn main() {
         Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
         None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
     };
+    if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
     std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
 }
 
+
+/// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
+/// not measure its own baseline.
+fn refuse_unknown_env() {
+    const KNOWN: [&str; 9] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"];
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }
+    }
+}
+
+/// smol has no builder, so its Round 1 knobs come from env vars:
+/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin),
+/// ARL_SMOL_NODELAY=0 turns Nagle on for both ends of the echo,
+/// ARL_SMOL_RCVBUF / SNDBUF / BUSY_POLL_US / QUICKACK set echo client socket options.
+fn smol_env() {
+    if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
+        let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
+        wl_lib::start_smol_threads();
+        if !core_affinity::set_for_current(core_affinity::CoreId { id }) { eprintln!("could not pin to core {id}"); std::process::exit(2) }
+    }
+    match std::env::var("ARL_SMOL_NODELAY").as_deref() {
+        Ok("0") => wl_lib::NODELAY.store(false, std::sync::atomic::Ordering::Relaxed),
+        Ok("1") | Err(_) => {}
+        Ok(v) => { eprintln!("ARL_SMOL_NODELAY must be 0 or 1, got {v}"); std::process::exit(2) }
+    }
+    for (var, slot) in [("ARL_SMOL_RCVBUF", &wl_lib::SMOL_RCVBUF), ("ARL_SMOL_SNDBUF", &wl_lib::SMOL_SNDBUF), ("ARL_SMOL_BUSY_POLL_US", &wl_lib::SMOL_BUSY_POLL_US)] {
+        if let Ok(v) = std::env::var(var) {
+            let n: i32 = v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| { eprintln!("{var}: want a positive integer, got {v}"); std::process::exit(2) });
+            slot.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    match std::env::var("ARL_SMOL_QUICKACK").as_deref() {
+        Ok("1") => wl_lib::SMOL_QUICKACK.store(true, std::sync::atomic::Ordering::Relaxed),
+        Ok("0") | Err(_) => {}
+        Ok(v) => { eprintln!("ARL_SMOL_QUICKACK must be 0 or 1, got {v}"); std::process::exit(2) }
+    }
+}

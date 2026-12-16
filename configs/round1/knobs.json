@@ -1,0 +1,772 @@
+{
+ "_note": "Round 1 screening catalog (docs/article2-multiround-plan.md). One knob changed per trial vs the runtime's baseline. wired=false means the harness has no hook yet; those rows are listed but never emitted as trials. Expected effects are hypotheses, not results.",
+ "baselines": {
+  "tokio": {
+   "runtime": "tokio-knob",
+   "knobs": {
+    "flavor": "multi_thread"
+   }
+  },
+  "compio": {
+   "runtime": "compio-knob",
+   "knobs": {}
+  },
+  "smol": {
+   "runtime": "smol",
+   "knobs": null
+  },
+  "glommio": {
+   "runtime": "glommio-knob",
+   "knobs": {}
+  },
+  "monoio": {
+   "runtime": "monoio-knob",
+   "knobs": {}
+  }
+ },
+ "knobs": [
+  {
+   "rt": "tokio",
+   "name": "ct",
+   "set": {
+    "flavor": "current_thread"
+   },
+   "wired": true,
+   "why": "No cross-thread handoff; removes work-stealing and wake IPIs from the tail.",
+   "source": "tokio::runtime::Builder::new_current_thread docs"
+  },
+  {
+   "rt": "tokio",
+   "name": "workers1",
+   "set": {
+    "worker_threads": 1
+   },
+   "wired": true,
+   "why": "One worker keeps the multi-thread scheduler but no stealing.",
+   "source": "Builder::worker_threads"
+  },
+  {
+   "rt": "tokio",
+   "name": "workers2",
+   "set": {
+    "worker_threads": 2
+   },
+   "wired": true,
+   "why": "Fewer workers than cores leaves room for the load generator and IRQs.",
+   "source": "Builder::worker_threads"
+  },
+  {
+   "rt": "tokio",
+   "name": "workers4",
+   "set": {
+    "worker_threads": 4
+   },
+   "wired": true,
+   "why": "Half the vCPUs: avoids SMT sibling contention.",
+   "source": "Builder::worker_threads"
+  },
+  {
+   "rt": "tokio",
+   "name": "ei1",
+   "set": {
+    "event_interval": 1
+   },
+   "wired": true,
+   "why": "Poll I/O after every task: lower I/O wake latency, more syscalls.",
+   "source": "Builder::event_interval (default 61)"
+  },
+  {
+   "rt": "tokio",
+   "name": "ei7",
+   "set": {
+    "event_interval": 7
+   },
+   "wired": true,
+   "why": "Middle ground between I/O freshness and throughput.",
+   "source": "Builder::event_interval"
+  },
+  {
+   "rt": "tokio",
+   "name": "ei255",
+   "set": {
+    "event_interval": 255
+   },
+   "wired": true,
+   "why": "Fewer epoll calls; may help spawn/wake, hurt echo tails.",
+   "source": "Builder::event_interval"
+  },
+  {
+   "rt": "tokio",
+   "name": "gqi1",
+   "set": {
+    "global_queue_interval": 1
+   },
+   "wired": true,
+   "why": "Always check the injection queue: fairer, lower tail for remotely woken tasks.",
+   "source": "Builder::global_queue_interval"
+  },
+  {
+   "rt": "tokio",
+   "name": "gqi127",
+   "set": {
+    "global_queue_interval": 127
+   },
+   "wired": true,
+   "why": "Favour local queue; better cache locality.",
+   "source": "Builder::global_queue_interval"
+  },
+  {
+   "rt": "tokio",
+   "name": "nolifo",
+   "set": {
+    "disable_lifo_slot": true
+   },
+   "wired": false,
+   "build": "RUSTFLAGS=--cfg tokio_unstable",
+   "why": "LIFO slot can starve stolen tasks and inflate p99.",
+   "source": "Builder::disable_lifo_slot (unstable), tokio issue #4941",
+   "not_runnable": "Needs a tokio_unstable build; Round 1 hosts build stable only, so the harness refuses it."
+  },
+  {
+   "rt": "tokio",
+   "name": "pinned",
+   "set": {
+    "pinned": true
+   },
+   "wired": true,
+   "why": "One worker per core: no migrations, warm caches.",
+   "source": "core_affinity + on_thread_start"
+  },
+  {
+   "rt": "tokio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle on: control knob, expected to hurt echo tails.",
+   "source": "TCP_NODELAY, tcp(7)"
+  },
+  {
+   "rt": "tokio",
+   "name": "maxblocking8",
+   "set": {
+    "max_blocking_threads": 8
+   },
+   "wired": true,
+   "why": "Smaller blocking pool; expected null (no blocking work), a negative control.",
+   "source": "Builder::max_blocking_threads"
+  },
+  {
+   "rt": "tokio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Faster allocator for task boxes.",
+   "source": "mimalloc crate; earlier allocator ablation"
+  },
+  {
+   "rt": "tokio",
+   "name": "keepalive",
+   "set": {
+    "thread_keep_alive_ms": 100
+   },
+   "wired": true,
+   "why": "Shorter keep-alive for idle blocking threads; expected null here, a negative control.",
+   "source": "Builder::thread_keep_alive"
+  },
+  {
+   "rt": "compio",
+   "name": "pin1",
+   "set": {
+    "pin_core": 1
+   },
+   "wired": true,
+   "why": "Pin the single runtime thread off core 0 (IRQs).",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "compio",
+   "name": "ei1",
+   "set": {
+    "event_interval": 1
+   },
+   "wired": true,
+   "why": "Check completions after every task.",
+   "source": "compio RuntimeBuilder::event_interval"
+  },
+  {
+   "rt": "compio",
+   "name": "ei8",
+   "set": {
+    "event_interval": 8
+   },
+   "wired": true,
+   "why": "Middle value.",
+   "source": "compio RuntimeBuilder::event_interval"
+  },
+  {
+   "rt": "compio",
+   "name": "ei256",
+   "set": {
+    "event_interval": 256
+   },
+   "wired": true,
+   "why": "Fewer completion checks.",
+   "source": "compio RuntimeBuilder::event_interval"
+  },
+  {
+   "rt": "compio",
+   "name": "sqpoll1",
+   "set": {
+    "sqpoll_idle_ms": 1
+   },
+   "wired": true,
+   "why": "Kernel SQ poll thread: no submit syscall, costs a core.",
+   "source": "io_uring_setup(2) IORING_SETUP_SQPOLL"
+  },
+  {
+   "rt": "compio",
+   "name": "sqpoll100",
+   "set": {
+    "sqpoll_idle_ms": 100
+   },
+   "wired": true,
+   "why": "SQ thread stays awake longer between bursts.",
+   "source": "io_uring_setup(2)"
+  },
+  {
+   "rt": "compio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle control.",
+   "source": "tcp(7)"
+  },
+  {
+   "rt": "compio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
+  },
+  {
+   "rt": "compio",
+   "name": "entries1024",
+   "set": {
+    "entries": 1024
+   },
+   "wired": true,
+   "why": "Larger submission ring; fewer full-ring stalls under bursts.",
+   "source": "io_uring_setup(2)"
+  },
+  {
+   "rt": "compio",
+   "name": "coop",
+   "set": {
+    "coop_taskrun": true
+   },
+   "wired": false,
+   "why": "Fewer task-work IPIs; needs a hook. compio-driver 0.6 exposes no setter for this flag, so it stays unwired.",
+   "source": "IORING_SETUP_COOP_TASKRUN"
+  },
+  {
+   "rt": "compio",
+   "name": "defer",
+   "set": {
+    "defer_taskrun": true
+   },
+   "wired": false,
+   "why": "Run completions only when we ask; needs a hook. compio-driver 0.6 exposes no setter for this flag, so it stays unwired.",
+   "source": "IORING_SETUP_DEFER_TASKRUN"
+  },
+  {
+   "rt": "smol",
+   "name": "threads1",
+   "set": {},
+   "env": "SMOL_THREADS=1",
+   "wired": true,
+   "why": "One global executor thread.",
+   "source": "smol global executor, SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "threads2",
+   "set": {},
+   "env": "SMOL_THREADS=2",
+   "wired": true,
+   "why": "Two executor threads.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "threads4",
+   "set": {},
+   "env": "SMOL_THREADS=4",
+   "wired": true,
+   "why": "Half the vCPUs.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "threads8",
+   "set": {},
+   "env": "SMOL_THREADS=8",
+   "wired": true,
+   "why": "All vCPUs.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
+  },
+  {
+   "rt": "smol",
+   "name": "pin",
+   "set": {},
+   "wired": true,
+   "why": "Pin the block_on thread off core 0 (IRQs); no migrations.",
+   "source": "core_affinity",
+   "env": "ARL_SMOL_PIN_CORE=1"
+  },
+  {
+   "rt": "smol",
+   "name": "nodelayoff",
+   "set": {},
+   "wired": true,
+   "why": "Nagle on: control knob, expected to hurt echo tails.",
+   "source": "tcp(7)",
+   "env": "ARL_SMOL_NODELAY=0"
+  },
+  {
+   "rt": "compio",
+   "name": "entries256",
+   "set": {
+    "entries": 256
+   },
+   "wired": true,
+   "why": "Smaller ring; better cache footprint for light load.",
+   "source": "compio ProactorBuilder::capacity, io_uring_setup(2)"
+  },
+  {
+   "rt": "compio",
+   "name": "entries4096",
+   "set": {
+    "entries": 4096
+   },
+   "wired": true,
+   "why": "Very large ring; tests whether ring size matters at all.",
+   "source": "compio ProactorBuilder::capacity"
+  },
+  {
+   "rt": "compio",
+   "name": "pool1",
+   "set": {
+    "thread_pool_limit": 1
+   },
+   "wired": true,
+   "why": "Tiny blocking pool; negative control (no blocking ops).",
+   "source": "compio ProactorBuilder::thread_pool_limit"
+  },
+  {
+   "rt": "compio",
+   "name": "ei32",
+   "set": {
+    "event_interval": 32
+   },
+   "wired": true,
+   "why": "Fills the gap between 8 and 256.",
+   "source": "compio RuntimeBuilder::event_interval"
+  },
+  {
+   "rt": "compio",
+   "name": "pin3",
+   "set": {
+    "pin_core": 3
+   },
+   "wired": true,
+   "why": "Different core from pin1; checks core placement effects.",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "smol",
+   "name": "threads16",
+   "set": {},
+   "env": "SMOL_THREADS=16",
+   "wired": true,
+   "why": "Oversubscribed executor; expected to hurt tails.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "pin3",
+   "set": {},
+   "env": "ARL_SMOL_PIN_CORE=3",
+   "wired": true,
+   "why": "Different core from pin; core placement check.",
+   "source": "core_affinity"
+  },
+  {
+   "rt": "smol",
+   "name": "threads3",
+   "set": {},
+   "env": "SMOL_THREADS=3",
+   "wired": true,
+   "why": "Odd count between 2 and 4; checks the thread-count curve shape.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "threads6",
+   "set": {},
+   "env": "SMOL_THREADS=6",
+   "wired": true,
+   "why": "Leaves two vCPUs for IRQs and the reactor.",
+   "source": "SMOL_THREADS"
+  },
+  {
+   "rt": "smol",
+   "name": "rcvbuf16k",
+   "set": {},
+   "env": "ARL_SMOL_RCVBUF=16384",
+   "wired": true,
+   "why": "Small receive buffer; less memory per socket, may cut cache misses.",
+   "source": "socket(7) SO_RCVBUF"
+  },
+  {
+   "rt": "smol",
+   "name": "sndbuf16k",
+   "set": {},
+   "env": "ARL_SMOL_SNDBUF=16384",
+   "wired": true,
+   "why": "Small send buffer; same idea on the write side.",
+   "source": "socket(7) SO_SNDBUF"
+  },
+  {
+   "rt": "smol",
+   "name": "busypoll50",
+   "set": {},
+   "env": "ARL_SMOL_BUSY_POLL_US=50",
+   "wired": true,
+   "why": "Kernel busy-polls the device queue on read; trades CPU for tail latency. Needs root (CAP_NET_ADMIN).",
+   "source": "socket(7) SO_BUSY_POLL"
+  },
+  {
+   "rt": "smol",
+   "name": "quickack",
+   "set": {},
+   "env": "ARL_SMOL_QUICKACK=1",
+   "wired": true,
+   "why": "Send ACKs at once instead of delaying them; can cut echo round trips.",
+   "source": "tcp(7) TCP_QUICKACK"
+  },
+  {
+   "rt": "glommio",
+   "name": "pin1",
+   "set": {
+    "pin_core": 1
+   },
+   "wired": true,
+   "why": "Pin the executor off core 0 (IRQs).",
+   "source": "glommio Placement::Fixed"
+  },
+  {
+   "rt": "glommio",
+   "name": "pin3",
+   "set": {
+    "pin_core": 3
+   },
+   "wired": true,
+   "why": "Different core; checks placement effects.",
+   "source": "glommio Placement::Fixed"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin10",
+   "set": {
+    "spin_before_park_us": 10
+   },
+   "wired": true,
+   "why": "Short spin before sleeping: cheaper wakeups.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin100",
+   "set": {
+    "spin_before_park_us": 100
+   },
+   "wired": true,
+   "why": "Covers the 100us timer gap without parking.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "spin1000",
+   "set": {
+    "spin_before_park_us": 1000
+   },
+   "wired": true,
+   "why": "Near busy-poll; costs CPU.",
+   "source": "LocalExecutorBuilder::spin_before_park"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring32",
+   "set": {
+    "ring_depth": 32
+   },
+   "wired": true,
+   "why": "Small ring; cache footprint.",
+   "source": "LocalExecutorBuilder::ring_depth (default 128)"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring512",
+   "set": {
+    "ring_depth": 512
+   },
+   "wired": true,
+   "why": "Fewer full-ring stalls.",
+   "source": "LocalExecutorBuilder::ring_depth"
+  },
+  {
+   "rt": "glommio",
+   "name": "ring2048",
+   "set": {
+    "ring_depth": 2048
+   },
+   "wired": true,
+   "why": "Tests whether ring size matters at all.",
+   "source": "LocalExecutorBuilder::ring_depth"
+  },
+  {
+   "rt": "glommio",
+   "name": "iomem2m",
+   "set": {
+    "io_memory_kb": 2048
+   },
+   "wired": true,
+   "why": "Smaller registered buffer area.",
+   "source": "LocalExecutorBuilder::io_memory (default 10 MiB)"
+  },
+  {
+   "rt": "glommio",
+   "name": "iomem64m",
+   "set": {
+    "io_memory_kb": 65536
+   },
+   "wired": true,
+   "why": "Larger registered buffer area.",
+   "source": "LocalExecutorBuilder::io_memory"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt10us",
+   "set": {
+    "preempt_timer_us": 10
+   },
+   "wired": true,
+   "why": "Yield to the reactor sooner: fresher I/O.",
+   "source": "LocalExecutorBuilder::preempt_timer (default 100ms)"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt1ms",
+   "set": {
+    "preempt_timer_us": 1000
+   },
+   "wired": true,
+   "why": "Middle preemption budget.",
+   "source": "LocalExecutorBuilder::preempt_timer"
+  },
+  {
+   "rt": "glommio",
+   "name": "preempt1s",
+   "set": {
+    "preempt_timer_us": 1000000
+   },
+   "wired": true,
+   "why": "Rare preemption; throughput bias.",
+   "source": "LocalExecutorBuilder::preempt_timer"
+  },
+  {
+   "rt": "glommio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle control.",
+   "source": "tcp(7)"
+  },
+  {
+   "rt": "glommio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
+  },
+  {
+   "rt": "monoio",
+   "name": "pin1",
+   "set": {
+    "pin_core": 1
+   },
+   "wired": true,
+   "why": "Pin the runtime thread off core 0.",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "monoio",
+   "name": "pin3",
+   "set": {
+    "pin_core": 3
+   },
+   "wired": true,
+   "why": "Different core; checks placement effects.",
+   "source": "thread-per-core practice"
+  },
+  {
+   "rt": "monoio",
+   "name": "legacy",
+   "set": {
+    "driver": "legacy"
+   },
+   "wired": true,
+   "why": "epoll driver instead of io_uring.",
+   "source": "monoio LegacyDriver"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries256",
+   "set": {
+    "entries": 256
+   },
+   "wired": true,
+   "why": "Smaller ring.",
+   "source": "RuntimeBuilder::with_entries (default 1024)"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries4096",
+   "set": {
+    "entries": 4096
+   },
+   "wired": true,
+   "why": "Larger ring.",
+   "source": "RuntimeBuilder::with_entries"
+  },
+  {
+   "rt": "monoio",
+   "name": "entries64",
+   "set": {
+    "entries": 64
+   },
+   "wired": true,
+   "why": "Tiny ring; stress full-ring path.",
+   "source": "RuntimeBuilder::with_entries"
+  },
+  {
+   "rt": "monoio",
+   "name": "sqpoll1",
+   "set": {
+    "sqpoll_idle_ms": 1
+   },
+   "wired": true,
+   "why": "Kernel SQ poll thread: no submit syscall.",
+   "source": "io_uring_setup(2) IORING_SETUP_SQPOLL"
+  },
+  {
+   "rt": "monoio",
+   "name": "sqpoll100",
+   "set": {
+    "sqpoll_idle_ms": 100
+   },
+   "wired": true,
+   "why": "SQ thread stays awake longer.",
+   "source": "io_uring_setup(2)"
+  },
+  {
+   "rt": "monoio",
+   "name": "coop",
+   "set": {
+    "coop_taskrun": true
+   },
+   "wired": true,
+   "why": "Fewer task-work IPIs.",
+   "source": "IORING_SETUP_COOP_TASKRUN"
+  },
+  {
+   "rt": "monoio",
+   "name": "defer",
+   "set": {
+    "defer_taskrun": true
+   },
+   "wired": true,
+   "why": "Completions run only when the runtime asks.",
+   "source": "IORING_SETUP_DEFER_TASKRUN"
+  },
+  {
+   "rt": "monoio",
+   "name": "timerfd",
+   "set": {
+    "timer": "timerfd"
+   },
+   "wired": true,
+   "why": "Kernel timerfd instead of the built-in wheel.",
+   "source": "timerfd_create(2)"
+  },
+  {
+   "rt": "monoio",
+   "name": "nodelayoff",
+   "set": {
+    "nodelay": false
+   },
+   "wired": true,
+   "why": "Nagle control.",
+   "source": "tcp(7)"
+  },
+  {
+   "rt": "monoio",
+   "name": "singleissuer",
+   "set": {
+    "single_issuer": true
+   },
+   "wired": true,
+   "why": "Kernel skips multi-submitter locking; only the runtime thread submits.",
+   "source": "io_uring_setup(2) IORING_SETUP_SINGLE_ISSUER"
+  },
+  {
+   "rt": "monoio",
+   "name": "cq4096",
+   "set": {
+    "cq_entries": 4096
+   },
+   "wired": true,
+   "why": "Larger completion queue; fewer CQ-overflow paths under bursts.",
+   "source": "io_uring_setup(2) IORING_SETUP_CQSIZE"
+  },
+  {
+   "rt": "monoio",
+   "name": "mimalloc",
+   "set": {},
+   "binary": "target/release-mimalloc/async-runtime-latency",
+   "wired": true,
+   "why": "Allocator.",
+   "source": "mimalloc crate"
+  }
+ ]
+}

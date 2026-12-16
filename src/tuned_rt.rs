@@ -32,13 +32,18 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
     };
     for (k, v) in s {
         match k.as_str() {
-            "flavor" | "pinned" | "pinned_cores" | "cfg" => {}
+            "flavor" => {} // read above
+            // Applied by the caller or below; a wrong type falls to the error, it would be read as "not set".
+            "pinned" if v.is_boolean() => {}
+            "pinned_cores" if v.is_u64() => {}
+            "cfg" if v.is_string() => {}
             "nodelay" if v.is_boolean() => {} // applied by the echo workload (workloads::NODELAY)
             "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }
             "event_interval" => { b.event_interval(num(v, n, k)? as u32); }
             "global_queue_interval" => { b.global_queue_interval(num(v, n, k)? as u32); }
             "max_blocking_threads" => { b.max_blocking_threads(num(v, n, k)?); }
+            "thread_keep_alive_ms" => { b.thread_keep_alive(std::time::Duration::from_millis(num(v, n, k)? as u64)); }
             "lifo_slot" if v == &Value::Bool(true) => {} // tokio default
             "disable_lifo_slot" if v == &Value::Bool(true) => {
                 #[cfg(tokio_unstable)]
