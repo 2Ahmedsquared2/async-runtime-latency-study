@@ -26,6 +26,16 @@ PATH=$t/bin:$PATH TASKSET_LOG=$t/log PIN_CPUS=2-5 TRIALS=$t/trials LABEL=pin RES
 for l in " #y|$t/fake|rt|A=1" "$(printf '\t')#y|$t/fake|rt|A=1" "  "; do { cat "$t/trials"; printf '%s\n' "$l"; } > "$t/spaced"; rc=0
   PATH=$t/bin:$PATH TASKSET_LOG=$t/log TRIALS=$t/spaced LABEL=sp RESULTS=$t/res-sp WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null 2>"$t/sp.err" || rc=$?
   [ "$rc" = 2 ] && [ ! -e "$t/res-sp" ] && grep -q 'begins with a space' "$t/sp.err" || { echo "knob_sweep took a line that begins with a space"; exit 1; }; done
+# lines are read as in round3_trials.py check: a carriage return is refused, also in a comment, and a last line with no line end is a trial
+for l in "y|$t/fake|rt|"$'\r'"#;PROBE_NEVER_REGISTERED=1" "y|$t/fake|rt"$'\r'"|" $'# x\ry' $'#\r'; do { cat "$t/trials"; printf '%s\n' "$l"; } > "$t/cr"; rc=0
+  PATH=$t/bin:$PATH TASKSET_LOG=$t/log TRIALS=$t/cr LABEL=cr RESULTS=$t/res-cr WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null 2>"$t/cr.err" || rc=$?
+  [ "$rc" = 2 ] && [ ! -e "$t/res-cr" ] && grep -q 'carriage return' "$t/cr.err" || { echo "knob_sweep took a line with a carriage return"; exit 1; }; done
+{ cat "$t/trials"; printf 'last|%s|rt|' "$t/fake"; } > "$t/open"
+PATH=$t/bin:$PATH TASKSET_LOG=$t/log TRIALS=$t/open LABEL=open RESULTS=$t/res-open WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null
+[ "$(wc -l < "$t/res-open/v1/index.csv")" -eq 3 ] || { echo "knob_sweep left out a last line with no line end"; exit 1; }
+{ cat "$t/trials"; printf 'gone|%s/nope|rt|' "$t"; } > "$t/open"; rc=0
+PATH=$t/bin:$PATH TASKSET_LOG=$t/log TRIALS=$t/open LABEL=open RESULTS=$t/res-gone WORKLOADS=spawn REPS=1 scripts/knob_sweep.sh >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || { echo "knob_sweep did not check the binary of a last line with no line end"; exit 1; }
 grep -q '^-c 2-5' $t/log && [ "$(wc -l < $t/res/v1/index.csv)" -eq 2 ] || { echo "pinned phase did not run"; exit 1; }
 if grep -q 'busy_poll=50' scripts/round2_host_tune.sh; then echo "busy_poll=50 is back"; exit 1; fi
 grep -q 'DONE' scripts/round2_launch.sh

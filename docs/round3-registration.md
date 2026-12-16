@@ -28,9 +28,11 @@ touches is then titled exploratory.
   runs echo64 only. p99.9 of timer1ms is printed as n/a (about 2,900 samples per run).
 - No run is left out because of its result. A failed run (a `FAILED` line in `status.txt`) is counted and reported, and its cell
   is tested with the runs it has; a cell with fewer than 5 runs on one side is not tested and is printed as INSUFFICIENT DATA, as the frozen script does.
-- **Which run counts:** the first run of a round. A run that did not finish on both hosts may be launched again, whole and on two
-  new hosts, only while nobody has opened a p99, an index row or a report of it; states, failure lines and logs may be read. The
-  new run then replaces it, and the article names both. Once a result of it was opened, it counts as it is.
+- **Which run counts:** the first run of a round that finished on both hosts. A run that did not is launched again, once, whole and
+  on two new hosts, and nobody opens a p99, an index row or a report of it before that; states, failure lines and logs may be read.
+  The new run replaces it, and the article names both. No choice is left in this: when the new run does not finish on both hosts
+  either, or a result of the first one was opened, the round counts as failed for every runtime (validity condition 1), no trials
+  file is made from it, and the comparison uses the defaults of every runtime.
 - Because every round has two hosts, `scripts/round2_verdict.py` titles each report "2 hosts, exploratory". The article uses the
   same words. "Both hosts agree" is the strongest thing any of these rounds can say.
 - Absolute latencies are not compared between rounds or between hosts. Only ratios within one host, one pass and one round.
@@ -238,16 +240,39 @@ index row or report of either round. The sentences above were changed in place; 
   io_uring line is; the real numbers of candidate settings in place of "about 15"; the price.
 - **Launcher:** a DEVIATION line was printed and did not stop a launch.
 
+## Made exact at 07:38Z on 2026-12-14, before any report of rounds 1 and 2 was read
+One sentence still left a choice: a run that did not finish on both hosts "may" be launched again, while validity condition 1 sends
+every runtime to its defaults for the same run. Now it is launched again, once, and the defaults follow only when that fails too.
+Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
+The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
+
+| round | written by | committed files |
+|---|---|---|
+| 3 | `scripts/round3_trials.py make` | `configs/round3/trials`, `configs/round3/decisions.md`, and the reports of rounds 1 and 2 |
+| 4 | `scripts/round4_trials.py make-round4` | `configs/round4/trials`, `configs/round4/decisions.md` |
+| comparison | `scripts/round4_trials.py make-comparison` | `configs/comparison/trials`, `configs/comparison/decisions.md` |
+
 ```
-CONFIRM_LAUNCH=yes ROUND=3 scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=4 scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=cmp scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=3 ROUND1_REPORT=<path> ROUND2_REPORT=<path> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=4 ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=cmp ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> ROUND4_RUN=<folder> scripts/round2_launch.sh launch
 ```
+- `ROUND1_REPORT` and `ROUND2_REPORT` are the committed `VERDICTS.md` of each round, as paths in the repository.
+- `ROUND1_RUN` to `ROUND4_RUN` are the folders of the runs that count, after `collect` and the report. They need not be committed: the
+  decisions list has the sha256 of every file that was read. In the comparison, `ROUND3_RUN` or `ROUND4_RUN` is left out when there
+  was no such round.
+- When a round counts as failed ("Which run counts" above), the comparison gets only the runs of the rounds before it, and
+  `FAILED_ROUND=<number> FAILED_RUNS="<folder> <folder>"` with the two runs that did not finish. When a result of the first one was
+  opened, `FAILED_RUNS` has that one run and `FAILED_OPENED=yes` goes with it.
+
+Before anything is started, the launcher runs the script's `check` on the trials file, compares the committed files with the commit
+that is launched, and runs the script again on the same reports or runs. It refuses to launch when a line other than the "Made by" line
+differs; only text added after the decisions list of round 3 is accepted.
 The launcher carries the numbers above as each round's defaults and prints a DEVIATION line for any that is overridden. It refuses
 to launch with such a line, unless this page, in the commit that is launched, has the same line on a line of its own, with the time
-and the reason next to it. It refuses a trials file that `scripts/round3_trials.py check` does not accept. Each round ends with the closing list of
-`docs/round2-second-run.md`.
+and the reason next to it. Each round ends with the closing list of `docs/round2-second-run.md`.
 
 ## Known limits, said before the data
 - Leave-one-out sees a setting only inside this one combination. Two settings that each help alone and do nothing together
