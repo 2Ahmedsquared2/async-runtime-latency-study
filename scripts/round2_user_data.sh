@@ -11,7 +11,7 @@ export ROUND=${ROUND:-} PHASES=${PHASES:-2} ROUND_DIR
 # The same table as round_files in round2_launch.sh. A ROUND that is not in it stops the host below, once DONE and the shutdown are set up.
 case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
-  [234]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
+  [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac

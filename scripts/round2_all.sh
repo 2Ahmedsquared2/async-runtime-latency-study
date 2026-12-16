@@ -30,7 +30,7 @@ if [ ${#tgz[@]} -gt 0 ]; then
     *$'\n'*) echo "error: $d holds results of more than one round" >&2; exit 1 ;;
     round1) t=configs/round1/screening.trials; labels=aws-unpinned ;;
     round2) t="" ;;
-    round[34]) t=configs/$r/trials ;;
+    round[345]) t=configs/$r/trials ;;
     comparison) t=configs/comparison/trials; reps=30 ;;
     *) echo "error: $d holds results of an unknown round: $r" >&2; exit 1 ;;
   esac

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rounds 3, 4 and cmp (the comparison between runtimes) in scripts/round2_launch.sh, and their collect and report.
-# Runs on a Mac or Linux in a copy of the repository with made-up trials files, a fake `aws` and fakes of scripts/round3_trials.py and round4_trials.py.
+# Rounds 3, 4, 5 and cmp (the comparison between runtimes) in scripts/round2_launch.sh: launch of 3, 4 and 5, and collect and report of all four; plan and launch of cmp are refused.
+# Runs on a Mac or Linux in a copy of the repository with made-up trials files, a fake `aws` and fakes of scripts/round3_trials.py, finetune_trials.py and round4_trials.py.
 # It never reaches AWS. Every check runs even after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -47,15 +47,16 @@ if a[0].startswith("make"):     # writes what the test put in $Q/made.*, with a 
 P
 file_of() { case $1 in cmp) echo configs/comparison/trials ;; *) echo "configs/round$1/trials" ;; esac; }
 B=target/release/async-runtime-latency
-maker() { case $1 in 3) echo scripts/round3_trials.py ;; *) echo scripts/round4_trials.py ;; esac; }
-verb_of() { case $1 in 3) echo make ;; 4) echo make-round4 ;; cmp) echo make-comparison ;; esac; }
+maker() { case $1 in 3) echo scripts/round3_trials.py ;; 4|5) echo scripts/finetune_trials.py ;; *) echo scripts/round4_trials.py ;; esac; }
+verb_of() { case $1 in 3) echo make ;; 4|5) echo make-round$1 ;; cmp) echo make-comparison ;; esac; }
 dec_of() { echo "$(dirname "$(file_of "$1")")/decisions.md"; }
-check_of() { case $1 in 3) echo "check $(file_of 3)" ;; 4) echo "check round4 $(file_of 4)" ;; cmp) echo "check comparison $(file_of cmp)" ;; esac; }
-good() { local r f by; rm -f "${Q:?}/clash" "${Q:?}/no-make"; for r in 3 4; do cp "$Q/checker" "$R/$(maker $r)"; done
-  for r in 3 4 cmp; do mkdir -p "$(dirname "$R/$(file_of $r)")"
+check_of() { case $1 in 3) echo "check $(file_of 3)" ;; 4) echo "check round4 $(file_of 4) --round3-trials configs/round3/trials" ;;
+  5) echo "check round5 $(file_of 5) --round3-trials configs/round3/trials --round4-trials configs/round4/trials" ;; cmp) echo "check comparison $(file_of cmp)" ;; esac; }
+good() { local r f by; rm -f "${Q:?}/clash" "${Q:?}/no-make"; for r in 3 4 5 cmp; do cp "$Q/checker" "$R/$(maker $r)"; done
+  for r in 3 4 5 cmp; do mkdir -p "$(dirname "$R/$(file_of $r)")"
     printf '%s\n' '# made up' '# contrast: tokio-x|tokio-base' '# contrast: smol-base|tokio-base' "tokio-base|$B|tokio-knob|A=1" "tokio-x|$B|tokio-knob|A=2" "smol-base|$B|smol|" "# NOT RUN (made up): smol-off|$B|smol|" > "$R/$(file_of $r)"; done
   printf '%s\n' '- made up' '| tokio-x | on |' > "$Q/made.decisions"
-  for r in 3 4 cmp; do f=$R/$(file_of $r); cp "$f" "$Q/made.trials"; by=" Made by $(maker $r)"; [ $r = 3 ] || by="$by $(verb_of $r)"
+  for r in 3 4 5 cmp; do f=$R/$(file_of $r); cp "$f" "$Q/made.trials"; by=" Made by $(maker $r)"; [ $r = 3 ] || by="$by $(verb_of $r)"
     { echo "#$by at commit old, before."; cat "$Q/made.trials"; } > "$f"; { echo "-$by at commit old, before."; cat "$Q/made.decisions"; } > "$R/$(dec_of $r)"; done; }
 DEC=configs/round3/decisions.md REP1=results/round1/run/report/VERDICTS.md REP2=results/round2/run/report/VERDICTS.md
 for f in $REP1 $REP2; do mkdir -p "$R/$(dirname $f)"; echo "made up" > "$R/$f"; done
@@ -77,7 +78,7 @@ refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q '^PLAN' "$Q/out
 
 # ---- defaults: the registered numbers of each round ----
 # 3 trials x (3x(1+10) + 1+30) = 192 s per repetition and phase
-for c in 3:r3:10:3840 4:r4:10:3840 cmp:cmp:30:11520; do
+for c in 3:r3:10:3840 4:r4:10:3840 5:r5:10:3840; do
   IFS=: read -r r id reps est <<< "$c"; reset; run plan ROUND=$r
   t "plan $r: run id, tag, file, reps, phases, hosts, times" eval '[ $rc = 0 ] && [[ "$(run_id)" =~ ^art2-$id-[0-9]+-[0-9]+$ ]] && grep -q "Key=round,Value=$r}" "$Q/out" &&
     grep -q "^PLAN .* hosts=2 .* runs/cell=$reps\$" "$Q/out" && grep -q "trials_file=$(file_of $r) trials=3 workloads=\"spawn wake timer1ms echo64\" reps=$reps phases=2 est_s_per_host=$est " "$Q/out"'
@@ -93,15 +94,20 @@ for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'RUNS=4 (registered
   t "deviation: $d" grep -qxF "DEVIATION from the registration, round 3: $d" "$Q/err"
 done
 t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 9 ]'
-reset; run plan ROUND=cmp RUNS=10
-t "deviation: cmp has its own number of runs" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round cmp: RUNS=10 (registered: 30)" "$Q/err"'
+reset; run plan ROUND=5 RUNS=30
+t "deviation: round 5 is named as itself" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round 5: RUNS=30 (registered: 10)" "$Q/err"'
+# the comparison still follows the older rule (docs/feedback-rounds.md, "Comparison"): neither plan nor launch starts
+for v in plan launch; do reset; if [ $v = plan ]; then run plan ROUND=cmp; else launch ROUND=cmp; fi
+  t "$v cmp: refused with one sentence about the older rule, nothing started" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ ! -e "$Q/checked" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] &&
+    [ "$(grep -c "" "$Q/err")" = 1 ] && grep -qF "the comparison (cmp) cannot be started yet" "$Q/err" && grep -qF "older rule" "$Q/err" && grep -qF "docs/feedback-rounds.md" "$Q/err"'
+done
 for r in 1 2; do
   reset; run plan ROUND=$r RUNS=3 HOSTS=3 MEASURE_S_timer1ms=7
   t "round $r: no deviation line, no check of the trials file" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ] && [ ! -e "$Q/checked" ]'
 done
 
 # ---- launch: what the hosts get ----
-for c in 3:1:1 4:1:1 cmp:1:2; do
+for c in 3:1:1 4:1:1 5:1:1; do
   IFS=: read -r r s0 s1 <<< "$c"; reset; launch ROUND=$r
   t "launch $r: two hosts, ROUND and the 30 s timer reach them" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] && header 0 | grep -q " ROUND=$r " && header 1 | grep -q " ROUND=$r " && header 1 | grep -q "MEASURE_S_timer1ms=.30."'
   t "launch $r: seeds $s0 and $s1, each given once" eval '[ "$(seed 0)/$(seed 1)" = $s0/$s1 ] && [ "$(header 0 | grep -o " SEED=" | wc -l | tr -d " ")" = 1 ]'
@@ -113,39 +119,39 @@ done
 page=$R/docs/round3-registration.md
 no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF -- "$1" "$Q/err"; }
 save() { g add .; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD); }
-reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
-echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round cmp: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
-reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round cmp: SEED=40 (registered: 1)"
-for l in "Not so: DEVIATION from the registration, round cmp: SEED=40 (registered: 1)" "DEVIATION from the registration, round cmp: SEED=40 (registered: 1) was refused"; do
+reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
+echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round 5: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
+reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round 5: SEED=40 (registered: 1)"
+for l in "Not so: DEVIATION from the registration, round 5: SEED=40 (registered: 1)" "DEVIATION from the registration, round 5: SEED=40 (registered: 1) was refused"; do
   echo "$l" >> "$page"; save "part of a line"
-  reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a part of a line does not count: ${l:0:9}" no_host "does not name this: DEVIATION from the registration, round cmp: SEED=40 (registered: 1)"
+  reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: a part of a line does not count: ${l:0:9}" no_host "does not name this: DEVIATION from the registration, round 5: SEED=40 (registered: 1)"
 done
-echo "DEVIATION from the registration, round cmp: SEED=40 (registered: 1)" >> "$page"
-reset; launch ROUND=cmp SEED=40 HOSTS=3; t "launch: a line that is not in the commit does not count" no_host "REFUSED: docs/round3-registration.md is not the one in $SHA"
+echo "DEVIATION from the registration, round 5: SEED=40 (registered: 1)" >> "$page"
+reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: a line that is not in the commit does not count" no_host "REFUSED: docs/round3-registration.md is not the one in $SHA"
 save named
 for f in configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_launch.sh $DEC $REP1 $REP2; do
   mkdir -p "$(dirname "$R/$f")"; cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=3
   t "launch: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
-for r in 4 cmp; do for f in scripts/round4_trials.py scripts/round3_trials.py configs/round3/trials $(dec_of $r); do
+for r in 4 5; do for f in scripts/finetune_trials.py scripts/round4_trials.py scripts/round3_trials.py configs/round3/trials $(dec_of $r) $([ $r = 4 ] || echo configs/round4/trials); do
   cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=$r; t "launch $r: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done; done
-cp "$R/$(file_of 4)" "$Q/keep"; echo "# changed" >> "$R/$(file_of 4)"; reset; launch ROUND=cmp; t "launch cmp: refuses a changed trials file of round 4" no_host "REFUSED: $(file_of 4) is not the one in $SHA"; cp "$Q/keep" "$R/$(file_of 4)"
-for r in 4 cmp; do cp "$R/scripts/round2_user_data.sh" "$Q/keep"; echo "# changed" >> "$R/scripts/round2_user_data.sh"; reset; launch ROUND=$r
+cp "$R/$(file_of 4)" "$Q/keep"; echo "# changed" >> "$R/$(file_of 4)"; reset; launch ROUND=5; t "launch 5: refuses a changed trials file of round 4" no_host "REFUSED: $(file_of 4) is not the one in $SHA"; cp "$Q/keep" "$R/$(file_of 4)"
+for r in 4 5; do cp "$R/scripts/round2_user_data.sh" "$Q/keep"; echo "# changed" >> "$R/scripts/round2_user_data.sh"; reset; launch ROUND=$r
   t "launch $r: refuses a changed script for the host" no_host "REFUSED: scripts/round2_user_data.sh is not the one in $SHA"; cp "$Q/keep" "$R/scripts/round2_user_data.sh"; done
+# the wrong round's file: the file of the other fine-tuning round is committed in its place
+for r in 4 5; do o=$((9-r)); cp "$R/$(file_of $r)" "$Q/keep"; cp "$R/$(file_of $o)" "$R/$(file_of $r)"; save "the file of round $o"; reset; launch ROUND=$r
+  t "launch $r: refuses the trials file of round $o" no_host "REFUSED: $(file_of $r) is not what scripts/finetune_trials.py make-round$r writes from these reports"; cp "$Q/keep" "$R/$(file_of $r)"; save back; done
 
 # ---- the committed file is the one that make writes again: round 3 from the committed reports, round 4 and cmp from the run folders ----
 made() { grep -F -- "$1 --out " "$Q/checked" | grep -q "^$(verb_of $r) "; }
 reset; launch ROUND=3; t "launch 3: make gets the committed reports and the trials files of rounds 1 and 2" eval 'r=3; made "make --round1-report $REP1 --round1-trials configs/round1/screening.trials --round2-report $REP2 --round2-trials configs/round2/trials"'
-reset; launch ROUND=4; t "launch 4: make-round4 gets the runs of rounds 1 to 3" eval 'r=4; made "make-round4 --round1-run runs/1 --round2-run runs/2 --round3-run runs/3"'
-reset; launch ROUND=cmp; t "launch cmp: make-comparison gets the runs of rounds 1 to 4" eval 'r=cmp; made "make-comparison --round1-run runs/1 --round2-run runs/2 --round3-run runs/3 --round4-run runs/4"'
-reset; launch ROUND=cmp ROUND3_RUN= ROUND4_RUN=; t "launch cmp: a round that was not run is left out" eval 'r=cmp; [ $rc = 0 ] && made "make-comparison --round1-run runs/1 --round2-run runs/2"'
-reset; launch ROUND=cmp ROUND3_RUN= ROUND4_RUN= FAILED_ROUND=3 FAILED_RUNS="runs/3a runs/3b"
-t "launch cmp: a round that failed twice goes to make-comparison" eval 'r=cmp; [ $rc = 0 ] && made "make-comparison --round1-run runs/1 --round2-run runs/2 --failed-round 3 --failed-run runs/3a --failed-run runs/3b"'
-reset; launch ROUND=cmp ROUND3_RUN= ROUND4_RUN= FAILED_ROUND=3 FAILED_RUNS=runs/3a FAILED_OPENED=yes
-t "launch cmp: one run whose result was opened goes there too" eval 'r=cmp; [ $rc = 0 ] && made "make-comparison --round1-run runs/1 --round2-run runs/2 --failed-round 3 --failed-run runs/3a --result-opened"'
+reset; launch ROUND=4; t "launch 4: make-round4 gets the run of round 3 and its trials file, nothing else" eval 'r=4; made "make-round4 --round3-trials configs/round3/trials --round3-run runs/3"'
+reset; launch ROUND=5; t "launch 5: make-round5 gets the run of round 4 and the trials files of rounds 3 and 4, nothing else" eval 'r=5; made "make-round5 --round3-trials configs/round3/trials --round4-run runs/4 --round4-trials configs/round4/trials"'
 for v in ROUND1_REPORT ROUND2_REPORT; do reset; launch ROUND=3 $v=; t "launch 3: refuses without $v" no_host "REFUSED: set $v"; done
-for v in ROUND1_RUN ROUND2_RUN ROUND3_RUN; do reset; launch ROUND=4 $v=; t "launch 4: refuses without $v" no_host "REFUSED: set $v"; done
+reset; launch ROUND=4 ROUND3_RUN=; t "launch 4: refuses without the finished run before it" no_host "REFUSED: set ROUND3_RUN"
+reset; launch ROUND=5 ROUND4_RUN=; t "launch 5: refuses without the finished run before it" no_host "REFUSED: set ROUND4_RUN"
+for r in 4 5; do reset; launch ROUND=$r ROUND1_RUN= ROUND2_RUN= ROUND$((r==4?4:3))_RUN=; t "launch $r: the runs of rounds 1 and 2 are not needed" eval '[ $rc = 0 ]'; done
 reset; launch ROUND=3 ROUND1_REPORT="$R/$REP1"; t "launch 3: refuses a report that is not a path of the commit" no_host "is not the one in $SHA"
-for r in 3 4 cmp; do M="$(maker $r) $(verb_of $r)"; T=$R/$(file_of $r) DEC=$(dec_of $r)
+for r in 3 4 5; do M="$(maker $r) $(verb_of $r)"; T=$R/$(file_of $r) DEC=$(dec_of $r)
   reset; launch ROUND=$r; t "launch $r: another Made by line is no difference" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ]'
   touch "$Q/no-make"; reset; launch ROUND=$r; t "launch $r: refuses when make refuses, with its reason" no_host "made-up reason: the report is INCOMPLETE"; good
   rm "${Q:?}/made.trials"; reset; launch ROUND=$r; t "launch $r: refuses when make writes no trials file" no_host "REFUSED: $M writes no trials file from these reports"; good
@@ -159,12 +165,11 @@ for r in 3 4 cmp; do M="$(maker $r) $(verb_of $r)"; T=$R/$(file_of $r) DEC=$(dec
   rm "${R:?}/${DEC:?}"; save "no list"; good; reset; launch ROUND=$r; t "launch $r: refuses a decisions list that is not committed" no_host "REFUSED: $DEC is not the one in $SHA; commit and push it"; save back
   mkdir "$Q/tmp-$r"; reset; launch ROUND=$r TMPDIR="$Q/tmp-$r"; touch "$Q/no-make"; launch ROUND=$r TMPDIR="$Q/tmp-$r"; good; t "launch $r: leaves no temporary file" eval '[ -z "$(ls "$Q/tmp-$r")" ]'
 done
-reset; launch ROUND=cmp SEED=40 HOSTS=3; t "cmp: SEED plus the host index" eval '[ "$(seed 0) $(seed 1) $(seed 2)" = "40 41 42" ]'
 reset; launch ROUND=1 PHASES=1 RUNS=1 HOSTS=2 WORKLOADS=spawn MEASURE_S=1 SEED=40; t "round 1: the same order on every host, as before" eval '[ "$(seed 0) $(seed 1)" = "40 40" ]'
 reset; launch ROUND=2 RUNS=1 WORKLOADS=spawn MEASURE_S=1; t "round 2: no SEED unless it is set, as before" eval '[ $rc = 0 ] && [ "$(seed 0)" = none ]'
 
 # ---- refusals, before any aws call ----
-for r in 3 4 cmp; do f=$R/$(file_of $r); M=$(maker $r); after="rounds 1 and 2"; [ $r = 3 ] || after="the rounds before it"
+for r in 3 4 5; do f=$R/$(file_of $r); M=$(maker $r); after="rounds 1 and 2"; [ $r = 3 ] || after="the rounds before it"
   for verb in plan launch; do
     try() { reset; if [ $verb = plan ]; then run plan ROUND=$r; else launch ROUND=$r; fi; t "$verb $r: refuses $1" refused "$2"; good; }
     rm "$f";                                              try "a missing trials file" "has no trials file yet: write it with $M after $after are read"
@@ -182,15 +187,15 @@ for r in 3 4 cmp; do f=$R/$(file_of $r); M=$(maker $r); after="rounds 1 and 2"; 
   t "launch $r: refuses a trials file that is not the one in the commit" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] &&
     grep -qxF "REFUSED: $(file_of $r) is not the one in $SHA; commit and push it" "$Q/err"'; good
 done
-for r in 5 0 33 r3 cmpx 3x '3;id' '3|cmp'; do reset; run plan ROUND="$r"; t "ROUND=$r is refused" eval '[ $rc = 64 ] && refused "bad ROUND"'; done
-for r in art2-r5-1-1 art2-cmp art2-cmp-1 'art2-cmp-*' art2-comparison-1-1 art2-r3 xart2-cmp-1-1; do
+for r in 6 0 33 55 r3 cmpx 3x '3;id' '3|cmp'; do reset; run plan ROUND="$r"; t "ROUND=$r is refused" eval '[ $rc = 64 ] && refused "bad ROUND"'; done
+for r in art2-r6-1-1 art2-r55-1-1 art2-cmp art2-cmp-1 'art2-cmp-*' art2-comparison-1-1 art2-r3 xart2-cmp-1-1; do
   reset; run teardown AWS_REGION=r RUN_ID="$r"; t "teardown refuses the run id $r" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ]'
 done
 
 # ---- collect, then one command for the report. The two Python scripts are stand-ins that write down how they were called ----
 for s in analysis verdict; do printf 'import os, sys\nopen(os.environ["Q"] + "/%s", "w").write("\\n".join(sys.argv[1:] + [""]))\n' $s > "$R/scripts/round2_$s.py"; done
 args() { tr '\n' ' ' < "$Q/$1" 2>/dev/null || true; }
-for c in 3:r3:round3:10 4:r4:round4:10 cmp:cmp:comparison:30; do
+for c in 3:r3:round3:10 4:r4:round4:10 5:r5:round5:10 cmp:cmp:comparison:30; do
   IFS=: read -r r id dir reps <<< "$c"; ID=art2-$id-7-7; out=results/$dir/$ID; pack=$Q/pack-$r
   rm -f "$Q/s3"/* "$Q/analysis" "$Q/verdict"; mkdir -p "$pack/results/$dir"; echo x > "$pack/results/$dir/index.csv"; touch "$Q/s3/DONE"
   for p in 1 2; do tar czf "$Q/s3/phase$p.tgz" -C "$pack" results; done
@@ -209,7 +214,7 @@ for c in 'mixed:more than one round' 'odd:round9'; do
 done
 
 # ---- a collected run is not offered to git ----
-for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 comparison/art2-cmp-1-1; do
+for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 round5/art2-r5-1-1 comparison/art2-cmp-1-1; do
   t "gitignore: results/$f/" git check-ignore -q --no-index "results/$f/host-0/phase1.tgz"
 done
 t "gitignore: no tracked result is ignored" eval '[ -z "$(git ls-files -ci --exclude-standard -- results)" ]'

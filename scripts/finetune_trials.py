@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""The feedback rounds 3 and 4 of docs/feedback-rounds.md (ROUND=4 and ROUND=5 in the launcher): score, pick, next values, trials file.
+Usage: finetune_trials.py make-round4 --round3-run D --round3-trials F --out FILE --decisions FILE.md
+       finetune_trials.py make-round5 --round3-trials F --round4-run D --round4-trials F --out FILE --decisions FILE.md
+       finetune_trials.py check round4|round5 FILE --round3-trials F [--round4-trials F]      (exit 0, or the reason on stderr)
+D is a run folder after `collect` (hosts_launched, host-<i>/, unpacked/). --round1-trials and --round2-trials default to configs/.
+The decisions file is always written (scores, the best setup, why a runtime stops); a trials file only when something is left to try.
+Neither is ever overwritten. Exit 2 and no file: a run that is not complete, a trials file that does not fit its rules."""
+import argparse, collections, hashlib, json, math, os, sys
+import round2_verdict as v
+import round3_trials as r3
+import round4_trials as r4
+from round3_trials import die
+HOSTS, PASSES = r4.HOSTS, r4.PASSES
+U32, I32 = 2 ** 32 - 1, 2 ** 31 - 1
+Limit = collections.namedtuple("Limit", "lo hi pow2 special")      # lo, hi: the end the repo shows the runtime accepts; None = not shown, so no value beyond the tested range
+Result = collections.namedtuple("Result", "name rt score worse nset")
+
+
+def L(lo=None, hi=None, pow2=False, special=()): return Limit(lo, hi, pow2, special)
+
+
+# Numbers only; a setting that is not here (on/off, pin_core, a name) stays as it is. What the repo shows: tokio's go straight to the builder (src/tuned_rt.rs),
+# smol's socket options are positive i32 (src/main.rs), sqpoll_idle_ms, entries, cq_entries fit u32 (src/adapters.rs), the raw ring's entries are a power of two up to 4096
+# (src/uring_fixed.rs). Crate and kernel limits were not checked, so glommio's, SMOL_THREADS and compio's event_interval and thread_pool_limit have no end.
+TABLE = {("tokio-knob", "knob", k): L(1, U32) for k in ("worker_threads", "event_interval", "global_queue_interval", "max_blocking_threads", "thread_keep_alive_ms")}
+TABLE |= {("compio-knob", "knob", k): L() for k in ("event_interval", "thread_pool_limit")}
+TABLE |= {(rt, "knob", k): L(1, U32) for rt in ("compio-knob", "monoio-knob") for k in ("entries", "cq_entries")}
+TABLE |= {(rt, "knob", "sqpoll_idle_ms"): L(1, U32, special=(0,)) for rt in ("compio-knob", "monoio-knob")}      # 0 = the kernel's default of 1 s
+TABLE |= {("glommio-knob", "knob", k): L() for k in ("spin_before_park_us", "ring_depth", "io_memory_kb", "preempt_timer_us")}
+TABLE |= {("smol", "env", "SMOL_THREADS"): L()} | {("smol", "env", k): L(1, I32) for k in ("ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US")}
+TABLE |= {("uring-fixed", "knob", "entries"): L(1, 4096, pow2=True)}
+
+
+# --- the score ---
+def evaluate(runs, trials):
+    """{trial: Result} of every setup of the round. The p99 ratios and verdicts are those of the reports, per host, Holm over all setups of the round per pass."""
+    if sorted(runs) != HOSTS: die(f"the rule needs both hosts, each on its own and never pooled; got {sorted(runs)}")
+    base, per = r3.bases(trials, "this round"), {}
+    for h in HOSTS:
+        cell = collections.defaultdict(list)
+        for (lb, tr, w, _), x in runs[h].rows.items(): cell[lb, tr, w].append(x)
+        fam = {(lb, t.name, w): (cell[lb, t.name, w], cell[lb, base[t.rt].name, w]) for t in trials.values() if t is not base[t.rt] for lb in PASSES for w in r4.planned(t.rt)}
+        per[h] = {r["key"]: r for r in v.verdicts(fam)}
+    out = {}
+    for t in trials.values():
+        if t is base[t.rt]: continue
+        wl = r4.planned(t.rt); rows = [[per[h][lb, t.name, w]["ratio"] for w in wl] for h in HOSTS for lb in PASSES]
+        score = None if any(x is None for row in rows for x in row) else round(max(math.exp(sum(map(math.log, row)) / len(row)) for row in rows), 3)
+        worse = [(lb, w) for lb in PASSES for w in wl if all(per[h][lb, t.name, w]["verdict"] == "WORSE" for h in HOSTS)]
+        out[t.name] = Result(t.name, t.rt, score, worse, len(r3.changes(t, base[t.rt])))
+    return out
+
+
+def ranked(res, rt, base):
+    """The setups of a runtime that can be picked, with the defaults as a setup of score 1, best first: score, fewer settings, name."""
+    ok = [r for r in res.values() if r.rt == rt and r.score is not None and not r.worse]
+    return sorted([*ok, Result(base, rt, 1.0, [], 0)], key=lambda r: (r.score, r.nset, r.name))
+
+
+# --- the next values ---
+def num(kind, x):
+    try: y = json.loads(x) if kind == "knob" else int(x)
+    except (TypeError, ValueError): return None
+    return y if isinstance(y, int) and not isinstance(y, bool) else None
+
+
+def tested_values(files, rt):
+    """{(kind, key): {numbers}} named in any trials file so far, for one runtime. A default nobody named is not in it."""
+    out = collections.defaultdict(set)
+    for ts in files:
+        for t in ts.values():
+            for k, x in t.flat.items():
+                if t.rt == rt and k[0] != "binary" and num(k[0], x) is not None: out[k].add(num(k[0], x))
+    return out
+
+
+def mid(x, y, pow2):
+    """Halfway between x and y on the log scale, rounded half up, worked out in integers."""
+    if pow2: return 2 ** ((x.bit_length() + y.bit_length() - 1) // 2)
+    p = x * y; r = math.isqrt(p); return r + (4 * p >= 4 * r * r + 4 * r + 1)
+
+
+def neighbours(rt, middle, tested):
+    """[(setting, value)] new values one below and one above each number of a setup; middle: {setting: value text}, tested: {setting: {numbers}}."""
+    out = []
+    for k, text in sorted(middle.items()):
+        lim = TABLE.get((rt, *k)); x = num(k[0], text) if lim and text is not None else None
+        if x is None or x in lim.special: continue
+        seen = {y for y in tested.get(k, ()) if y not in lim.special} | {x}; low, up = [y for y in seen if y < x], [y for y in seen if y > x]
+        below = mid(x, max(low), lim.pow2) if low else (x // 2 if lim.pow2 else (x + 1) // 2) if lim.lo is not None else None      # at the edge: half, double
+        above = mid(x, min(up), lim.pow2) if up else 2 * x if lim.hi is not None else None
+        out += [(k, c) for c in (below, above) if c is not None and c not in seen and (lim.lo is None or c >= lim.lo) and (lim.hi is None or c <= lim.hi)]
+    return sorted(set(out))
+
+
+def clash(rt, c, known):
+    """Why a setup cannot be run, or "". A value no trial has is judged through its setting: sqpoll_idle_ms 10 is held to what sqpoll_idle_ms 100 was."""
+    ks = {k for k, x in c.items() if x is not None}; ch = r3.settings(known)
+    on = [n for n, s in ch.items() if known[n].rt == rt and s and {k for k, x in s.items() if x is not None} <= ks]
+    return next((f"{a} and {b} cannot be combined: {why}" for a, b, why in r3.incompatible(known) if a in on and b in on), "")
+
+
+# --- the files ---
+def check(kind, text, where, earlier):
+    """Stops with the reason when the file should not be given to a host. earlier: the trials of rounds 1 and 2, then those of the rounds after."""
+    known = earlier[0]; mine = r3.parse(text, where); base = r3.bases(mine, where); old = r3.bases(known, "rounds 1 and 2")
+    if not mine: die(f"{where}: no trials")
+    for t in mine.values():
+        if t.flat["binary", ""] not in r3.BINARIES: die(f"{where}: {t.name}: the hosts do not build the binary {t.flat['binary', '']}")
+    for rt, b in base.items():
+        if rt not in old or b.flat != old[rt].flat: die(f"{where}: {b.name} is not the base that rounds 1 and 2 ran for {rt}")
+        s, tv = r4.short(b), tested_values(earlier, rt); ch = {t.name: r3.changes(t, b) for t in mine.values() if t.rt == rt}; texts = {(k, x) for ts in earlier for t in ts.values() if t.rt == rt for k, x in t.flat.items()}
+        middles = {f"{s}-best", *([f"{s}-combined"] if kind == "round5" else [])}
+        if f"{s}-best" not in ch: die(f"{where}: {s} needs the trial {s}-best")
+        for name, c in ch.items():
+            if name == b.name: continue
+            if clash(rt, c, known): die(f"{where}: {name}: {clash(rt, c, known)}")
+            if name in middles:
+                if any(x is not None and (k, x) not in texts for k, x in c.items()): die(f"{where}: {name} holds a value that no trial so far has")
+                continue
+            p = next((m for m in sorted(middles) if name.startswith(m + "-") and m in ch), None)
+            if p is None: die(f"{where}: {name} is not a trial of {kind}: it is {s}-base, {s}-best{', ' + s + '-combined' if kind == 'round5' else ''} or a neighbour of one")
+            diff = [k for k in {*c, *ch[p]} if c.get(k) != ch[p].get(k)]
+            if len(diff) != 1: die(f"{where}: {name} must differ from {p} in exactly one setting, not {len(diff)}")
+            k = diff[0]; lim = TABLE.get((rt, *k)); x = num(k[0], c.get(k)); seen = tv.get(k, set()) | {num(k[0], ch[p].get(k))}
+            if lim is None or x is None or x in lim.special: die(f"{where}: {name}: {k[1]} is not a number that gets new values")
+            if x in seen: die(f"{where}: {name}: the value {x} of {k[1]} is already tested")
+            if (lim.lo is not None and x < lim.lo) or (lim.hi is not None and x > lim.hi) or (lim.pow2 and x & (x - 1)): die(f"{where}: {name}: {x} is outside what {k[1]} allows")
+            if (x > max(seen) and lim.hi is None) or (x < min(seen) and lim.lo is None): die(f"{where}: {name}: {x} is beyond the tested range of {k[1]}, and nothing in this repo shows the runtime accepts it")
+    want = sorted(f"{t.name}|{base[t.rt].name}" for t in mine.values() if t is not base[t.rt])
+    if sorted(r4.links(text)) != want: die(f"{where}: the contrasts are not the registered ones: every trial against its base")
+
+
+def note(r, top):
+    if r.score is None: return "no score: a cell has fewer than 5 runs, so it cannot be picked"
+    if r.worse: return "cannot be picked: WORSE than the defaults on both hosts in " + ", ".join(f"{w} {lb}" for lb, w in r.worse)
+    return "best" if r.name == top else ""
+
+
+def make(a):
+    r5 = a.verb == "make-round5"; n = 4 if r5 else 3; where = getattr(a, f"round{n}_trials"); used = []
+    for f in (a.out, a.decisions):
+        if os.path.exists(f): die(f"{f} exists; move it away first, so that an old file is never taken for a new one")
+    if os.path.abspath(a.out) == os.path.abspath(a.decisions): die("--out and --decisions are one file")
+    known = r3.known([a.round1_trials, a.round2_trials]); earlier = [known]; used += [("round 1 trials", a.round1_trials), ("round 2 trials", a.round2_trials)]
+    if r5: t3 = r3.read(a.round3_trials); r3.check(t3, a.round3_trials, known); earlier.append(r3.parse(t3, a.round3_trials)); used.append(("round 3 trials", a.round3_trials))
+    text = r3.read(where); cur = r3.parse(text, where); used.append((f"round {n} trials", where))
+    if r5: check("round4", text, where, earlier)
+    else: r3.check(text, where, known)
+    res = evaluate(r4.read_run(getattr(a, f"round{n}_run"), n, cur, used), cur); allt = [*earlier, cur]; base, bk = r3.bases(cur, where), r3.bases(known, "rounds 1 and 2")
+    measured = {(t.rt, tuple(sorted((k, x) for k, x in r3.changes(t, bk[t.rt]).items() if x is not None))) for ts in allt for t in ts.values()}
+    body, want, dec, fin = [], [], [], []
+    for rt, b in sorted(base.items(), key=lambda kv: kv[1].name):
+        s = r4.short(b); rank = ranked(res, rt, b.name); top = rank[0]
+        dec += [f"## {s}", "", "| setup | score | note |", "|---|---|---|", f"| {b.name} | 1.000 | defaults |",
+                *(f"| {r.name} | {'-' if r.score is None else format(r.score, '.3f')} | {note(r, top.name)} |" for r in sorted(res.values(), key=lambda r: r.name) if r.rt == rt), ""]
+        if top.name == b.name: fin.append(f"{s}: defaults: the defaults are best, so {s} stops and keeps its defaults"); continue
+        topc = r3.changes(cur[top.name], b); combined, parent, extra = None, "best", ""
+        if r5:
+            best = res.get(f"{s}-best")
+            if best in rank:         # the middle setup, measured again, can be picked: what improved on it is combined (reading: improved = a better score than it, at 3 digits)
+                bc, pick = r3.changes(cur[best.name], b), {}
+                for r in rank:
+                    if r.name.startswith(f"{s}-best-") and r.score < best.score:
+                        c = r3.changes(cur[r.name], b); k = next(k for k in c if c[k] != bc.get(k)); pick[k] = min(pick.get(k, r), r, key=lambda y: (y.score, y.nset, y.name))   # two values of one setting: the better
+                combined = {**bc, **{k: r3.changes(cur[r.name], b)[k] for k, r in pick.items()}} if pick else None
+                if combined == topc: combined = None
+            else: extra = f"; {s}-best cannot be picked, so {top.name} takes its place and nothing is combined"
+        middle = combined or topc; parent = "combined" if combined else "best"; nb = neighbours(rt, middle, tested_values(allt, rt))
+        if not nb and (rt, tuple(sorted((k, x) for k, x in middle.items() if x is not None))) in measured:
+            fin.append(f"{s}: {top.name}: no new value is left and the middle setup has been measured, so {s} stops and keeps {top.name}{extra}"); continue
+        new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb)]
+        body += [b.raw, *(r3.line(name, b, c) for name, c in new)]; want += [f"{name}|{b.name}" for name, _ in new]
+        fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}; best so far {top.name}{extra}")
+    sha = []
+    for label, f in used:
+        with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")
+    made = [f"Made by scripts/finetune_trials.py {a.verb}. The rules are those of docs/feedback-rounds.md.", *sha]
+    out = "\n".join([f"# {l}" for l in [f"Round {n} of the feedback loop, trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *fin]] + body + [f"# contrast: {x}" for x in want]) + "\n"
+    if body: check("round5" if r5 else "round4", out, "the file made", allt)
+    with open(a.decisions, "x") as fh: fh.write("\n".join([f"# Decisions: finetune_trials.py {a.verb}", "", *(f"- {l}" for l in made + fin), "", *dec]) + "\n")
+    if body:
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, "x") as fh: fh.write(out)
+    print("\n".join([*fin, *([f"{a.out}: {len([l for l in body if l])} trials"] if body else [])]))
+
+
+def main(argv):
+    p = argparse.ArgumentParser(allow_abbrev=False); sub = p.add_subparsers(dest="verb", required=True)
+    for verb in ("make-round4", "make-round5", "check"):
+        m = sub.add_parser(verb, allow_abbrev=False)
+        if verb == "check": m.add_argument("kind", choices=("round4", "round5")); m.add_argument("file")
+        else: m.add_argument("--out", required=True); m.add_argument("--decisions", required=True)
+        m.add_argument("--round1-trials", default=r3.KNOWN[0]); m.add_argument("--round2-trials", default=r3.KNOWN[1]); m.add_argument("--round3-trials")
+        m.add_argument("--round4-trials"); m.add_argument("--round3-run"); m.add_argument("--round4-run")
+    a = p.parse_args(argv)
+    need = {"make-round4": ("round3_run", "round3_trials"), "make-round5": ("round3_trials", "round4_run", "round4_trials"), "check": ("round3_trials",)}[a.verb]
+    for k in need:
+        if not getattr(a, k): die(f"--{k.replace('_', '-')} is needed")
+    if a.verb != "check": return make(a)
+    earlier = [r3.known([a.round1_trials, a.round2_trials]), r3.parse(r3.read(a.round3_trials), a.round3_trials)]
+    if a.kind == "round5":
+        if not a.round4_trials: die("--round4-trials is needed")
+        earlier.append(r3.parse(r3.read(a.round4_trials), a.round4_trials))
+    check(a.kind, r3.read(a.file), a.file, earlier)
+
+
+if __name__ == "__main__": main(sys.argv[1:])
