@@ -6,7 +6,7 @@ Several hosts (files under host-<i>/ folders) each get their own table and chart
 Cells group by (label,trial,workload): labels are never pooled. CI = seeded bootstrap of whole-run medians, n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory.
 p99.9 is n/a when any run has <100000 samples (timer1ms at 10s is usually n/a); Header host/vCPU is derived from the host column."""
 import csv, hashlib, html, os, random, re, statistics, sys
-from round2_verdict import ADDED, host_order, hosts
+from round2_verdict import ADDED, host_order, hosts, round_name
 def opt(a, k, d): return a[a.index(k)+1] if k in a else d
 def plan(path):
     act, nr = [], []
@@ -90,8 +90,8 @@ def main(a):
     h = hashlib.sha256(b"".join(open(f, "rb").read() for f in idx)).hexdigest()[:12]
     by_host = {k: by_host[k][0] for k in host_order(by_host)} or {"": []}; many = len(by_host) > 1
     cells = {k: build(rows, act, nr, wls, reps) for k, rows in by_host.items()}
-    t = f"# Round-2 percentiles per host: {len(by_host)} hosts\n\n{ADDED}\n\n" if many else ""
-    t += "\n".join(report(rows, cells[k], f"## {k}:" if many else "# Round-2 percentiles", h, reps, base) for k, rows in by_host.items())
+    t = f"# {round_name(tf)} percentiles per host: {len(by_host)} hosts\n\n{ADDED}\n\n" if many else ""
+    t += "\n".join(report(rows, cells[k], f"## {k}:" if many else f"# {round_name(tf)} percentiles", h, reps, base) for k, rows in by_host.items())
     print(t)
     if out:
         os.makedirs(out, exist_ok=True)

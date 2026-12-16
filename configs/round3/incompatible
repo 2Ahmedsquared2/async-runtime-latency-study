@@ -1,0 +1,41 @@
+# Pairs of settings of one runtime that scripts/round3_trials.py does not put in one combination: runtime|trial A|trial B|reason
+# runtime is the third column of the trials files. A trial stands for what it changes, so it also covers the same change under another name.
+# Two values of one setting (tokio-workers1 and tokio-workers2) are not listed: round3_trials.py never puts both in one line.
+# A reason starts with who says no:
+#   "the code refuses it"    the binary exits 2. tests/round3_combos.rs checks these words against the binary for every pair.
+#   "the kernel refuses it"  the binary takes it and the ring setup fails (exit 3). Linux 6.1, the kernel line of the hosts; read in the
+#                            source, not run: https://github.com/torvalds/linux/blob/v6.1/io_uring/io_uring.c
+#   "no effect"              both are taken, and one of the two then changes nothing.
+#   "not measurable"         both take effect, and one workload can then not be compared.
+# smol, compio-knob and glommio-knob have no such pair; uring-fixed has one setting. scripts/round3_combo_check.sh runs all others on Linux.
+#
+# Not a pair of one runtime, so not checked here: on `wake`, tokio-pinned is not set beside glommio-pin1 or compio-pin1
+# (docs/round2-second-run.md, "The wake notifier and a pinned tokio"). That is for whoever writes the comparison between runtimes.
+tokio-knob|tokio-ct|tokio-workers1|no effect: worker_threads does nothing on a current_thread runtime (tokio 1.54.1 src/runtime/builder.rs:546; set at src/tuned_rt.rs:42)
+tokio-knob|tokio-ct|tokio-workers2|no effect: worker_threads does nothing on a current_thread runtime (tokio 1.54.1 src/runtime/builder.rs:546; set at src/tuned_rt.rs:42)
+tokio-knob|tokio-ct|tokio-workers4|no effect: worker_threads does nothing on a current_thread runtime (tokio 1.54.1 src/runtime/builder.rs:546; set at src/tuned_rt.rs:42)
+tokio-knob|tokio-ct|tokio-pinned|no effect: src/tuned_rt.rs:63 pins in on_thread_start, which tokio calls only in threads of its blocking pool (tokio 1.54.1 src/runtime/blocking/pool.rs:758); a current_thread runtime runs on the calling thread, which stays unpinned
+# The three below are taken by the code and both settings take effect; only `wake` is spoiled.
+tokio-knob|tokio-pinned|tokio-workers1|not measurable: with fewer tokio workers pinned than there are CPUs, the wake notifier may share a CPU with a worker while others are free, because src/placement.rs:21 takes out only the CPUs of the calling thread (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+tokio-knob|tokio-pinned|tokio-workers2|not measurable: with fewer tokio workers pinned than there are CPUs, the wake notifier may share a CPU with a worker while others are free, because src/placement.rs:21 takes out only the CPUs of the calling thread (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+tokio-knob|tokio-pinned|tokio-workers4|not measurable: with fewer tokio workers pinned than there are CPUs, the wake notifier may share a CPU with a worker while others are free, because src/placement.rs:21 takes out only the CPUs of the calling thread (docs/round2-second-run.md, "The wake notifier and a pinned tokio")
+monoio-knob|monoio-sqpoll|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
+monoio-knob|monoio-sqpoll1|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
+monoio-knob|monoio-sqpoll100|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
+monoio-knob|monoio-sqpoll|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
+monoio-knob|monoio-sqpoll1|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
+monoio-knob|monoio-sqpoll100|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
+monoio-knob|monoio-coop|monoio-defer|no effect: COOP_TASKRUN only picks how the task is notified (io_uring.c:3476, used at 1148), and with DEFER_TASKRUN completion work goes to the ring's own list before that (io_uring.c:1136)
+monoio-knob|monoio-defer|monoio-singleissuer|no effect: defer_taskrun already sets SINGLE_ISSUER (src/adapters.rs:99), so single_issuer adds nothing
+# The legacy driver is epoll, so there is no ring for these to act on.
+monoio-knob|monoio-legacy|monoio-sqpoll|the code refuses it: src/adapters.rs:107, sqpoll_idle_ms applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-sqpoll1|the code refuses it: src/adapters.rs:107, sqpoll_idle_ms applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-sqpoll100|the code refuses it: src/adapters.rs:107, sqpoll_idle_ms applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-coop|the code refuses it: src/adapters.rs:107, coop_taskrun applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-defer|the code refuses it: src/adapters.rs:107, defer_taskrun applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-singleissuer|the code refuses it: src/adapters.rs:107, single_issuer applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-cq4096|the code refuses it: src/adapters.rs:107, cq_entries applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-entries64|the code refuses it: src/adapters.rs:107, entries applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-entries256|the code refuses it: src/adapters.rs:107, entries applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-entries4096|the code refuses it: src/adapters.rs:107, entries applies only to driver=uring
+monoio-knob|monoio-legacy|monoio-timerfd|the code refuses it: src/adapters.rs:107, timer applies only to driver=uring

@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Round-1 and round-2 launcher, detached. Verbs:
+# Launcher of rounds 1 to 4 and of the comparison between runtimes (cmp), detached. Verbs:
 #   plan (default)  print plan and cost; touches nothing
 #   launch          start HOSTS instances (needs CONFIRM_LAUNCH=yes AND Ahmed's approval, AWS-1), write state, return
 #   status          instance states, per-host DONE, budget summed across hosts; over budget -> teardown
-#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/; an incomplete one goes to partial-host-<i>/ (exit 2);
+#   collect         download every host block (s3://BUCKET/RUN_ID/host-<i>/) into results/round<ROUND>/RUN_ID/ (cmp: results/comparison/); an incomplete one goes to partial-host-<i>/ (exit 2);
 #                   the number of hosts launched goes to hosts_launched there
 #   teardown        terminate every instance tagged with RUN_ID
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
 # Env: AWS_REGION (launch, and teardown with no state file; a run keeps the region in its state file, and that one wins),
 #      INSTANCE_PROFILE, RESULTS_BUCKET (best in AWS_REGION, see below), INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
-#      ROUND (2; 1 = configs/round1/screening.trials), PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
+#      ROUND (2; 1 = configs/round1/screening.trials, 3 and 4 = configs/round<N>/trials, cmp = configs/comparison/trials),
+#      rounds 3, 4 and cmp have registered numbers instead of the defaults here (registered, below), and a trials file that
+#      scripts/round3_trials.py must pass; with cmp, host i gets SEED+i, so each host has its own order
+#      PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
 #      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
@@ -22,6 +25,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
 INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
+# A number of the registration: used when NAME is not set, and named (after the checks below) when NAME is set to something else.
+# A launch stops at such a line unless the registration page names it (as_registered).
+DEVIATIONS=""
+registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration, round $ROUND: $1=${!1} (registered: $2)"$'\n'; }
+case "$VERB:${ROUND:-2}" in plan:[34]|launch:[34]|plan:cmp|launch:cmp)
+  n=10; [ "$ROUND" != cmp ] || n=30
+  registered RUNS $n; registered PHASES 2; registered HOSTS 2; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
+  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
+esac
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
 check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { case $1 in RESULTS_BUCKET|AWS_REGION) echo "bad $1" >&2 ;; *) echo "bad $1: '${!1}'" >&2 ;; esac; exit 64; }; }   # those two can come from the private file
@@ -54,7 +66,31 @@ env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-r[12]-[0-9]+-[0-9]+'; }
+check_run_id() { check RUN_ID 'art2-(r[1-4]|cmp)-[0-9]+-[0-9]+'; }
+# ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
+round_files() { check ROUND '([1-4]|cmp)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
+  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;; esac; }
+# Rounds 3, 4 and cmp: the trials file is written after rounds 1 and 2 are read, and the report needs its contrasts.
+trials_ready() { local why name="round $ROUND" py=scripts/round3_trials.py; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
+  no() { echo "REFUSED: $1" >&2; exit 1; }
+  [ -f "$TRIALS" ] || no "$name has no trials file yet: write it with $py after rounds 1 and 2 are read ($TRIALS)"
+  why=$(awk -F'|' '/^# contrast: / {sub(/^# contrast: /, ""); c[++k]=$0; next} $1=="" || /^#/ {next} {on[$1]; n++}
+    END{ if(!n) {print "no active trial"; exit}
+      if(!k) {print "no line \"# contrast: <trial>|<reference trial>\", which the report needs"; exit}
+      for(i=1;i<=k;i++) { if(split(c[i],p,"|")!=2) {print "a contrast that is not <trial>|<reference trial>: " c[i]; exit}
+        for(j=1;j<=2;j++) if(!(p[j] in on)) {print "a contrast with a name that is not an active trial: " p[j]; exit} } }' "$TRIALS")
+  [ -z "$why" ] || no "$TRIALS has $why"
+  [ -f $py ] || no "$py is not there, and it has to check $TRIALS"
+  python3 $py check "$TRIALS" >&2 || no "$py does not pass $TRIALS"; }
+# Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
+# decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
+as_registered() { local f page=docs/round3-registration.md line
+  for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py $page; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done
+  while IFS= read -r line; do
+    [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
+  done <<<"$DEVIATIONS"; }
 ids_by_tag() { aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
   "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text; }
 # Every message names the region: "nothing running" in the wrong one leaves the hosts running and paid for.
@@ -100,12 +136,13 @@ on_origin() { local want=${GIT_SHA:-HEAD} url origin tips tip
 case "$VERB" in
   plan|launch)
     ROUND=${ROUND:-2}; PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
-    check ROUND '[12]'; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
+    round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
       [ -n "${!v:-}" ] || continue
       case $v in MEASURE_S*) check $v "$POS" ;; WORKLOADS) check $v '[a-z0-9 ]*[a-z0-9][a-z0-9 ]*' ;; *) check $v "(0|$POS)" ;; esac
-      PASS="$PASS $v='${!v}'"
+      [ "$ROUND:$v" = cmp:SEED ] || PASS="$PASS $v='${!v}'"   # cmp: one seed per host, below
     done
+    printf %s "$DEVIATIONS" >&2
     if [ -z "${HOURLY_USD:-}" ]; then
       [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "set HOURLY_USD: the default rate is for c7i.2xlarge, not $INSTANCE_TYPE" >&2; exit 64; }
       HOURLY_USD=0.357
@@ -117,7 +154,7 @@ case "$VERB" in
       check MAX_RUN_MIN "$POS"
       [ "$MAX_RUN_MIN" -ge 10 ] && [ "$MAX_RUN_MIN" -le "$CAP_MIN" ] || { echo "bad MAX_RUN_MIN: $MAX_RUN_MIN (10 to $CAP_MIN, the budget's limit)" >&2; exit 64; }
     fi
-    TRIALS=configs/round2/trials; [ "$ROUND" != 1 ] || TRIALS=configs/round1/screening.trials
+    case $ROUND in [12]) ;; *) trials_ready ;; esac
     # The host builds these two binaries and no other (round2_user_data.sh).
     awk -F'|' '$1=="" || /^#/ {next} $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
       print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$TRIALS" >&2
@@ -128,7 +165,7 @@ case "$VERB" in
       for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:m)}
       END{printf "%d %d\n",n,s*k}' "$TRIALS")
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
-    RUN_ID="art2-r$ROUND-$(date +%s)-$$"
+    RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
@@ -139,12 +176,14 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
+    case $ROUND in [12]) ;; *) as_registered ;; esac
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
-      UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
+      S=""; [ "$ROUND" != cmp ] || S=" SEED='$((SEED+i))'"
+      UD=$(mktemp); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS$S"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
       id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
         --tag-specifications "ResourceType=instance,Tags=[{$TAGS},{Key=host-index,Value=$i}]" \
@@ -164,7 +203,7 @@ case "$VERB" in
     echo "done_hosts=$done_n/$HOSTS"
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
-    load_state; out="results/round$ROUND/$RUN_ID"; mkdir -p "$out"; miss=0
+    load_state; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
     echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"
     for ((i=0; i<HOSTS; i++)); do

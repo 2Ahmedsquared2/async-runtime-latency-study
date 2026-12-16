@@ -11,6 +11,10 @@ __pycache__/
 *.pyc
 .round2/
 results/article2/
-# collected round-2 runs, raw and unpacked; only the report is committed
+# collected runs of every round, raw and unpacked; only the round-2 report folder is committed
+/results/round1/*/
 /results/round2/*/
+/results/round3/*/
+/results/round4/*/
+/results/comparison/*/
 !/results/round2/report/

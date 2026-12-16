@@ -168,3 +168,72 @@ def test_flag_before_csv_reads_csv_and_bad_option_exits(tmp_path):
     o = subprocess.run([sys.executable, SCRIPT, "--allow-mixed-commits", f], capture_output=True, text=True, cwd=ROOT)
     assert o.returncode == 0 and "| L | tokio-mimalloc |" in o.stdout, o.stdout[-500:]
     assert subprocess.run([sys.executable, SCRIPT, "--bogus", f], capture_output=True, cwd=ROOT).returncode != 0
+
+
+PLAIN = "a-base|b|ra|\na-all|b|ra|X=1;Y=1\na-all-no-x|b|ra|Y=1\nb-base|b|rb|\nb-all|b|rb|Z=1\n"
+LINKS = "# contrast: a-all|a-base\n# contrast: a-all-no-x|a-all\n# contrast: a-all|b-all\n"
+MEANS = (("a-base", 1.0), ("a-all", 0.7), ("a-all-no-x", 1.0), ("b-base", 1.0), ("b-all", 1.0))
+
+
+def made_up(d, hosts, trials, rnd="round3"):
+    """A made-up run of `hosts` hosts and a trials file in configs/<rnd>; returns what the script prints."""
+    os.makedirs(f"{d}/{rnd}", exist_ok=True); tf = f"{d}/{rnd}/trials"; open(tf, "w").write(trials); fs = []
+    for i in range(hosts):
+        h = f"{d}/run/host-{i}" if hosts > 1 else d
+        os.makedirs(h, exist_ok=True); fs.append(write(h, "index.csv", rows(ts=MEANS)))
+    return cli(fs, tf)
+
+
+def cells(out): return [tuple(x.strip() for x in l.strip("|").split("|")) for l in out.splitlines() if l.startswith("| L |")]
+
+
+def test_explicit_contrasts_are_the_only_tests(tmp_path):
+    # "# contrast: A|B" lines: exactly those pairs, A against B, also across runtimes; b-all against b-base is not tested
+    o = made_up(str(tmp_path), 1, PLAIN + LINKS); assert o.returncode == 0, o.stderr
+    got = {(c[1], c[2]): c for c in cells(o.stdout)}
+    assert {k: c[-1] for k, c in got.items()} == {("a-all", "a-base"): "BETTER", ("a-all-no-x", "a-all"): "WORSE", ("a-all", "b-all"): "BETTER"}, o.stdout
+    assert all(c[7].endswith("(3)") for c in got.values()), o.stdout                          # Holm over the three contrasts of the label
+    assert "explicit contrasts from the trials file" in o.stdout and "its own runtime base" not in o.stdout, o.stdout
+    assert o.stdout.startswith("# Round-3 verdicts") and "pre-registered" not in o.stdout, o.stdout
+
+
+def test_explicit_contrasts_per_host(tmp_path):
+    o = made_up(str(tmp_path), 2, PLAIN + LINKS); assert o.returncode == 0, o.stderr
+    head, *hosts = o.stdout.split("\n## host-"); assert len(hosts) == 2 and all(len(cells(h)) == 3 for h in hosts), o.stdout
+    assert head.startswith("# Round-3 verdicts per host: 2 hosts, exploratory\n") and "xplicit contrasts from the trials file" in head, head
+
+
+def test_explicit_contrasts_take_the_round_from_the_folder(tmp_path):
+    for rnd, title in (("round4", "# Round-4 verdicts"), ("comparison", "# Comparison verdicts")):
+        o = made_up(str(tmp_path), 1, PLAIN + LINKS, rnd); assert o.stdout.startswith(title), o.stdout + o.stderr
+
+
+def test_explicit_contrasts_do_not_need_one_base_per_runtime(tmp_path):
+    o = made_up(str(tmp_path), 1, "a-base|b|ra|\na2-base|b|ra|\na-all|b|ra|X=1\n# contrast: a-all|a-base\n")
+    assert o.returncode == 0 and len(cells(o.stdout)) == 1, o.stdout + o.stderr
+
+
+def test_broken_explicit_contrast_is_an_error(tmp_path):
+    for bad, why in (("# contrast: a-all|nope", "nope"), ("# NOT RUN (x): a-off|b|ra|X=2\n# contrast: a-off|a-base", "a-off"),
+                     ("# contrast: a-all", "a-all"), ("# contrast:a-all|a-base", "contrast:"), ("# contrast: a-all|a-base|b-all", "b-all"),
+                     ("# contrast: a-all|a-all", "itself"), ("# contrast: a-all|a-base\n# contrast: a-all|a-base", "twice")):
+        o = made_up(str(tmp_path), 1, PLAIN + bad + "\n")
+        assert o.returncode != 0 and why in o.stderr and "Traceback" not in o.stderr, (bad, o.stdout, o.stderr)
+
+
+def test_without_contrast_lines_the_report_is_the_same_bytes_as_before(tmp_path):
+    # The fixture is what the script printed at d8766f4, before it knew contrast lines
+    d = os.path.join(ROOT, "tests", "fixtures", "round2_verdict")
+    for hosts in (1, 2):
+        o = made_up(str(tmp_path / str(hosts)), hosts, PLAIN, "round2"); assert o.returncode == 0, o.stderr
+        with open(f"{d}/no_contrasts_{hosts}_host.md") as fh: assert o.stdout == fh.read()
+
+
+def test_every_round_has_its_own_title_without_contrast_lines_too(tmp_path):
+    import round2_analysis as an
+    for rnd, title in (("round1", "Round-1"), ("round2", "Round-2"), ("round3", "Round-3"), ("round4", "Round-4"), ("comparison", "Comparison"), ("other", "Round-2")):
+        o = made_up(str(tmp_path / rnd / "2"), 2, PLAIN, rnd); assert o.stdout.startswith(f"# {title} verdicts per host: 2 hosts, exploratory\n"), o.stdout + o.stderr
+        o = made_up(str(tmp_path / rnd / "1"), 1, PLAIN, rnd).stdout.splitlines()[0]
+        # One host: rounds 1 and 2 print the frozen heading; a later round is not what was pre-registered there
+        assert o == (f"# {title} verdicts" if title[-1] not in "12" else "# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)"), o
+        assert an.round_name(f"configs/{rnd}/trials") == title

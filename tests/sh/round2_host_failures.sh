@@ -69,7 +69,7 @@ for c in $STUBS; do [ "$(PATH="$q/bin:$PATH" command -v "$c")" = "$q/bin/$c" ] |
 host() {
   rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
   echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
-  boot "$q/ud.local" PHASES=1 "$@"
+  boot "${UD:-$q/ud.local}" PHASES=1 "$@"
 }
 boot() {
   local ud=$1; shift
@@ -259,6 +259,28 @@ said DONE NoCredentials || fail "failed upload, no credentials: $(leak) $(why)"
 host FAIL='^aws .*/DONE' AWS_ERR='upload failed: ../x to s3://b/r/host-0/DONE (b) something new'
 said DONE 'unknown [(]aws exit 9[)]' || fail "failed upload, unknown error: $(leak) $(why)"
 sysfs; host PHASES=2; boot2; [ -z "$(leak)" ] || fail "B18: second boot: $(leak)"
+
+# Rounds 3, 4 and cmp: each has its own trials file and results folder, in both boots, and what comes back goes through collect and the
+# real report scripts. The tmp folder of each is the one of the mock host.
+cp -R configs "$q/col/"; line3='target/release/async-runtime-latency|tokio-knob|A=1'
+for c in 3:round3 4:round4 cmp:comparison; do
+  r=${c%%:*}; dir=${c#*:}; tf=configs/$dir/trials; UD=$q/ud.$dir; sed "s/ ROUND=1 / ROUND=$r /" "$q/ud.local" > "$UD"
+  for w in repo col; do mkdir -p "$q/$w/configs/$dir"; printf '%s\n' "# contrast: tokio-$dir|tokio-base" "tokio-base|$line3" "tokio-$dir|$line3" > "$q/$w/$tf"; done
+  sysfs; host PHASES=2; part1=$(tar tzf "$q/host/s3/phase1.tgz" 2>/dev/null || true); boot2
+  done_is 0 && grep -qx "results/$dir/index.csv" <<< "$part1" && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "round $r: two boots: $(why)"
+  [ "$(tar xzOf "$q/host/s3/phase2.tgz" "results/$dir/index.csv" 2>/dev/null | grep -cE "^$dir,aws-(un)?pinned,tokio-(base|$dir),")" = 4 ] || fail "round $r: rows of both phases and both of its trials"
+  [ -s "$q/host/s3/trials/aws-pinned/tokio-$dir/spawn/rep1.json" ] && tar tzf "$q/host/s3/partial.tgz" | grep -qx "results/$dir/tune.txt\|results/$dir/status.txt" || fail "round $r: trial uploads: $(cd "$q/host/s3" && find . -type f | tr '\n' ' ')"
+  printf 'RUN_ID=art2-x\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=%s\nPHASES=2\n' "$r" > "$q/col/.round2/art2-x.state"
+  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=art2-x STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 &&
+    bash "$q/col/scripts/round2_all.sh" "results/$dir/art2-x" >> "$q/col/log" 2>&1 || fail "round $r: collect and report: $(tail -3 "$q/col/log")"
+  for l in aws-unpinned aws-pinned; do grep -q "^| $l | tokio-$dir | tokio-base | spawn | 1/1 " "$q/col/results/$dir/art2-x/report/VERDICTS.md" 2>/dev/null || fail "round $r: $l is not in the report"; done
+done
+# A ROUND the host does not know, or none at all: nothing is measured, the log says why, and the host goes down with DONE.
+for r in 7 '' 'cmp2'; do
+  UD=$q/ud.odd; sed "s/ ROUND=1 / ROUND=$r /" "$q/ud.local" > "$UD"; host
+  done_is 64 && ran '^shutdown -h now$' && ! ran '^(dnf|git|cargo)' && [ ! -s "$q/host/runs" ] && grep -qF "round2: unknown ROUND '$r'" "$q/host/log" || fail "ROUND='$r' on the host: $(why)"
+done
+UD=""
 
 # B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
 printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec sleep 20\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$5"\n' > "$q/hang"; chmod +x "$q/hang"
