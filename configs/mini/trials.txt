@@ -1,0 +1,6 @@
+# name|binary|runtime|env  (one design change per mini step; busypoll = no-runtime floor)
+busypoll-base|./target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":1}
+mini-s1|./target/release/async-runtime-latency|mini|MINI_STEP=1
+mini-s2|./target/release/async-runtime-latency|mini|MINI_STEP=2;MINI_CORE=1
+mini-s3|./target/release/async-runtime-latency|mini|MINI_STEP=3;MINI_CORE=1
+mini-s4|./target/release/async-runtime-latency|mini|MINI_STEP=4;MINI_CORE=1

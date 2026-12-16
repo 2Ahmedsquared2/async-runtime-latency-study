@@ -1,5 +1,5 @@
 use hdrhistogram::Histogram;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,10 +9,76 @@ pub struct Uneven { pub measured: Histogram<u64>, pub censored: Histogram<u64> }
 
 /// Probe period for `uneven`.
 const PROBE_PERIOD: Duration = Duration::from_micros(100);
+/// TCP_NODELAY for echo_tokio and echo_smol, on both ends of the connection like every other
+/// runtime's echo (knob "nodelay"; default true = harness baseline).
+pub static NODELAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Extra socket options for echo_smol, set from ARL_SMOL_* env vars (0 = leave default).
+pub static SMOL_RCVBUF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_SNDBUF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_BUSY_POLL_US: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SMOL_QUICKACK: AtomicBool = AtomicBool::new(false);
+
+fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let set = |level, opt, v: libc::c_int| {
+        // SAFETY: valid fd, pointer to a live c_int of the declared size.
+        let r = unsafe { libc::setsockopt(s.as_raw_fd(), level, opt, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        if r != 0 {
+            // SO_BUSY_POLL above net.core.busy_poll needs CAP_NET_ADMIN (run as root).
+            eprintln!("setsockopt {opt}: {}", std::io::Error::last_os_error());
+            std::process::exit(2);
+        }
+    };
+    for (opt, v) in [(libc::SO_RCVBUF, SMOL_RCVBUF.load(Relaxed)), (libc::SO_SNDBUF, SMOL_SNDBUF.load(Relaxed)), (libc::SO_BUSY_POLL, SMOL_BUSY_POLL_US.load(Relaxed))] {
+        if v > 0 { set(libc::SOL_SOCKET, opt, v); }
+    }
+    if SMOL_QUICKACK.load(Relaxed) { smol_quickack(s); }
+}
+
+/// Re-arm only TCP_QUICKACK (one setsockopt), so the per-iteration call does not
+/// also reset buffer and busy-poll options inside the timed region.
+fn smol_quickack<S: std::os::fd::AsRawFd>(s: &S) {
+    let v: libc::c_int = 1;
+    // SAFETY: valid fd, pointer to a live c_int of the declared size.
+    let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_QUICKACK, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    if r != 0 { eprintln!("setsockopt TCP_QUICKACK: {}", std::io::Error::last_os_error()); std::process::exit(2); }
+}
+
+/// Highest value a histogram keeps: 60 s.
+pub const TOP_NS: u64 = 60_000_000_000;
 
 /// Histogram helper: 1 ns .. 60 s, 3 significant figures.
 pub fn hist() -> Histogram<u64> {
-    Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap()
+    Histogram::new_with_bounds(1, TOP_NS, 3).unwrap()
+}
+
+/// Record a sample taken in a [`hist`]. One above 60 s (a frozen host) counts as 60 s instead of
+/// ending the run; `Out::capped_count` shows it. Not `saturating_record`: the histogram really
+/// reaches about 68.7 s, so 62 s would be kept as 62 s and 70 s as the top.
+pub fn record_ns(h: &mut Histogram<u64>, ns: u64) {
+    h.record(ns.clamp(1, TOP_NS)).unwrap();
+}
+
+/// Timer wake-ups before the requested time, in the recorded part of the run (`early_wakeups` in
+/// the JSON of timer cells). Set to 0 after the warm-up.
+pub static EARLY_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+
+/// How late a timer of `d` fired. An early one is recorded as 0 (kept as 1 ns by [`record_ns`]),
+/// the same as one exactly on time, so it is also counted in `early`.
+pub fn timer_late_ns(elapsed: Duration, d: Duration, early: &AtomicU64) -> u64 {
+    if elapsed < d { early.fetch_add(1, Ordering::Relaxed); }
+    elapsed.saturating_sub(d).as_nanos() as u64
+}
+
+/// Start smol's own threads: its pool starts on the first `spawn`, the `async-io` thread on the
+/// first use of the reactor. A thread inherits the mask of the thread that starts it, so call
+/// this before pinning the block_on thread.
+pub fn start_smol_threads() {
+    smol::block_on(async {
+        smol::spawn(async {}).await;
+        smol::Timer::after(Duration::from_millis(1)).await;
+    });
 }
 
 /// Deterministic xorshift32; returns values in `[1_000, 5_000_000]` ns (1 µs .. 5 ms).
@@ -46,7 +112,7 @@ pub async fn fanout_tokio(n: usize, dur: Duration) -> Histogram<u64> {
         for handle in handles {
             let _ = handle.await;
         }
-        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
+        record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     h
 }
@@ -88,14 +154,14 @@ pub async fn uneven_tokio(dur: Duration) -> Uneven {
         if Instant::now() >= start + dur {
             let now = Instant::now();
             while start + PROBE_PERIOD * k < start + dur {
-                c.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                record_ns(&mut c, now.duration_since(start + PROBE_PERIOD * k).as_nanos() as u64);
                 k += 1;
             }
             break;
         }
         tokio::time::sleep_until(due.into()).await;
         let _ = tokio::spawn(async {}).await;
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        record_ns(&mut h, due.elapsed().as_nanos() as u64);
         k += 1;
     }
 
@@ -118,7 +184,7 @@ pub async fn fanout_smol(n: usize, dur: Duration) -> Histogram<u64> {
         for handle in handles {
             handle.await;
         }
-        h.record(t.elapsed().as_nanos().max(1) as u64).unwrap();
+        record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     h
 }
@@ -158,7 +224,7 @@ pub async fn uneven_smol(dur: Duration) -> Uneven {
         if Instant::now() >= start + dur {
             let now = Instant::now();
             while start + PROBE_PERIOD * k < start + dur {
-                c.record(now.duration_since(start + PROBE_PERIOD * k).as_nanos().max(1) as u64).unwrap();
+                record_ns(&mut c, now.duration_since(start + PROBE_PERIOD * k).as_nanos() as u64);
                 k += 1;
             }
             break;
@@ -167,7 +233,7 @@ pub async fn uneven_smol(dur: Duration) -> Uneven {
             smol::Timer::at(due).await;
         }
         smol::spawn(async {}).await;
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
+        record_ns(&mut h, due.elapsed().as_nanos() as u64);
         k += 1;
     }
 
@@ -177,45 +243,50 @@ pub async fn uneven_smol(dur: Duration) -> Uneven {
     Uneven { measured: h, censored: c }
 }
 
-/// Echo round trips of `size` bytes over loopback TCP on the current Tokio runtime.
-pub async fn echo_tokio(size: usize, dur: Duration) -> Histogram<u64> {
+/// Echo round trips of `size` bytes over loopback TCP on the current Tokio runtime:
+/// `warm` unrecorded, then `meas` recorded, on one connection.
+pub async fn echo_tokio(size: usize, warm: Duration, meas: Duration) -> Histogram<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.set_nodelay(NODELAY.load(Ordering::Relaxed));
         let mut b = vec![0u8; size];
         while s.read_exact(&mut b).await.is_ok() {
             if s.write_all(&b).await.is_err() { break; }
         }
     });
     let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let _ = c.set_nodelay(true);
+    let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
     let mut b = vec![1u8; size];
-    let mut h = hist();
-    let start = Instant::now();
-    // Fixed schedule: round trip k is due at start + k*100 µs; latency is measured
-    // from the due time so a slow round trip cannot hide the backlog behind it.
-    let mut k: u32 = 0;
-    loop {
-        let due = start + PROBE_PERIOD * k;
-        if due >= start + dur { break; }
-        tokio::time::sleep_until(due.into()).await;
+    // A3: closed loop, identical to every other runtime's echo (adapters.rs, main.rs
+    // workloads!): write, read back, record the round trip. No timer pacing.
+    let end = Instant::now() + warm;
+    while Instant::now() < end {
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
-        k += 1;
+    }
+    let mut h = hist();
+    let end = Instant::now() + meas;
+    while Instant::now() < end {
+        let t = Instant::now();
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     h
 }
 
-/// Echo round trips of `size` bytes over loopback TCP on the current smol executor.
-pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
+/// Echo round trips of `size` bytes over loopback TCP on the current smol executor:
+/// `warm` unrecorded, then `meas` recorded, on one connection.
+pub async fn echo_smol(size: usize, warm: Duration, meas: Duration) -> Histogram<u64> {
     use futures_lite::{AsyncReadExt, AsyncWriteExt};
     let l = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     smol::spawn(async move {
         let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.set_nodelay(NODELAY.load(Ordering::Relaxed));
         let mut b = vec![0u8; size];
         while s.read_exact(&mut b).await.is_ok() {
             if s.write_all(&b).await.is_err() { break; }
@@ -223,22 +294,26 @@ pub async fn echo_smol(size: usize, dur: Duration) -> Histogram<u64> {
     })
     .detach();
     let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
-    let _ = c.set_nodelay(true);
+    let _ = c.set_nodelay(NODELAY.load(std::sync::atomic::Ordering::Relaxed));
+    smol_sockopts(&c);
+    let quickack = SMOL_QUICKACK.load(std::sync::atomic::Ordering::Relaxed);
     let mut b = vec![1u8; size];
-    let mut h = hist();
-    let start = Instant::now();
-    // Fixed schedule, latency from due time (see echo_tokio).
-    let mut k: u32 = 0;
-    loop {
-        let due = start + PROBE_PERIOD * k;
-        if due >= start + dur { break; }
-        if Instant::now() < due {
-            smol::Timer::at(due).await;
-        }
+    // A3: closed loop (see echo_tokio).
+    let end = Instant::now() + warm;
+    while Instant::now() < end {
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
-        h.record(due.elapsed().as_nanos().max(1) as u64).unwrap();
-        k += 1;
+        if quickack { smol_quickack(&c); }
+    }
+    let mut h = hist();
+    let end = Instant::now() + meas;
+    while Instant::now() < end {
+        let t = Instant::now();
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        // TCP_QUICKACK is not sticky on Linux, so re-arm it after each read.
+        if quickack { smol_quickack(&c); }
+        record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     h
 }

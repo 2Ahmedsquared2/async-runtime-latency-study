@@ -1,0 +1,1 @@
+{"allocator":"system","count":748,"hist_base64_v2":"HISTEwAAAB4AAAAAAAAAAwAAAAAAAAABAAAADfhHWAA/8AAAAAAAAIcyAsd89AHQA6wDjAF4IgoGEAYGCAICAAICBwIFAg==","knobs":{},"max":1017343,"mean":1003987.1898395721,"p50":1005567,"p90":1006591,"p99":1010175,"p999":1017343,"p9999":1017343,"runtime":"monoio-knob","unit":"ns","workload":"timer1ms"}

@@ -1,0 +1,8 @@
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-nodelayoff|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","nodelay":false}
+smol-base|target/release/async-runtime-latency|smol|
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-legacy|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"driver":"legacy"}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+busypoll-base|target/release/async-runtime-latency|busypoll|ARL_KNOBS={}

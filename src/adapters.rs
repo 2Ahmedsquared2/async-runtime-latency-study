@@ -1,0 +1,289 @@
+//! Knob-sweep adapters (docs/knob-sweep-plan.md): glommio-knob, monoio-knob and the
+//! no-runtime busy-poll control. Same workloads as tokio/smol (spawn, wake,
+//! timer100us/timer1ms, echo64/echo4k); settings come from ARL_KNOBS and unknown
+//! keys are refused so a typo never silently measures the baseline.
+use hdrhistogram::Histogram;
+use serde_json::{Map, Value};
+use crate::workloads::{hist, record_ns, timer_late_ns, EARLY_WAKEUPS};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub type Knobs = Map<String, Value>;
+pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
+fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
+    for (key, v) in k {
+        if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
+        // A value of the wrong type would be read as "not set" below and measure the baseline.
+        let ok = match key.as_str() { "driver" | "timer" => v.is_string(), "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(), _ => v.is_u64() };
+        if !ok { return Err(format!("unsupported value {key}={v}")); }
+    }
+    Ok(())
+}
+fn num(k: &Knobs, n: &str) -> Option<u64> { k.get(n).and_then(Value::as_u64) }
+fn nodelay(k: &Knobs) -> bool { k.get("nodelay").and_then(Value::as_bool).unwrap_or(true) }
+fn timer_d(wl: &str) -> Duration { if wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) } }
+fn echo_size(wl: &str) -> usize { if wl == "echo64" { 64 } else { 4096 } }
+fn pin(k: &Knobs) -> Result<(), String> {
+    if let Some(c) = num(k, "pin_core") {
+        let id = core_affinity::CoreId { id: c as usize };
+        if !core_affinity::set_for_current(id) { return Err(format!("could not pin to core {c}")); }
+    }
+    Ok(())
+}
+/// Warm up for `w`, then record `body` (ns) for `m`. Inline so `.await` works in `body`.
+macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
+    let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; }
+    EARLY_WAKEUPS.store(0, Relaxed);
+    let mut h = hist(); let end = Instant::now() + $m;
+    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); } h }}; }
+
+/// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
+struct Notifier { ev: Arc<event_listener::Event>, stamp: Arc<AtomicU64>, base: Instant, tx: Option<std::sync::mpsc::Sender<()>>, th: Option<std::thread::JoinHandle<()>> }
+impl Notifier {
+    fn new() -> Self {
+        let ev = Arc::new(event_listener::Event::new()); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel::<()>(); let (e2, s2) = (ev.clone(), stamp.clone());
+        let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
+        Notifier { ev, stamp, base, tx: Some(tx), th: Some(th) }
+    }
+    fn lag(&self) -> u64 { (self.base.elapsed().as_nanos() as u64).saturating_sub(self.stamp.load(Acquire)) }
+}
+impl Drop for Notifier { fn drop(&mut self) { self.tx.take(); if let Some(t) = self.th.take() { let _ = t.join(); } } }
+
+pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
+    check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us"])?;
+    use glommio::{LocalExecutorBuilder, Placement};
+    let place = match num(k, "pin_core") { Some(c) => Placement::Fixed(c as usize), None => Placement::Unbound };
+    let mut b = LocalExecutorBuilder::new(place);
+    if let Some(us) = num(k, "spin_before_park_us") { b = b.spin_before_park(Duration::from_micros(us)); }
+    if let Some(d) = num(k, "ring_depth") { b = b.ring_depth(d as usize); }
+    if let Some(kb) = num(k, "io_memory_kb") { b = b.io_memory(kb as usize * 1024); }
+    if let Some(us) = num(k, "preempt_timer_us") { b = b.preempt_timer(Duration::from_micros(us)); }
+    let (wl, nd) = (wl.to_string(), nodelay(k));
+    b.spawn(move || async move { glommio_body(&wl, w, m, nd).await }).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?
+}
+async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
+    use futures_lite::{AsyncReadExt, AsyncWriteExt};
+    Ok(match wl {
+        "spawn" => lp!(w, m, { let t = Instant::now(); glommio::spawn_local(async {}).await; t.elapsed().as_nanos() as u64 }),
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); glommio::timer::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
+        "echo64" | "echo4k" => {
+            let size = echo_size(wl);
+            let l = glommio::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            glommio::spawn_local(async move { let mut s = l.accept().await.unwrap(); let _ = s.set_nodelay(nd); let mut b = vec![0u8; size];
+                while s.read_exact(&mut b).await.is_ok() { if s.write_all(&b).await.is_err() { break; } } }).detach();
+            let mut c = glommio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+            c.set_nodelay(nd).map_err(|e| e.to_string())?;
+            let mut b = vec![1u8; size];
+            lp!(w, m, { let t = Instant::now(); c.write_all(&b).await.unwrap(); c.read_exact(&mut b).await.unwrap(); t.elapsed().as_nanos() as u64 })
+        }
+        other => return Err(format!("glommio-knob: workload {other} not supported")),
+    })
+}
+
+pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
+    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"])?;
+    pin(k)?;
+    let nd = nodelay(k);
+    let tfd = match k.get("timer").and_then(Value::as_str) { None | Some("builtin") => false, Some("timerfd") => true, Some(t) => return Err(format!("unknown timer {t}")) };
+    let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
+    match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
+        "uring" => {
+            let mut urb = io_uring::IoUring::builder();
+            if num(k, "sqpoll_idle_ms").is_some() && flag("defer_taskrun") { return Err("defer_taskrun cannot be combined with sqpoll_idle_ms".into()); }
+            if let Some(i) = num(k, "sqpoll_idle_ms") { urb.setup_sqpoll(u32::try_from(i).map_err(|_| format!("sqpoll_idle_ms {i} exceeds u32"))?); }
+            if flag("coop_taskrun") { urb.setup_coop_taskrun(); }
+            if flag("defer_taskrun") { urb.setup_single_issuer(); urb.setup_defer_taskrun(); }
+            if flag("single_issuer") { urb.setup_single_issuer(); }
+            if let Some(c) = num(k, "cq_entries") { urb.setup_cqsize(u32::try_from(c).map_err(|_| format!("cq_entries {c} exceeds u32"))?); }
+            let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
+            if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
+            b.enable_timer().build().map_err(not_run)?.block_on(monoio_body(wl, w, m, nd, tfd))
+        }
+        "legacy" => {
+            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
+            monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd, tfd))
+        }
+        d => Err(format!("unknown monoio driver {d}")),
+    }
+}
+/// A kernel refusing an io_uring setup is reported as NOT RUN (exit 3), not a failure.
+/// Only EINVAL/EPERM/ENOSYS from setup mean the kernel refused; anything else is a plain error (exit 2).
+fn not_run(e: std::io::Error) -> String {
+    match e.raw_os_error() { Some(libc::EINVAL | libc::EPERM | libc::ENOSYS) => format!("NOT RUN: kernel refused io_uring setup: {e}"), _ => format!("io_uring setup failed: {e}") }
+}
+/// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd and read it through the runtime.
+async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let its = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+        it_value: libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ } };
+    // SAFETY: valid timerfd, pointer to a live itimerspec.
+    let r = unsafe { libc::timerfd_settime(f.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
+    if r != 0 { return Err(format!("timerfd_settime: {}", std::io::Error::last_os_error())); }
+    let (r, _) = f.read_at(vec![0u8; 8], 0).await; r.map(|_| ()).map_err(|e| format!("timerfd read: {e}"))
+}
+fn timerfd() -> Result<monoio::fs::File, String> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain syscall; the fd is owned by the File below.
+    let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC) };
+    if fd < 0 { return Err(format!("timerfd_create: {}", std::io::Error::last_os_error())); }
+    monoio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(fd) }).map_err(|e| e.to_string())
+}
+async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) -> Result<Histogram<u64>, String> {
+    record_uring_probe();
+    use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
+    Ok(match wl {
+        "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
+        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
+        "echo64" | "echo4k" => {
+            let size = echo_size(wl);
+            let l = monoio::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            drop(monoio::spawn(async move { let (mut s, _) = l.accept().await.unwrap(); let _ = s.set_nodelay(nd); let mut b = vec![0u8; size];
+                loop { let (r, bb) = s.read_exact(b).await; b = bb; if r.is_err() { break; } let (r, bb) = s.write_all(b).await; b = bb; if r.is_err() { break; } } }));
+            let mut c = monoio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+            c.set_nodelay(nd).map_err(|e| e.to_string())?;
+            let mut b = Some(vec![1u8; size]);
+            lp!(w, m, { let t = Instant::now(); let (r, bb) = c.write_all(b.take().unwrap()).await; r.unwrap();
+                let (r, bb) = c.read_exact(bb).await; r.unwrap(); b = Some(bb); t.elapsed().as_nanos() as u64 })
+        }
+        other => return Err(format!("monoio-knob: workload {other} not supported")),
+    })
+}
+
+/// No-runtime control: one pinned thread spinning on plain state / nonblocking sockets.
+/// This is the floor a runtime's numbers are compared with.
+pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
+    check(k, &["pin_core", "busy_poll_us", "nodelay"])?;
+    pin(k)?;
+    use std::hint::{black_box, spin_loop};
+    Ok(match wl {
+        // "spawn" without a runtime = enqueue a boxed task on a local queue and run it.
+        "spawn" => { let mut q: std::collections::VecDeque<Box<dyn FnOnce()>> = Default::default();
+            lp!(w, m, { let t = Instant::now(); q.push_back(Box::new(|| { black_box(()); })); (q.pop_front().unwrap())(); t.elapsed().as_nanos() as u64 }) }
+        "timer100us" | "timer1ms" => { let d = timer_d(wl);
+            lp!(w, m, { let t = Instant::now(); let dl = t + d; while Instant::now() < dl { spin_loop() } timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "wake" => {
+            let flag = Arc::new(AtomicU64::new(0)); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel::<()>(); let (f2, s2) = (flag.clone(), stamp.clone());
+            let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
+            let h = lp!(w, m, { flag.store(0, Release); tx.send(()).unwrap(); while flag.load(Acquire) == 0 { spin_loop() }
+                (base.elapsed().as_nanos() as u64).saturating_sub(stamp.load(Acquire)) });
+            drop(tx); th.join().unwrap(); h
+        }
+        "echo64" | "echo4k" => {
+            let size = echo_size(wl); let nd = nodelay(k); let bp = num(k, "busy_poll_us");
+            let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            let srv_core = num(k, "pin_core").map(|c| (c as usize + 1) % std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let srv = std::thread::spawn(move || -> Result<(), String> {
+                if let Some(c) = srv_core { core_affinity::set_for_current(core_affinity::CoreId { id: c }); }
+                let (mut s, _) = l.accept().map_err(|e| e.to_string())?; prep(&s, nd, bp)?; let mut b = vec![0u8; size];
+                while spin_read(&mut s, &mut b).is_ok() { if spin_write(&mut s, &b).is_err() { break; } } Ok(())
+            });
+            let mut c = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?; prep(&c, nd, bp)?;
+            let mut b = vec![1u8; size];
+            let h = lp!(w, m, { let t = Instant::now(); spin_write(&mut c, &b).unwrap(); spin_read(&mut c, &mut b).unwrap(); t.elapsed().as_nanos() as u64 });
+            drop(c); srv.join().map_err(|_| "server panicked".to_string())??; h
+        }
+        other => return Err(format!("busypoll: workload {other} not supported")),
+    })
+}
+fn prep(s: &std::net::TcpStream, nd: bool, busy_poll_us: Option<u64>) -> Result<(), String> {
+    s.set_nodelay(nd).map_err(|e| e.to_string())?; s.set_nonblocking(true).map_err(|e| e.to_string())?;
+    if let Some(us) = busy_poll_us {
+        use std::os::fd::AsRawFd;
+        let v: libc::c_int = us as libc::c_int;
+        // SAFETY: valid fd, pointer to a live c_int of the declared size.
+        let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BUSY_POLL, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        if r != 0 { return Err(format!("SO_BUSY_POLL={us} refused: {}", std::io::Error::last_os_error())); }
+    }
+    Ok(())
+}
+fn spin_read(s: &mut std::net::TcpStream, b: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read; let mut n = 0;
+    while n < b.len() { match s.read(&mut b[n..]) { Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()), Ok(k) => n += k,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::hint::spin_loop(), Err(e) => return Err(e) } }
+    Ok(())
+}
+fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
+    use std::io::Write; let mut n = 0;
+    while n < b.len() { match s.write(&b[n..]) { Ok(k) => n += k,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::hint::spin_loop(), Err(e) => return Err(e) } }
+    Ok(())
+}
+
+pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
+    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit"])?;
+    pin(k)?;
+    let mut b = compio::runtime::RuntimeBuilder::new();
+    if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
+    let mut p = compio::driver::ProactorBuilder::new();
+    if let Some(i) = num(k, "sqpoll_idle_ms") { if u32::try_from(i).is_err() { return Err(format!("sqpoll_idle_ms {i} exceeds u32")); } p.sqpoll_idle(Duration::from_millis(i)); }
+    if let Some(e) = num(k, "entries") { p.capacity(u32::try_from(e).map_err(|_| format!("entries {e} exceeds u32"))?); }
+    if let Some(t) = num(k, "thread_pool_limit") { p.thread_pool_limit(t as usize); }
+    b.with_proactor(p);
+    let rt = b.build().map_err(not_run)?;
+    let nd = nodelay(k);
+    let wl = wl.to_string();
+    rt.block_on(async move { compio_body(&wl, w, m, nd).await })
+}
+async fn compio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
+    record_uring_probe();
+    use compio::io::{AsyncReadExt, AsyncWriteExt};
+    Ok(match wl {
+        "spawn" => lp!(w, m, { let t = Instant::now(); let _ = compio::runtime::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); compio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
+        "echo64" | "echo4k" => {
+            let size = echo_size(wl);
+            let l = compio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            compio::runtime::spawn(async move { let (mut s, _) = l.accept().await.unwrap(); let _ = set_nodelay_fd(&s, nd); let mut b = vec![0u8; size];
+                loop { let compio::BufResult(r, bb) = s.read_exact(b).await; b = bb; if r.is_err() { break; }
+                       let compio::BufResult(r, bb) = s.write_all(b).await; b = bb; if r.is_err() { break; } } }).detach();
+            let mut c = compio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+            set_nodelay_fd(&c, nd)?;
+            let mut b = Some(vec![1u8; size]);
+            lp!(w, m, { let t = Instant::now(); let compio::BufResult(r, bb) = c.write_all(b.take().unwrap()).await; r.unwrap();
+                let compio::BufResult(r, bb) = c.read_exact(bb).await; r.unwrap(); b = Some(bb); t.elapsed().as_nanos() as u64 })
+        }
+        other => return Err(format!("compio-knob: workload {other} not supported")),
+    })
+}
+
+fn set_nodelay_fd<S: std::os::fd::AsRawFd>(s: &S, nd: bool) -> Result<(), String> {
+    let v: libc::c_int = nd as libc::c_int;
+    // SAFETY: valid fd, pointer to a live c_int of the declared size.
+    let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    if r != 0 { return Err(format!("TCP_NODELAY: {}", std::io::Error::last_os_error())); }
+    Ok(())
+}
+
+/// Live evidence that io_uring setup knobs took effect, taken while the runtime is running:
+/// the io_uring fds this process holds, each fd's `SqThread` pid from /proc fdinfo (-1 = no SQPOLL).
+/// Recorded as `uring_probe` in run metadata.
+/// Linux 6.1 fdinfo does not print setup flags; scripts/uring_trace logs the exact flags word instead.
+pub fn uring_probe() -> Value {
+    let mut rings = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+        for e in rd.flatten() {
+            let fd = e.file_name().to_string_lossy().to_string();
+            if std::fs::read_link(e.path()).map(|l| l.to_string_lossy().contains("io_uring")).unwrap_or(false) {
+                let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap_or_default();
+                let sq = info.lines().find_map(|l| l.strip_prefix("SqThread:")).and_then(|v| v.trim().parse::<i64>().ok());
+                rings.push(serde_json::json!({ "fd": fd.parse::<i64>().unwrap_or(-1), "sq_thread": sq }));
+            }
+        }
+    }
+    serde_json::json!({ "rings": rings })
+}
+static URING_PROBE: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+fn record_uring_probe() { *URING_PROBE.lock().unwrap() = Some(uring_probe()); }
+/// The probe taken by the last monoio/compio uring run, if any.
+pub fn take_uring_probe() -> Option<Value> { URING_PROBE.lock().unwrap().take() }

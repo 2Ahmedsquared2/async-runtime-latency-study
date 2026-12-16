@@ -1,0 +1,28 @@
+# Round 2 trials: name|binary|runtime|ENV=VAL;ENV2=VAL2   (one change vs the stock baseline per trial)
+# Every active line is checked against the real binary by tests/round2_trials.rs; a line marked as not run must be refused by it.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-mimalloc|target/release-mimalloc/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+smol-base|target/release/async-runtime-latency|smol|
+smol-mimalloc|target/release-mimalloc/async-runtime-latency|smol|
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+# monoio-timer-fix: undecided what the fix is. monoio 0.2.4 rounds timers up to the next 1 ms tick inside the crate, with no builder
+# setting for it. The only wired candidate is {"timer":"timerfd"} (round 1 "monoio-timerfd"): the benchmark reads a one-shot timerfd
+# through the ring instead of calling monoio::time::sleep, so it swaps the timer API rather than fixing monoio's, and it changes
+# nothing on spawn, wake or echo64. The alternative is a patched monoio.
+# NOT RUN (method undecided, see above): monoio-timer-fix|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer_1ms_fix":true}
+monoio-legacy|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"driver":"legacy"}
+# sqpoll_idle_ms 0 = the SQPOLL flag alone, with the kernel's default idle time (1 s).
+monoio-sqpoll|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"sqpoll_idle_ms":0}
+monoio-coop-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"coop_taskrun":true}
+# defer_taskrun also sets SINGLE_ISSUER, which the kernel requires with it.
+monoio-defer-taskrun|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"defer_taskrun":true}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-sqpoll|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"sqpoll_idle_ms":0}
+# A2: registered buffers on a raw io_uring echo pair (monoio/compio expose no register_buffers); echo64/echo4k only.
+uring-base|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":false}
+uring-regbuf|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":true}
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+# nic-busypoll: undecided how to measure it. Every echo workload runs over 127.0.0.1, which has no NIC queue to busy-poll, so the knob
+# needs a two-host echo first. Also undecided: SO_BUSY_POLL on the client socket, the server socket or both, or the
+# net.core.busy_poll sysctl; a value above the sysctl limit needs CAP_NET_ADMIN. tokio has no setting for it.
+# NOT RUN (method undecided, see above): nic-busypoll|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_NIC_BUSY_POLL_US=50

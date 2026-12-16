@@ -1,0 +1,1 @@
+{"allocator":"system","count":726,"hist_base64_v2":"HISTEwAAADQAAAAAAAAAAwAAAAAAAAABAAAADfhHWAA/8AAAAAAAAJdxAjUERwL3PAJXAgcCBwQCAhUCAxQOPLABxAGIAsYCemg8JgwCAgQCBQJBAgAIBAIGAwI=","knobs":{"flavor":"multi_thread"},"max":1130495,"mean":1068155.3278236915,"p50":1073151,"p90":1077247,"p99":1124351,"p999":1130495,"p9999":1130495,"runtime":"tokio-knob","unit":"ns","workload":"timer1ms"}
