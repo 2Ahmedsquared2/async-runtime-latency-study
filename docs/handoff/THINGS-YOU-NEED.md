@@ -16,7 +16,7 @@ The repo stores no secrets. Copy `.env.example` to `.env` (gitignored) and fill 
 
 | Name | What it is for | Where you get it |
 |---|---|---|
-| AWS credentials (an SSO profile via `aws configure sso`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) | Lets `aws_run.sh` and `round2_launch.sh` start, check and terminate EC2 instances and read/write S3 | AWS console, IAM Identity Center (SSO) or IAM, console.aws.amazon.com |
+| AWS credentials (an SSO profile via `aws configure sso`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) | Lets `round2_launch.sh` start, check and terminate EC2 instances and read/write S3 | AWS console, IAM Identity Center (SSO) or IAM, console.aws.amazon.com |
 | `AWS_REGION` | Region for instances and results bucket (`.env.example` says `us-east-1`; one earlier batch ran in Tokyo, `ap-northeast-1`) | Your choice, AWS console |
 | `INSTANCE_PROFILE` | Name of the EC2 instance profile (IAM role) the benchmark box runs with: needs SSM access and write access to the results bucket | AWS console, IAM, Roles |
 | `RESULTS_BUCKET` | S3 bucket where each host uploads its results (`s3://<bucket>/<run_id>/host-<i>/`) | AWS console, S3 |
@@ -65,6 +65,6 @@ scripts/article2/make_all.sh <DATA_DIR>         # stats, figures, draft .docx
 - Done: harness and tests; AWS launcher with auto-terminate, S3 upload and budget guard; round 1 knob screening on 2 AWS hosts; round-2 harness; analysis pipeline with winner rule; full article draft with a prose pass and readable charts (PR #64).
 - Left:
   1. Run the final 30-run baseline on AWS (needs your approval for spend). Until then every number in the draft is stamped PLACEHOLDER.
-  2. Fix the round-1 mimalloc trials (binary was missing, 0 rows) and wire the round-2 hooks still marked PLACEHOLDER (monoio 1 ms timer fix, io_uring options, NIC busy-poll).
+  2. Fix the round-1 mimalloc trials (binary was missing, 0 rows) and decide the method for the two round-2 hooks still marked NOT RUN in `configs/round2/trials` (monoio 1 ms timer fix, NIC busy-poll); the io_uring options are wired.
   3. Run rounds 2 to 4 (combine winners, leave-one-out) and the head-to-head comparison, checking the live hourly price first.
   4. Re-run `make_all.sh` on final data, replace placeholders, final edit, publish.

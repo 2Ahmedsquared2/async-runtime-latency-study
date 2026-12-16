@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.aws.example
 *.pem
 *.key
 .aws/
@@ -10,3 +11,6 @@ __pycache__/
 *.pyc
 .round2/
 results/article2/
+# collected round-2 runs, raw and unpacked; only the report is committed
+/results/round2/*/
+!/results/round2/report/

@@ -33,6 +33,8 @@ def parse_trials(path):
 def winners(trials, rows, min_gain, min_workloads):
     p99 = defaultdict(dict)
     for r in rows:
+        if r["workload"] in p99[r["trial"]]:
+            sys.exit(f"error: several rows for trial {r['trial']}, workload {r['workload']}: give one label and one host")
         p99[r["trial"]][r["workload"]] = float(r["p99_ns"])
     found = defaultdict(list)
     for name in trials:

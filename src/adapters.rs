@@ -4,15 +4,20 @@
 //! keys are refused so a typo never silently measures the baseline.
 use hdrhistogram::Histogram;
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
+use crate::workloads::{hist, record_ns, timer_late_ns, EARLY_WAKEUPS};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Knobs = Map<String, Value>;
 pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
-fn hist() -> Histogram<u64> { Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap() }
 fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
-    for key in k.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); } }
+    for (key, v) in k {
+        if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
+        // A value of the wrong type would be read as "not set" below and measure the baseline.
+        let ok = match key.as_str() { "driver" | "timer" => v.is_string(), "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(), _ => v.is_u64() };
+        if !ok { return Err(format!("unsupported value {key}={v}")); }
+    }
     Ok(())
 }
 fn num(k: &Knobs, n: &str) -> Option<u64> { k.get(n).and_then(Value::as_u64) }
@@ -29,16 +34,17 @@ fn pin(k: &Knobs) -> Result<(), String> {
 /// Warm up for `w`, then record `body` (ns) for `m`. Inline so `.await` works in `body`.
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
     let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; }
+    EARLY_WAKEUPS.store(0, Relaxed);
     let mut h = hist(); let end = Instant::now() + $m;
-    while Instant::now() < end { let v: u64 = $body; h.record(v.max(1)).unwrap(); } h }}; }
+    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); } h }}; }
 
-/// Wake: one notifier thread stamps the time, then notifies (same as main.rs).
+/// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
 struct Notifier { ev: Arc<event_listener::Event>, stamp: Arc<AtomicU64>, base: Instant, tx: Option<std::sync::mpsc::Sender<()>>, th: Option<std::thread::JoinHandle<()>> }
 impl Notifier {
     fn new() -> Self {
         let ev = Arc::new(event_listener::Event::new()); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel::<()>(); let (e2, s2) = (ev.clone(), stamp.clone());
-        let th = std::thread::spawn(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
+        let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
         Notifier { ev, stamp, base, tx: Some(tx), th: Some(th) }
     }
     fn lag(&self) -> u64 { (self.base.elapsed().as_nanos() as u64).saturating_sub(self.stamp.load(Acquire)) }
@@ -61,7 +67,7 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
     use futures_lite::{AsyncReadExt, AsyncWriteExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); glommio::spawn_local(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); glommio::timer::sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); glommio::timer::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
             let size = echo_size(wl);
@@ -131,8 +137,8 @@ async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) ->
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
-        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
+        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
             let size = echo_size(wl);
@@ -161,11 +167,11 @@ pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogr
         "spawn" => { let mut q: std::collections::VecDeque<Box<dyn FnOnce()>> = Default::default();
             lp!(w, m, { let t = Instant::now(); q.push_back(Box::new(|| { black_box(()); })); (q.pop_front().unwrap())(); t.elapsed().as_nanos() as u64 }) }
         "timer100us" | "timer1ms" => { let d = timer_d(wl);
-            lp!(w, m, { let t = Instant::now(); let dl = t + d; while Instant::now() < dl { spin_loop() } t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
+            lp!(w, m, { let t = Instant::now(); let dl = t + d; while Instant::now() < dl { spin_loop() } timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => {
             let flag = Arc::new(AtomicU64::new(0)); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
             let (tx, rx) = std::sync::mpsc::channel::<()>(); let (f2, s2) = (flag.clone(), stamp.clone());
-            let th = std::thread::spawn(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
+            let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
             let h = lp!(w, m, { flag.store(0, Release); tx.send(()).unwrap(); while flag.load(Acquire) == 0 { spin_loop() }
                 (base.elapsed().as_nanos() as u64).saturating_sub(stamp.load(Acquire)) });
             drop(tx); th.join().unwrap(); h
@@ -232,7 +238,7 @@ async fn compio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<His
     use compio::io::{AsyncReadExt, AsyncWriteExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); let _ = compio::runtime::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); compio::time::sleep(d).await; t.elapsed().saturating_sub(d).as_nanos() as u64 }) }
+        "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); compio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
             let size = echo_size(wl);

@@ -1,0 +1,4 @@
+# Test dependencies for scripts/local-checks.sh, Python 3.11 or later (python3 -m pip install -r requirements-dev.txt)
+pytest==9.2.0
+matplotlib==3.11.2
+python-docx==1.2.0
