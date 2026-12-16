@@ -1,0 +1,519 @@
+"""scripts/publish_results.sh copies a collected run to a results branch, or refuses before it writes anything.
+Every run folder, and every private value planted in one, is made up. The values are put together from pieces, so that none of them
+stands in this file. No real collected run is read."""
+import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import round1_report_test as collected
+ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import publish_results as script
+OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
+COLS, SHA = collected.COLS, "c" * 40
+KINDS = {"round1": "r1", "round2": "r2", "comparison": "cmp"}
+# A run's histogram: hex in the made-up runs of round1_report_test.py, base64 in the real ones. Both hold runs of 8, 12 and 17
+# characters that look like the second half of an id or an account number.
+HEX = "0123456789abcdef0" * 20 + "111122223333" * 3 + "deadbeef" * 5
+BASE64 = "HISTi0123456789abcdef0/vol01234567+i01234567//111122223333+AAAA=="
+
+DOTS, DASHES = (s.join(["203", "0", "113", "7"]) for s in ".-")
+INSTANCE, VOLUME, OLD_ID = "i" + "-0123456789abcdef0", "vol" + "-0123456789abcdef0", "i" + "-01234567"
+ACCOUNT = "1111" + "2222" + "3333"
+ARN, ARN_ACCOUNT = ":".join(["arn", "aws", "s3", "", "", "made-up"]), ":".join(["arn", "aws", "iam", "", ACCOUNT, "role/made-up"])
+EMAIL = "@".join(["someone", "example.invalid"])
+NOREPLY = "@".join(["1+made-up", "users.noreply.github.com"])
+IPV6 = ":".join(["2001", "db8", "", "7"])
+INTERNAL, PUBLIC = "made-up-name.example." + "compute.internal", "ec2" + f"-{DASHES}.example.amazonaws" + ".com"
+BUCKET = "-".join(["made", "up", "bucket", "name"])
+ACCESS_KEYS = ["".join([a, "IA", "MADEUP7", "MADEUP7", "XY"]) for a in ("AK", "AS")]
+TOKENS = ["-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----", "aws_secret" + "_access_key=made-up", "gh" + "p_" + "a1B2" * 9, "github" + "_pat_" + "a1B2" * 20]
+LABEL = "Secret" + "Access" + "Key"
+DASHED = "-".join(["1111", "2222", "3333"])
+SERIAL = "vol" + "0123456789abcdef0"
+MAC = ":".join(["0a", "1b", "2c", "3d", "4e", "5f"])
+LOGIN = "@".join(["someone", "made-up-mac"])
+PRIVATE = ["Made-Up-" + "Role", ":".join(["Made", "Up", "Profile"]), "made up" + "+key/pair", "made" + "?>?>?>" + "up"]   # the file for --private-values
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh: fh.write(text if isinstance(text, bytes) else text.encode())
+
+
+def files(d):
+    return sorted(os.path.relpath(os.path.join(b, f), d) for b, _, names in os.walk(d) for f in names if ".git" not in b.split(os.sep))
+
+
+def git(d, *a): return subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, text=True).stdout
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.d = os.path.realpath(t.name)
+        self.dest = self.checkout("dest", "results-test"); self.make("round1", 1)
+        self.values = os.path.join(self.d, "values"); write(self.values, "\n".join(PRIVATE) + "\n"); os.chmod(self.values, 0o600)
+
+    def checkout(self, name, branch, email=NOREPLY):
+        d = os.path.join(self.d, name); subprocess.run(["git", "init", "-q", "-b", branch, d], check=True)
+        for k, v in (("user.name", "made up"), ("user.email", email), ("commit.gpgsign", "false")): git(d, "config", k, v)
+        shutil.copy(os.path.join(ROOT, ".gitignore"), d); git(d, "add", "."); git(d, "commit", "-q", "-m", "start"); return d
+
+    def make(self, rnd, phases, hosts=2):
+        """A run folder as `round2_launch.sh collect` and then round2_all.sh leave it, with one trial, one workload and two runs."""
+        self.id = f"art2-{KINDS[rnd]}-1-1"; self.run_dir = os.path.join(self.d, "collected", self.id); self.rnd = rnd
+        self.state = os.path.join(self.d, self.id + ".state"); write(self.state, f"RUN_ID={self.id}\nHOSTS={hosts}\nRESULTS_BUCKET={BUCKET}\n")
+        self.put("hosts_launched", f"{hosts}\n"); self.put("report/VERDICTS.md", "# made-up verdicts\n"); self.put("report/PERCENTILES.md", "# made up\n")
+        for i in range(hosts):
+            for name in ("STARTED", "DONE", "partial.tgz", "trials/aws-unpinned/tokio-base/spawn/rep1.json"): self.put(f"host-{i}/{name}", "x\n")
+            for n in range(1, phases + 1): self.put(f"host-{i}/phase{n}.tgz", "x\n"); self.phase(i, n)
+
+    def phase(self, i, n):
+        rows = [",".join(COLS)]
+        for label in ("aws-unpinned", "aws-pinned")[:n]:
+            for rep in (1, 2):
+                f = f"{label}/tokio-base/spawn/rep{rep}"
+                self.put(self.at(f + ".json", i, n), json.dumps({"p50": 1, "p99": 111122223333, "count": 5, "hist": HEX, "hist_base64_v2": BASE64}))
+                self.put(self.at(f + ".err", i, n), "made-up warning: 127.0.0.1:80, tokio::runtime::task\n" if rep == 2 else "")
+                rows.append(f'{self.rnd},{label},tokio-base,tokio-knob,spawn,{rep},"",1,2,3,5,x86_64-8cpu-made-up,{SHA},results/{self.rnd}/{f}.json,10,{"b" * 64},0,{rep},1')
+            self.put(self.at(f"order-{label}-seed1.txt", i, n), "tokio-base|b|tokio-knob||spawn|1\n")
+        self.put(self.at("index.csv", i, n), "\n".join(rows) + "\n"); self.put(self.at("status.txt", i, n), f"exit=0 phase=phase{n}\n")
+        self.put(self.at("env.txt", i, n), f"sha={SHA}\nhost_index={i}\nrustc 1.88.0 (6b00bc388 2025-06-23)\n6.1.158-180.294.amzn2023.x86_64\n")
+        if n == 2: self.put(self.at("tune.txt", i, n), "tune_exit=0\npartition=root\n")
+        self.put(self.at("NOTE.md", i, n), "a file of the host's clone, not of this run\n"); self.put(f"unpacked/host-{i}/phase{n}/.tarball.sha256", "a" * 64)
+
+    def at(self, name, i=1, n=1): return f"unpacked/host-{i}/phase{n}/results/{self.rnd}/{name}"
+    def put(self, name, text): write(os.path.join(self.run_dir, name), text)
+
+    def add(self, name, text):
+        with open(os.path.join(self.run_dir, name), "a") as fh: fh.write(text)
+
+    def publish(self, *more, dest=None, state=True, env=None):
+        a = (["--state", self.state] if state else []) + (["--private-values", self.values] if self.values else [])
+        return subprocess.run(["bash", SCRIPT, self.run_dir, dest or self.dest, *a, *more], cwd=self.d, capture_output=True, text=True, env=env)
+
+    def hook(self, name, body, dest=None):
+        f = os.path.join(dest or self.dest, ".git/hooks", name); write(f, "#!/bin/sh\nset -e\n" + body + "\n"); os.chmod(f, 0o755)
+
+    def fake_git(self, when, body):
+        """An environment whose `git` runs body once, right before the first `git -C DIR <when>`."""
+        bin_dir, done = os.path.join(self.d, "bin"), os.path.join(self.d, "fake-git-ran"); f = os.path.join(bin_dir, "git")
+        write(f, f'#!/bin/sh\nif [ "$3" = {when} ] && [ ! -e "{done}" ]; then : > "{done}"; {body}; fi\nexec "{shutil.which("git")}" "$@"\n'); os.chmod(f, 0o755)
+        return {**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+
+    def snapshot(self, d): return files(d), git(d, "rev-parse", "HEAD"), git(d, "status", "--porcelain", "--ignored")
+
+    def refused(self, *says, secret=None, more=(), dest=None, state=True, env=None):
+        d = dest or self.dest; before = self.snapshot(d); p = self.publish(*more, dest=d, state=state, env=env); said = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, said); self.assertNotIn("Traceback", said)
+        for s in says: self.assertIn(s, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), said.lower())
+        self.assertEqual(self.snapshot(d), before); return p
+
+
+class Published(Case):
+    def note(self, dest=None):
+        with open(os.path.join(dest or self.dest, "results", self.rnd, self.id, "NOTE.md")) as fh: return fh.read()
+
+    def test_round_2_gives_exactly_these_files_in_one_commit(self):
+        self.make("round2", 2); old = git(self.dest, "rev-parse", "HEAD"); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+        base = f"results/round2/{self.id}"; want = [f"{base}/{f}" for f in ("NOTE.md", "SHA256SUMS", "hosts_launched", "report/PERCENTILES.md", "report/VERDICTS.md")]
+        for h in ("host-0", "host-1"):
+            for n, labels in ((1, ["aws-unpinned"]), (2, ["aws-unpinned", "aws-pinned"])):
+                want += [f"{base}/{h}/phase{n}/{f}" for f in ["index.csv", "status.txt", "env.txt"] + ["tune.txt"] * (n == 2)]
+                for l in labels: want += [f"{base}/{h}/phase{n}/{f}" for f in [f"order-{l}-seed1.txt"] + [f"{l}/tokio-base/spawn/{r}" for r in ("rep1.json", "rep2.err", "rep2.json")]]
+        self.assertEqual(sorted(git(self.dest, "show", "--name-only", "--format=").split()), sorted(want))
+        self.assertEqual(files(self.dest), sorted(want + [".gitignore"])); self.assertEqual(git(self.dest, "status", "--porcelain"), "")
+        self.assertEqual(git(self.dest, "rev-parse", "HEAD~1"), old)
+        for w in ("round2", self.id, "2 hosts"): self.assertIn(w, git(self.dest, "log", "-1", "--format=%s"))
+        one = "host-1/phase2/aws-pinned/tokio-base/spawn/rep1.json"
+        with open(os.path.join(self.dest, base, one), "rb") as a, open(os.path.join(self.run_dir, self.at("aws-pinned/tokio-base/spawn/rep1.json", 1, 2)), "rb") as b: self.assertEqual(a.read(), b.read())
+        n = self.note()
+        for w in (SHA, "2 hosts, exploratory", "Round 2", self.id, "Runs per cell: 2"): self.assertIn(w, n)
+        for w in ("INCOMPLETE", BUCKET): self.assertNotIn(w, n)
+        self.assertIn(os.path.join(self.dest, base), p.stdout); self.assertIn("Nothing was pushed", p.stdout)
+        self.assertIn(f"\n  git -C {self.dest} push origin results-test:results-test\n", p.stdout); self.assertNotIn(BUCKET, p.stdout + p.stderr)
+
+    def test_the_folder_that_collect_and_round2_all_leave_is_published(self):
+        shutil.rmtree(self.run_dir)
+        for i in (0, 1): collected.host(self.run_dir, i)
+        self.put("hosts_launched", "2\n"); r = collected.report(self.run_dir); self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+        got = git(self.dest, "show", "--name-only", "--format=").split(); self.assertTrue(any(f.endswith(".json") for f in got))
+        self.assertFalse([f for f in got if f.endswith((".tgz", "index-host1.csv", "/phase1/NOTE.md"))])   # tarballs, and files of the host's clone
+        h, trial, wl, _ = collected.FAILED; self.assertEqual([f for f in got if f.endswith(".err") and f"/{trial}/" in f], [f"results/round1/{self.id}/{h}/phase1/aws-unpinned/{trial}/{wl}/rep4.err"])
+        self.assertIn("Runs per cell: 10", self.note()); self.assertIn("have fewer", self.note())
+
+    def test_the_checksum_list_names_every_other_file_and_fits_the_commit(self):
+        self.assertEqual(self.publish().returncode, 0); base = f"results/round1/{self.id}"
+        listed = dict(reversed(l.split("  ", 1)) for l in git(self.dest, "show", f"HEAD:{base}/SHA256SUMS").splitlines())
+        self.assertEqual(sorted([*listed, "SHA256SUMS"]), files(os.path.join(self.dest, base)))
+        for name, want in listed.items():
+            blob = subprocess.run(["git", "-C", self.dest, "cat-file", "blob", f"HEAD:{base}/{name}"], check=True, capture_output=True).stdout
+            self.assertEqual(hashlib.sha256(blob).hexdigest(), want, name)
+        with open(os.path.join(self.run_dir, self.at("index.csv")), "rb") as fh: self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), listed["host-1/phase1/index.csv"])
+
+    def test_git_settings_that_would_change_the_bytes_are_refused(self):
+        self.put(self.at("aws-unpinned/tokio-base/spawn/rep2.err"), "a line\r\n"); git(self.dest, "config", "core.autocrlf", "input"); self.refused("rep2.err", "byte for byte")
+        git(self.dest, "config", "core.autocrlf", "false"); self.assertEqual(self.publish().returncode, 0)
+
+    def test_the_main_checkout_keeps_its_branch_and_its_files(self):
+        main = self.checkout("main-checkout", "main"); tree = os.path.join(self.d, "tree"); git(main, "worktree", "add", "-q", "-b", "results-tree", tree); before = self.snapshot(main)
+        self.assertEqual(self.publish(dest=tree).returncode, 0); self.assertEqual(self.snapshot(main), before); self.assertEqual(git(main, "branch", "--show-current"), "main\n")
+        self.assertEqual(git(tree, "branch", "--show-current"), "results-tree\n"); self.assertEqual(git(tree, "rev-parse", "HEAD~1"), before[1])
+
+    def test_a_second_time_is_refused(self):
+        self.assertEqual(self.publish().returncode, 0); self.refused("already")
+
+    def test_a_deleted_folder_that_is_still_in_the_branch_is_refused(self):
+        self.assertEqual(self.publish().returncode, 0); shutil.rmtree(os.path.join(self.dest, "results")); self.refused("already")
+
+    def test_an_incomplete_run_needs_the_flag_and_its_note_says_which_host(self):
+        shutil.rmtree(os.path.join(self.run_dir, "host-1")); shutil.rmtree(os.path.join(self.run_dir, "unpacked/host-1")); self.refused("host-1", "--incomplete")
+        for f in ("DONE", "partial.tgz", "results.tgz", "trials/aws-unpinned/tokio-base/spawn/rep1.json"): self.put("partial-host-1/" + f, "x\n")
+        self.put("partial-host-1/trials/aws-unpinned/tokio-base/spawn/rep1.err", ""); self.put(".staging-host-1/DONE", "x\n"); self.refused("host-1", "--incomplete")
+        p = self.publish("--incomplete"); self.assertEqual(p.returncode, 0, p.stderr); self.assertRegex(self.note(), r"INCOMPLETE RUN: host-1\b")
+        got = [f for f in files(os.path.join(self.dest, "results/round1", self.id)) if f.startswith((".staging", "partial", "host-1"))]
+        self.assertEqual(got, ["partial-host-1/DONE", "partial-host-1/trials/aws-unpinned/tokio-base/spawn/rep1.json"])
+
+    def test_a_host_without_one_of_the_phases_is_incomplete(self):
+        self.make("round2", 2); shutil.rmtree(os.path.join(self.run_dir, "unpacked/host-1/phase2")); os.remove(os.path.join(self.run_dir, "host-1/phase2.tgz"))
+        self.refused("host-1", "phase2", "--incomplete"); self.assertEqual(self.publish("--incomplete").returncode, 0); self.assertIn("INCOMPLETE RUN: host-1", self.note())
+
+    def test_a_complete_run_is_not_called_incomplete(self): self.refused("--incomplete", more=["--incomplete"])
+
+    def test_without_a_state_file_a_reason_is_needed_and_goes_into_the_note(self):
+        self.refused("--state", "--no-bucket-check", state=False); self.refused("reason", more=["--no-bucket-check", " "], state=False)
+        p = self.publish("--no-bucket-check", "made-up reason: the state file is gone", state=False); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("made-up reason: the state file is gone", self.note())
+
+
+class Private(Case):
+    def test_an_ipv4_address_in_index_csv(self):
+        self.add(self.at("index.csv"), f"# {DOTS}\n"); self.refused("host-1/phase1/index.csv", "address", secret=DOTS)
+
+    def test_an_account_id_in_an_arn_in_env_txt(self):
+        self.add(self.at("env.txt"), ARN_ACCOUNT + "\n"); self.refused("host-1/phase1/env.txt", "account id", secret=ACCOUNT)
+
+    def test_an_arn_without_an_account_in_status_txt(self):
+        self.add(self.at("status.txt"), ARN + "\n"); self.refused("host-1/phase1/status.txt", "ARN", secret=ARN)
+
+    def test_an_id_is_told_from_the_hex_of_a_histogram(self):
+        """The rule needs the prefix, "i-" or "vol-", and neither hex nor base64 has a "-". So the histograms above pass with no exception
+        for per-run JSON, and the same characters after a prefix are refused in that JSON (also inside "hist") and everywhere else."""
+        self.assertIn(INSTANCE[2:], HEX); self.assertEqual(self.publish(dest=self.checkout("clean", "results-clean")).returncode, 0)
+        run = self.at("aws-unpinned/tokio-base/spawn/rep1.json"); shown = "host-1/phase1/aws-unpinned/tokio-base/spawn/rep1.json"
+        for secret in (INSTANCE, VOLUME, OLD_ID):
+            for d in ({"hist": HEX, "where": secret}, {"hist": f"{HEX} {secret}"}, {"hist": f"a line\n{secret}"}):
+                self.put(run, json.dumps(d)); self.refused(shown, "id", secret=secret)
+        self.put(run, "{}")
+        for name in ("env.txt", "status.txt", "index.csv", "order-aws-unpinned-seed1.txt"):
+            with self.subTest(name):
+                self.add(self.at(name), INSTANCE + "\n"); self.refused(f"host-1/phase1/{name}", "id", secret=INSTANCE); self.phase(1, 1)
+
+    def test_an_access_key_in_a_file_or_in_its_name(self):
+        for key in ACCESS_KEYS:
+            with self.subTest(key[:4]):
+                for text in (key, f"key={key};"): self.add(self.at("env.txt"), text + "\n"); self.refused("host-1/phase1/env.txt", "AWS access key", secret=key); self.phase(1, 1)
+                f = self.at(f"order-{key}.txt"); self.put(f, "x\n"); self.refused("host-1/phase1/", "AWS access key in the file name", secret=key); os.remove(os.path.join(self.run_dir, f))
+
+    def test_a_private_key_or_a_token(self):
+        for text in TOKENS: self.put("report/VERDICTS.md", text + "\n"); self.refused("report/VERDICTS.md", "key or token", secret=text)
+
+    def test_an_account_id_without_an_arn(self):
+        dashed = "-".join(["1111", "2222", "3333"])
+        for text, secret in ((f'{{"Account": "{ACCOUNT}"}}', ACCOUNT), (f"OwnerId={ACCOUNT}", ACCOUNT), (f"account number: {dashed}", dashed), (f'{{"x": "{ACCOUNT}"}}', ACCOUNT)):
+            self.put(self.at("aws-unpinned/tokio-base/spawn/rep1.json"), text); self.refused("spawn/rep1.json", "account id", secret=secret)
+        self.phase(1, 1)
+        for name in ("env.txt", "status.txt", "aws-unpinned/tokio-base/spawn/rep2.err"): self.add(self.at(name), f"made up {ACCOUNT}\n"); self.refused(name, "12-digit number", secret=ACCOUNT); self.phase(1, 1)
+        f = self.at(f"order-{ACCOUNT}.txt"); self.put(f, "x\n"); self.refused("12-digit number in the file name", secret=ACCOUNT)
+
+    def test_an_internal_host_name(self):
+        for end in ("internal", "local", "lan", "corp"):
+            name = "made-up-mac." + end; self.add(self.at("env.txt"), f"host={name}\n"); self.refused("host-1/phase1/env.txt", "internal host name", secret=name); self.phase(1, 1)
+
+    def test_an_archive_is_never_opened_and_never_published(self):
+        """The tarballs stay behind. One that stands among the published files is refused whole, also when it is clean or broken."""
+        self.put("host-1/phase1.tgz", BUCKET); d = self.checkout("clean", "results-clean"); self.assertEqual(self.publish(dest=d).returncode, 0); self.assertFalse([f for f in files(d) if f.endswith(".tgz")])
+        tar, zipped = io.BytesIO(), io.BytesIO(); info = tarfile.TarInfo("x.txt"); info.size = len(BUCKET)
+        with tarfile.open(fileobj=tar, mode="w") as t: t.addfile(info, io.BytesIO(BUCKET.encode()))
+        with zipfile.ZipFile(zipped, "w") as z: z.writestr("x.txt", BUCKET)
+        for name, data in (("x.tar", tar.getvalue()), ("x.tgz", gzip.compress(tar.getvalue())), ("x.md", gzip.compress(b"clean")), ("x.zip", zipped.getvalue()), ("x.tgz", gzip.compress(b"broken")[:12])):
+            with self.subTest(name): self.put("report/" + name, data); self.refused("report/" + name, "not plain UTF-8 text", secret=BUCKET); os.remove(os.path.join(self.run_dir, "report", name))
+
+    def test_a_branch_name_that_holds_a_private_value(self): self.refused("branch", "bucket", secret=BUCKET, dest=self.checkout("named", f"results-{BUCKET}"))
+
+    def test_a_file_name_with_a_line_break(self): self.put("report/a\nb.md", "x\n"); self.refused("file name", "printable")
+
+    def test_an_email_address_in_the_report(self):
+        for e in (EMAIL, NOREPLY): self.put("report/VERDICTS.md", f"by {e}\n"); self.refused("report/VERDICTS.md", "email", secret=e)
+
+    def test_an_ipv6_address_in_an_err_file(self):
+        for text in (IPV6, f"[{IPV6}]:443", f"addr:{IPV6}", f"{IPV6}."):
+            self.put(self.at("aws-unpinned/tokio-base/spawn/rep2.err"), text + "\n"); self.refused("spawn/rep2.err", "IPv6", secret=IPV6)
+
+    def test_host_names_of_ec2(self):
+        for name, secret in (("env.txt", "ip-" + DASHES), ("status.txt", INTERNAL), ("order-aws-unpinned-seed1.txt", PUBLIC), ("env.txt", PUBLIC.replace(DASHES, "x"))):
+            self.add(self.at(name), secret + "\n"); self.refused(f"host-1/phase1/{name}", secret=secret); self.phase(1, 1)
+
+    def test_the_bucket_name_in_a_per_run_json_and_in_hosts_launched(self):
+        run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
+        for text in (BUCKET, BUCKET.upper(), f"s3://{BUCKET}/x"): self.put(run, json.dumps({"hist": text})); self.refused("spawn/rep1.json", "bucket", secret=BUCKET)
+        self.put(run, json.dumps({"x": f"s3://{BUCKET}/x"})); self.refused("spawn/rep1.json", "bucket", secret=BUCKET, state=False, more=["--no-bucket-check", "made up"])
+        self.put(run, "{}"); self.put("hosts_launched", f"2\n{BUCKET}\n"); self.refused("hosts_launched", secret=BUCKET)
+
+    def test_a_private_value_in_a_file_name_is_not_printed(self):
+        for secret in (INSTANCE, DOTS, BUCKET, EMAIL, "ip-" + DASHES, IPV6):
+            with self.subTest(secret):
+                f = self.at(f"order-{secret}.txt"); self.put(f, "x\n"); self.refused("host-1/phase1/", "name", secret=secret); os.remove(os.path.join(self.run_dir, f))
+        self.put(self.at(f"aws-unpinned/{BUCKET}/spawn/rep1.json"), "{}"); self.refused("host-1/phase1/aws-unpinned/", "/spawn/rep1.json", secret=BUCKET)
+
+    def test_a_private_value_in_the_reason(self):
+        self.refused("NOTE.md", "email", secret=EMAIL, state=False, more=["--no-bucket-check", f"ask {EMAIL}"])
+
+    def test_escaped_characters_do_not_hide_a_value(self):
+        self.put(self.at("aws-unpinned/tokio-base/spawn/rep1.json"), '{"x": "' + EMAIL.replace("@", "\\u0040") + '"}'); self.refused("rep1.json", "email", secret=EMAIL)
+        self.phase(1, 1); self.put("report/p99.svg", f"<text>{EMAIL.replace('@', '&#64;')}</text>"); self.refused("report/p99.svg", "email", secret=EMAIL)
+
+    def test_a_file_that_cannot_be_read_as_text(self):
+        for data in (b"\x89PNG\xff\xfe", EMAIL.encode("utf-16-le")): self.put("report/p99.png", data); self.refused("report/p99.png", "text", secret=EMAIL)
+
+    def test_a_link(self):
+        write(os.path.join(self.d, "elsewhere"), BUCKET); os.symlink(os.path.join(self.d, "elsewhere"), os.path.join(self.run_dir, "report/x.md")); self.refused("report/x.md", "link", secret=BUCKET)
+
+    def test_a_linked_raw_file(self):
+        f = os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep1.json")); write(os.path.join(self.d, "elsewhere"), "{}"); os.remove(f); os.symlink(os.path.join(self.d, "elsewhere"), f)
+        self.refused("host-1/phase1/aws-unpinned/tokio-base/spawn/rep1.json", "link")
+
+    def test_a_linked_folder(self):
+        """The contents are clean and whole, so only the link itself can be the reason."""
+        for name in ("report", "unpacked", "unpacked/host-1", "unpacked/host-1/phase1", "unpacked/host-1/phase1/results/round1", self.at("aws-unpinned/tokio-base")):
+            with self.subTest(name):
+                at, away = os.path.join(self.run_dir, name), os.path.join(self.d, "away"); os.rename(at, away); os.symlink(away, at); self.refused("link"); os.remove(at); os.rename(away, at)
+        os.symlink(self.d, os.path.join(self.run_dir, "report/more")); self.refused("report/more", "link")
+
+    def test_partial_hosts_are_checked_too(self):
+        shutil.rmtree(os.path.join(self.run_dir, "host-1")); shutil.rmtree(os.path.join(self.run_dir, "unpacked/host-1")); self.put("partial-host-1/DONE", BUCKET)
+        self.refused("partial-host-1/DONE", "bucket", secret=BUCKET, more=["--incomplete"])
+
+
+    def test_shapes_that_carry_no_usual_label(self):
+        """In a report, in the JSON file of a run, and in a file name."""
+        run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
+        for secret, kind in ((DASHED, "AWS account id"), (SERIAL, "AWS resource id"), (MAC, "MAC address"), (MAC.replace(":", "-").upper(), "MAC address"),
+                             (LOGIN, "user and host name"), (LABEL, "key or token"), ("_".join(["secret", "access", "key"]), "key or token")):
+            with self.subTest(kind):
+                self.put("report/VERDICTS.md", f"made up {secret}, x\n"); self.refused("report/VERDICTS.md:1", kind, secret=secret); self.put("report/VERDICTS.md", "x\n")
+                self.put(run, json.dumps({"x": f"_{secret}"})); self.refused("spawn/rep1.json:1", kind, secret=secret); self.put(run, "{}")
+                f = f"report/x-{secret}.md"; self.put(f, "x\n"); self.refused(kind + " in the file name", secret=secret); os.remove(os.path.join(self.run_dir, f))
+
+    def test_text_that_only_looks_like_one_of_those_shapes(self):
+        for text in ("2025-12-14-06-49-10", "06:49:10", "x @ 100", "rate@100", "a1111-2222-33334", "vol01234567+", "@media print", "access key"):
+            with self.subTest(text): self.assertEqual(script.findings({"report/x.md": text.encode()}, script.RULES), [])
+
+
+class PrivateValues(Case):
+    def rules(self): return script.private_rules(script.Path(self.values))
+
+    def test_every_form_of_every_value_is_found_and_never_shown(self):
+        def b64(v, before): return base64.b64encode(b"\xff" * before + v.encode() + b"\xff\xff").decode()
+        for n, v in enumerate(PRIVATE, 1):
+            bare = v.replace("-", "").replace(":", "")
+            forms = {"as it is": v, "bare": bare, "upper": v.upper(), "lower": v.lower(), "bare upper": bare.upper(), "reversed": v[::-1], "reversed bare": bare[::-1].lower(),
+                     "hex": v.encode().hex(), "hex upper": v.encode().hex().upper(), "hex of bare": bare.encode().hex(), "hex of lower": v.lower().encode().hex(), "hex with colons": v.encode().hex(":"),
+                     "url": urllib.parse.quote(v, safe=""), "url plus": urllib.parse.quote_plus(v), "url, every character": "".join(f"%{b:02x}" for b in v.encode()),
+                     **{f"base64 at {o}": b64(v, o) for o in range(4)}, **{f"base64 of bare at {o}": b64(bare, o) for o in range(3)}, **{f"base64 of upper at {o}": b64(v.upper(), o) for o in range(3)},
+                     **{f"url-safe base64 at {o}": base64.urlsafe_b64encode(b"\xfb\xff"[:o] + v.encode()).decode() for o in range(3)}}
+            for form, text in forms.items():
+                for name in ("report/x.md", "host-0/phase1/a/b/c/rep1.json"):
+                    with self.subTest(f"value {n}, {form}, {name}"):
+                        found = script.findings({name: f"clean\nx{text}x\n".encode()}, self.rules()); self.assertEqual(found, [f"{name}:2: private value (line {n} of the values file)"])
+
+    def test_a_clean_histogram_is_no_private_value(self):
+        self.assertEqual(script.findings({"x.json": (HEX + BASE64).encode()}, self.rules()), [])
+
+    def test_in_a_file_stops_the_publish(self):
+        for name in ("report/VERDICTS.md", self.at("aws-unpinned/tokio-base/spawn/rep1.json"), self.at("env.txt")):
+            with self.subTest(name):
+                self.put(name, f"x\n{PRIVATE[0].upper()}\n"); self.refused(name.replace("unpacked/", "").replace("results/round1/", "") + ":2: private value", secret=PRIVATE[0]); self.make("round1", 1)
+
+    def test_in_a_file_name_or_a_path(self):
+        for name in (f"report/{PRIVATE[0]}.md", f"report/{PRIVATE[0]}/x.md", self.at(f"aws-unpinned/{PRIVATE[0].lower()}/spawn/rep1.json")):
+            with self.subTest(name): self.put(name, "x\n"); self.refused("private value", "in the file name", secret=PRIVATE[0]); shutil.rmtree(self.run_dir); self.make("round1", 1)
+        self.put("report/made up+key/pair.md", "x\n"); self.refused("private value", "in the file name", secret="made up+key")   # over two parts of the path
+
+    def test_in_the_commit_message(self):
+        """The message has the round and the run id. The run id is in the path too, so a value that only the message has is used."""
+        write(self.values, "run " + self.id + ", 2 hosts\n"); self.refused("the commit message", "private value", secret="run " + self.id)
+
+    def test_in_the_reason_and_in_the_branch_name(self):
+        self.refused("NOTE.md", "private value", secret=PRIVATE[0], state=False, more=["--no-bucket-check", f"ask {PRIVATE[0]}"])
+        self.refused("branch", "private value", secret=PRIVATE[0], dest=self.checkout("named", f"results-{PRIVATE[0]}"))
+
+    def test_the_bucket_name_is_compared_in_the_same_forms(self):
+        for text in (BUCKET.replace("-", ""), BUCKET[::-1], base64.b64encode(b"x" + BUCKET.encode()).decode(), BUCKET.encode().hex()):
+            self.put("report/VERDICTS.md", text + "\n"); self.refused("report/VERDICTS.md:1: bucket name", secret=text)
+
+    def test_the_file_is_needed(self):
+        self.values = None; self.refused("--private-values")
+
+    def test_a_file_that_is_not_there_is_empty_or_is_not_text(self):
+        for text, says in (("", "empty"), (" \n\n", "empty"), (b"\xff\xfe\x00", "UTF-8"), ("xyz\n", "too short to compare: line 1"), ("fine-value\n\n-:-:-\n", "too short to compare: line 3")):
+            with self.subTest(says): write(self.values, text); self.refused("values file", says)
+        os.remove(self.values); self.refused("values file", "not there"); os.mkdir(self.values); self.refused("values file")
+
+    def test_a_file_that_others_can_read(self):
+        for mode in (0o640, 0o604, 0o644, 0o620): os.chmod(self.values, mode); self.refused("values file", "chmod 600", secret=PRIVATE[0])
+
+    def test_a_file_inside_a_checkout_also_behind_a_link_and_in_a_linked_worktree(self):
+        tree = os.path.join(self.d, "tree"); git(self.dest, "worktree", "add", "-q", "-b", "results-tree", tree); out = self.checkout("clean", "results-clean")
+        for d in (self.dest, os.path.join(self.dest, "a/b"), os.path.join(self.dest, ".git"), tree):
+            with self.subTest(d):
+                f = os.path.join(d, "values"); write(f, PRIVATE[0] + "\n"); os.chmod(f, 0o600); self.values = f; self.refused("values file", "git checkout", secret=PRIVATE[0], dest=out)
+                self.values = os.path.join(self.d, "link"); os.symlink(f, self.values); self.refused("values file", "git checkout", secret=PRIVATE[0], dest=out); os.remove(self.values)
+
+
+class LinearTime(unittest.TestCase):
+    def test_a_long_line_takes_well_under_a_second(self):
+        """Lines that made a rule start again at each character: 6 s for the first one before the rules were changed."""
+        for text in ("arn:a:" * 8000, "0123456789abcdef" * 3000, "a" * 24000 + ":" + "b" * 24000, "a:" * 5 + "g:" * 24000, ":" * 48000, "g:::1:" * 8000, "a@" * 24000, "a@" + "1" * 48000,
+                     "-----BEGIN " * 4400, "0a:" * 4 + "x" + "0a-" * 16000, "1111-2222-" * 4800, "%41" * 16000, "account" * 7000):
+            with self.subTest(text[:12]):
+                start = time.perf_counter(); script.findings({"report/x.md": text.encode()}, script.RULES); self.assertLess(time.perf_counter() - start, 0.8)
+
+    def test_an_account_number_far_behind_in_an_arn_is_still_seen(self):
+        self.assertIn("report/x.md:1: AWS account id", script.findings({"report/x.md": f"{'arn:a:' * 8000}{ACCOUNT}/x".encode()}, script.RULES))
+
+
+class Whole(Case):
+    """Whole publishes in a throwaway repo in which something changes files behind the script's back."""
+    def stopped(self, *says, secret=None, dest=None):
+        """The commit is there and is not undone, and the script says so."""
+        d = dest or self.dest; old = git(d, "rev-parse", "HEAD"); p = self.publish(dest=d); said = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, said); self.assertNotIn("Traceback", said); self.assertNotIn("Nothing was published", said); self.assertNotIn(" push origin ", said)
+        for s in ("STOPPED", "not undone", *says): self.assertIn(s, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), said.lower())
+        self.assertNotEqual(git(d, "rev-parse", "HEAD"), old); self.assertTrue(os.path.isfile(os.path.join(d, "results/round1", self.id, "NOTE.md"))); return p
+
+    def test_a_hook_that_adds_a_file(self):
+        self.hook("pre-commit", "echo x > added.txt; git add added.txt"); self.stopped("added.txt")
+
+    def test_a_hook_that_adds_a_file_with_a_private_name(self):
+        self.hook("pre-commit", f"echo x > '{PRIVATE[0]}'; git add ."); self.stopped("private value", secret=PRIVATE[0])
+
+    def test_a_hook_that_changes_a_file(self):
+        self.hook("pre-commit", f"echo {INSTANCE} >> results/round1/{self.id}/report/VERDICTS.md; git add results -f"); self.stopped("report/VERDICTS.md", secret=INSTANCE)
+
+    def test_a_hook_that_takes_a_file_out_or_makes_it_a_program(self):
+        f = f"results/round1/{self.id}/report/VERDICTS.md"
+        self.hook("pre-commit", f"git rm -q --cached {f}"); self.stopped("report/VERDICTS.md")
+        d = self.checkout("two", "results-two"); self.hook("pre-commit", f"git update-index --chmod=+x {f}", d); self.stopped("report/VERDICTS.md", dest=d)
+
+    def test_a_hook_that_changes_the_message(self):
+        self.hook("commit-msg", f'echo "by {EMAIL}" >> "$1"'); self.stopped("the commit message", secret=EMAIL)
+
+    def test_a_hook_that_makes_a_commit_of_its_own(self):
+        self.hook("post-commit", "[ -e .git/once ] && exit 0; : > .git/once; git commit -q --allow-empty -m more"); self.stopped("more than one commit")
+
+    def test_a_hook_that_changes_the_author(self):
+        self.hook("post-commit", f"[ -e .git/once ] && exit 0; : > .git/once; git commit -q --amend --no-edit --author 'x <{EMAIL}>'"); self.stopped("address", secret=EMAIL)
+
+    def test_a_hook_that_commits_and_then_fails(self):
+        self.hook("pre-commit", "[ -e .git/once ] && exit 0; : > .git/once; git commit -q -m other; exit 1"); self.stopped("git commit")
+
+    def test_a_hook_that_changes_nothing_is_no_problem(self):
+        self.hook("pre-commit", ": > .git/hook-ran"); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr); self.assertTrue(os.path.exists(os.path.join(self.dest, ".git/hook-ran")))
+
+    def test_a_source_file_changed_between_the_check_and_the_copy(self):
+        """The first git command comes after the check and before the copy. What is committed is what was checked."""
+        name = "host-1/phase1/env.txt"; source = os.path.join(self.run_dir, self.at("env.txt"))
+        with open(source) as fh: checked = fh.read()
+        p = self.publish(env=self.fake_git("rev-parse", f"echo {INSTANCE} >> '{source}'")); self.assertEqual(p.returncode, 0, p.stderr)
+        with open(source) as fh: self.assertIn(INSTANCE, fh.read())
+        base = f"results/round1/{self.id}"; self.assertEqual(git(self.dest, "show", f"HEAD:{base}/{name}"), checked); self.assertNotIn(INSTANCE, git(self.dest, "show", "HEAD"))
+        self.assertIn(f"{hashlib.sha256(checked.encode()).hexdigest()}  {name}\n", git(self.dest, "show", f"HEAD:{base}/SHA256SUMS"))
+
+    def test_a_copy_changed_before_git_takes_it(self):
+        copy = os.path.join(self.dest, "results/round1", self.id, "host-1/phase1/env.txt"); self.refused("env.txt", "byte for byte", secret=INSTANCE, env=self.fake_git("add", f"echo {INSTANCE} >> '{copy}'"))
+
+
+class Refused(Case):
+    def test_a_destination_that_is_no_checkout(self):
+        d = os.path.join(self.d, "plain"); os.mkdir(d); p = self.publish(dest=d); self.assertNotEqual(p.returncode, 0); self.assertIn("git checkout", p.stderr); self.assertEqual(files(d), [])
+        sub = os.path.join(self.dest, "sub"); os.mkdir(sub); self.refused("git checkout", dest=sub)
+
+    def test_a_branch_that_is_not_a_results_branch(self):
+        for b in ("main", "a2-launch", "my-results-x"): self.refused("results-", dest=self.checkout(b, b))
+        git(self.dest, "checkout", "-q", "--detach"); self.refused("results-")
+
+    def test_a_destination_with_staged_changes(self):
+        write(os.path.join(self.dest, "x"), "x"); git(self.dest, "add", "x"); self.refused("staged")
+
+    def test_a_private_commit_address(self): self.refused("commit", "email", secret=EMAIL, dest=self.checkout("mine", "results-mine", EMAIL))
+
+    def test_a_folder_outside_the_checkout(self):
+        out = os.path.join(self.d, "outside"); os.mkdir(out); os.symlink(out, os.path.join(self.dest, "results")); self.refused("link"); self.assertEqual(files(out), [])
+
+    def test_results_of_two_rounds(self):
+        self.put("unpacked/host-1/phase1/results/round2/index.csv", "x\n"); self.refused("more than one round")
+
+    def test_a_run_id_of_another_round(self):
+        new = os.path.join(os.path.dirname(self.run_dir), "art2-r2-1-1"); os.rename(self.run_dir, new); self.run_dir = new; self.refused("round", state=False, more=["--no-bucket-check", "made up"])
+
+    def test_a_folder_whose_name_is_not_a_run_id(self):
+        first = self.run_dir
+        for name in ("my-run", "art2-r1-1", "art2-r9-1-1", "art2-r1-1-1-copy", "art2-r1-1-x"):
+            with self.subTest(name):
+                new = os.path.join(os.path.dirname(first), name); os.rename(self.run_dir, new); self.run_dir = new; write(self.state, f"RUN_ID={name}\nRESULTS_BUCKET={BUCKET}\n"); self.refused("is not a run id")
+
+    def test_a_host_that_was_not_launched(self):
+        self.put("host-2/phase1.tgz", "x\n"); self.phase(2, 1); self.refused("host-2 is not one of the 2 hosts")
+
+    def test_a_phase_without_one_of_its_files(self):
+        for name in ("index.csv", "status.txt", "env.txt"): os.remove(os.path.join(self.run_dir, self.at(name))); self.refused(f"host-1/phase1 has no {name}"); self.phase(1, 1)
+
+    def test_a_partial_folder_that_does_not_fit(self):
+        for name in ("partial-host-1", "partial-host-2"): self.put(name + "/DONE", "x\n"); self.refused(f"{name} does not fit", more=["--incomplete"]); shutil.rmtree(os.path.join(self.run_dir, name))
+
+    def test_rows_of_another_round_in_index_csv(self):
+        self.add(self.at("index.csv"), "round2,aws-unpinned,tokio-base\n"); self.refused("host-1/phase1/index.csv has rows of more than one round")
+
+    def test_a_run_without_a_report(self):
+        for f in ("VERDICTS.md", "PERCENTILES.md"): os.remove(os.path.join(self.run_dir, "report", f))
+        self.refused("report"); os.rmdir(os.path.join(self.run_dir, "report")); self.refused("report")
+
+    def test_a_tarball_that_was_not_unpacked(self):
+        self.put("host-1/phase2.tgz", "x\n"); self.refused("host-1", "round2_all.sh")
+
+    def test_hosts_of_two_commits(self):
+        self.put(self.at("env.txt"), f"sha={'d' * 40}\n"); self.refused("commit")
+
+    def test_a_state_file_of_another_run_or_without_a_bucket(self):
+        for text in (f"RUN_ID=art2-r1-9-9\nRESULTS_BUCKET={BUCKET}\n", f"RUN_ID={self.id}\n", f"RUN_ID={self.id}\nRESULTS_BUCKET=\n"): write(self.state, text); self.refused("state file", secret=BUCKET)
+        os.remove(self.state); self.refused("state file")
+
+    def test_a_commit_that_fails_leaves_nothing(self):
+        hook = os.path.join(self.dest, ".git/hooks/pre-commit"); write(hook, "#!/bin/sh\nexit 1\n"); os.chmod(hook, 0o755); self.refused("git commit")
+
+    def test_a_git_add_that_stages_something_else(self):
+        bin_dir = os.path.join(self.d, "bin"); f = os.path.join(bin_dir, "git"); write(f, f'#!/bin/sh\n[ "$3" = add ] || exec "{shutil.which("git")}" "$@"\n'); os.chmod(f, 0o755)
+        self.refused("git add did not stage exactly the new files", env={**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]})
+
+
+class Local(Case):
+    def test_the_word_push_is_only_printed_and_there_is_no_network_in_the_script(self):
+        """The script says that nothing was sent and prints the command for a person. The next test shows which programs it starts."""
+        for f in OWN:
+            with open(f) as fh: text = fh.read()
+            self.assertEqual([l for l in text.splitlines() if re.search(r"(?i)(?<![a-z])push", l) and not l.strip().startswith('print(')], [], f)
+            self.assertIsNone(re.search(r"(?<![a-z])(curl|wget|ssh|scp|rsync|gh(?!\[)|fetch|pull|urlopen|requests|socket|http\.client|urllib\.request|boto3)(?![a-z])", text), f)
+
+    def test_it_calls_only_local_git_commands(self):
+        bin_dir, log = os.path.join(self.d, "bin"), os.path.join(self.d, "log")
+        for name in ("git", "aws", "gh", "curl", "ssh"):
+            write(os.path.join(bin_dir, name), f'#!/bin/sh\nprintf "%s\\n" "{name} $3" >> "{log}"\n' + (f'exec "{shutil.which("git")}" "$@"\n' if name == "git" else "")); os.chmod(os.path.join(bin_dir, name), 0o755)
+        p = self.publish(env={**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}); self.assertEqual(p.returncode, 0, p.stderr)
+        with open(log) as fh: called = set(fh.read().splitlines())
+        self.assertIn("git commit", called); self.assertLessEqual(called, {f"git {c}" for c in ("rev-parse", "symbolic-ref", "var", "ls-files", "diff", "add", "commit", "diff-tree", "cat-file")})
+
+
+if __name__ == "__main__": unittest.main()
