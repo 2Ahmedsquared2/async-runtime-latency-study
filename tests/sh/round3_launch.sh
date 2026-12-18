@@ -91,8 +91,8 @@ for c in 3:r3:10:3840 4:r4:10:3840 5:r5:10:3840; do
 done
 
 # ---- a number that differs is named, and the plan goes on ----
-reset; run plan ROUND=3 INSTANCE_TYPE=c7i.large HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
-for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
+reset; run plan ROUND=3 HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
+for d in 'HOURLY_USD=1 (registered: 0.357)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
   'MEASURE_S=3 (registered: 10)' 'WARMUP_S=2 (registered: 1)' 'SEED=9 (registered: 1)'; do
   t "deviation: $d" grep -qxF "DEVIATION from the registration, round 3: $d" "$Q/err"
 done
@@ -128,11 +128,12 @@ for r in 3 4 5 cmp; do for h in 0.05 0.1 1; do
   t "plan $r: HOURLY_USD=$h is named a deviation" grep -qxF "DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)" "$Q/err"
   reset; launch ROUND=$r HOURLY_USD=$h; t "launch $r: HOURLY_USD=$h is refused before any aws call" no_host "REFUSED: docs/round3-registration.md does not name this: DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)"
 done; reset; run plan ROUND=$r HOURLY_USD=0.357; t "plan $r: HOURLY_USD=0.357 given by hand is no deviation" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ]'; done
-# another instance type has no registered rate: it must bring its own, as before the registered rate existed (exit 64, no aws call)
+# another instance type is refused in every round, with or without a rate, before any aws call: the registration page cannot unlock it
+no_type() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -q "INSTANCE_TYPE=c7i.8xlarge is not the registered c7i.2xlarge" "$Q/err"; }
 for r in 3 4 5 cmp; do
-  reset; run plan ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "plan $r: another instance type without HOURLY_USD is refused" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ] && grep -q "set HOURLY_USD" "$Q/err"'
-  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "launch $r: another instance type without HOURLY_USD is refused, nothing started" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ]'
-  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=0.357; t "launch $r: another instance type with the rate is a deviation, refused" no_host "DEVIATION from the registration, round $r: INSTANCE_TYPE=c7i.8xlarge"
+  reset; run plan ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "plan $r: another instance type without HOURLY_USD is refused" no_type
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "launch $r: another instance type without HOURLY_USD is refused, nothing started" no_type
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=0.357; t "launch $r: another instance type with the rate is refused, nothing started" no_type
 done
 reset; launch ROUND=cmp; t "launch cmp: the default rate still launches, 3 hosts, at the registered rate" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 3 ] && grep -qx "HOURLY_USD='"'0.357'"'" "$Q/st/$(run_id_of_launch).state"'
 echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round 5: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
@@ -246,6 +247,13 @@ for c in 'mixed:more than one round' 'odd:round9'; do
   rc=0; bash "$R/scripts/round2_all.sh" ${c%%:*} > "$Q/out" 2> "$Q/err" || rc=$?
   t "report: stops, ${c#*:}" eval '[ $rc = 1 ] && grep -q "${c#*:}" "$Q/err" && [ ! -e "$Q/verdict" ]'
 done
+
+# a page that names only the type deviation unlocks no rate: the type stays refused, with HOURLY_USD=0.05 or 0.357
+for r in 3 4 5 cmp; do echo "DEVIATION from the registration, round $r: INSTANCE_TYPE=c7i.8xlarge (registered: c7i.2xlarge)" >> "$page"; done; save "type deviation named"
+for r in 3 4 5 cmp; do for h in 0.05 0.357; do
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=$h; t "launch $r: a named type deviation with HOURLY_USD=$h is still refused, nothing started" no_type
+done; done
+reset; launch ROUND=5; t "launch 5: the default type still launches with the type deviation on the page" eval '[ $rc = 0 ]'
 
 # ---- a collected run is not offered to git ----
 for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 round5/art2-r5-1-1 comparison/art2-rcmp-1-1; do
