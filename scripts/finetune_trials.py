@@ -224,6 +224,15 @@ def make(a):
 STOPS = re.compile(r"^- (\w+): .*\bstops and keeps (its defaults|[\w.-]+)", re.M)
 
 
+def stops_of(f):
+    """{runtime: what it stops and keeps} in one decisions file. Two lines for one runtime would leave the choice to the order, so that is refused."""
+    out = {}
+    for m in STOPS.finditer(r3.read(f)):
+        if m[1] in out: die(f"{f}: {m[1]} stops and keeps twice ({out[m[1]]} and {m[2]}); keep one line")
+        out[m[1]] = m[2]
+    return out
+
+
 def make_comparison(a):
     """A runtime that round 5 ran takes its best setup there. Any other takes what the newest decisions file says it "stops and keeps": that trial of the round
     before, or its defaults. One with no such line (glommio, the raw ring) stops the file: no defaults are assumed, its rounds have to run first."""
@@ -238,7 +247,7 @@ def make_comparison(a):
     if set(base) != {*r4.RUNTIMES, r4.RAW}: die(f"rounds 1 and 2 have no base for each of {', '.join((*r4.RUNTIMES, r4.RAW))}")
     cur = trials[5]; res = evaluate(r4.read_run(a.round5_run, 5, cur, used), cur); ran = {b.rt: b for b in r3.bases(cur, "round 5").values()}
     looked = [(at("round5", "decisions.md"), trials[4]), (at("round4", "decisions.md"), trials[3]), (at("round3", "decisions.md"), known)]
-    stops = [(f, {m[1]: m[2] for m in STOPS.finditer(r3.read(f))}, prev) for f, prev in looked if os.path.exists(f)]; used += [("decisions " + os.path.basename(os.path.dirname(f)), f) for f, _, _ in stops]
+    stops = [(f, stops_of(f), prev) for f, prev in looked if os.path.exists(f)]; used += [("decisions " + os.path.basename(os.path.dirname(f)), f) for f, _, _ in stops]
     final, why, missing = {}, {}, []
     for s in (*r4.RUNTIMES, r4.RAW):
         b = base[s]

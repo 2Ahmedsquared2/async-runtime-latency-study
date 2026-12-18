@@ -416,3 +416,20 @@ def test_the_comparison_never_overwrites_a_file(tmp_path, capsys):
     c = Cmp(tmp_path, capsys); c.out.parent.mkdir(); c.out.write_text("old\n")
     c.go(); assert c.code == 2 and "exists" in c.err and c.out.read_text() == "old\n" and not c.dec.exists()
     c.out.unlink(); c.dec.write_text("old\n"); c.go(); assert c.code == 2 and c.dec.read_text() == "old\n" and not c.out.exists()
+
+
+@pytest.mark.parametrize("old, new", [
+    ("# contrast: compio-base|glommio-base\n", ""), ("compio-base|glommio-base", "glommio-base|compio-base"), (BASELINE["glommio"] + "\n", ""),
+    ("# contrast: smol-final|smol-base", "# contrast: smol-final|uring-base"), ("uring-base|" + REL, "uring-other|" + REL)])
+def test_check_comparison_refuses_another_shape(tmp_path, capsys, old, new):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0 and old in c.text; f = tmp_path / "x"
+    f.write_text(c.text); ft.main(["check", "comparison", str(f)])
+    f.write_text(c.text.replace(old, new))
+    with pytest.raises(SystemExit) as e: ft.main(["check", "comparison", str(f)])
+    assert e.value.code
+
+
+def test_two_stops_and_keeps_lines_for_one_runtime_in_a_file_are_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys)
+    p = c.cfg / "round4" / "decisions.md"; p.write_text(p.read_text() + "- smol: smol-all: again, so smol stops and keeps smol-all\n")
+    c.go(); assert c.code == 2 and "smol" in c.err and "twice" in c.err and "round4/decisions.md" in c.err and not c.out.exists() and not c.dec.exists()
