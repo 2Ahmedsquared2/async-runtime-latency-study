@@ -71,6 +71,6 @@ Not written yet: the scripts and launcher modes for rounds 3 and 4. They follow 
 make-comparison --round5-run <folder>` writes the trials file. A runtime that round 5 ran takes the best setup there, or its
 defaults when those were best. Any other runtime takes the trial that its newest decisions file says it "stops and keeps". If a
 runtime has no such line yet (glommio and uring, until their rounds have run) the script names it, writes nothing, and the
-launcher refuses. No setup is assumed for it. `round4_trials.py check comparison` checks the file. Run ids are `art2-rcmp-...`,
+launcher refuses. No setup is assumed for it. `finetune_trials.py check comparison` checks the file. Run ids are `art2-rcmp-...`,
 and the launcher needs `ROUND5_RUN`, the collected run of round 5. The old `round4_trials.py make-comparison` followed an older
 rule and is removed.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rounds 3, 4, 5 and cmp (the comparison between runtimes) in scripts/round2_launch.sh: launch of 3, 4 and 5, and collect and report of all four; plan and launch of cmp too (run ids art2-rcmp-*, the run of round 5 needed).
-# Runs on a Mac or Linux in a copy of the repository with made-up trials files, a fake `aws` and fakes of scripts/round3_trials.py, finetune_trials.py and round4_trials.py (the check of cmp).
+# Runs on a Mac or Linux in a copy of the repository with made-up trials files, a fake `aws` and fakes of scripts/round3_trials.py, finetune_trials.py and round4_trials.py (hashed by the launcher).
 # It never reaches AWS. Every check runs even after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -52,7 +52,7 @@ verb_of() { case $1 in 3) echo make ;; 4|5) echo make-round$1 ;; cmp) echo make-
 dec_of() { echo "$(dirname "$(file_of "$1")")/decisions.md"; }
 check_of() { case $1 in 3) echo "check $(file_of 3)" ;; 4) echo "check round4 $(file_of 4) --round3-trials configs/round3/trials" ;;
   5) echo "check round5 $(file_of 5) --round3-trials configs/round3/trials --round4-trials configs/round4/trials" ;; cmp) echo "check comparison $(file_of cmp)" ;; esac; }
-good() { local r f by; rm -f "${Q:?}/clash" "${Q:?}/no-make"; for r in 3 4 5 cmp; do cp "$Q/checker" "$R/$(maker $r)"; done; cp "$Q/checker" "$R/scripts/round4_trials.py"   # the check of cmp stays in round4_trials.py
+good() { local r f by; rm -f "${Q:?}/clash" "${Q:?}/no-make"; for r in 3 4 5 cmp; do cp "$Q/checker" "$R/$(maker $r)"; done; cp "$Q/checker" "$R/scripts/round4_trials.py"   # round4_trials.py is a file the launcher hashes for rounds 4, 5 and cmp
  
   for r in 3 4 5 cmp; do mkdir -p "$(dirname "$R/$(file_of $r)")"
     printf '%s\n' '# made up' '# contrast: tokio-x|tokio-base' '# contrast: smol-base|tokio-base' "tokio-base|$B|tokio-knob|A=1" "tokio-x|$B|tokio-knob|A=2" "smol-base|$B|smol|" "# NOT RUN (made up): smol-off|$B|smol|" > "$R/$(file_of $r)"; done
