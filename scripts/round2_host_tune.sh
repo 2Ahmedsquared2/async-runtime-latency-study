@@ -5,10 +5,13 @@
 # threads over the CPUs. With isolcpus it does not, and a multi-thread runtime stays on one CPU.
 # https://docs.kernel.org/admin-guide/cgroup-v2.html (cpuset.cpus.partition). DRY_RUN=1 prints only.
 # Env: ISOLATED_CPUS, PIN_CPUS (lists from round2_pick_cpus.sh); TUNE_FILE (record of the result, optional); SYSFS (default /sys) for tests.
+# TUNE_ONLY=idle turns off the idle states on PIN_CPUS and does nothing else: no partition, workqueue mask, governor or irqbalance stop.
+# It is for a pass that separates the idle states from the rest of the pinned pass (docs/screening-next-registration.md, idea 3).
 set -euo pipefail
 run() { if [ "${DRY_RUN:-0}" = 1 ]; then echo "DRY: $*"; else "$@"; fi; }
 cpulist() { tr , '\n' <<< "$1" | awk -F- '{for (i = $1; i <= $NF; i++) print i}'; }   # 1-3,5 -> one CPU a line
 ISO=${ISOLATED_CPUS:-2-5}; PIN=${PIN_CPUS:-$ISO}; SYS=${SYSFS:-/sys}; CPU=$SYS/devices/system/cpu
+ONLY=${TUNE_ONLY:-all}; [ "$ONLY" = all ] || [ "$ONLY" = idle ] || { echo "TUNE_ONLY must be idle or unset, not '$ONLY'" >&2; exit 2; }
 part=$SYS/fs/cgroup/bench.slice/cpuset.cpus.partition; wq=$SYS/devices/virtual/workqueue/cpumask
 # TUNE_FILE gets what the host has when this script ends, also after a failure: every value is read back, none is what was written.
 rd() { local v; v=$(cat "$1" 2>/dev/null) || v=""; echo "${v:-unreadable}"; }
@@ -16,7 +19,7 @@ record() { local c s off=0 all=0
   for c in $(cpulist "$PIN"); do for s in "$CPU/cpu$c"/cpuidle/state[1-9]*/disable; do
     [ -e "$s" ] || continue; all=$((all+1)); [ "$(rd "$s")" != 1 ] || off=$((off+1))
   done; done
-  echo "tune_exit=$1"; echo "isolated_cpus=$ISO"; echo "pinned_cpus=$PIN"
+  echo "tune_exit=$1"; [ "$ONLY" = all ] || echo "tune_only=$ONLY"; echo "isolated_cpus=$ISO"; echo "pinned_cpus=$PIN"
   echo "partition=$(rd "$part")"; echo "effective_cpus=$(rd "${part%.partition}.effective")"; echo "workqueue_cpumask=$(rd "$wq")"
   echo "idle_states_off=$off of $all on the pinned CPUs"
   echo "governors=$(for c in "$CPU"/cpu*/cpufreq/scaling_governor; do [ ! -e "$c" ] || rd "$c"; done | sort | uniq -c | awk '{printf "%s%s x%s", (NR > 1 ? "," : ""), $2, $1} END {if (!NR) printf "none"}')"
@@ -27,6 +30,7 @@ on_exit() { local rc=$?; set +e
   { mkdir -p "$(dirname "$TUNE_FILE")" && record $rc > "$TUNE_FILE"; } || { echo "cannot write $TUNE_FILE" >&2; [ $rc != 0 ] || rc=1; }
   exit $rc; }
 trap on_exit EXIT
+if [ "$ONLY" = all ]; then
 run sh -c "echo root > $part"
 if [ "${DRY_RUN:-0}" != 1 ]; then
   # The kernel takes the write also when the partition cannot be made; only reading it back tells.
@@ -44,6 +48,7 @@ done
 for ((i=top; i>=0; i--)); do mask+=${mask:+,}$(printf '%08x' "${words[i]:-0}"); done
 run sh -c "echo $mask > $wq"
 for g in "$CPU"/cpu*/cpufreq/scaling_governor; do [ -e "$g" ] || [ "${DRY_RUN:-0}" = 1 ] || continue; run sh -c "echo performance > $g"; done
+fi
 # C-states off: every idle state but state0, which is polling, on each CPU the benchmark runs on. Not on their SMT siblings:
 # a sibling that polls instead of sleeping takes time from the same core. Some instance types do not show the states.
 n=0
@@ -52,4 +57,4 @@ for c in $(cpulist "$PIN"); do for s in "$CPU/cpu$c"/cpuidle/state[1-9]*/disable
 done; done
 echo "C-states: $n idle states turned off on CPUs $PIN"
 # busy_poll sysctls intentionally NOT set here: they belong only to a wired nic-busypoll trial (one change per comparison).
-run systemctl stop irqbalance || true
+[ "$ONLY" != all ] || run systemctl stop irqbalance || true
