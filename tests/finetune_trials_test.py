@@ -137,6 +137,13 @@ def test_at_the_edge_of_the_range_it_is_half_or_double_only_where_the_repo_shows
     assert n("uring-fixed", {"entries": 4096}, {"entries": {64, 4096}}) == [("entries", 512)]                   # 4096 is the top of src/uring_fixed.rs, and a power of two
 
 
+def test_compio_event_interval_has_an_upper_edge_like_tokios_because_the_adapter_passes_it_to_the_builder():
+    # src/adapters.rs hands the number to compio's builder as a usize, the same evidence the table has for tokio's event_interval.
+    assert n("compio-knob", {"event_interval": 256}, {"event_interval": {1, 8, 32, 256}}) == [("event_interval", 91), ("event_interval", 512)]
+    assert n("compio-knob", {"event_interval": 256}, {"event_interval": {1, 8, 32, 256, 512}}) == [("event_interval", 91), ("event_interval", 362)]
+    assert n("compio-knob", {"thread_pool_limit": 4}, {"thread_pool_limit": {1, 4}}) == [("thread_pool_limit", 2)]      # still no end shown: no value above the tested range
+
+
 def test_a_value_already_tested_is_skipped_and_so_is_one_outside_the_range():
     assert n("tokio-knob", {"event_interval": 3}, {"event_interval": {2, 3, 255}}) == [("event_interval", 28)]      # sqrt 6 = 2.4 is 2, tested; sqrt 765 = 27.7
     assert n("tokio-knob", {"global_queue_interval": 1}, {"global_queue_interval": {1, 127}}) == [("global_queue_interval", 11)]      # half of 1 is 1: x itself
@@ -265,3 +272,68 @@ def test_a_launch_of_round_4_and_5_takes_only_what_the_script_writes(case, tmp_p
         code, calls, err = l.launch(rnd, **{v: ""}); assert code == 1 and not calls and f"REFUSED: set {v}" in err, err
     for n, rnd in ((3, "4"), (4, "5")):
         shutil.rmtree(case.d / f"r{n}/unpacked/host-1"); code, calls, err = l.launch(rnd, **env[rnd]); assert code == 1 and not calls and "does not take these reports" in err, err
+
+
+# --- the widened search: amendments A2 to A4 of docs/round3-registration.md (approved 2026-12-17, after round 1, before any result of round 2) ---
+def lnk(name, rt, **kn): return f"{name}|{REL}|{rt}|ARL_KNOBS=" + json.dumps(kn, separators=(",", ":"))
+
+
+def ex(rt, mid, tested=None):
+    tested = ft.tested_values([r3.known([T1, T2])], rt) if tested is None else tested
+    return [(k[1], x, tag) for tag, k, x in ft.extras(rt, {("knob", a): json.dumps(b) for a, b in mid.items()}, tested)]
+
+
+def test_a2_a_tokio_class_change_sweeps_the_numbers_of_the_new_class_from_their_defaults():
+    # defaults 61 and 31 (tokio docs); tested so far: event_interval 1, 7, 255 and global_queue_interval 1, 127; sqrt(7*61) = 20.7, sqrt(61*255) = 124.7, sqrt(31) = 5.6, sqrt(31*127) = 62.7
+    assert ex("tokio-knob", {"flavor": "current_thread"}) == [("event_interval", "21", "event-interval-21"), ("event_interval", "125", "event-interval-125"),
+                                                              ("global_queue_interval", "6", "global-queue-interval-6"), ("global_queue_interval", "63", "global-queue-interval-63")]
+    assert ex("tokio-knob", {"flavor": "multi_thread"}) == [] and ex("tokio-knob", {"worker_threads": 2}) == []
+    assert [t for _, _, t in ex("tokio-knob", {"flavor": "current_thread", "event_interval": 21})] == ["global-queue-interval-6", "global-queue-interval-63"]      # a number the setup holds is not swept again
+
+
+def test_a3_a_setting_that_won_in_one_runtime_is_tried_on_the_best_setup_of_every_other_runtime_that_has_it():
+    assert ex("compio-knob", {"event_interval": 256}) == [("pin_core", "3", "pin-core-3")]
+    for rt in ("monoio-knob", "glommio-knob", "uring-fixed"): assert ("pin_core", "3", "pin-core-3") in ex(rt, {})
+    assert ex("compio-knob", {"event_interval": 256, "pin_core": 1}) == [] and ex("compio-knob", {"pin_core": 3}) == []
+    assert ex("tokio-knob", {}) == [] and ex("smol", {}) == []        # tokio's own pinning is "pinned"; smol is where pin_core 3 won
+
+
+def test_a4_a_setting_significant_on_both_hosts_below_the_margin_and_worse_nowhere_is_carried_on_the_best_setup():
+    assert ex("monoio-knob", {"timer": "timerfd"}) == [("defer_taskrun", "true", "defer-taskrun"), ("pin_core", "3", "pin-core-3")]
+    assert ("defer_taskrun", "true", "defer-taskrun") not in ex("monoio-knob", {"defer_taskrun": True})
+
+
+T3X = "\n".join([lnk("tokio-base", "tokio-knob", flavor="multi_thread"), lnk("tokio-all", "tokio-knob", flavor="current_thread"), "# contrast: tokio-all|tokio-base",
+                 lnk("compio-base", "compio-knob"), lnk("compio-all", "compio-knob", event_interval=256), "# contrast: compio-all|compio-base",
+                 lnk("monoio-base", "monoio-knob"), lnk("monoio-all", "monoio-knob", timer="timerfd"), "# contrast: monoio-all|monoio-base"]) + "\n"
+
+
+def test_round_4_holds_the_widened_candidates_and_check_takes_them(tmp_path, capsys):
+    t3 = tmp_path / "t3"; t3.write_text(T3X); write_run(tmp_path / "r3", 3, T3X, R().set("tokio-all", .5).set("compio-all", .8).set("monoio-all", .7))
+    out, dec = tmp_path / "o", tmp_path / "d.md"
+    ft.main(["make-round4", "--round3-run", str(tmp_path / "r3"), "--round3-trials", str(t3), "--out", str(out), "--decisions", str(dec)])
+    names = [l.split("|")[0] for l in out.read_text().splitlines() if l and not l.startswith("#")]
+    assert names == ["compio-base", "compio-best", "compio-best-event-interval-91", "compio-best-event-interval-512", "compio-best-pin-core-3",
+                     "monoio-base", "monoio-best", "monoio-best-defer-taskrun", "monoio-best-pin-core-3",
+                     "tokio-base", "tokio-best", "tokio-best-event-interval-21", "tokio-best-event-interval-125","tokio-best-global-queue-interval-6", "tokio-best-global-queue-interval-63"]
+    ft.main(["check", "round4", str(out), "--round3-trials", str(t3)])
+    bad = tmp_path / "bad"; bad.write_text(out.read_text().replace('"pin_core":3', '"pin_core":2'))
+    refused(lambda: ft.main(["check", "round4", str(bad), "--round3-trials", str(t3)]), capsys, "pin_core")
+
+
+def test_a4_is_a_side_trial_it_scores_best_and_is_still_not_kept_and_round_5_refuses_it_as_a_pick(tmp_path, capsys):
+    t3 = tmp_path / "t3"; t3.write_text(T3X); write_run(tmp_path / "r3", 3, T3X, R().set("monoio-all", .7))
+    t4, dec4 = tmp_path / "t4", tmp_path / "d4.md"
+    ft.main(["make-round4", "--round3-run", str(tmp_path / "r3"), "--round3-trials", str(t3), "--out", str(t4), "--decisions", str(dec4)])
+    assert "monoio-best-defer-taskrun" in t4.read_text()
+    write_run(tmp_path / "r4", 4, t4.read_text(), R().set("monoio-best", .7).set("monoio-best-defer-taskrun", .5).set("monoio-best-pin-core-3", .9))
+    out5, dec5 = tmp_path / "o5", tmp_path / "d5.md"
+    ft.main(["make-round5", "--round3-trials", str(t3), "--round4-trials", str(t4), "--round4-run", str(tmp_path / "r4"), "--out", str(out5), "--decisions", str(dec5)])
+    d = dec5.read_text()
+    assert "monoio: monoio-best: no new value is left" in d and "keeps monoio-best" in d and "defer" not in d.split("monoio: ")[1].splitlines()[0]
+    assert "| monoio-best-defer-taskrun | 0.500 | side trial, never kept |" in d and "| monoio-best | 0.700 | best |" in d
+    assert not out5.exists() or "defer_taskrun" not in out5.read_text()
+    bad = tmp_path / "bad5"
+    bad.write_text("\n".join([lnk("monoio-base", "monoio-knob"), lnk("monoio-best", "monoio-knob", timer="timerfd", defer_taskrun=True),
+                              "# contrast: monoio-best|monoio-base"]) + "\n")
+    refused(lambda: ft.main(["check", "round5", str(bad), "--round3-trials", str(t3), "--round4-trials", str(t4)]), capsys, "monoio-best", "side trial")
