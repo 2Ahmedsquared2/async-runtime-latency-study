@@ -72,11 +72,21 @@ sysfs() {
   rm -rf "$q/sysfs"; mkdir -p "$q"/sysfs/{devices/virtual/workqueue,devices/system,fs/cgroup/bench.slice}; cp -R "$q/sys" "$q/sysfs/devices/system/cpu"
   for c in 0 1 2 3; do for s in 0 1 2; do mkdir -p "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s"; echo 0 > "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s/disable"; done; done
 }
-# host [VAR=value...]: one boot on an empty mock host; leaves cmds, runs, s3/ and log.
+# What cloud-init writes to its log BEFORE the user script starts: the network table (private address, MAC), the host-key fingerprint with the
+# generated host name. Built from pieces so that this file holds no address (scripts/check_no_addresses.py).
+ip4="10.0.0."5; mac="0a:1b:2c:3d:""4e:5f"; hname="ip-10-0-0-"5; fpr="SHA256:Fp0madeUpFingerprint"
+seed() {
+  echo "cloud-init says: boot finished"
+  echo "ci-info: | ens5 | True | $ip4 | 255.255.240.0 | global | $mac |"
+  echo "$fpr root@$hname.eu-west-1.compute.internal"
+}
+# host [VAR=value...]: one boot on an empty mock host; leaves cmds, runs, s3/ and log. The log is cloud-init's own file, as on a real host:
+# it holds the seed above and then, appended, whatever the script prints.
 host() {
   sysfs; rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
-  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; echo "cloud-init says: boot finished" > "$q/host/var/log/cloud-init-output.log"
-  (cd "$q/host"; set -m; env Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null > "$q/host/log" 2>&1 &
+  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; seed > "$q/host/var/log/cloud-init-output.log"
+  ln -s var/log/cloud-init-output.log "$q/host/log"
+  (cd "$q/host"; set -m; env Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null >> "$q/host/log" 2>&1 &
     wait $!) 2>/dev/null || true
 }
 ran() { grep -Eq "$1" "$q/host/cmds"; }
@@ -165,11 +175,23 @@ host
 cp "$q/passes.good" "$sn/passes"
 done_is 0 && [ "$(labels)" = "${want}aws-last " ] || fail "a good line with both settings: labels '$(labels)' $(why)"
 
-# A host that stops early says so within its first minute, with the REAL launcher header of ROUND=next (RUNS=10, MAX_RUN_MIN=1134, the 30 s timer, no WORKLOADS).
-# Failure before the build (dnf fails): DONE is not enough, a FAILED marker with the exit status and the tail of the boot log is in the bucket too.
+# A host that stops early says so within its first minute (this test's header sets RUNS=1, the real launcher's ROUND=next header RUNS=10; MAX_RUN_MIN=1134 and the 30 s timer are the real ones).
+# Failure before the build (dnf fails): DONE is not enough, a FAILED marker with the exit status is in the bucket too. It holds what the script printed and
+# nothing of what cloud-init wrote before the script started (B1 of the review of PR 99: private address, MAC, host name, host-key fingerprint).
+clean() { ! grep -qF -e "$ip4" -e "$mac" -e "$hname" -e "$fpr" -e 'cloud-init says' "$q/host/s3/FAILED"; }
 host FAIL='^dnf'
-done_is 9 && [ "$(head -1 "$q/host/s3/FAILED" 2>/dev/null)" = "exit=9 phase=start host_index=0" ] && grep -q 'cloud-init says: boot finished' "$q/host/s3/FAILED" \
-  && ran '^shutdown -h now$' || fail "an early failure leaves no FAILED marker: $(why); FAILED='$(head -1 "$q/host/s3/FAILED" 2>/dev/null)'"
+done_is 9 && [ "$(head -1 "$q/host/s3/FAILED" 2>/dev/null)" = "exit=9 phase=start host_index=0" ] && clean \
+  && ran '^shutdown -h now$' || fail "an early failure leaves no FAILED marker, or one with cloud-init's lines: $(why); FAILED='$(cat "$q/host/s3/FAILED" 2>/dev/null)'"
+# A failure that the script itself reports (a bad line in the passes file, exit 64): its own message is in the marker, the lines from before it started are not.
+printf '%s\n' "retired-x|configs/screening-next/idle-only.trials|spawn|" >> "$sn/passes"
+host
+cp "$q/passes.good" "$sn/passes"
+done_is 64 && grep -qF 'round2: passes file line' "$q/host/s3/FAILED" 2>/dev/null && clean || fail "B1: the marker of a failure with its own message: $(cat "$q/host/s3/FAILED" 2>/dev/null)"
+# A failure that comes after only a few lines of the script (unknown ROUND, one line): the 40-line tail must not be filled up from before the script.
+sed "s/ ROUND=next / ROUND=7 /" "$q/ud.local" > "$q/ud.odd"; cp "$q/ud.local" "$q/ud.keep"; cp "$q/ud.odd" "$q/ud.local"
+host
+cp "$q/ud.keep" "$q/ud.local"
+done_is 64 && grep -qF "round2: unknown ROUND '7'" "$q/host/s3/FAILED" 2>/dev/null && clean || fail "B1: the marker of a one-line failure: $(cat "$q/host/s3/FAILED" 2>/dev/null)"
 # A good boot leaves no FAILED marker.
 host
 [ ! -e "$q/host/s3/FAILED" ] || fail "a good boot wrote a FAILED marker"

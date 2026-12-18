@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import publish_results as script
 OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
-KINDS = {"round1": "r1", "round2": "r2", "comparison": "cmp"}
+KINDS = {"round1": "r1", "round2": "r2", "comparison": "cmp", "screening-next": "rnext"}
 # A run's histogram: hex in the made-up runs of round1_report_test.py, base64 in the real ones. Both hold runs of 8, 12 and 17
 # characters that look like the second half of an id or an account number.
 HEX = "0123456789abcdef0" * 20 + "111122223333" * 3 + "deadbeef" * 5
@@ -113,6 +113,10 @@ class Case(unittest.TestCase):
 class Published(Case):
     def note(self, dest=None):
         with open(os.path.join(dest or self.dest, "results", self.rnd, self.id, "NOTE.md")) as fh: return fh.read()
+
+    def test_a_screening_next_run_is_published_under_its_own_folder(self):
+        self.make("screening-next", 1); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.id, "art2-rnext-1-1"); self.assertTrue(os.path.isfile(os.path.join(self.dest, "results/screening-next", self.id, "NOTE.md")))
 
     def test_round_2_gives_exactly_these_files_in_one_commit(self):
         self.make("round2", 2); old = git(self.dest, "rev-parse", "HEAD"); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)

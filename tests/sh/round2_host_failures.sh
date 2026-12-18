@@ -15,7 +15,7 @@ for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))
 # Stubs. Each logs one line to cmds, so the order of steps can be checked. FAIL is a pattern of calls that fail.
 # CUT is a call, or trial<n>, during which the whole host script gets SIGTERM, as in a shutdown at the deadline.
 # TAR_CUT is a pattern of tar calls that leave a cut-off archive, as on a full disk, once a partial.tgz is in the bucket.
-STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init taskset nproc sync"
+STUBS="aws shutdown reboot grubby systemctl dnf curl git cargo rustc date sleep logger tee tar sudo poweroff halt init taskset nproc sync journalctl"
 TAR=$(command -v tar); export TAR
 cat > "$q/bin/stub" <<'S'
 #!/bin/bash
@@ -36,6 +36,7 @@ case $me in
   tar) if [[ -n "${TAR_CUT:-}" && -e "$H/s3/partial.tgz" && "$*" =~ $TAR_CUT ]]; then echo cut > "$2"; exit 2; fi
     exec "$TAR" "$@" ;;
   logger) cat > /dev/null ;;
+  journalctl) cat "$H/log" ;;   # the phase-2 unit's output goes to the journal; in the mock that is the second boot's log
   git) case $1 in
     clone) cp -R "$Q/repo" "$3"; echo default-branch > "$H/head" ;;
     checkout) echo "$2" > "$H/head" ;;
@@ -230,6 +231,17 @@ sysfs; host PHASES=2; boot2 FAIL='^taskset .*nproc'
 untuned || fail "B15: a pinned pass outside the partition was not noticed: $(why); collect: $(collected 2)"
 sysfs; host PHASES=2; boot2 NPROC=2
 untuned || fail "B14: pinned CPUs that are not usable were not noticed: $(why); collect: $(collected 2)"
+
+# B1 of the review of PR 99: a failure in phase 2 leaves a FAILED marker with the phase-2 unit's own output (the journal), not cloud-init's log,
+# which holds the second boot's network table and host name (built from pieces: no address in this file).
+ip4="10.0.0."5; mac="0a:1b:2c:3d:""4e:5f"; hname="ip-10-0-0-"5
+sysfs; host PHASES=2
+printf '%s\n' "ci-info: | ens5 | True | $ip4 | $mac |" "root@$hname.eu-west-1.compute.internal" > "$q/host/var/log/cloud-init-output.log"
+boot2 NPROC=2
+f="$q/host/s3/FAILED"
+[ "$(head -1 "$f" 2>/dev/null)" = "exit=1 phase=start host_index=0" ] && grep -qF 'host tune failed; pinned pass skipped' "$f" && ran '^journalctl -u round2-phase2[.]service --no-pager -n 40' \
+  || fail "B1: the marker of a failed phase 2 has not the phase-2 error: $(cat "$f" 2>/dev/null)"
+! grep -qF -e "$ip4" -e "$mac" -e "$hname" "$f" || fail "B1: the marker of a failed phase 2 holds lines of cloud-init: $(cat "$f")"
 
 # More than 32 CPUs: the workqueue mask is written in words of 32 bits.
 sysfs; for c in 32 33; do mkdir "$q/sysfs/devices/system/cpu/cpu$c"; done

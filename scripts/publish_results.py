@@ -33,7 +33,7 @@ from pathlib import Path
 
 from check_no_addresses import has_address
 
-ROUNDS = {"r1": "round1", "r2": "round2", "r3": "round3", "r4": "round4", "cmp": "comparison"}   # as round_files in round2_launch.sh
+ROUNDS = {"r1": "round1", "r2": "round2", "r3": "round3", "r4": "round4", "cmp": "comparison", "rnext": "screening-next"}   # as round_files in round2_launch.sh
 NEEDED = ("index.csv", "status.txt", "env.txt")
 # What a phase folder gives. The rest of it (files of the host's clone, empty .err) stays behind.
 KEEP = re.compile(r"(index\.csv|(status|env|tune)\.txt|order-[^/]*\.txt|[^/]+/[^/]+/[^/]+/rep\d+\.(json|err))", re.DOTALL)
@@ -205,7 +205,7 @@ class Run:
 
     def __init__(self, folder: Path) -> None:
         self.folder, self.id = folder, folder.name
-        m = re.fullmatch(r"art2-(r[1-4]|cmp)-[0-9]+-[0-9]+", self.id, re.ASCII)
+        m = re.fullmatch(r"art2-(r[1-4]|cmp|rnext)-[0-9]+-[0-9]+", self.id, re.ASCII)
         if not m:
             raise Refused("the run folder's name is not a run id (art2-<round>-<number>-<number>)")
         self.round = ROUNDS[m[1]]
