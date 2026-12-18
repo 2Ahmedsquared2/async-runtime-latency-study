@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), mini-knob (the same runtime, one switch per mechanism; ARL_KNOBS), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -240,6 +240,16 @@ fn main() {
             let r = mini::Runtime::new(mini::Config::step(step, core));
             let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
+            h
+        }
+        ("mini-knob", _) => {
+            // The same runtime with each mechanism as its own switch (ARL_KNOBS, docs/mini-runtime.md).
+            use async_runtime_latency::mini;
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
+            let cfg = mini::Config::knobs(&raw).unwrap_or_else(|e| { eprintln!("mini-knob refused: {e}"); std::process::exit(2) });
+            let r = mini::Runtime::try_new(cfg).unwrap_or_else(|e| { eprintln!("mini-knob refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
+            let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
+            tuned_meta = Some(serde_json::json!({ "mini_knobs": serde_json::from_str::<serde_json::Value>(&raw).unwrap(), "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()), "mini_timer_slack_ns": r.timer_slack_ns() }));
             h
         }
         ("glommio-knob" | "monoio-knob" | "compio-knob" | "uring-fixed" | "busypoll", _) => {
