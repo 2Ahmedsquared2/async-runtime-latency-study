@@ -47,7 +47,7 @@ if a[0].startswith("make"):     # writes what the test put in $Q/made.*, with a 
 P
 file_of() { case $1 in cmp) echo configs/comparison/trials ;; *) echo "configs/round$1/trials" ;; esac; }
 B=target/release/async-runtime-latency
-maker() { case $1 in 3) echo scripts/round3_trials.py ;; 4|5) echo scripts/finetune_trials.py ;; *) echo scripts/round4_trials.py ;; esac; }
+maker() { case $1 in 3) echo scripts/round3_trials.py ;; *) echo scripts/finetune_trials.py ;; esac; }
 verb_of() { case $1 in 3) echo make ;; 4|5) echo make-round$1 ;; cmp) echo make-comparison ;; esac; }
 dec_of() { echo "$(dirname "$(file_of "$1")")/decisions.md"; }
 check_of() { case $1 in 3) echo "check $(file_of 3)" ;; 4) echo "check round4 $(file_of 4) --round3-trials configs/round3/trials" ;;
@@ -151,9 +151,9 @@ t "launch cmp: two hosts, ROUND=cmp reaches them, one seed each (SEED+i)" eval '
 ID=$(run_id_of_launch); t "launch cmp: the run id of the hosts and of the state file is art2-rcmp-" eval '[[ "$ID" =~ ^art2-rcmp-[0-9]+-[0-9]+$ ]] && header 0 | grep -q "RUN_ID=$ID " && grep -qx "ROUND=cmp" "$Q/st/$ID.state"'
 run status RUN_ID="$ID"; t "status cmp: takes the art2-rcmp- id" eval '[ $rc = 0 ] && grep -qx "done_hosts=2/2" "$Q/out"'
 run teardown RUN_ID="$ID"; t "teardown cmp: takes the art2-rcmp- id" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
-reset; launch ROUND=cmp; t "launch cmp: make-comparison gets the runs of rounds 1 to 5" eval 'r=cmp; made "make-comparison --round1-run runs/1 --round2-run runs/2 --round3-run runs/3 --round4-run runs/4 --round5-run runs/5"'
+reset; launch ROUND=cmp; t "launch cmp: finetune_trials.py make-comparison gets the run of round 5 and nothing else" eval 'r=cmp; made "make-comparison --round5-run runs/5"'
 reset; launch ROUND=cmp ROUND5_RUN=; t "launch cmp: refuses without the run of round 5, and says which variable" no_host "REFUSED: set ROUND5_RUN"
-reset; launch ROUND=cmp ROUND1_RUN= ROUND2_RUN= ROUND3_RUN= ROUND4_RUN=; t "launch cmp: the runs of rounds 1 to 4 stay optional" eval '[ $rc = 0 ]'
+reset; launch ROUND=cmp ROUND1_RUN= ROUND2_RUN= ROUND3_RUN= ROUND4_RUN=; t "launch cmp: the runs of rounds 1 to 4 are not needed" eval '[ $rc = 0 ]'
 for v in ROUND1_REPORT ROUND2_REPORT; do reset; launch ROUND=3 $v=; t "launch 3: refuses without $v" no_host "REFUSED: set $v"; done
 reset; launch ROUND=4 ROUND3_RUN=; t "launch 4: refuses without the finished run before it" no_host "REFUSED: set ROUND3_RUN"
 reset; launch ROUND=5 ROUND4_RUN=; t "launch 5: refuses without the finished run before it" no_host "REFUSED: set ROUND4_RUN"
