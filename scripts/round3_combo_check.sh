@@ -2,6 +2,7 @@
 # Which settings of one runtime does this Linux host take together? Run it before a host is paid for a round 3 that merges them.
 # It starts the real binary (1 s, no warm-up) for every pair of settings of rounds 1 and 2 that configs/round3/incompatible does not
 # list, and once per runtime with the largest set of settings that go together ("all" in column trial_a). Nothing here is a measurement.
+# configs/round3/skip lists the settings that are left out of every pair, with the reason (SKIP_FILE=other overrides it, for the test).
 # Usage, from the folder that holds target/: OUT=combos.csv [RUNTIMES="monoio-knob smol"] scripts/round3_combo_check.sh [--refused] [--plan|--expect]
 #   --plan prints the number of runs and the seconds and starts nothing.
 #   --expect prints the CSV that a run gives when the table is right, and starts nothing.
@@ -15,13 +16,22 @@ here="$(cd "$(dirname "$0")" && pwd)"
 mode=run; side=""
 for o; do case "$o" in --refused) side=refused ;; --plan|--expect) mode="$o" ;; *) echo "usage: OUT=FILE $0 [--refused] [--plan|--expect]" >&2; exit 2 ;; esac; done
 # One line per run: expected exit|trial_a|trial_b|workload|name|binary|runtime|env. The rules for a setting, a pair and a trial line are round3_trials.py's own.
-plan="$(HERE="$here" RUNTIMES="${RUNTIMES:-}" SIDE="$side" python3 -B - <<'EOF'
+plan="$(HERE="$here" SKIP_FILE="${SKIP_FILE:-$here/../configs/round3/skip}" RUNTIMES="${RUNTIMES:-}" SIDE="$side" python3 -B - <<'EOF'
 import itertools, os, sys
 sys.path.insert(0, os.environ["HERE"])
 import round3_trials as r
 trials = r.known(r.KNOWN); ch = r.settings(trials); bases = r.bases(trials, "rounds 1 and 2"); table = r.incompatible(trials)
 wanted = os.environ["RUNTIMES"].split() or list(bases)
 if set(wanted) - set(bases): r.die(f"unknown runtime in RUNTIMES: {' '.join(sorted(set(wanted) - set(bases)))}")
+
+# configs/round3/skip: runtime|setting|reason. A listed setting, under any name of the same change, is in no pair and not in "all".
+skip_file = os.environ["SKIP_FILE"]
+skipped = set()
+for line in open(skip_file).read().splitlines():
+    if not line or line.startswith("#"): continue
+    rt, name, why = (line.split("|", 2) + ["", ""])[:3]
+    if name not in ch or trials[name].rt != rt or not why.strip(): r.die(f"{skip_file}: not a setting of that runtime, or no reason: {line}")
+    skipped |= {n for n in ch if trials[n].rt == rt and ch[n] == ch[name]}
 
 def together(a, b):
     if ch[a].keys() & ch[b].keys(): return False
@@ -43,13 +53,13 @@ if os.environ["SIDE"]:
     for a, b, why in table:
         want = [x for start, x in said.items() if why.startswith(start)]
         if not want: r.die(f"{a} and {b}: the reason does not say who refuses them: {why}")
-        if want[0] and trials[a].rt in wanted: show(want[0], trials[a].rt, a, b, [a, b])
+        if want[0] and trials[a].rt in wanted and not {a, b} & skipped: show(want[0], trials[a].rt, a, b, [a, b])
     sys.exit()
 
 for rt in wanted:
     names = []   # one name per change: monoio-defer and monoio-defer-taskrun are one setting
     for n in ch:
-        if trials[n].rt == rt and not any(ch[n] == ch[m] for m in names): names.append(n)
+        if trials[n].rt == rt and n not in skipped and not any(ch[n] == ch[m] for m in names): names.append(n)
     runs = [(a, b, [a, b]) for a, b in itertools.combinations(names, 2) if together(a, b)]
     best = largest(names)
     if best: runs.append(("all", "+".join(best), best))

@@ -22,9 +22,9 @@ def L(lo=None, hi=None, pow2=False, special=()): return Limit(lo, hi, pow2, spec
 
 # Numbers only; a setting that is not here (on/off, pin_core, a name) stays as it is. What the repo shows: tokio's go straight to the builder (src/tuned_rt.rs),
 # smol's socket options are positive i32 (src/main.rs), sqpoll_idle_ms, entries, cq_entries fit u32 (src/adapters.rs), the raw ring's entries are a power of two up to 4096
-# (src/uring_fixed.rs). Crate and kernel limits were not checked, so glommio's, SMOL_THREADS and compio's event_interval and thread_pool_limit have no end.
+# (src/uring_fixed.rs). Crate and kernel limits were not checked, so glommio's, SMOL_THREADS and compio's thread_pool_limit have no end.
 TABLE = {("tokio-knob", "knob", k): L(1, U32) for k in ("worker_threads", "event_interval", "global_queue_interval", "max_blocking_threads", "thread_keep_alive_ms")}
-TABLE |= {("compio-knob", "knob", k): L() for k in ("event_interval", "thread_pool_limit")}
+TABLE |= {("compio-knob", "knob", "event_interval"): L(1, 2 ** 64 - 1), ("compio-knob", "knob", "thread_pool_limit"): L()}      # compio's event_interval goes straight to the builder as a usize (src/adapters.rs:225), the same evidence as tokio's
 TABLE |= {(rt, "knob", k): L(1, U32) for rt in ("compio-knob", "monoio-knob") for k in ("entries", "cq_entries")}
 TABLE |= {(rt, "knob", "sqpoll_idle_ms"): L(1, U32, special=(0,)) for rt in ("compio-knob", "monoio-knob")}      # 0 = the kernel's default of 1 s
 TABLE |= {("glommio-knob", "knob", k): L() for k in ("spin_before_park_us", "ring_depth", "io_memory_kb", "preempt_timer_us")}
@@ -94,6 +94,31 @@ def neighbours(rt, middle, tested):
     return sorted(set(out))
 
 
+# --- the widened search: amendments A2 to A4 of docs/round3-registration.md (approved 2026-12-17, after round 1, before any result of round 2) ---
+# A2: a setup that changes tokio's scheduler class to current_thread: the numbers that apply there are swept from their defaults by the halfway rule above.
+CLASS_DEFAULTS = {("knob", "event_interval"): 61, ("knob", "global_queue_interval"): 31}      # tokio docs for Builder, not re-checked for the locked version
+# A3: a setting BETTER on both hosts in one runtime, tried once on the best setup of every other runtime that accepts it (src/adapters.rs): smol's pin core 3.
+TRANSFERS = [(("knob", "pin_core"), "3", ("compio-knob", "monoio-knob", "glommio-knob", "uring-fixed"))]
+# A4: significant on both hosts in some cell, below the margin and WORSE in no cell of round 1 or in the art2-r2 run (the first ROUND=2 launch): monoio's defer_taskrun
+# (art2-r2: wake 0.91, both hosts). A side trial: it is measured and shown, and never enters a final setup (see side_names).
+NEAR = [("monoio-knob", ("knob", "defer_taskrun"), "true")]
+
+
+def extras(rt, middle, tested):
+    """[(name part, setting, value text)] added to the neighbours of a middle setup in round 4. middle: {setting: value text}, tested: as for neighbours."""
+    out, tag = [], lambda k: k[1].lower().replace("_", "-")
+    if rt == "tokio-knob" and middle.get(("knob", "flavor")) == '"current_thread"':
+        for k, default in CLASS_DEFAULTS.items():
+            if k not in middle: out += [(f"{tag(k)}-{x}", k, str(x)) for _, x in neighbours(rt, {k: str(default)}, tested)]
+    fixed = [(k, x) for k, x, rts in TRANSFERS if rt in rts] + [(k, x) for r, k, x in NEAR if r == rt]
+    return out + [(f"{tag(k)}-{x}" if k[1] == "pin_core" else tag(k), k, x) for k, x in sorted(fixed) if k not in middle]
+
+
+def side_names(rt, s):
+    """The A4 trials of a runtime (short name s): measured and shown, never picked, never combined, never in a round 5 setup."""
+    return {f"{s}-best-{k[1].lower().replace('_', '-')}" for r, k, x in NEAR if r == rt}
+
+
 def clash(rt, c, known):
     """Why a setup cannot be run, or "". A value no trial has is judged through its setting: sqpoll_idle_ms 10 is held to what sqpoll_idle_ms 100 was."""
     ks = {k for k, x in c.items() if x is not None}; ch = r3.settings(known)
@@ -118,12 +143,18 @@ def check(kind, text, where, earlier):
             if clash(rt, c, known): die(f"{where}: {name}: {clash(rt, c, known)}")
             if name in middles:
                 if any(x is not None and (k, x) not in texts for k, x in c.items()): die(f"{where}: {name} holds a value that no trial so far has")
+                if kind == "round5":
+                    prev = earlier[-1]; pb = r3.bases(prev, "round 4")[rt]; was = r3.changes(prev[f"{s}-best"], pb) if f"{s}-best" in prev else {}
+                    for r, k, x in NEAR:
+                        if r == rt and c.get(k) == x and was.get(k) != x: die(f"{where}: {name} holds {k[1]} {x}, a side trial (A4) that never enters a final setup")
                 continue
             p = next((m for m in sorted(middles) if name.startswith(m + "-") and m in ch), None)
             if p is None: die(f"{where}: {name} is not a trial of {kind}: it is {s}-base, {s}-best{', ' + s + '-combined' if kind == 'round5' else ''} or a neighbour of one")
             diff = [k for k in {*c, *ch[p]} if c.get(k) != ch[p].get(k)]
             if len(diff) != 1: die(f"{where}: {name} must differ from {p} in exactly one setting, not {len(diff)}")
-            k = diff[0]; lim = TABLE.get((rt, *k)); x = num(k[0], c.get(k)); seen = tv.get(k, set()) | {num(k[0], ch[p].get(k))}
+            k = diff[0]
+            if kind == "round4" and p == f"{s}-best" and any(name == f"{p}-{tag}" and (k, c.get(k)) == (k2, x2) for tag, k2, x2 in extras(rt, ch[p], tv)): continue      # A2 to A4
+            lim = TABLE.get((rt, *k)); x = num(k[0], c.get(k)); seen = tv.get(k, set()) | {num(k[0], ch[p].get(k))}
             if lim is None or x is None or x in lim.special: die(f"{where}: {name}: {k[1]} is not a number that gets new values")
             if x in seen: die(f"{where}: {name}: the value {x} of {k[1]} is already tested")
             if (lim.lo is not None and x < lim.lo) or (lim.hi is not None and x > lim.hi) or (lim.pow2 and x & (x - 1)): die(f"{where}: {name}: {x} is outside what {k[1]} allows")
@@ -132,7 +163,8 @@ def check(kind, text, where, earlier):
     if sorted(r4.links(text)) != want: die(f"{where}: the contrasts are not the registered ones: every trial against its base")
 
 
-def note(r, top):
+def note(r, top, side=()):
+    if r.name in side: return "side trial, never kept"
     if r.score is None: return "no score: a cell has fewer than 5 runs, so it cannot be picked"
     if r.worse: return "cannot be picked: WORSE than the defaults on both hosts in " + ", ".join(f"{w} {lb}" for lb, w in r.worse)
     return "best" if r.name == top else ""
@@ -152,9 +184,9 @@ def make(a):
     measured = {(t.rt, tuple(sorted((k, x) for k, x in r3.changes(t, bk[t.rt]).items() if x is not None))) for ts in allt for t in ts.values()}
     body, want, dec, fin = [], [], [], []
     for rt, b in sorted(base.items(), key=lambda kv: kv[1].name):
-        s = r4.short(b); rank = ranked(res, rt, b.name); top = rank[0]
+        s = r4.short(b); side = side_names(rt, s) if r5 else set(); rank = [r for r in ranked(res, rt, b.name) if r.name not in side]; top = rank[0]
         dec += [f"## {s}", "", "| setup | score | note |", "|---|---|---|", f"| {b.name} | 1.000 | defaults |",
-                *(f"| {r.name} | {'-' if r.score is None else format(r.score, '.3f')} | {note(r, top.name)} |" for r in sorted(res.values(), key=lambda r: r.name) if r.rt == rt), ""]
+                *(f"| {r.name} | {'-' if r.score is None else format(r.score, '.3f')} | {note(r, top.name, side)} |" for r in sorted(res.values(), key=lambda r: r.name) if r.rt == rt), ""]
         if top.name == b.name: fin.append(f"{s}: defaults: the defaults are best, so {s} stops and keeps its defaults"); continue
         topc = r3.changes(cur[top.name], b); combined, parent, extra = None, "best", ""
         if r5:
@@ -168,11 +200,12 @@ def make(a):
                 if combined == topc: combined = None
             else: extra = f"; {s}-best cannot be picked, so {top.name} takes its place and nothing is combined"
         middle = combined or topc; parent = "combined" if combined else "best"; nb = neighbours(rt, middle, tested_values(allt, rt))
-        if not nb and (rt, tuple(sorted((k, x) for k, x in middle.items() if x is not None))) in measured:
+        ex = [] if r5 else [e for e in extras(rt, middle, tested_values(allt, rt)) if not clash(rt, {**middle, e[1]: e[2]}, known)]      # A2 to A4, round 4 only; one that cannot be combined with the middle setup is left out
+        if not nb and not ex and (rt, tuple(sorted((k, x) for k, x in middle.items() if x is not None))) in measured:
             fin.append(f"{s}: {top.name}: no new value is left and the middle setup has been measured, so {s} stops and keeps {top.name}{extra}"); continue
-        new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb)]
+        new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb), *((f"{s}-best-{tag}", {**middle, k: x}) for tag, k, x in ex)]
         body += [b.raw, *(r3.line(name, b, c) for name, c in new)]; want += [f"{name}|{b.name}" for name, _ in new]
-        fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}; best so far {top.name}{extra}")
+        fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}{'; widened (A2 to A4): ' + ', '.join(f'{k[1]} {x}' for _, k, x in ex) if ex else ''}; best so far {top.name}{extra}")
     sha = []
     for label, f in used:
         with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")

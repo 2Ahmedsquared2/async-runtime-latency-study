@@ -245,6 +245,41 @@ One sentence still left a choice: a run that did not finish on both hosts "may" 
 every runtime to its defaults for the same run. Now it is launched again, once, and the defaults follow only when that fails too.
 Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
 
+## Noticed after round 1, on 2026-12-17, before any result of round 2 was opened
+The script's table gave compio's `event_interval` no upper edge, so a winner at the top of its tested values (256 won round 1) got no
+larger neighbour: round 3 would have tried 91 only. The rule above already says "half or double, but only where this repo shows that
+the runtime accepts it", and `src/adapters.rs` passes the number straight to compio's builder, the evidence tokio's `event_interval`
+has. The table now says so for compio too. The rule is unchanged; the table was incomplete. With 256 as the winner, round 3 tries 91
+and 512. This was seen after the round 1 data, so it is written down here with the date and the reason.
+
+## Amendments A2 to A5: approved 2026-12-17, written after round 1, before any result of round 2 was opened
+The rounds above would have searched one knob of one runtime: tokio and smol have no number in their round 2 winner, monoio has a
+name, and glommio and raw io_uring have no round 2 at all. These widen the search for every runtime by the same kinds of rules.
+Each rule is in `scripts/finetune_trials.py` with tests, and `check` refuses a file that holds a candidate the rule does not give.
+They add trials to round 3 (`ROUND=4`) only. The candidates are tried on top of the runtime's best setup and read like any other
+trial: a score against the defaults, and none can enter a final setup unless it is BETTER by the rules above. The one exception is A4,
+which never enters a final setup at all.
+- **A2, class change.** When the best setup changes tokio's scheduler class to `current_thread`, the numbers that apply to that class
+  are swept from their defaults by the halfway rule: `event_interval` (default 61) gets 21 and 125, `global_queue_interval`
+  (default 31) gets 6 and 63. The defaults are tokio's documented ones and are not re-checked for the locked version.
+- **A3, transfers.** A setting that was BETTER on both hosts in one runtime is tried once on top of the best setup of every other
+  runtime that accepts it. Today that is smol's pin core 3. smol also had pin core 1 BETTER on both hosts; the two values are one setting,
+  and the value that won under the tie rule is the one transferred (pin core 3 over pin core 1, `configs/round3/trials`), so pin core 1
+  is left out by that rule. `pin_core 3` is tried on compio and monoio now. The glommio and raw io_uring transfers wait for their round 2
+  (A5, pending): neither runtime is in `configs/round3/trials`, so nothing generates a round 3 line for them yet. Round 1 found pin core 3
+  had no effect for compio and monoio, as for glommio, so little is expected (tokio's pinning is its own `pinned` setting, measured in round 1).
+- **A4, near-winners.** A setting that was SIGNIFICANT on both hosts in some cell, below the margin, and WORSE in no cell, is run as a
+  side trial in round 3: measured and shown in the decisions, and never entering a final setup. `make-round5` leaves it out of the pick
+  and of the combined setup, and `check` refuses it as a round 5 setup. Today that is monoio's `defer_taskrun`. It was chosen after
+  seeing that it qualifies, which makes it the weakest of the four. Another near-winner, tokio `workers1` on one host, fails the "both
+  hosts" test and stays out.
+- **A5, round 2 for glommio and raw io_uring.** Neither has one. A round 2 for them is `<runtime>-base` with the A3 transfers, which
+  round 1 measured alone as no effect for glommio, so little is expected. What could teach something is new settings, which need Rust
+  first and are not in any trials file yet: pending wiring are io_uring `defer_taskrun`, `coop_taskrun` and `single_issuer` in
+  `src/uring_fixed.rs`, and glommio `preempt_timer_us` 100 (10 us never finished in round 1).
+A candidate that cannot be combined with its middle setup (`configs/round3/incompatible`) is left out, not changed.
+The article prints this section and the number of extra candidates per runtime.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 

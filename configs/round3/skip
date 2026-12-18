@@ -1,0 +1,7 @@
+# Settings that the combination check leaves out of every pair: runtime|setting|reason
+# runtime is the third column of the trials files, setting a trial name (a trial stands for what it changes, so the same change
+# under another name is skipped too). Read by scripts/round3_combo_check.sh and tests/round3_combos.rs; the reason is for the reader.
+# A skipped setting is not accepted and not refused: the binary hangs on it, so no exit code can be expected. It is not a round 3
+# setting either (glommio has none: configs/round3/trials). configs/round1/screening.trials is frozen and still lists it.
+# Added 2026-12-18. Host check of that day: 39 runs of the check hit the 30 s limit and a test run stood still for 80 minutes.
+glommio-knob|glommio-preempt10us|round 1: 62 of 80 runs did not finish (0 of 10 on echo64, timer1ms and wake on both hosts; spawn 10 of 10 and 8 of 10, results/reports/art2-r1-1797225983-64029/VERDICTS.md); host check 2026-12-18: 39 of 52 runs with it hit the 30 s limit, none of the 1742 other runs did

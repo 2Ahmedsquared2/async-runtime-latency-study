@@ -4,8 +4,10 @@
 # scripts/host_check_probe.sh. One small host per check; each ends itself.
 #   scripts/host_check.sh launch [check...]   default: all but combos, in parallel (needs CONFIRM_LAUNCH=yes, else a dry run)
 #   scripts/host_check.sh read <check> <dir>  judge a collected host folder: PASS or FAIL per line, exit 1 on a FAIL
-# gate      scripts/local-checks.sh on Linux, and where each runtime's wake notifier runs
-# combos    scripts/round3_combo_check.sh, both sides of configs/round3/incompatible; only when named, 180 min at most
+# gate      scripts/local-checks.sh on Linux, and where each runtime's wake notifier runs; 120 min at most (2026-12-18), the checks
+#           under `timeout 100m`, the log uploaded every 30 s
+# combos    scripts/round3_combo_check.sh, both sides of configs/round3/incompatible, except the settings in configs/round3/skip;
+#           only when named, 180 min at most
 # normal    a short round 2, both phases, through the real upload role; collect must exit 0
 # tunefail  the same with a failing host tune: DONE not 0, no phase2.tgz, collect exits 2
 # unclean   power-cut style reboot in phase 1: the host ends on the next boot
@@ -29,8 +31,9 @@ launch)
   hosts=0; total=0
   for c; do
     case " $ALL " in *" $c "*) ;; *) echo "no check $c; one of: $ALL" >&2; exit 64 ;; esac
-    # b, the launcher's cap, has to allow m: at $0.357/h it gives b*151 min. gate and combos together stay under $2.
-    b=1; case $c in gate) m=90 b=0.7 ;; combos) m=180 b=1.2 ;; normal) m=60 ;; tunefail) m=45 ;; *) m=12 ;; esac
+    # b, the launcher's cap, has to allow m: at $0.357/h it gives b*151 min. gate and combos together stay within $2.
+    # gate: 120 min since 2026-12-18 (was 90; its checks ran into the cap), so b=0.8 (0.8*151 = 120.8 min).
+    b=1; case $c in gate) m=120 b=0.8 ;; combos) m=180 b=1.2 ;; normal) m=60 ;; tunefail) m=45 ;; *) m=12 ;; esac
     w=$(mktemp -d); mkdir "$w/scripts" "$w/configs"; cp scripts/round2_*.sh "$w/scripts/"; cp -R configs/. "$w/configs/"
     echo "gitdir: $(git rev-parse --absolute-git-dir)" > "$w/.git"
     awk -v at="$at" -v c="$c" -v u="$raw" '{print} $0==at {
