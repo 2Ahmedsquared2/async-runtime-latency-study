@@ -9,6 +9,7 @@ import round3_trials as r3
 from round3_trials import die
 UP, PIN = PASSES = ("aws-unpinned", "aws-pinned"); HOSTS = sorted(r3.HOSTS); REPS = 10
 RUNTIMES = ("compio", "glommio", "monoio", "smol", "tokio"); RAW = "uring"           # in the order of the alphabet, which says who is A in a pair
+AA = ("compio", "smol")  # the runtimes that have an A/A twin in the comparison
 for _n in ("round 3", "round 4"): r3.LABELS.setdefault(_n, set(PASSES))
 Run = collections.namedtuple("Run", "rows failed")                                   # rows: {(label, trial, workload, rep): p99}; failed: Counter of (label, trial, workload)
 
@@ -62,7 +63,24 @@ def pairs(final):
 def active(text): return [l for l in text.split("\n") if l and not l.startswith("#")]
 def links(text): return [f"{a}|{b}" for a, b in v.explicit(text.splitlines())]
 
-def check(kind, text, where, known):
+def twin(b):
+    """The A/A twin of a base: its line with only the name changed."""
+    return f"{short(b)}-aa" + b.raw[len(b.name):]
+
+def aa_text(base):
+    """The aa.trials that goes with a comparison file; base: {runtime: base Trial}. The maker writes this text and the checker compares the file with it, so there is one definition.
+    The twins are scored on their own, outside the Holm family of the main file's contrasts."""
+    by = {short(b): b for b in base.values()}; head = ["A/A twins of the comparison: a twin is its base under another name, so a contrast of the two can only show noise.",
+                                                      "Scored apart from the main file, outside its Holm family. Made by scripts/finetune_trials.py make-comparison."]
+    body = [l for s in AA for l in (by[s].raw, twin(by[s]))]
+    return "\n".join([f"# {l}" for l in head] + body + [f"# contrast: {s}-aa|{s}-base" for s in AA]) + "\n"
+
+def aa_beside(where):
+    """The text of aa.trials in the folder of a comparison file, or None when there is none."""
+    f = os.path.join(os.path.dirname(os.path.abspath(where)), "aa.trials")
+    return r3.read(f) if os.path.exists(f) else None
+
+def check(kind, text, where, known, aa=None):
     r3.check(text, where, known); mine = r3.parse(text, where); base = r3.bases(mine, where); got = sorted(links(text)); want = []
     if kind == "round4":
         for rt, b in base.items():
@@ -73,14 +91,23 @@ def check(kind, text, where, known):
     else:
         if {short(b) for b in base.values()} != {*RUNTIMES, RAW}: die(f"{where}: the comparison needs the base of {', '.join(RUNTIMES)} and {RAW}")
         for t in mine.values():
-            if t is not base[t.rt] and (t.name != f"{short(base[t.rt])}-final" or not r3.changes(t, base[t.rt])): die(f"{where}: {t.name} is neither a base nor a final configuration that differs from it")
+            b = base[t.rt]
+            if t is b or (t.name == f"{short(b)}-final" and r3.changes(t, b)): continue
+            if t.name == f"{short(b)}-aa" and short(b) in AA:
+                if t.raw != twin(b): die(f"{where}: {t.name} is not {b.name} with only the name changed")
+                continue
+            die(f"{where}: {t.name} is neither a base, a final configuration that differs from it, nor the A/A twin of {', '.join(AA)}")
+        for s in AA:
+            if f"{s}-aa" not in mine: die(f"{where}: {s}-aa, the A/A twin of {s}-base, is missing")
         want = pairs({s: f"{s}-final" if f"{s}-final" in mine else f"{s}-base" for s in RUNTIMES})
+        if aa is None: die(f"{where}: aa.trials is missing beside it; the A/A twins are scored from that file")
+        if aa != aa_text(base): die(f"{where}: aa.trials is not the one these bases give (the {' and '.join(AA)} bases and their twins, and the contrasts " + ", ".join(f"{s}-aa|{s}-base" for s in AA) + ")")
     if got != sorted(want): die(f"{where}: the contrasts are not the registered ones: missing {sorted(set(want) - set(got))}, not expected {sorted(set(got) - set(want))}")
 
 def main(argv):
     p = argparse.ArgumentParser(allow_abbrev=False); sub = p.add_subparsers(dest="verb", required=True)
     c = sub.add_parser("check"); c.add_argument("kind", choices=("round4", "comparison")); c.add_argument("file"); a = p.parse_args(argv)
-    try: check(a.kind, r3.read(a.file), a.file, r3.known(r3.KNOWN))
+    try: check(a.kind, r3.read(a.file), a.file, r3.known(r3.KNOWN), aa_beside(a.file))
     except OSError as e: die(e)
 
 if __name__ == "__main__": main(sys.argv[1:])
