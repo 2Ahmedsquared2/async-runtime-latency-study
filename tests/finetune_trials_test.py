@@ -1,7 +1,7 @@
 """scripts/finetune_trials.py: the score of a setup, the next values to try, the files of rounds 3 and 4 (docs/feedback-rounds.md).
 Every run here is made up, 7 runs per cell, and every expected answer was worked out by hand from the page. No measured number is in here.
 FT_COPY=<dir> puts a changed copy of finetune_trials.py in front, to see that a planted fault turns a test red."""
-import json, os, sys
+import json, os, shutil, sys
 import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
@@ -105,6 +105,14 @@ def test_fewer_than_5_runs_in_a_cell_means_no_score_and_it_cannot_be_picked(tmp_
     res, _ = results(tmp_path, T3, r)
     assert res["tokio-all-no-tokio-ei7"].score is None
     assert "tokio-all-no-tokio-ei7" not in [x.name for x in ft.ranked(res, "tokio-knob", "tokio-base")]
+
+
+def test_a_run_that_is_collected_and_not_unpacked_is_refused_with_a_message(tmp_path, capsys):
+    trials = write_run(tmp_path / "r3", 3, T3, R()); shutil.rmtree(tmp_path / "r3" / "unpacked")
+    refused(lambda: r4.read_run(tmp_path / "r3", 3, trials, []), capsys, "round 3", "host-0", "not unpacked", "round2_all.sh")
+    # one phase of one host missing is the same refusal
+    trials = write_run(tmp_path / "r4", 3, T3, R()); shutil.rmtree(tmp_path / "r4" / "unpacked" / "host-1" / "phase2")
+    refused(lambda: r4.read_run(tmp_path / "r4", 3, trials, []), capsys, "host-1", "phase2", "not unpacked")
 
 
 def test_a_missing_host_is_refused(tmp_path, capsys):
@@ -420,7 +428,10 @@ def test_the_comparison_never_overwrites_a_file(tmp_path, capsys):
 
 @pytest.mark.parametrize("old, new", [
     ("# contrast: compio-base|glommio-base\n", ""), ("compio-base|glommio-base", "glommio-base|compio-base"), (BASELINE["glommio"] + "\n", ""),
-    ("# contrast: smol-final|smol-base", "# contrast: smol-final|uring-base"), ("uring-base|" + REL, "uring-other|" + REL)])
+    ("# contrast: smol-final|smol-base", "# contrast: smol-final|uring-base"), ("uring-base|" + REL, "uring-other|" + REL),
+    # a trial that is neither a base nor <s>-final; and a file without the base of uring
+    (BASELINE["tokio"] + "\n", BASELINE["tokio"] + "\ntokio-extra" + BIN + 'tokio-knob|ARL_KNOBS={"flavor":"multi_thread","event_interval":7}\n'),
+    (BASELINE["uring"] + "\n", "")])
 def test_check_comparison_refuses_another_shape(tmp_path, capsys, old, new):
     c = Cmp(tmp_path, capsys).go(); assert c.code == 0 and old in c.text; f = tmp_path / "x"
     f.write_text(c.text); ft.main(["check", "comparison", str(f)])
