@@ -166,3 +166,23 @@ written, nothing above changed; the number of hosts changed later (see "Second c
 What follows for the second run: on a host like host 0, most timer1ms cells cannot resolve a 10% difference; on one like host 1
 they can, at least at 240 s (at 30 s it is not measured). Which kind of host we get is luck. Absolute timer1ms and wake
 numbers from one host must not be printed as "c7i.2xlarge" numbers. This is why every round now has two hosts.
+
+## Host checks: rules and changes
+The two checks that run before a paid round (`scripts/host_check.sh`, `gate` and `combos`). Newest last.
+
+- **2026-12-18, combination check skips glommio-preempt10us.** Both checks failed that day on the same setting. Round 1: 62 of 80
+  runs of `glommio-preempt10us` did not finish (0 of 10 on echo64, timer1ms and wake on both hosts; spawn 10 of 10 and 8 of 10).
+  In the `combos` check 39 of 52 runs with it hit the 30 s limit; none of the other 1742 did. The setting is listed in
+  `configs/round3/skip`, which `scripts/round3_combo_check.sh` and `tests/round3_combos.rs` both read: a listed setting is in no pair.
+  Reason: a hang has no exit code to expect, and 13 of the 52 runs passed, so expecting 124 would make the check a coin toss.
+  `configs/round1/screening.trials` is frozen and keeps the setting. A skip row needs a reason, and a setting that exists.
+- **2026-12-18, a hung child fails the test in 30 s and names the pair.** `tests/round3_combos.rs` ran the binary with no limit; the
+  `gate` check stood still for 80 minutes in one `glommio-knob spawn` process. Each run is now killed after 30 s, as in the script,
+  and the test says `hung, killed after 30 s: <pair>`.
+- **2026-12-18, `gate` uploads its log while it runs.** `gate.txt` went up only after `local-checks.sh` returned, so the hang left
+  nothing. The checks now run under `timeout -k 30 100m`, the log is uploaded every 30 s and on TERM, and `gate.txt` always ends with
+  `sha=<sha> exit=<code>`, 124 after a timeout.
+- **2026-12-18, gate cap 90 to 120 minutes.** The 100 minute timeout needs room for the setup and the notifier step. The launcher
+  cap is 0.8 (0.8 x 151 = 120.8 min, so it allows 120), which makes the caps of `gate` and `combos` together $2.00: the test now
+  says "within $2", not "under $2". Most one gate host costs: 120 min = $0.71 at $0.357/h (was $0.54 for 90 min). Both checks
+  together at most $1.78.
