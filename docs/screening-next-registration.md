@@ -141,7 +141,8 @@ CONFIRM_LAUNCH=yes ROUND=next scripts/round2_launch.sh launch
 ```
 
 `ROUND=next` starts two hosts (`HOSTS` defaults to 2 for it only), runs ten runs per cell, uses 30 s for `timer1ms`, and has one
-phase and no reboot: `PHASES=2` is refused. Each host runs the five passes in the order above, then uploads `phase1.tgz` and
+phase and no reboot: `PHASES=2` is refused. Each host runs the passes of the passes file in its order (the five passes of the
+table above in run `art2-rnext-1797581222-25507`; the two passes of the current file today), then uploads `phase1.tgz` and
 shuts down. `status` and `collect` take `ROUND=next` like the other rounds. A failed tune or sweep ends the host with its exit
 status in `DONE`; a run that hangs is recorded as `FAILED` and the passes go on.
 
@@ -149,9 +150,11 @@ The run id is `art2-rnext-<time>-<pid>` (2026-12-18). It starts `art2-r` because
 keys that start `art2-r`; an id such as `art2-next-...` fails its first upload. It cannot collide with a past round, whose ids
 are `art2-r1-` to `art2-r5-` and `art2-rcmp-`, and the launcher refuses any other form at `status`, `collect` and `teardown`.
 
-The estimate of the plan is a lower bound (builds and per-run overhead are not counted): 22 trials, 9310 s per host, about 2.6 h,
-and `est_cost_usd=1.85` for the two hosts together at the placeholder rate of $0.357/h. The cap is `BUDGET_USD` (default 15, in
-total across hosts); `plan` and `launch` refuse when the estimate does not fit the on-box deadline `MAX_RUN_MIN`, and `status`
+The estimate of the plan is a lower bound (builds and per-run overhead are not counted). For the five-pass run
+`art2-rnext-1797581222-25507` it was 22 trials, 9310 s per host, about 2.6 h, and `est_cost_usd=1.85` for the two hosts
+together at the placeholder rate of $0.357/h. For the current two-pass plan (`aws-glommio-r2` and `aws-aa`) it is 15 trials,
+9600 s per host, about 2.7 h, and `est_cost_usd=1.90` at the same rate; `plan` prints the figures for whatever the passes
+file holds. The cap is `BUDGET_USD` (default 15, in total across hosts); `plan` and `launch` refuse when the estimate does not fit the on-box deadline `MAX_RUN_MIN`, and `status`
 tears the run down when the spend passes the budget. Launching needs Ahmed's approval for AWS.
 
 Before it launches, the launcher checks that the passes file, every trials file it names and the four host scripts are the same
