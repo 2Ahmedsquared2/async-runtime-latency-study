@@ -2,11 +2,13 @@
 """The feedback rounds 3 and 4 of docs/feedback-rounds.md (ROUND=4 and ROUND=5 in the launcher): score, pick, next values, trials file.
 Usage: finetune_trials.py make-round4 --round3-run D --round3-trials F --out FILE --decisions FILE.md
        finetune_trials.py make-round5 --round3-trials F --round4-run D --round4-trials F --out FILE --decisions FILE.md
+       finetune_trials.py make-comparison --round5-run D --out FILE --decisions FILE.md [--configs DIR]
        finetune_trials.py check round4|round5 FILE --round3-trials F [--round4-trials F]      (exit 0, or the reason on stderr)
+       finetune_trials.py check comparison FILE
 D is a run folder after `collect` (hosts_launched, host-<i>/, unpacked/). --round1-trials and --round2-trials default to configs/.
 The decisions file is always written (scores, the best setup, why a runtime stops); a trials file only when something is left to try.
 Neither is ever overwritten. Exit 2 and no file: a run that is not complete, a trials file that does not fit its rules."""
-import argparse, collections, hashlib, json, math, os, sys
+import argparse, collections, hashlib, json, math, os, re, sys
 import round2_verdict as v
 import round3_trials as r3
 import round4_trials as r4
@@ -218,16 +220,72 @@ def make(a):
         with open(a.out, "x") as fh: fh.write(out)
     print("\n".join([*fin, *([f"{a.out}: {len([l for l in body if l])} trials"] if body else [])]))
 
+# --- the comparison: the final setup of every runtime, from the decisions of the rounds ---
+STOPS = re.compile(r"^- (\w+): .*\bstops and keeps (its defaults|[\w.-]+)", re.M)
+
+
+def make_comparison(a):
+    """A runtime that round 5 ran takes its best setup there. Any other takes what the newest decisions file says it "stops and keeps": that trial of the round
+    before, or its defaults. One with no such line (glommio, the raw ring) stops the file: no defaults are assumed, its rounds have to run first."""
+    for f in (a.out, a.decisions):
+        if os.path.exists(f): die(f"{f} exists; move it away first, so that an old file is never taken for a new one")
+    if os.path.abspath(a.out) == os.path.abspath(a.decisions): die("--out and --decisions are one file")
+    cfg = a.configs or os.path.join(r3.ROOT, "configs"); at = lambda *p: os.path.join(cfg, *p); used = []
+    t1, t2 = at("round1", "screening.trials"), at("round2", "trials"); known = r3.known([t1, t2]); used += [("round 1 trials", t1), ("round 2 trials", t2)]
+    trials = {n: r3.parse(r3.read(at(f"round{n}", "trials")), at(f"round{n}", "trials")) for n in (3, 4, 5)}; used += [(f"round {n} trials", at(f"round{n}", "trials")) for n in (3, 4, 5)]
+    check("round5", r3.read(at("round5", "trials")), at("round5", "trials"), [known, trials[3], trials[4]])
+    base = {r4.short(b): b for b in r3.bases(known, "rounds 1 and 2").values()}
+    if set(base) != {*r4.RUNTIMES, r4.RAW}: die(f"rounds 1 and 2 have no base for each of {', '.join((*r4.RUNTIMES, r4.RAW))}")
+    cur = trials[5]; res = evaluate(r4.read_run(a.round5_run, 5, cur, used), cur); ran = {b.rt: b for b in r3.bases(cur, "round 5").values()}
+    looked = [(at("round5", "decisions.md"), trials[4]), (at("round4", "decisions.md"), trials[3]), (at("round3", "decisions.md"), known)]
+    stops = [(f, {m[1]: m[2] for m in STOPS.finditer(r3.read(f))}, prev) for f, prev in looked if os.path.exists(f)]; used += [("decisions " + os.path.basename(os.path.dirname(f)), f) for f, _, _ in stops]
+    final, why, missing = {}, {}, []
+    for s in (*r4.RUNTIMES, r4.RAW):
+        b = base[s]
+        if b.rt in ran:
+            rank = [r for r in ranked(res, b.rt, b.name) if r.name not in side_names(b.rt, s)]; top = rank[0]
+            final[s], why[s] = (r3.changes(cur[top.name], b) if top.name != b.name else None), f"round 5 run: {top.name}, score {top.score:.3f}"
+            continue
+        f, name, prev = next(((f, d[s], prev) for f, d, prev in stops if s in d), (None, None, None))
+        if f is None: missing.append(s); continue
+        t = None if name == "its defaults" else prev.get(name)
+        if name != "its defaults" and (t is None or t.rt != b.rt): die(f"{f}: {s} stops and keeps {name}, and the trials of the round before have no such trial of {b.rt}")
+        final[s], why[s] = (r3.changes(t, b) or None) if t else None, f"{os.path.relpath(f, cfg)}: {name}"
+    line = lambda s: [r3.line(f"{s}-final", base[s], final[s])] if final.get(s) else []
+    if missing:
+        print("\n".join(l for s in final for l in line(s) or [f"{s}-base: its defaults"]))
+        die(f"{', '.join(missing)}: no \"stops and keeps\" line in {', '.join(os.path.relpath(f, cfg) for f, _ in looked)} and no final setup from a run, so its feedback rounds "
+            f"have to run first; no defaults are assumed. Nothing is written.")
+    body = [l for s in (*r4.RUNTIMES, r4.RAW) for l in [base[s].raw, *line(s)]]
+    want = r4.pairs({s: f"{s}-final" if final[s] else f"{s}-base" for s in r4.RUNTIMES})
+    sha = []
+    for label, f in used:
+        with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")
+    made = [f"Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.", *sha]; fin = [f"{s}: {why[s]}" for s in why]
+    out = "\n".join([f"# {l}" for l in ["Comparison trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *fin]] + body + [f"# contrast: {x}" for x in want]) + "\n"
+    check_comparison(out, "the file made", known)
+    with open(a.decisions, "x") as fh: fh.write("\n".join(["# Decisions: finetune_trials.py make-comparison", "", *(f"- {l}" for l in made + fin), ""]) + "\n")
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "x") as fh: fh.write(out)
+    print("\n".join([*fin, f"{a.out}: {len(r4.active(out))} trials, {len(want)} contrasts"]))
+
+
+def check_comparison(text, where, known): r4.check("comparison", text, where, known)
+
 
 def main(argv):
     p = argparse.ArgumentParser(allow_abbrev=False); sub = p.add_subparsers(dest="verb", required=True)
+    c = sub.add_parser("make-comparison", allow_abbrev=False); c.add_argument("--round5-run", required=True); c.add_argument("--configs")
+    c.add_argument("--out", required=True); c.add_argument("--decisions", required=True)
     for verb in ("make-round4", "make-round5", "check"):
         m = sub.add_parser(verb, allow_abbrev=False)
-        if verb == "check": m.add_argument("kind", choices=("round4", "round5")); m.add_argument("file")
+        if verb == "check": m.add_argument("kind", choices=("round4", "round5", "comparison")); m.add_argument("file")
         else: m.add_argument("--out", required=True); m.add_argument("--decisions", required=True)
         m.add_argument("--round1-trials", default=r3.KNOWN[0]); m.add_argument("--round2-trials", default=r3.KNOWN[1]); m.add_argument("--round3-trials")
         m.add_argument("--round4-trials"); m.add_argument("--round3-run"); m.add_argument("--round4-run")
     a = p.parse_args(argv)
+    if a.verb == "make-comparison": return make_comparison(a)
+    if a.verb == "check" and a.kind == "comparison": return check_comparison(r3.read(a.file), a.file, r3.known(r3.KNOWN))
     need = {"make-round4": ("round3_run", "round3_trials"), "make-round5": ("round3_trials", "round4_run", "round4_trials"), "check": ("round3_trials",)}[a.verb]
     for k in need:
         if not getattr(a, k): die(f"--{k.replace('_', '-')} is needed")

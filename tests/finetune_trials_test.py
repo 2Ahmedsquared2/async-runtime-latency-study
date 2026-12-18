@@ -378,14 +378,14 @@ def test_the_comparison_has_the_base_and_the_final_setup_of_every_runtime_and_th
     assert c.code == 0, c.err
     assert c.body == BODY_CMP + CON_CMP
     why = c.dec.read_text()      # one line per runtime says which file decided it
-    assert "compio: compio-best-pin-core-3" not in why and "- compio: compio-best" in why and "round 5 run" in why
-    assert "- smol: smol-all" in why and "- tokio: its defaults" in why and "- monoio: monoio-best-pin-core-3" in why
+    assert "- compio: round 5 run: compio-best, score 0.500" in why
+    assert "- smol: round4/decisions.md: smol-all" in why and "- tokio: round4/decisions.md: its defaults" in why and "- monoio: round5/decisions.md: monoio-best-pin-core-3" in why
     ft.main(["check", "comparison", str(c.out)])
 
 
 def test_a_runtime_with_no_stops_and_keeps_line_refuses_the_comparison_and_names_the_files_it_looked_in(tmp_path, capsys):
     c = Cmp(tmp_path, capsys, stops=("uring",)).go()
-    assert c.code == 2 and "glommio" in c.err and "configs/round4/decisions.md" in c.err.replace(str(c.cfg), "configs") and "no defaults are assumed" in c.err
+    assert c.code == 2 and "glommio" in c.err and all(f"round{n}/decisions.md" in c.err for n in (3, 4, 5)) and "no defaults are assumed" in c.err
     assert not c.out.exists() and not c.dec.exists()
     assert "compio-final" in c.said and "smol-final" in c.said      # the runtimes that are decided are shown
 
