@@ -67,5 +67,5 @@ Not written yet: the scripts and launcher modes for rounds 3 and 4. They follow 
   without this the search could end on something worse than it already had.
 - A runtime stops when no new value is left and its middle setup has been measured.
 
-**Comparison:** `round4_trials.py make-comparison` still follows the older rule for the final setups. It must follow this page before
-the comparison is launched.
+**Comparison:** the final setups are made by `finetune_trials.py make-comparison`. The old `round4_trials.py make-comparison` followed
+an older rule and is removed.

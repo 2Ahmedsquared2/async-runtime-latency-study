@@ -286,8 +286,8 @@ The trials file and the decisions list of a round are written by a script, then 
 | round | written by | committed files |
 |---|---|---|
 | 3 | `scripts/round3_trials.py make` | `configs/round3/trials`, `configs/round3/decisions.md`, and the reports of rounds 1 and 2 |
-| 4 | `scripts/round4_trials.py make-round4` | `configs/round4/trials`, `configs/round4/decisions.md` |
-| comparison | `scripts/round4_trials.py make-comparison` | `configs/comparison/trials`, `configs/comparison/decisions.md` |
+| 4 | `scripts/finetune_trials.py make-round4` | `configs/round4/trials`, `configs/round4/decisions.md` |
+| comparison | `scripts/finetune_trials.py make-comparison` | `configs/comparison/trials`, `configs/comparison/decisions.md` |
 
 ```
 CONFIRM_LAUNCH=yes ROUND=3 ROUND1_REPORT=<path> ROUND2_REPORT=<path> scripts/round2_launch.sh launch
