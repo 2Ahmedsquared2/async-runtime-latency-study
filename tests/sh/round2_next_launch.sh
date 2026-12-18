@@ -185,5 +185,18 @@ golden "launch, ROUND=2 and its user-data header" launch ROUND=2 RUNS=1 WORKLOAD
 golden "teardown, bad run id" teardown RUN_ID=art2-next-1-1x
 golden "usage" nothing
 
+# ---- the real passes file: one PASS line per data line, whichever passes are registered ----
+# Everything above works on a copy with made-up passes. This one runs the launcher on the real tree, so a registered pass that plan drops or
+# repeats is seen. It names no label: the labels and their order come from the file itself.
+real_plan() { rc=0; ROUND=next bash scripts/round2_launch.sh plan > "$Q/real.out" 2> "$Q/real.err" < /dev/null || rc=$?; }
+real_passes_match() {
+  [ "$rc" = 0 ] || return 1
+  grep -v -e '^$' -e '^#' configs/screening-next/passes | cut -d'|' -f1 > "$Q/want.labels"
+  [ -s "$Q/want.labels" ] || return 1                                    # an empty passes file is not a pass of this test
+  grep '^PASS ' "$Q/real.out" | sed 's/^PASS label=\([^ ]*\) .*/\1/' > "$Q/got.labels"
+  cmp -s "$Q/want.labels" "$Q/got.labels"
+}
+real_plan; t "plan next on the real tree: one PASS line per line of configs/screening-next/passes, in its order" real_passes_match
+
 [ $bad = 0 ] && echo OK-ROUND2-NEXT-LAUNCH
 exit $bad
