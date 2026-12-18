@@ -13,6 +13,7 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
+  next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 MARK=/var/lib/round2.phase1.done
@@ -124,6 +125,30 @@ if [ ! -f "$MARK" ]; then
   mkdir -p target/release-mimalloc
   cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   mkdir -p results/$ROUND_DIR; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
+  # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings. The settings field is TRIAL_GRACE_S=<n> or
+  # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
+  run_passes() {
+    local label tf wl settings
+    while IFS='|' read -r label tf wl settings || [ -n "$label" ]; do
+      [ -n "$label" ] && [ "${label:0:1}" != "#" ] || continue
+      (
+        tune_only=""
+        for kv in $settings; do
+          case $kv in
+            TRIAL_GRACE_S=[0-9]*) export "$kv" ;;
+            TUNE_ONLY=idle) tune_only=idle ;;
+            *) echo "round2: pass $label: setting '$kv' is not allowed" >&2; exit 64 ;;
+          esac
+        done
+        if [ "$tune_only" = idle ]; then
+          last=$(( $(nproc) - 1 ))
+          TUNE_ONLY=idle TUNE_FILE=results/$ROUND_DIR/tune.txt PIN_CPUS=0-$last ISOLATED_CPUS=0-$last scripts/round2_host_tune.sh || exit $?
+        fi
+        TRIALS=$tf WORKLOADS="$wl" MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=$label VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh || exit $?
+      ) || exit $?
+    done < "$TRIALS_FILE"
+  }
+  if [ "$ROUND" = next ]; then run_passes; PHASE_KEY=phase1; exit 0; fi
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
