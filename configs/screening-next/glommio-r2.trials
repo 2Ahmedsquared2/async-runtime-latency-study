@@ -1,0 +1,14 @@
+# glommio round 2 (amendment A6 of docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Written by hand before any glommio round 2 number was seen, so every glommio search number is exploratory (A6). Run with the pass aws-glommio-r2
+# of configs/screening-next/passes: spawn wake timer1ms echo64, TRIAL_GRACE_S=15, one pass.
+# Left out on purpose: preempt_timer_us below 100 ms (1.8x worse at 1 ms and 100 us, hangs at 100 us and 10 us), ring depth and io memory (no effect in round 1).
+# glommio-lq100ms (a latency queue at 100 ms) is not here: its Rust knob was not wired (A6).
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-pin3|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3}
+glommio-spin10|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"spin_before_park_us":10}
+glommio-pin3-spin10|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":10}
+glommio-preempt10s|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"preempt_timer_us":10000000}
+# contrast: glommio-pin3|glommio-base
+# contrast: glommio-spin10|glommio-base
+# contrast: glommio-pin3-spin10|glommio-base
+# contrast: glommio-preempt10s|glommio-base
