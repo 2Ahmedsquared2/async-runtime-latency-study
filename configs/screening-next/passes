@@ -1,0 +1,9 @@
+# The passes of ROUND=next (scripts/round2_launch.sh), run one after the other on each host. One line per pass:
+#   label|trials file (a path from the repository root)|WORKLOADS|settings
+# The settings are empty, or words of TRIAL_GRACE_S=<seconds> and TUNE_ONLY=idle. Nothing else is taken.
+aws-next-tokio|configs/screening-next/screening.trials|spawn wake timer1ms echo64|
+aws-next-compio|configs/screening-next/compio-event-interval.trials|spawn|
+aws-next-glommio|configs/screening-next/glommio-preempt.trials|echo64|TRIAL_GRACE_S=15
+# Idle states are still on in aws-unpinned, so it is the same-host baseline of aws-idleonly.
+aws-unpinned|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|
+aws-idleonly|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|TUNE_ONLY=idle

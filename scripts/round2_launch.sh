@@ -21,6 +21,9 @@
 #      decisions.md beside it must be what scripts/round4_trials.py writes from them; the decisions list has the sha256 of each file it read.
 #      cmp: leave ROUND3_RUN or ROUND4_RUN out when there was no such round. After a round that failed: FAILED_ROUND=N and
 #      FAILED_RUNS="<run> <run>", or one run and FAILED_OPENED=yes when a result of it was opened before it was launched again
+#      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
+#      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
+#      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
 #      PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
@@ -45,6 +48,8 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345])
   registered RUNS $n; registered PHASES 2; registered HOSTS 2; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
 esac
+# next: the passes of configs/screening-next/passes, two hosts and the 30 s timer unless said otherwise
+if [ "${ROUND:-}" = next ]; then HOSTS=${HOSTS:-2}; MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-30}; fi
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
 check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { case $1 in RESULTS_BUCKET|AWS_REGION) echo "bad $1" >&2 ;; *) echo "bad $1: '${!1}'" >&2 ;; esac; exit 64; }; }   # those two can come from the private file
@@ -77,10 +82,11 @@ env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-(r[1-5]|cmp)-[0-9]+-[0-9]+'; }
+check_run_id() { check RUN_ID 'art2-(r[1-5]|cmp|next)-[0-9]+-[0-9]+'; }
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
-round_files() { check ROUND '([1-5]|cmp)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
-  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;; esac
+round_files() { check ROUND '([1-5]|cmp|next)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
+  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;;
+    next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=next ;; esac
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
   case $ROUND in 3) MAKER=scripts/round3_trials.py MAKE=make KIND="" CHECK_MORE=() ;; 5) CHECK_MORE+=(--round4-trials configs/round4/trials) ;;
@@ -180,9 +186,47 @@ on_origin() { local want=${GIT_SHA:-HEAD} url origin tips tip
   tips=$(git ls-remote --heads "$url") || { echo "REFUSED: cannot read the branches of $url" >&2; exit 1; }
   while read -r tip _; do ! git merge-base --is-ancestor "$GIT_SHA" "$tip" 2>/dev/null || return 0; done <<<"$tips"
   echo "REFUSED: $GIT_SHA is on no branch of origin that this checkout knows; push it, or git fetch origin" >&2; exit 1; }
+# The host builds these two binaries and no other (round2_user_data.sh).
+unbuilt() { awk -F'|' '$1=="" || /^#/ {next} $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
+  print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$1" >&2; }
+# $1 workloads, $2 trials file -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
+estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
+  -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'BEGIN{c=split(wls,wl," ")} $1=="" || /^#/ {next} {n++
+  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:m)}
+  END{printf "%d %d\n",n,s*k}' "$2"; }
+# ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
+#   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
+#   its first character is #, so a line that starts with white space is refused; label aws-[a-z0-9-]+; trials file configs/screening-next/[a-z0-9-]+.trials; WORKLOADS words of
+#   spawn wake timer1ms echo64; settings words of TRIAL_GRACE_S=<1 to 4 digits> and TUNE_ONLY=idle. Change one place and you change the other.
+read_passes() { local line label tf wl st nn ss word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' labels=" " d=configs/screening-next; PASSLINES=(); PASSFILES=("$TRIALS"); N=0; EST_S=0
+  bad() { echo "REFUSED: $TRIALS, $1: $line" >&2; exit 1; }
+  [ -f "$TRIALS" ] || { echo "REFUSED: $TRIALS is not there" >&2; exit 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*) continue ;; esac
+    [[ ! "$line" =~ ^[[:space:]] ]] || bad "a line that starts with white space (a comment starts with # in the first column)"
+    [[ "$line" =~ ^[^|]*\|[^|]*\|[^|]*\|[^|]*$ ]] || bad "a line that is not label|trials file|WORKLOADS|settings"
+    IFS='|' read -r label tf wl st <<<"$line"
+    [[ "$label" =~ ^aws-[a-z0-9-]+$ && "$labels" != *" $label "* ]] || bad "a label that is not new, or not aws- and lower-case letters, digits and -"
+    labels="$labels$label "
+    [[ "$tf" =~ ^configs/screening-next/[a-z0-9-]+[.]trials$ && -f "$tf" ]] || bad "a trials file that is not a *.trials file of $d, as a path from the repository root"
+    [[ "$wl" =~ ^$wlw( $wlw)*$ ]] || bad "WORKLOADS that are not words of spawn, wake, timer1ms and echo64, one space apart"
+    [[ "$st" =~ ^($word( $word)*)?$ ]] || bad "a setting that is not TRIAL_GRACE_S=<seconds> or TUNE_ONLY=idle"
+    unbuilt "$tf"; PASSFILES+=("$tf")
+    read -r nn ss < <(estimate "$wl" "$tf"); N=$((N+nn)); EST_S=$((EST_S+ss))
+    PASSLINES+=("PASS label=$label trials_file=$tf trials=$nn workloads=\"$wl\" settings=\"$st\" est_s=$ss")
+  done < "$TRIALS"
+  [ ${#PASSLINES[@]} -gt 0 ] || { echo "REFUSED: $TRIALS has no pass" >&2; exit 1; }; }
+# ROUND=next, before the first aws call: the host measures the files of GIT_SHA, so each one that decides what is measured is the same here and there.
+next_registered() { local f
+  for f in "${PASSFILES[@]}" scripts/round2_user_data.sh scripts/round2_launch.sh scripts/knob_sweep.sh scripts/round2_host_tune.sh; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done; }
 case "$VERB" in
   plan|launch)
-    ROUND=${ROUND:-2}; PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
+    ROUND=${ROUND:-2}
+    # next has one phase and no reboot: its passes run one after the other, so there is no second, pinned phase
+    if [ "$ROUND" = next ]; then PHASES=${PHASES:-1}; [ "$PHASES" = 1 ] || { echo "REFUSED: ROUND=next has one phase; PHASES=$PHASES is not allowed" >&2; exit 1; }; fi
+    PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
       [ -n "${!v:-}" ] || continue
@@ -201,21 +245,17 @@ case "$VERB" in
       check MAX_RUN_MIN "$POS"
       [ "$MAX_RUN_MIN" -ge 10 ] && [ "$MAX_RUN_MIN" -le "$CAP_MIN" ] || { echo "bad MAX_RUN_MIN: $MAX_RUN_MIN (10 to $CAP_MIN, the budget's limit)" >&2; exit 64; }
     fi
-    case $ROUND in [12]) ;; *) trials_ready ;; esac
-    # The host builds these two binaries and no other (round2_user_data.sh).
-    awk -F'|' '$1=="" || /^#/ {next} $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
-      print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$TRIALS" >&2
-    # Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
+    case $ROUND in [12]|next) ;; *) trials_ready ;; esac
     WLS=${WORKLOADS:-spawn wake timer1ms echo64}
-    read -r N EST_S < <(awk -F'|' -v wls="$WLS" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
-      -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'BEGIN{c=split(wls,wl," ")} $1=="" || /^#/ {next} {n++
-      for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:m)}
-      END{printf "%d %d\n",n,s*k}' "$TRIALS")
+    if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
+    else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
+    [ "$ROUND" != next ] || { printf '%s\n' "${PASSLINES[@]}"
+      [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || echo "WARNING: the estimate is longer than the on-box deadline; the run will be cut off" >&2
     echo "TAGS {$TAGS}"
     if [ "$VERB" = plan ] || [ "${CONFIRM_LAUNCH:-no}" != yes ]; then echo "DRY RUN: nothing launched (verb launch + CONFIRM_LAUNCH=yes after Ahmed approves)"; exit 0; fi
@@ -223,7 +263,7 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
-    case $ROUND in [12]) ;; *) as_registered ;; esac
+    case $ROUND in [12]) ;; next) next_registered ;; *) as_registered ;; esac
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
