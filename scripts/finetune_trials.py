@@ -261,7 +261,7 @@ def make_comparison(a):
     sha = []
     for label, f in used:
         with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")
-    made = [f"Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.", *sha]; fin = [f"{s}: {why[s]}" for s in why]
+    made = ["Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.", *sha]; fin = [f"{s}: {why[s]}" for s in why]
     out = "\n".join([f"# {l}" for l in ["Comparison trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *fin]] + body + [f"# contrast: {x}" for x in want]) + "\n"
     check_comparison(out, "the file made", known)
     with open(a.decisions, "x") as fh: fh.write("\n".join(["# Decisions: finetune_trials.py make-comparison", "", *(f"- {l}" for l in made + fin), ""]) + "\n")
