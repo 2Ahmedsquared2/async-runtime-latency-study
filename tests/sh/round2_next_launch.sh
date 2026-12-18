@@ -87,6 +87,8 @@ for h in 0.05 0.1 1; do
   reset; run plan ROUND=next HOURLY_USD=$h; t "plan next: HOURLY_USD=$h is refused" refused "HOURLY_USD=$h .*0[.]357"
   reset; launch ROUND=next HOURLY_USD=$h; t "launch next: HOURLY_USD=$h is refused, nothing started" eval 'refused "HOURLY_USD=$h .*0[.]357" && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ]'
 done
+reset; run plan ROUND=next INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357; t "plan next: another instance type is refused even with the registered rate" refused "INSTANCE_TYPE=c7i.48xlarge .*c7i.2xlarge"
+reset; launch ROUND=next INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357; t "launch next: another instance type is refused, nothing started" eval 'refused "INSTANCE_TYPE=c7i.48xlarge .*c7i.2xlarge" && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ]'
 reset; run plan ROUND=next HOURLY_USD=0.357; t "plan next: HOURLY_USD=0.357 given by hand is fine" eval '[ $rc = 0 ]'
 reset; run plan ROUND=next PHASES=1 HOSTS=1
 t "plan next: PHASES=1 and HOSTS=1 given by hand are fine" eval '[ $rc = 0 ] && grep -q "^PLAN .* hosts=1 " "$Q/out"'

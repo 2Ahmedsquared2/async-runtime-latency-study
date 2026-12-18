@@ -92,11 +92,11 @@ done
 
 # ---- a number that differs is named, and the plan goes on ----
 reset; run plan ROUND=3 INSTANCE_TYPE=c7i.large HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
-for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'HOURLY_USD=1 (registered: 0.357)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
+for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
   'MEASURE_S=3 (registered: 10)' 'WARMUP_S=2 (registered: 1)' 'SEED=9 (registered: 1)'; do
   t "deviation: $d" grep -qxF "DEVIATION from the registration, round 3: $d" "$Q/err"
 done
-t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 10 ]'
+t "deviation: one line each, and no refusal" eval '[ $rc = 0 ] && [ "$(deviations)" = 9 ]'
 reset; run plan ROUND=5 RUNS=30
 t "deviation: round 5 is named as itself" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round 5: RUNS=30 (registered: 10)" "$Q/err"'
 # the comparison (cmp): the run ids start art2-rcmp- (the host role uploads only under art2-r*), and the launch needs the run of round 5
@@ -128,6 +128,12 @@ for r in 3 4 5 cmp; do for h in 0.05 0.1 1; do
   t "plan $r: HOURLY_USD=$h is named a deviation" grep -qxF "DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)" "$Q/err"
   reset; launch ROUND=$r HOURLY_USD=$h; t "launch $r: HOURLY_USD=$h is refused before any aws call" no_host "REFUSED: docs/round3-registration.md does not name this: DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)"
 done; reset; run plan ROUND=$r HOURLY_USD=0.357; t "plan $r: HOURLY_USD=0.357 given by hand is no deviation" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ]'; done
+# another instance type has no registered rate: it must bring its own, as before the registered rate existed (exit 64, no aws call)
+for r in 3 4 5 cmp; do
+  reset; run plan ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "plan $r: another instance type without HOURLY_USD is refused" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ] && grep -q "set HOURLY_USD" "$Q/err"'
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "launch $r: another instance type without HOURLY_USD is refused, nothing started" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ]'
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=0.357; t "launch $r: another instance type with the rate is a deviation, refused" no_host "DEVIATION from the registration, round $r: INSTANCE_TYPE=c7i.8xlarge"
+done
 reset; launch ROUND=cmp; t "launch cmp: the default rate still launches, 3 hosts, at the registered rate" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 3 ] && grep -qx "HOURLY_USD='"'0.357'"'" "$Q/st/$(run_id_of_launch).state"'
 echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round 5: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
 reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round 5: SEED=40 (registered: 1)"

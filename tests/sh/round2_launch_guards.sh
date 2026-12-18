@@ -150,7 +150,12 @@ t "B5 a budget under 10 minutes is refused" refused 'budget too small'
 reset; run plan INSTANCE_TYPE=c7i.4xlarge
 t "B5 another instance type needs its own HOURLY_USD" eval '[ $rc = 64 ] && says HOURLY_USD'
 reset; run plan INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=1
-t "B5 another instance type with its rate is planned" eval '[ $rc = 0 ] && says "rate=.1/h"'
+t "B5 another instance type with its rate is refused (one registered type and rate)" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && says "REFUSED: ROUND=2: INSTANCE_TYPE=c7i.4xlarge"'
+# the rate sets the deadline and the budget guard: the default round (2) and round 1 take the registered type and rate only
+for a in "HOURLY_USD=0.05" "ROUND=1 HOURLY_USD=0.05" "ROUND=2 INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357" "ROUND=1 INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357"; do
+  reset; run plan $a; t "plan $a: refused, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && says REFUSED && ! says "^PLAN"'
+done
+reset; run plan HOURLY_USD=0.357; t "plan: the registered rate by hand is planned" eval '[ $rc = 0 ] && says "rate=.0.357/h"'
 reset; echo "i-5 art2-r1-5-5" >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5 INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=0
 t "B5 teardown never depends on the rate" eval '[ $rc = 0 ] && only_other_live'
 
@@ -212,8 +217,8 @@ for v in 'BUDGET_USD=15 usd' 'BUDGET_USD=15;id' BUDGET_USD=1e3 BUDGET_USD=-1 BUD
   reset; short "$v"
   t "values: launch refuses $v" eval '[ $rc = 64 ] && no_aws && says "bad ${v%%=*}"'
 done
-reset; short HOSTS=1 BUDGET_USD=12.50 HOURLY_USD=0.4
-t "values: the state file holds the budget and the rate in quotes" eval '[ $rc = 0 ] && f=$Q/st/$(run_id).state && grep -qx "BUDGET_USD='"'12.50'"'" "$f" && grep -qx "HOURLY_USD='"'0.4'"'" "$f"'
+reset; short HOSTS=1 BUDGET_USD=12.50 HOURLY_USD=0.357
+t "values: the state file holds the budget and the rate in quotes" eval '[ $rc = 0 ] && f=$Q/st/$(run_id).state && grep -qx "BUDGET_USD='"'12.50'"'" "$f" && grep -qx "HOURLY_USD='"'0.357'"'" "$f"'
 
 # ---- B8: collect keeps what an incomplete host uploaded ----
 ID=art2-r1-8-8; O=$Q/repo/results/round1/$ID
