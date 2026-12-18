@@ -180,7 +180,7 @@ run status RUN_ID="$ID"
 t "status: one of two hosts done, both still up, exit 0" eval '[ $rc = 0 ] && says "^done_hosts=1/2\$" && [ "$(grep -c " $ID\$" "$Q/live")" = 2 ]'
 
 # ---- B12: only a run-id this launcher writes reaches the filter ----
-for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'r' $'art2-r2-1-1\n*'; do
+for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'art2-cmp-1-1' 'art2-rcmp-*' 'art2-rcmp-1-1,art2-rcmp-2-2' 'art2-rcmp-1' 'r' $'art2-r2-1-1\n*'; do
   reset; run teardown RUN_ID="$r"
   t "B12 teardown refuses $(printf %q "$r")" eval '[ $rc = 64 ] && no_aws && only_other_live'
 done
@@ -189,6 +189,8 @@ reset; run status RUN_ID=x
 t "B12 status (tears down over budget) refuses a wildcard from the state file" eval '[ $rc = 64 ] && no_aws && only_other_live'
 reset; printf 'i-5 art2-r1-5-5\ni-6 art2-r1-5-55\n' >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5
 t "B12 teardown ends its own run and no other" eval '[ $rc = 0 ] && [ "$(cut -d" " -f1 "$Q/live" | tr "\n" " ")" = "i-other i-6 " ]'
+reset; printf 'i-7 art2-rcmp-5-5\ni-8 art2-rcmp-5-55\n' >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-rcmp-5-5
+t "B12 teardown takes an art2-rcmp- run id (the comparison) and ends only that run" eval '[ $rc = 0 ] && [ "$(cut -d" " -f1 "$Q/live" | tr "\n" " ")" = "i-other i-8 " ]'
 reset; touch "$Q/lookup_fails"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5
 t "B12 teardown with a valid run-id still fails when the lookup fails" eval '[ $rc = 1 ] && says "DISCOVERY FAILED"'
 

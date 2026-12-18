@@ -337,3 +337,99 @@ def test_a4_is_a_side_trial_it_scores_best_and_is_still_not_kept_and_round_5_ref
     bad.write_text("\n".join([lnk("monoio-base", "monoio-knob"), lnk("monoio-best", "monoio-knob", timer="timerfd", defer_taskrun=True),
                               "# contrast: monoio-best|monoio-base"]) + "\n")
     refused(lambda: ft.main(["check", "round5", str(bad), "--round3-trials", str(t3), "--round4-trials", str(t4)]), capsys, "monoio-best", "side trial")
+
+
+# --- the comparison: the final setup of every runtime from the decisions of the rounds (docs/feedback-rounds.md) ---
+# The files of rounds 1 to 5 are copied from configs/ (frozen trials, no measured number); the round 5 run is made up: compio-best .5, 153 .98, 362 .6.
+STOP = {"glommio": "- glommio: defaults: the defaults are best, so glommio stops and keeps its defaults",
+        "uring": "- uring: defaults: the defaults are best, so uring stops and keeps its defaults"}
+BASELINE = {"compio": 'compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}', "glommio": 'glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}',
+            "monoio": 'monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}', "smol": 'smol-base|target/release/async-runtime-latency|smol|',
+            "tokio": 'tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}',
+            "uring": 'uring-base|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":false}'}
+BIN = "|target/release/async-runtime-latency|"
+BODY_CMP = [BASELINE["compio"], "compio-final" + BIN + 'compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}', BASELINE["glommio"], BASELINE["monoio"],
+            "monoio-final" + BIN + 'monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3}', BASELINE["smol"], "smol-final" + BIN + "smol|ARL_SMOL_PIN_CORE=3", BASELINE["tokio"], BASELINE["uring"]]
+CON_CMP = [f"# contrast: {x}" for x in (
+    "compio-final|glommio-base", "compio-final|monoio-final", "compio-final|smol-final", "compio-final|tokio-base", "glommio-base|monoio-final", "glommio-base|smol-final",
+    "glommio-base|tokio-base", "monoio-final|smol-final", "monoio-final|tokio-base", "smol-final|tokio-base",
+    "compio-base|glommio-base", "compio-base|monoio-base", "compio-base|smol-base", "compio-base|tokio-base", "glommio-base|monoio-base", "glommio-base|smol-base",
+    "monoio-base|smol-base", "monoio-base|tokio-base", "smol-base|tokio-base", "compio-final|compio-base", "monoio-final|monoio-base", "smol-final|smol-base")]
+
+
+class Cmp:
+    def __init__(self, tmp_path, capsys, stops=("glommio", "uring"), r=None):
+        import shutil
+        self.d, self.cap, self.cfg = tmp_path, capsys, tmp_path / "configs"
+        for n in ("round1", "round2", "round3", "round4", "round5"): shutil.copytree(os.path.join(ROOT, "configs", n), self.cfg / n)
+        with open(self.cfg / "round4" / "decisions.md", "a") as fh: fh.write("\n".join(STOP[s] for s in stops) + "\n")
+        write_run(tmp_path / "r5", 5, (self.cfg / "round5" / "trials").read_text(), r or R().set("compio-best", .5).set("compio-best-event-interval-153", .98).set("compio-best-event-interval-362", .6))
+        self.out, self.dec = tmp_path / "cmp" / "trials", tmp_path / "cmp.md"
+    def go(self, *more):
+        self.cap.readouterr(); self.code = 0
+        try: ft.main(["make-comparison", "--round5-run", str(self.d / "r5"), "--out", str(self.out), "--decisions", str(self.dec), "--configs", str(self.cfg), *more])
+        except SystemExit as e: self.code = e.code
+        c = self.cap.readouterr(); self.said, self.err = c.out, c.err; self.text = self.out.read_text() if self.out.exists() else ""
+        self.body = [l for l in self.text.splitlines() if l and (not l.startswith("#") or l.startswith("# contrast: "))]; return self
+
+
+def test_the_comparison_has_the_base_and_the_final_setup_of_every_runtime_and_the_registered_contrasts(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go()
+    assert c.code == 0, c.err
+    assert c.body == BODY_CMP + CON_CMP
+    why = c.dec.read_text()      # one line per runtime says which file decided it
+    assert "- compio: round 5 run: compio-best, score 0.500" in why
+    assert "- smol: round4/decisions.md: smol-all" in why and "- tokio: round4/decisions.md: its defaults" in why and "- monoio: round5/decisions.md: monoio-best-pin-core-3" in why
+    ft.main(["check", "comparison", str(c.out)])
+
+
+def test_a_runtime_with_no_stops_and_keeps_line_refuses_the_comparison_and_names_the_files_it_looked_in(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys, stops=("uring",)).go()
+    assert c.code == 2 and "glommio" in c.err and all(f"round{n}/decisions.md" in c.err for n in (3, 4, 5)) and "no defaults are assumed" in c.err
+    assert not c.out.exists() and not c.dec.exists()
+    assert "compio-final" in c.said and "smol-final" in c.said      # the runtimes that are decided are shown
+
+
+def test_raw_uring_is_refused_like_glommio_and_not_taken_at_its_defaults(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys, stops=("glommio",)).go()
+    assert c.code == 2 and "uring" in c.err and "no defaults are assumed" in c.err and "glommio" not in c.err.split("no defaults")[0].split("uring")[-1]
+    assert not c.out.exists() and not c.dec.exists()
+
+
+def test_compio_stays_at_its_defaults_when_no_setup_of_round_5_beats_them(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys, r=R().set("compio-best", 1.2).set("compio-best-event-interval-153", 1.3).set("compio-best-event-interval-362", 1.1)).go()
+    assert c.code == 0, c.err
+    assert c.body == [l for l in BODY_CMP if not l.startswith("compio-final")] + [f"# contrast: {x}" for x in (
+        "compio-base|glommio-base", "compio-base|monoio-final", "compio-base|smol-final", "compio-base|tokio-base", "glommio-base|monoio-final", "glommio-base|smol-final",
+        "glommio-base|tokio-base", "monoio-final|smol-final", "monoio-final|tokio-base", "smol-final|tokio-base", "compio-base|monoio-base", "compio-base|smol-base",
+        "glommio-base|monoio-base", "glommio-base|smol-base", "monoio-base|smol-base", "monoio-base|tokio-base", "smol-base|tokio-base", "monoio-final|monoio-base", "smol-final|smol-base")]
+    assert "compio-final" not in c.text
+
+
+def test_a_trial_the_decisions_name_and_no_file_has_is_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys)
+    p = c.cfg / "round4" / "decisions.md"; p.write_text(p.read_text().replace("keeps smol-all", "keeps smol-nowhere"))
+    c.go(); assert c.code == 2 and "smol-nowhere" in c.err and not c.out.exists()
+
+
+def test_the_comparison_never_overwrites_a_file(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys); c.out.parent.mkdir(); c.out.write_text("old\n")
+    c.go(); assert c.code == 2 and "exists" in c.err and c.out.read_text() == "old\n" and not c.dec.exists()
+    c.out.unlink(); c.dec.write_text("old\n"); c.go(); assert c.code == 2 and c.dec.read_text() == "old\n" and not c.out.exists()
+
+
+@pytest.mark.parametrize("old, new", [
+    ("# contrast: compio-base|glommio-base\n", ""), ("compio-base|glommio-base", "glommio-base|compio-base"), (BASELINE["glommio"] + "\n", ""),
+    ("# contrast: smol-final|smol-base", "# contrast: smol-final|uring-base"), ("uring-base|" + REL, "uring-other|" + REL)])
+def test_check_comparison_refuses_another_shape(tmp_path, capsys, old, new):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0 and old in c.text; f = tmp_path / "x"
+    f.write_text(c.text); ft.main(["check", "comparison", str(f)])
+    f.write_text(c.text.replace(old, new))
+    with pytest.raises(SystemExit) as e: ft.main(["check", "comparison", str(f)])
+    assert e.value.code
+
+
+def test_two_stops_and_keeps_lines_for_one_runtime_in_a_file_are_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys)
+    p = c.cfg / "round4" / "decisions.md"; p.write_text(p.read_text() + "- smol: smol-all: again, so smol stops and keeps smol-all\n")
+    c.go(); assert c.code == 2 and "smol" in c.err and "twice" in c.err and "round4/decisions.md" in c.err and not c.out.exists() and not c.dec.exists()

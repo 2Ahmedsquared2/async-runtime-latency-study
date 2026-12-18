@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import publish_results as script
 OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
-KINDS = {"round1": "r1", "round2": "r2", "comparison": "cmp", "screening-next": "rnext"}
+KINDS = {"round1": "r1", "round2": "r2", "round5": "r5", "comparison": "rcmp", "screening-next": "rnext"}
 # A run's histogram: hex in the made-up runs of round1_report_test.py, base64 in the real ones. Both hold runs of 8, 12 and 17
 # characters that look like the second half of an id or an account number.
 HEX = "0123456789abcdef0" * 20 + "111122223333" * 3 + "deadbeef" * 5
@@ -117,6 +117,18 @@ class Published(Case):
     def test_a_screening_next_run_is_published_under_its_own_folder(self):
         self.make("screening-next", 1); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.id, "art2-rnext-1-1"); self.assertTrue(os.path.isfile(os.path.join(self.dest, "results/screening-next", self.id, "NOTE.md")))
+
+    def test_a_round_5_run_and_a_comparison_run_are_published_under_their_own_folders(self):
+        for rnd, tag in (("round5", "r5"), ("comparison", "rcmp")):
+            with self.subTest(rnd):
+                self.make(rnd, 1); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.id, f"art2-{tag}-1-1"); self.assertTrue(os.path.isfile(os.path.join(self.dest, "results", rnd, self.id, "NOTE.md")))
+                git(self.dest, "reset", "-q", "--hard", "HEAD~1")
+
+    def test_the_old_comparison_id_is_not_a_run_id(self):
+        self.make("comparison", 1); old = os.path.join(self.d, "collected", "art2-cmp-1-1"); os.rename(self.run_dir, old); self.run_dir = old
+        write(self.state, f"RUN_ID=art2-cmp-1-1\nHOSTS=2\nRESULTS_BUCKET={BUCKET}\n")
+        self.refused("not a run id")
 
     def test_round_2_gives_exactly_these_files_in_one_commit(self):
         self.make("round2", 2); old = git(self.dest, "rev-parse", "HEAD"); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
