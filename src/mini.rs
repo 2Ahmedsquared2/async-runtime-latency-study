@@ -44,6 +44,10 @@ impl Config {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats { pub blocking_waits: u64, pub polls: u64, pub waker_allocs: u64, pub io_polls: u64 }
+/// The counters the hot path updates per poll: three words, as in step 1. `io_polls` is a field of
+/// its own on `Core`, so the per-poll read-modify-write does not grow (PR 105 bench: spawn +4-8%).
+#[derive(Clone, Copy, Default)]
+struct Counts { blocking_waits: u64, polls: u64, waker_allocs: u64 }
 
 /// Result of a syscall, read straight after it: an error is `Err` unless its errno is `harmless`.
 pub fn check_call(call: &str, r: i64, harmless: i32) -> Result<(), String> {
@@ -83,7 +87,7 @@ struct Core {
     cfg: Config, sh: Arc<Shared>, epfd: RawFd, tfd: Option<RawFd>,
     tasks: RefCell<Vec<Option<Task>>>, free: RefCell<Vec<usize>>,
     timers: RefCell<BinaryHeap<std::cmp::Reverse<(Instant, u64)>>>, twakers: RefCell<HashMap<u64, Waker>>, tseq: Cell<u64>,
-    io: RefCell<HashMap<RawFd, Io>>, stats: Cell<Stats>, wakers: RefCell<HashMap<usize, Waker>>,
+    io: RefCell<HashMap<RawFd, Io>>, stats: Cell<Counts>, io_polls: Cell<u64>, wakers: RefCell<HashMap<usize, Waker>>,
 }
 thread_local! { static CUR: RefCell<Option<Rc<Core>>> = const { RefCell::new(None) }; }
 fn cur() -> Rc<Core> { CUR.with(|c| c.borrow().clone().expect("mini: not inside Runtime::block_on")) }
@@ -115,7 +119,7 @@ impl Runtime {
         // From here `Drop` closes the fds, so an early return is clean.
         let rt = Runtime { slack_ns, core: Rc::new(Core { cfg, sh, epfd, tfd, tasks: RefCell::new(Vec::new()), free: RefCell::new(Vec::new()),
             timers: RefCell::new(BinaryHeap::new()), twakers: RefCell::new(HashMap::new()), tseq: Cell::new(0),
-            io: RefCell::new(HashMap::new()), stats: Cell::new(Stats::default()), wakers: RefCell::new(HashMap::new()) }) };
+            io: RefCell::new(HashMap::new()), stats: Cell::new(Counts::default()), io_polls: Cell::new(0), wakers: RefCell::new(HashMap::new()) }) };
         for fd in [Some(efd), tfd].into_iter().flatten() {
             let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
             // SAFETY: valid epfd/fd and a live epoll_event.
@@ -132,7 +136,9 @@ impl Runtime {
         Ok(rt)
     }
     pub fn config(&self) -> &Config { &self.core.cfg }
-    pub fn stats(&self) -> Stats { self.core.stats.get() }
+    pub fn stats(&self) -> Stats { let c = self.core.stats.get(); Stats { blocking_waits: c.blocking_waits, polls: c.polls, waker_allocs: c.waker_allocs, io_polls: self.core.io_polls.get() } }
+    /// True when the base loop runs this runtime: no timer, timer_slack, event_interval or spin switch.
+    pub fn base_loop(&self) -> bool { self.core.cfg.tuning == Tuning::default() }
     /// The timer slack the kernel reports for the runtime thread after `timer_slack_ns` was set; `None` if it was not.
     pub fn timer_slack_ns(&self) -> Option<u64> { self.slack_ns }
 
@@ -152,6 +158,40 @@ impl Runtime {
         w
     }
     fn run<F: Future>(&self, f: F) -> F::Output {
+        if self.base_loop() { self.run_base(f) } else { self.run_tuned(f) }
+    }
+    /// The loop of step 1, as it was before the switches: no switch code on the per-poll path. It
+    /// serves every setting that acts outside the loop (pin_core, cached_wakers, never_park).
+    fn run_base<F: Future>(&self, f: F) -> F::Output {
+        let c = &self.core;
+        let mut f = std::pin::pin!(f);
+        c.sh.push(MAIN);
+        let mut io_polls = 0u64; // a local, added to the Core's on the way out
+        loop {
+            // Drain a snapshot of the run queue (FIFO), one lock per batch.
+            let batch: Vec<usize> = c.sh.ready.lock().unwrap().drain(..).collect();
+            for id in batch {
+                let w = self.waker(id);
+                let mut cx = Context::from_waker(&w);
+                let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
+                if id == MAIN {
+                    if let Poll::Ready(v) = f.as_mut().poll(&mut cx) { c.io_polls.set(c.io_polls.get() + io_polls); return v; }
+                    continue;
+                }
+                let t = c.tasks.borrow_mut().get_mut(id).and_then(Option::take);
+                if let Some(mut t) = t {
+                    if t.as_mut().poll(&mut cx).is_pending() { c.tasks.borrow_mut()[id] = Some(t); } else { c.free.borrow_mut().push(id); }
+                }
+            }
+            self.fire_timers();
+            let idle = c.sh.ready.lock().unwrap().is_empty();
+            let timeout = if !idle || c.cfg.busy_poll { 0 } else { self.park_timeout_ms() };
+            io_polls += 1;
+            self.poll_io_base(timeout);
+        }
+    }
+    /// The loop with a timer, event_interval or spin switch on.
+    fn run_tuned<F: Future>(&self, f: F) -> F::Output {
         let c = &self.core;
         let mut f = std::pin::pin!(f);
         c.sh.push(MAIN);
@@ -203,6 +243,13 @@ impl Runtime {
             match top { Some((d, s)) if d <= now => { c.timers.borrow_mut().pop(); if let Some(w) = c.twakers.borrow_mut().remove(&s) { w.wake() } } _ => break }
         }
     }
+    fn park_timeout_ms(&self) -> i32 {
+        match self.core.timers.borrow().peek() {
+            None => -1,
+            // epoll_wait has millisecond resolution: round up so we never wake early.
+            Some(r) => { let d = r.0 .0.saturating_duration_since(Instant::now()); d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32 }
+        }
+    }
     /// Time to the earliest timer (zero if it is due), `None` with no timer.
     fn next_timer_in(&self) -> Option<Duration> {
         self.core.timers.borrow().peek().map(|r| r.0 .0.saturating_duration_since(Instant::now()))
@@ -216,12 +263,22 @@ impl Runtime {
         let r = unsafe { libc::timerfd_settime(self.core.tfd.expect("timerfd mode has a timerfd"), 0, &its, std::ptr::null_mut()) };
         must("timerfd_settime", r as i64, 0);
     }
+    /// The `epoll_wait` of step 1: a millisecond timeout, no switch code.
+    fn poll_io_base(&self, timeout: i32) {
+        let c = &self.core;
+        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        if timeout != 0 { let mut s = c.stats.get(); s.blocking_waits += 1; c.stats.set(s); }
+        // SAFETY: valid epfd and a live buffer of 64 events.
+        let n = unsafe { libc::epoll_wait(c.epfd, evs.as_mut_ptr(), 64, timeout) };
+        // EINTR: a signal, no events; the caller's loop polls again.
+        must("epoll_wait", n as i64, libc::EINTR);
+        self.dispatch::<false>(&evs, n);
+    }
     fn poll_io(&self, park: Park) {
         let c = &self.core;
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
-        let mut s = c.stats.get(); s.io_polls += 1;
-        if !matches!(park, Park::Millis(0) | Park::Nanos(0)) { s.blocking_waits += 1; }
-        c.stats.set(s);
+        c.io_polls.set(c.io_polls.get() + 1);
+        if !matches!(park, Park::Millis(0) | Park::Nanos(0)) { let mut s = c.stats.get(); s.blocking_waits += 1; c.stats.set(s); }
         let n = match park {
             // SAFETY: valid epfd and a live buffer of 64 events.
             Park::Millis(ms) => unsafe { libc::epoll_wait(c.epfd, evs.as_mut_ptr(), 64, ms) },
@@ -234,6 +291,12 @@ impl Runtime {
         };
         // EINTR: a signal, no events; the caller's loop polls again.
         must("epoll_wait", n as i64, libc::EINTR);
+        self.dispatch::<true>(&evs, n);
+    }
+    /// Hand the `n` events `epoll_wait` returned to their wakers. `TFD` is false on the base loop, which has no timerfd to check for.
+    #[inline(always)]
+    fn dispatch<const TFD: bool>(&self, evs: &[libc::epoll_event; 64], n: i32) {
+        let c = &self.core;
         for e in evs.iter().take(n.max(0) as usize) {
             let fd = e.u64 as RawFd;
             if fd == c.sh.efd {
@@ -245,7 +308,7 @@ impl Runtime {
                 c.sh.notified.store(false, SeqCst);
                 continue;
             }
-            if Some(fd) == c.tfd {
+            if TFD && Some(fd) == c.tfd {
                 let mut b = 0u64;
                 // SAFETY: reading 8 bytes into a live u64 from our timerfd.
                 let r = unsafe { libc::read(fd, &mut b as *mut u64 as *mut libc::c_void, 8) };

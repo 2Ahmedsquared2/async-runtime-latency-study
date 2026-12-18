@@ -296,3 +296,27 @@ fn knob_never_park_never_blocks() {
     assert_eq!(r.stats().blocking_waits, 0);
     assert!(r.config().busy_poll);
 }
+
+/// The base path (no timer, slack, event_interval or spin switch) runs the loop `mini` step 1 always
+/// had, with none of the switch code in it: PR 105's bench found the shared loop 4-8% slower on spawn.
+#[test]
+fn base_settings_take_the_base_loop_and_a_tuning_switch_takes_the_tuned_one() {
+    assert!(rt(1).base_loop());
+    assert!(knob("{}").base_loop());
+    for raw in [r#"{"pin_core":1}"#, r#"{"cached_wakers":true}"#, r#"{"never_park":true}"#] {
+        assert!(knob(raw).base_loop(), "{raw} acts outside the loop");
+    }
+    for raw in [r#"{"event_interval":8}"#, r#"{"spin_us":10}"#, r#"{"timer":"timerfd"}"#, r#"{"timer":"pwait2"}"#] {
+        assert!(!knob(raw).base_loop(), "{raw} needs the tuned loop");
+    }
+}
+
+/// `io_polls` is counted on the base loop too (a local counter), so the base and the tuned loop agree.
+#[test]
+fn base_loop_counts_io_polls_and_keeps_its_stats() {
+    let r = knob("{}");
+    r.block_on(async { mini::spawn(yield_n(100)).await });
+    let s = r.stats();
+    assert!(s.io_polls >= s.polls / 2 && s.io_polls > 0, "{s:?}");
+    assert_eq!(s.blocking_waits, 0);
+}
