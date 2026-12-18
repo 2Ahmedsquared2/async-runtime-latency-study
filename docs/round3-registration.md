@@ -31,8 +31,9 @@ touches is then titled exploratory.
 - **Which run counts:** the first run of a round that finished on both hosts. A run that did not is launched again, once, whole and
   on two new hosts, and nobody opens a p99, an index row or a report of it before that; states, failure lines and logs may be read.
   The new run replaces it, and the article names both. No choice is left in this: when the new run does not finish on both hosts
-  either, or a result of the first one was opened, the round counts as failed for every runtime (validity condition 1), no trials
-  file is made from it, and the comparison uses the defaults of every runtime.
+  either, or a result of the first one was opened, the round counts as failed for every runtime (validity condition 1) and no trials
+  file is made from it. Amendment A7 (below) replaced what used to follow here: a failed round is refused and rerun until it
+  completes, and the comparison never falls back to defaults.
 - Because every round has two hosts, `scripts/round2_verdict.py` titles each report "2 hosts, exploratory". The article uses the
   same words. "Both hosts agree" is the strongest thing any of these rounds can say.
 - Absolute latencies are not compared between rounds or between hosts. Only ratios within one host, one pass and one round.
@@ -126,10 +127,12 @@ runs, because that trial was picked for looking good and needs new runs). Trials
 A runtime with nothing dropped has no round 4: its final configuration is `all`, already measured in round 3. A runtime with every
 setting dropped has none either: its final configuration is its defaults.
 After round 4 the final configuration is `final`, with one exception: when `final` is WORSE than `base` on both hosts in any cell,
-or the runtime fails condition 1 below in round 4, it is the defaults. `final` against `all` is printed and changes nothing.
+it is the defaults. A runtime that fails condition 1 below in round 4 is not put at its defaults: under A7 the round is refused and
+rerun until it completes. `final` against `all` is printed and changes nothing.
 
-**Rounds 2 and 3 are valid for a runtime when all of these hold; otherwise that runtime's work stops at round 3**, it has no round
-4, the article says which condition failed, and the comparison uses its defaults, also when round 3 dropped nothing:
+**Rounds 2 and 3 are valid for a runtime when all of these hold; otherwise (amendment A7 replaced "that runtime's work stops at round 3
+and the comparison uses its defaults") the round is refused and rerun until it completes**, and the article says which condition failed
+and names every run:
 1. No errors, in round 2 and in round 3: `collect` took both hosts as complete (a host that did not finish both passes fails this
    for every runtime); on each host, the index rows of that runtime plus its `FAILED` lines are the planned number (trials times
    workloads times 10 runs times 2 passes); and no trial of that runtime, whether its setting went on or not, has more than one
@@ -198,8 +201,8 @@ They came up while the scripts were written. None was changed by a result.
    `base` on both hosts in any cell while nothing is dropped.
 2. Validity conditions 1 and 2 are not in a verdict report. A person checks them from the index and status files of both
    rounds and writes every number they compare, not only the ones that fail, in the decisions list, before round 4 or the
-   comparison is launched. A runtime that fails one is put at its defaults, with the reason in that list. The person has no choice
-   in this: the numbers decide.
+   comparison is launched. A runtime that fails one is no longer put at its defaults (replaced by A7): the round is refused and rerun
+   until it completes, with the reason in that list. The person has no choice in this: the numbers decide.
 3. The comparison's trials file is made from the reports of round 3 and of round 4 (when there was one): a `final` that round 4
    shows WORSE than `base` on both hosts in any cell is replaced by the defaults.
 4. A runtime whose final configuration is its defaults (no setting passed, or the points above) enters the pairs of final
@@ -242,7 +245,8 @@ index row or report of either round. The sentences above were changed in place; 
 
 ## Made exact at 07:38Z on 2026-12-14, before any report of rounds 1 and 2 was read
 One sentence still left a choice: a run that did not finish on both hosts "may" be launched again, while validity condition 1 sends
-every runtime to its defaults for the same run. Now it is launched again, once, and the defaults follow only when that fails too.
+every runtime to its defaults for the same run. Now it is launched again, once; what followed when that failed too (the defaults) was
+replaced by amendment A7: a failed round is refused and rerun until it completes.
 Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
 
 ## Noticed after round 1, on 2026-12-17, before any result of round 2 was opened
@@ -302,7 +306,7 @@ the root manager that is pending Ahmed.
   `ROUND=next`, which has one phase, so each glommio round is one pass on two hosts (the label `aws-glommio-r2`, `TRIAL_GRACE_S=15`, 10
   runs, spawn wake timer1ms echo64). glommio pins itself through `pin_core`, so the host pass split is not reproduced. Each round is a
   separate run, and its verdicts compare each trial with `glommio-base` of the same run and host.
-- **Raw io_uring, a decision of the root manager of 2026-12-18, raised to Ahmed and not yet confirmed by him.** Raw io_uring gets no
+- **Raw io_uring, a decision of the root manager of 2026-12-18; Ahmed confirmed the defaults reference at ~22:15Z (see A7).** Raw io_uring gets no
   feedback rounds: it stops and keeps its defaults as a reference floor, so A5 is not carried out for it. The line in
   `configs/round2/decisions.md` is a record kept by hand: no script reads that file. How the finals of glommio and of raw io_uring reach
   `make-comparison` is decided in a later PR, after glommio's rounds. If Ahmed decides otherwise, the line is removed and the rounds are
@@ -310,6 +314,68 @@ the root manager that is pending Ahmed.
 - Rounds 3 and 4 of glommio follow `docs/feedback-rounds.md` (the best round 2 setup by its score rule, then the halfway neighbours of
   its numbers, then the combination), with trials written by hand by that rule and registered here before their run.
 The article prints this amendment next to every glommio number of the search.
+
+## Amendment A7: noise floor, a third host, ties, and no fall back to defaults in the comparison. Approved by Ahmed 2026-12-18 (~21:30Z, three hosts)
+Written after the four search rounds and the screening run were read, and before any trial of the comparison exists. What was
+known: an audit of the search data (`audit-noise-and-wins`, outside this repo) estimated how far two measurements of the same
+setup differ, and found that two hosts give no measure of host-to-host spread. A7 adds trials and a host and only narrows what the
+comparison may claim. It changes no test, margin, seed rule, run count, workload, pass or contrast above, and it loosens no claim:
+every claim allowed with A7 was allowed without it.
+
+- **A/A twins.** The comparison's trials file holds, for one runtime of each group, a second copy of its defaults named
+  `<runtime>-aa`, with exactly the settings of `<runtime>-base`. The runtime is the one first in the alphabet in its group, a rule
+  and not a pick: **compio** (one-thread group) and **smol** (thread-handing group). `check` refuses a trials file whose `-aa`
+  line differs from its `-base` line in anything but the name, and one with a twin for any other runtime. The twins run in the same
+  randomised order as every other trial, 30 runs per cell, both passes, all four workloads, on every host.
+- **The A/A contrast.** `<runtime>-aa` against `<runtime>-base` (A is the twin) is scored by the unchanged verdict script in its own
+  label, so its contrasts are not in the Holm family of the comparison and do not change any registered test.
+- **The floor.** For each host, pass and workload, the floor of a group is `max(r, 1/r, hi, 1/lo)` of its A/A contrast, where `r`
+  is the ratio of median p99 and `(lo, hi)` its 95% bootstrap interval. A pair inside a group uses that group's floor; a pair across
+  groups and a final against its base use the larger of the floors that apply. The article prints the floor beside every ratio.
+- **The tie rule.** A pair whose gap is within the floor (`max(r, 1/r) <= floor`) on a host is printed **tie** for that host, even
+  when the verdict script says BETTER or WORSE. A pair is printed **tie** in the article when it is a tie or NO PRACTICAL
+  DIFFERENCE on every host, and **not separated** when it is neither a tie everywhere nor BETTER (or WORSE) on every host. Tied and
+  not-separated pairs are never put in an order by their numbers, in a table, a sentence or a chart.
+- **A failed A/A.** An A/A contrast that is BETTER or WORSE on a host means the setup is not stable enough in that cell. That cell
+  (host, pass, workload) ranks no pair on that host, and every claim that needs it falls; the article prints the A/A result.
+- **A third host.** The comparison runs on three hosts, `host-0`, `host-1` and `host-2`, all c7i.2xlarge, launched together,
+  run order seed 1 plus the host's number. Hosts are still never pooled and never tested against each other. "On both hosts"
+  in the claims above becomes **"on all three hosts"**: a pair is ranked only when it is BETTER (or WORSE) and beyond the floor on
+  all three. Two of three is printed as "the hosts disagree", with every row. The absolute spread of each base over the three
+  hosts is printed as a description of host-to-host spread, not tested.
+- **Wording the article must follow** (from the same audit; none changes a test):
+  1. Every headline ratio prints p50, p99 and p99.9 (timer1ms p99.9 is n/a, as above) and both passes. Only p99 is tested; p50
+     and p99.9 are described.
+  2. A setting that the search kept but no comparison contrast isolates is "kept by the search", never "faster". Today that is
+     `pin_core 3` on compio and monoio: contrast 3 tests the whole final against the defaults, and nothing tests the final against
+     the final without pin core 3.
+  3. compio `event_interval`: "256 and up", not "256 is best"; its spawn p99 ratio is printed with p50, p99.9 and the mean.
+  4. monoio's timerfd timer: the samples per second (or sleep duration) of timer1ms are printed next to the delay ratio, because
+     the default wheel rounds a 1 ms sleep up to about 2 ms.
+  5. A tie or not-separated pair is called that. "A is faster than B" is written only for a ranked pair, in the registered words.
+- **Deviation line.** The host count and the trials file differ from the launcher's defaults for `ROUND=cmp`. The launcher's
+  DEVIATION line for them is copied here, on a line of its own, with the time and this reason, in the commit that is launched.
+- **Price.** Forecast, not a rule: 12 configurations at about 1.19 h each plus the raw pair, about 14.5-14.7 h per host, about
+  $5.2 per host at $0.357 per hour, **about $15.5-15.8 for three hosts**, inside the $20 Ahmed set for the comparison.
+- **Registered numbers for `ROUND=cmp`: `HOSTS` 3 and `BUDGET_USD` 20.** These are the registered values of this round, written as
+  numbers here, not a deviation from it.
+- **How the A/A contrasts are scored (a decision the root manager made on Ahmed's behalf on 2026-12-18, under his standing order).**
+  The two A/A contrasts (`compio-aa` against `compio-base`, `smol-aa` against `smol-base`) are in a second trials-format file,
+  `configs/comparison/aa.trials`, which holds the two bases, the two twins and the 2 contrasts. It is scored by its own run of
+  `scripts/round2_verdict.py --trials`, so they are never in the main Holm family. Reason: "The A/A contrast" above forbids them in
+  the Holm family, and `round2_verdict.py`, which is frozen, puts every contrast of one trials file in one family. Raised to Ahmed at
+  his next chat.
+- **A failed round is refused and rerun; the comparison never falls back to defaults. Ahmed's decision of 2026-12-18 (~22:00Z).**
+  Every sentence above that sent a runtime or the comparison to its defaults after a failed run or a failed validity condition (the
+  "Which run counts" point, validity conditions 1 and 2, and the 07:38Z paragraph) is replaced by this. A round that did not finish
+  on every host, or that fails a validity condition, is refused and run again, from the start, until it completes. Ahmed's reason:
+  everything must be recorded in the final round, because the study becomes an arXiv paper and a Twitter article. The article
+  names every attempt. The rules that put a runtime at its defaults because a result was WORSE or nothing was BETTER are not about
+  failure and stay.
+- **Raw io_uring stays at untuned defaults as the reference floor (Ahmed, 2026-12-18 ~22:15Z).** This settles the pending point in
+  A6. Next to it, one exploratory pass of known ring flags (SQPOLL, DEFER_TASKRUN, COOP_TASKRUN, ring size, registered buffers) runs
+  alongside the comparison. It is labelled exploratory and is never ranked, never in a Holm family and never in a claim. Its trials
+  file comes in a later PR.
 
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
