@@ -220,7 +220,9 @@ case "$VERB" in
   plan|launch)
     ROUND=${ROUND:-2}
     # next has one phase and no reboot: its passes run one after the other, so there is no second, pinned phase
-    if [ "$ROUND" = next ]; then PHASES=${PHASES:-1}; [ "$PHASES" = 1 ] || { echo "REFUSED: ROUND=next has one phase; PHASES=$PHASES is not allowed" >&2; exit 1; }; fi
+    if [ "$ROUND" = next ]; then PHASES=${PHASES:-1}; [ "$PHASES" = 1 ] || { echo "REFUSED: ROUND=next has one phase; PHASES=$PHASES is not allowed" >&2; exit 1; }
+      # the rate sets the deadline and the budget guard; next has no registration page to name a deviation, so any other rate is refused
+      [ -z "${HOURLY_USD:-}" ] || [ "$HOURLY_USD" = 0.357 ] || { echo "REFUSED: ROUND=next: HOURLY_USD=$HOURLY_USD is not the registered 0.357" >&2; exit 1; }; fi
     PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
