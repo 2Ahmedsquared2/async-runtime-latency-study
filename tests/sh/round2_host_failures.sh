@@ -56,7 +56,7 @@ chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c";
 # The launcher's header, then the script with its absolute paths moved under $q/host.
 { echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=30 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=1 WORKLOADS=spawn'
   tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
-paths='/tmp/ /opt /var/lib/ /usr/local/bin/ /etc/ /root /dev/console'
+paths='/tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console'
 sedargs=(); for p in $paths; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
 sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
 
@@ -67,7 +67,7 @@ for c in $STUBS; do [ "$(PATH="$q/bin:$PATH" command -v "$c")" = "$q/bin/$c" ] |
 
 # host [VAR=value...]: one boot on an empty mock host; prints nothing, leaves cmds, runs, s3/ and log.
 host() {
-  rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
+  rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
   echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
   boot "${UD:-$q/ud.local}" PHASES=1 "$@"
 }

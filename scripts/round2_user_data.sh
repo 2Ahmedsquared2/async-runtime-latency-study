@@ -62,6 +62,13 @@ export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/
 finish() {
   rc=$?; set +e; trap '' TERM  # a deadline that comes now must not stop the upload and DONE
   mkdir -p /opt/b/results/$ROUND_DIR; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
+  # A failure of any kind, also before the build, leaves a FAILED marker with the tail of the boot log in the bucket, and if even that cannot
+  # be sent, one line on the console: a host that stops in under two minutes must say why. The log holds what this script prints and no
+  # bucket name (see the top).
+  if [ "$rc" != 0 ]; then
+    { echo "exit=$rc phase=${PHASE_KEY:-start} host_index=${HOST_INDEX:-unset}"; tail -n 40 /var/log/cloud-init-output.log 2>/dev/null; } > /tmp/FAILED
+    "$PUT" /tmp/FAILED FAILED || { m="round2: FAILED exit=$rc; the marker could not be uploaded"; echo "$m" >&2; echo "$m" > /dev/console; logger -t round2 "$m"; }
+  fi
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
   "$PUT" /tmp/DONE DONE || true

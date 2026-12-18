@@ -59,9 +59,9 @@ B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
 
 # The launcher's header, then the script with its absolute paths moved under $q/host.
-{ echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=30 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=next PHASES=1 WORKLOADS=spawn'
+{ echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=1134 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=next PHASES=1 MEASURE_S_timer1ms='"'"'30'"'"
   tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
-paths='/tmp/ /opt /var/lib/ /usr/local/bin/ /etc/ /root /dev/console'
+paths='/tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console'
 sedargs=(); for p in $paths; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
 sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
 left=$(tail -n +2 "$q/ud.local" | sed "s#$q##g" | grep -v '^ *#' | grep -oE '(^|[ "=>])/(tmp|opt|var|usr|etc|root|dev|sbin|bin)[^ ";]*' | grep -vE '/dev/null|/bin/bash' || true)
@@ -74,8 +74,8 @@ sysfs() {
 }
 # host [VAR=value...]: one boot on an empty mock host; leaves cmds, runs, s3/ and log.
 host() {
-  sysfs; rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
-  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
+  sysfs; rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
+  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; echo "cloud-init says: boot finished" > "$q/host/var/log/cloud-init-output.log"
   (cd "$q/host"; set -m; env Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null > "$q/host/log" 2>&1 &
     wait $!) 2>/dev/null || true
 }
@@ -164,6 +164,19 @@ badline "aws-x|$i|spawn|TRIAL_GRACE_S=5|more"
 host
 cp "$q/passes.good" "$sn/passes"
 done_is 0 && [ "$(labels)" = "${want}aws-last " ] || fail "a good line with both settings: labels '$(labels)' $(why)"
+
+# A host that stops early says so within its first minute, with the REAL launcher header of ROUND=next (RUNS=10, MAX_RUN_MIN=1134, the 30 s timer, no WORKLOADS).
+# Failure before the build (dnf fails): DONE is not enough, a FAILED marker with the exit status and the tail of the boot log is in the bucket too.
+host FAIL='^dnf'
+done_is 9 && [ "$(head -1 "$q/host/s3/FAILED" 2>/dev/null)" = "exit=9 phase=start host_index=0" ] && grep -q 'cloud-init says: boot finished' "$q/host/s3/FAILED" \
+  && ran '^shutdown -h now$' || fail "an early failure leaves no FAILED marker: $(why); FAILED='$(head -1 "$q/host/s3/FAILED" 2>/dev/null)'"
+# A good boot leaves no FAILED marker.
+host
+[ ! -e "$q/host/s3/FAILED" ] || fail "a good boot wrote a FAILED marker"
+# Nothing can be uploaded (the bucket refuses every put): the host cannot say why in the bucket, so it says it on the console, and still shuts down.
+host FAIL='^aws'
+[ -z "$(ls -A "$q/host/s3")" ] && ran '^shutdown -h now$' && grep -q 'round2: FAILED exit=3; the marker could not be uploaded' "$q/host/dev/console" \
+  || fail "no console line when nothing can be uploaded: $(why)"
 
 [ "$bad" = 0 ] || exit 1
 echo ok
