@@ -68,21 +68,21 @@ grep -q 'round2_pick_cpus.sh' scripts/round2_user_data.sh
 echo OK-A4
 # ---- A4 review r2: no false success (mock aws) ----
 m=$(mktemp -d); mkdir -p $m/bin $m/st $m/scripts; cp scripts/round2_launch.sh $m/scripts/   # collect writes under its own repo, so run a copy
-printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/r.state
+printf 'RESULTS_BUCKET=b\nHOSTS=1\nSTART=0\nHOURLY_USD=1\nBUDGET_USD=15\n' > $m/st/art2-r2-1-1.state
 printf '#!/bin/sh\nexit 255\n' > $m/bin/aws; chmod +x $m/bin/aws
 if PATH=$m/bin:$PATH STATE_DIR=$m/st AWS_REGION=r RUN_ID=art2-r2-1-1 scripts/round2_launch.sh teardown >$m/td 2>&1; then echo "teardown ok after discovery failure"; exit 1; fi
 grep -q 'DISCOVERY FAILED' $m/td || { echo "teardown failed before the lookup: $(cat $m/td)"; exit 1; }
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; exit 1\n' > $m/bin/aws
-if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok after download failure"; exit 1; fi
 echo OK-A4R2
 # ---- A4 review r3: stale DONE / missing archives must fail ----
 printf '#!/bin/sh\nexit 0\n' > $m/bin/aws
-mkdir -p $m/results/round2/r/host-0 && touch $m/results/round2/r/host-0/DONE
-if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok with stale DONE"; exit 1; fi
+mkdir -p $m/results/round2/art2-r2-1-1/host-0 && touch $m/results/round2/art2-r2-1-1/host-0/DONE
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok with stale DONE"; exit 1; fi
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE" "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
-if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok without phase1"; exit 1; fi
+if (cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh collect >/dev/null 2>&1); then echo "collect ok without phase1"; exit 1; fi
 printf '#!/bin/sh\nfor a; do d=$a; done\nmkdir -p "$d"; touch "$d/DONE"; echo x > "$d/phase1.tgz"; echo x > "$d/phase2.tgz"; exit 0\n' > $m/bin/aws
-(cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=r scripts/round2_launch.sh collect >/dev/null 2>&1) || { echo "collect failed on complete host"; exit 1; }
+(cd $m && PATH=$m/bin:$PATH STATE_DIR=$m/st RUN_ID=art2-r2-1-1 scripts/round2_launch.sh collect >/dev/null 2>&1) || { echo "collect failed on complete host"; exit 1; }
 echo OK-A4R3
 # cloud-init leaves HOME unset; under set -u, sourcing ~/.cargo/env (which uses $HOME) dies unless HOME is exported first
 home_ln=$(grep -n '^export HOME=/root$' scripts/round2_user_data.sh | head -1 | cut -d: -f1)
