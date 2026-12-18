@@ -22,9 +22,9 @@ def L(lo=None, hi=None, pow2=False, special=()): return Limit(lo, hi, pow2, spec
 
 # Numbers only; a setting that is not here (on/off, pin_core, a name) stays as it is. What the repo shows: tokio's go straight to the builder (src/tuned_rt.rs),
 # smol's socket options are positive i32 (src/main.rs), sqpoll_idle_ms, entries, cq_entries fit u32 (src/adapters.rs), the raw ring's entries are a power of two up to 4096
-# (src/uring_fixed.rs). Crate and kernel limits were not checked, so glommio's, SMOL_THREADS and compio's event_interval and thread_pool_limit have no end.
+# (src/uring_fixed.rs). Crate and kernel limits were not checked, so glommio's, SMOL_THREADS and compio's thread_pool_limit have no end.
 TABLE = {("tokio-knob", "knob", k): L(1, U32) for k in ("worker_threads", "event_interval", "global_queue_interval", "max_blocking_threads", "thread_keep_alive_ms")}
-TABLE |= {("compio-knob", "knob", k): L() for k in ("event_interval", "thread_pool_limit")}
+TABLE |= {("compio-knob", "knob", "event_interval"): L(1, 2 ** 64 - 1), ("compio-knob", "knob", "thread_pool_limit"): L()}      # compio's event_interval goes straight to the builder as a usize (src/adapters.rs:225), the same evidence as tokio's
 TABLE |= {(rt, "knob", k): L(1, U32) for rt in ("compio-knob", "monoio-knob") for k in ("entries", "cq_entries")}
 TABLE |= {(rt, "knob", "sqpoll_idle_ms"): L(1, U32, special=(0,)) for rt in ("compio-knob", "monoio-knob")}      # 0 = the kernel's default of 1 s
 TABLE |= {("glommio-knob", "knob", k): L() for k in ("spin_before_park_us", "ring_depth", "io_memory_kb", "preempt_timer_us")}

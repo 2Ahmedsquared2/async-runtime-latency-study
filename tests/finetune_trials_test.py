@@ -137,6 +137,13 @@ def test_at_the_edge_of_the_range_it_is_half_or_double_only_where_the_repo_shows
     assert n("uring-fixed", {"entries": 4096}, {"entries": {64, 4096}}) == [("entries", 512)]                   # 4096 is the top of src/uring_fixed.rs, and a power of two
 
 
+def test_compio_event_interval_has_an_upper_edge_like_tokios_because_the_adapter_passes_it_to_the_builder():
+    # src/adapters.rs hands the number to compio's builder as a usize, the same evidence the table has for tokio's event_interval.
+    assert n("compio-knob", {"event_interval": 256}, {"event_interval": {1, 8, 32, 256}}) == [("event_interval", 91), ("event_interval", 512)]
+    assert n("compio-knob", {"event_interval": 256}, {"event_interval": {1, 8, 32, 256, 512}}) == [("event_interval", 91), ("event_interval", 362)]
+    assert n("compio-knob", {"thread_pool_limit": 4}, {"thread_pool_limit": {1, 4}}) == [("thread_pool_limit", 2)]      # still no end shown: no value above the tested range
+
+
 def test_a_value_already_tested_is_skipped_and_so_is_one_outside_the_range():
     assert n("tokio-knob", {"event_interval": 3}, {"event_interval": {2, 3, 255}}) == [("event_interval", 28)]      # sqrt 6 = 2.4 is 2, tested; sqrt 765 = 27.7
     assert n("tokio-knob", {"global_queue_interval": 1}, {"global_queue_interval": {1, 127}}) == [("global_queue_interval", 11)]      # half of 1 is 1: x itself

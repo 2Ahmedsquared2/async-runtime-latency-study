@@ -245,6 +245,13 @@ One sentence still left a choice: a run that did not finish on both hosts "may" 
 every runtime to its defaults for the same run. Now it is launched again, once, and the defaults follow only when that fails too.
 Validity conditions 1 and 2 are now worked out by `scripts/round4_trials.py`, not by a person; the numbers and the rule are the same.
 
+## Noticed after round 1, on 2026-12-17, before any result of round 2 was opened
+The script's table gave compio's `event_interval` no upper edge, so a winner at the top of its tested values (256 won round 1) got no
+larger neighbour: round 3 would have tried 91 only. The rule above already says "half or double, but only where this repo shows that
+the runtime accepts it", and `src/adapters.rs` passes the number straight to compio's builder, the evidence tokio's `event_interval`
+has. The table now says so for compio too. The rule is unchanged; the table was incomplete. With 256 as the winner, round 3 tries 91
+and 512. This was seen after the round 1 data, so it is written down here with the date and the reason.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
