@@ -1,8 +1,10 @@
 # round2_user_data.sh with ROUND=next on a mock host: the passes of configs/screening-next/passes run in order, each with only the
 # settings it names, and a failed tune or sweep ends in DONE with its exit status (docs/screening-next-registration.md).
 # Same mock host as round2_host_failures.sh: the script under test runs as a copy with every path moved under $q and every system
-# command a stub; the checks before the first run stop the test if either is not so. The passes file is the real one (configs/screening-next/passes);
-# only the trials files it names are replaced by small ones, so the two cannot drift apart.
+# command a stub; the checks before the first run stop the test if either is not so. The passes file and the trials files it names are this test's own
+# fixtures in a copy of the repository: the registered configs/screening-next/passes changes with every round (PR 102 cut it from five passes to two and
+# this test failed on the Linux gate host, 12 of 13 checks), and what is tested here is the host's pass logic, not that file. The registered file is
+# read by the launcher's plan and by the host's own check of every line, which this test does with its own bad lines.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 q=$(mktemp -d "${TMPDIR:-/tmp}/r2next.XXXXXX"); trap 'rm -rf "$q"' EXIT
@@ -10,13 +12,25 @@ bad=0; fail() { echo "FAIL: $*" >&2; bad=1; }
 die() { echo "STOP: $*" >&2; exit 1; }
 
 mkdir -p "$q/bin" "$q/repo"; cp -R scripts configs "$q/repo/"
-sn="$q/repo/configs/screening-next"; mkdir -p "$sn"
+sn="$q/repo/configs/screening-next"; rm -rf "$sn"; mkdir -p "$sn"
 B=target/release/async-runtime-latency
 printf '%s\n' "tokio-a|$B|tokio-knob|" > "$sn/screening.trials"
 printf '%s\n' "compio-a|$B|compio-knob|" > "$sn/compio-event-interval.trials"
 printf '%s\n' "glommio-a|$B|glommio-knob|" > "$sn/glommio-preempt.trials"
 printf '%s\n' "tokio-base|$B|tokio-knob|" "smol-base|$B|smol|" > "$sn/idle-only.trials"
-cmp -s configs/screening-next/passes "$sn/passes" || die "the passes file in the mock repo is not the real one"
+# The passes file is this test's own, not configs/screening-next/passes: whatever pass the registered file holds this week, the host's pass logic is
+# tested on these five (in order; one with TRIAL_GRACE_S only; two on the same trials file, the second with TUNE_ONLY=idle). The mock repo holds no
+# other trials file, so a run of a real pass cannot slip in.
+cat > "$sn/passes" <<'P'
+# fixture passes: label|trials file|WORKLOADS|settings
+aws-next-tokio|configs/screening-next/screening.trials|spawn wake timer1ms echo64|
+aws-next-compio|configs/screening-next/compio-event-interval.trials|spawn|
+aws-next-glommio|configs/screening-next/glommio-preempt.trials|echo64|TRIAL_GRACE_S=15
+# Idle states are still on in aws-unpinned, so it is the same-host baseline of aws-idleonly.
+aws-unpinned|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|
+aws-idleonly|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|TUNE_ONLY=idle
+P
+[ "$(grep -vc '^#' "$sn/passes")" = 5 ] || die "the fixture passes file does not have five passes"
 cp "$sn/passes" "$q/passes.good"
 for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))" > "$q/sys/cpu$c/topology/thread_siblings_list"; done
 

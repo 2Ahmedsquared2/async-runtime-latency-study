@@ -124,6 +124,11 @@ before its first pass and, on a line that breaks the rule, exits 64 with nothing
 | `aws-unpinned` | `idle-only.trials` | spawn wake timer1ms echo64 | |
 | `aws-idleonly` | `idle-only.trials` | spawn wake timer1ms echo64 | `TUNE_ONLY=idle` |
 
+The passes file now holds two lines. The five passes of the table above all ran together, in run `art2-rnext-1797581222-25507`. `aws-glommio-r2` is glommio feedback
+round 2 (amendment A6 of `docs/round3-registration.md`): `glommio-r2.trials`, spawn wake timer1ms echo64, `TRIAL_GRACE_S=15`. `aws-aa` runs
+`aa.trials`, each runtime's base twice under two names, spawn wake timer1ms echo64, unpinned; every `-aa` against `-base` ratio is noise.
+The A/A pass is unpinned only, so the pinned echo64 and timer1ms noise floors (the loosest ones in the audit) are not measured and stay estimates.
+
 `aws-unpinned` and `aws-idleonly` run the same trials file on the same host, one after the other, and idle states are still on in
 `aws-unpinned`. So the idle-only baseline is the `aws-unpinned` pass of that host, run just before the tune. The comparison is
 within one host and with the pass order confounded, as above.

@@ -39,6 +39,19 @@ B=target/release/async-runtime-latency
 # Made-up trials files of rounds 1 and 2: the golden comparison must not depend on the real ones.
 printf '%s\n' '# made up' "a|$B|tokio-knob|A=1" "b|$B|smol|" "c|target/release/other|smol|" > "$R/configs/round1/screening.trials"
 printf '%s\n' '# made up' "a|$B|tokio-knob|A=1" "b|$B|smol|" "u|$B|uring-fixed|" > "$R/configs/round2/trials"
+# The passes file of ROUND=next and its trials files are this test's own fixtures too (same reason: the registered passes change with every round, PR 102 cut
+# five passes to two and this test failed on the Linux check host). Five passes, with the trial counts that give the estimates below: 3, 6, 3, 5 trials.
+sn=$R/configs/screening-next; rm -rf "$sn"; mkdir -p "$sn"
+mk() { local f=$1 n=$2 i; shift 2; : > "$sn/$f.trials"; for ((i=1; i<=n; i++)); do echo "t$i|$B|tokio-knob|" >> "$sn/$f.trials"; done; }
+mk screening 3; mk compio-event-interval 6; mk glommio-preempt 3; mk idle-only 5
+cat > "$sn/passes" <<'P'
+# fixture passes: label|trials file|WORKLOADS|settings
+aws-next-tokio|configs/screening-next/screening.trials|spawn wake timer1ms echo64|
+aws-next-compio|configs/screening-next/compio-event-interval.trials|spawn|
+aws-next-glommio|configs/screening-next/glommio-preempt.trials|echo64|TRIAL_GRACE_S=15
+aws-unpinned|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|
+aws-idleonly|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|TUNE_ONLY=idle
+P
 URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
 g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
