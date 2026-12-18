@@ -18,7 +18,7 @@
 #      ROUND3_RUN (launch of round 4), ROUND4_RUN (launch of round 5): the folder of the run before it, collected and with its report; the trials file and
 #      decisions.md must be what scripts/finetune_trials.py writes from it and the trials files of the rounds before (docs/feedback-rounds.md).
 #      ROUND5_RUN (launch of cmp): the folder of the run of round 5, collected and with its report. The trials file and decisions.md beside it
-#      must be what scripts/finetune_trials.py make-comparison --round5-run writes from it. Its run ids start art2-rcmp- (the host role uploads only under art2-r*).
+#      must be what scripts/finetune_trials.py make-comparison --round5-run writes (scripts/round4_trials.py check comparison checks the file) from it. Its run ids start art2-rcmp- (the host role uploads only under art2-r*).
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -85,9 +85,10 @@ round_files() { check ROUND '([1-5]|cmp|next)'; DIR=round$ROUND; TRIALS=configs/
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
   case $ROUND in 3) MAKER=scripts/round3_trials.py MAKE=make KIND="" CHECK_MORE=() ;; 5) CHECK_MORE+=(--round4-trials configs/round4/trials) ;;
-    cmp) MAKER=scripts/finetune_trials.py MAKE=make-comparison KIND=comparison CHECK_MORE=() ;; esac; }
+    cmp) MAKER=scripts/finetune_trials.py MAKE=make-comparison KIND=comparison CHECK_MORE=() ;; esac
+  CHECKER=$MAKER; [ "$ROUND" != cmp ] || CHECKER=scripts/round4_trials.py; }   # only the check of the comparison stays in round4_trials.py
 # Rounds 3, 4 and cmp: the trials file is written after the rounds before it are read, and the report needs its contrasts.
-trials_ready() { local why name="round $ROUND" py=$MAKER after="the rounds before it"; [ "$ROUND" != 3 ] || after="rounds 1 and 2"; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
+trials_ready() { local why name="round $ROUND" py=$MAKER chk=$CHECKER after="the rounds before it"; [ "$ROUND" != 3 ] || after="rounds 1 and 2"; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
   no() { echo "REFUSED: $1" >&2; exit 1; }
   [ -f "$TRIALS" ] || no "$name has no trials file yet: write it with $py after $after are read ($TRIALS)"
   why=$(awk -F'|' '/^# contrast: / {sub(/^# contrast: /, ""); c[++k]=$0; next} $1=="" || /^#/ {next} {on[$1]; n++}
@@ -96,8 +97,8 @@ trials_ready() { local why name="round $ROUND" py=$MAKER after="the rounds befor
       for(i=1;i<=k;i++) { if(split(c[i],p,"|")!=2) {print "a contrast that is not <trial>|<reference trial>: " c[i]; exit}
         for(j=1;j<=2;j++) if(!(p[j] in on)) {print "a contrast with a name that is not an active trial: " p[j]; exit} } }' "$TRIALS")
   [ -z "$why" ] || no "$TRIALS has $why"
-  [ -f $py ] || no "$py is not there, and it has to check $TRIALS"
-  python3 $py check $KIND "$TRIALS" ${CHECK_MORE[@]+"${CHECK_MORE[@]}"} >&2 || no "$py does not pass $TRIALS"; }
+  [ -f $chk ] || no "$chk is not there, and it has to check $TRIALS"
+  python3 $chk check $KIND "$TRIALS" ${CHECK_MORE[@]+"${CHECK_MORE[@]}"} >&2 || no "$chk does not pass $TRIALS"; }
 # Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
 # decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
 as_registered() { local f v n runs page=docs/round3-registration.md line more=($DECISIONS); FROM=()
