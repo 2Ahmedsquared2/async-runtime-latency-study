@@ -82,11 +82,11 @@ env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-(r[1-5]|cmp|next)-[0-9]+-[0-9]+'; }
+check_run_id() { check RUN_ID 'art2-(r[1-5]|cmp|rnext)-[0-9]+-[0-9]+'; }   # rnext, not next: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-5]|cmp|next)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
   case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;;
-    next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=next ;; esac
+    next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=rnext ;; esac
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
   case $ROUND in 3) MAKER=scripts/round3_trials.py MAKE=make KIND="" CHECK_MORE=() ;; 5) CHECK_MORE+=(--round4-trials configs/round4/trials) ;;

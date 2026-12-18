@@ -59,9 +59,9 @@ B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
 
 # The launcher's header, then the script with its absolute paths moved under $q/host.
-{ echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=30 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=next PHASES=1 WORKLOADS=spawn'
+{ echo '#!/bin/bash'; echo 'export RUN_ID=r RUNS=1 GIT_SHA=abc RESULTS_BUCKET=b MAX_RUN_MIN=1134 RUST_VERSION=1.88.0 HOST_INDEX=0 ROUND=next PHASES=1 MEASURE_S_timer1ms='"'"'30'"'"
   tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
-paths='/tmp/ /opt /var/lib/ /usr/local/bin/ /etc/ /root /dev/console'
+paths='/tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console'
 sedargs=(); for p in $paths; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
 sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
 left=$(tail -n +2 "$q/ud.local" | sed "s#$q##g" | grep -v '^ *#' | grep -oE '(^|[ "=>])/(tmp|opt|var|usr|etc|root|dev|sbin|bin)[^ ";]*' | grep -vE '/dev/null|/bin/bash' || true)
@@ -72,11 +72,21 @@ sysfs() {
   rm -rf "$q/sysfs"; mkdir -p "$q"/sysfs/{devices/virtual/workqueue,devices/system,fs/cgroup/bench.slice}; cp -R "$q/sys" "$q/sysfs/devices/system/cpu"
   for c in 0 1 2 3; do for s in 0 1 2; do mkdir -p "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s"; echo 0 > "$q/sysfs/devices/system/cpu/cpu$c/cpuidle/state$s/disable"; done; done
 }
-# host [VAR=value...]: one boot on an empty mock host; leaves cmds, runs, s3/ and log.
+# What cloud-init writes to its log BEFORE the user script starts: the network table (private address, MAC), the host-key fingerprint with the
+# generated host name. Built from pieces so that this file holds no address (scripts/check_no_addresses.py).
+ip4="10.0.0."5; mac="0a:1b:2c:3d:""4e:5f"; hname="ip-10-0-0-"5; fpr="SHA256:Fp0madeUpFingerprint"
+seed() {
+  echo "cloud-init says: boot finished"
+  echo "ci-info: | ens5 | True | $ip4 | 255.255.240.0 | global | $mac |"
+  echo "$fpr root@$hname.eu-west-1.compute.internal"
+}
+# host [VAR=value...]: one boot on an empty mock host; leaves cmds, runs, s3/ and log. The log is cloud-init's own file, as on a real host:
+# it holds the seed above and then, appended, whatever the script prints.
 host() {
-  sysfs; rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
-  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"
-  (cd "$q/host"; set -m; env Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null > "$q/host/log" 2>&1 &
+  sysfs; rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
+  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; seed > "$q/host/var/log/cloud-init-output.log"
+  ln -s var/log/cloud-init-output.log "$q/host/log"
+  (cd "$q/host"; set -m; env Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" sh -c 'echo $$ > pgid; exec bash "$0"' "$q/ud.local" < /dev/null >> "$q/host/log" 2>&1 &
     wait $!) 2>/dev/null || true
 }
 ran() { grep -Eq "$1" "$q/host/cmds"; }
@@ -164,6 +174,31 @@ badline "aws-x|$i|spawn|TRIAL_GRACE_S=5|more"
 host
 cp "$q/passes.good" "$sn/passes"
 done_is 0 && [ "$(labels)" = "${want}aws-last " ] || fail "a good line with both settings: labels '$(labels)' $(why)"
+
+# A host that stops early says so within its first minute (this test's header sets RUNS=1, the real launcher's ROUND=next header RUNS=10; MAX_RUN_MIN=1134 and the 30 s timer are the real ones).
+# Failure before the build (dnf fails): DONE is not enough, a FAILED marker with the exit status is in the bucket too. It holds what the script printed and
+# nothing of what cloud-init wrote before the script started (B1 of the review of PR 99: private address, MAC, host name, host-key fingerprint).
+clean() { ! grep -qF -e "$ip4" -e "$mac" -e "$hname" -e "$fpr" -e 'cloud-init says' "$q/host/s3/FAILED"; }
+host FAIL='^dnf'
+done_is 9 && [ "$(head -1 "$q/host/s3/FAILED" 2>/dev/null)" = "exit=9 phase=start host_index=0" ] && clean \
+  && ran '^shutdown -h now$' || fail "an early failure leaves no FAILED marker, or one with cloud-init's lines: $(why); FAILED='$(cat "$q/host/s3/FAILED" 2>/dev/null)'"
+# A failure that the script itself reports (a bad line in the passes file, exit 64): its own message is in the marker, the lines from before it started are not.
+printf '%s\n' "retired-x|configs/screening-next/idle-only.trials|spawn|" >> "$sn/passes"
+host
+cp "$q/passes.good" "$sn/passes"
+done_is 64 && grep -qF 'round2: passes file line' "$q/host/s3/FAILED" 2>/dev/null && clean || fail "B1: the marker of a failure with its own message: $(cat "$q/host/s3/FAILED" 2>/dev/null)"
+# A failure that comes after only a few lines of the script (unknown ROUND, one line): the 40-line tail must not be filled up from before the script.
+sed "s/ ROUND=next / ROUND=7 /" "$q/ud.local" > "$q/ud.odd"; cp "$q/ud.local" "$q/ud.keep"; cp "$q/ud.odd" "$q/ud.local"
+host
+cp "$q/ud.keep" "$q/ud.local"
+done_is 64 && grep -qF "round2: unknown ROUND '7'" "$q/host/s3/FAILED" 2>/dev/null && clean || fail "B1: the marker of a one-line failure: $(cat "$q/host/s3/FAILED" 2>/dev/null)"
+# A good boot leaves no FAILED marker.
+host
+[ ! -e "$q/host/s3/FAILED" ] || fail "a good boot wrote a FAILED marker"
+# Nothing can be uploaded (the bucket refuses every put): the host cannot say why in the bucket, so it says it on the console, and still shuts down.
+host FAIL='^aws'
+[ -z "$(ls -A "$q/host/s3")" ] && ran '^shutdown -h now$' && grep -q 'round2: FAILED exit=3; the marker could not be uploaded' "$q/host/dev/console" \
+  || fail "no console line when nothing can be uploaded: $(why)"
 
 [ "$bad" = 0 ] || exit 1
 echo ok

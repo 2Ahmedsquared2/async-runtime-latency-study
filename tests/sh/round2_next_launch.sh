@@ -54,7 +54,7 @@ P=configs/screening-next/passes
 
 # ---- the plan: one PASS line per pass, then the estimate ----
 reset; run plan ROUND=next
-t "plan next: run id, tag, two hosts, one phase, ten runs, the 30 s timer" eval '[ $rc = 0 ] && [[ "$(run_id)" =~ ^art2-next-[0-9]+-[0-9]+$ ]] && grep -q "Key=round,Value=next}" "$Q/out" &&
+t "plan next: run id, tag, two hosts, one phase, ten runs, the 30 s timer" eval '[ $rc = 0 ] && [[ "$(run_id)" =~ ^art2-rnext-[0-9]+-[0-9]+$ ]] && grep -q "Key=round,Value=next}" "$Q/out" &&
   grep -q "^PLAN .* hosts=2 .* runs/cell=10\$" "$Q/out" && grep -q "^ESTIMATE trials_file=$P .* reps=10 phases=1 est_s_per_host=9310 est_cost_usd=1.85 " "$Q/out"'
 n=0; for c in aws-next-tokio:1920 aws-next-compio:660 aws-next-glommio:330 aws-unpinned:3200 aws-idleonly:3200; do n=$((n+1)); l=${c%:*}; s=${c#*:}
   t "plan next: PASS line $n is $l, $s s" eval '[ "$(grep "^PASS " "$Q/out" | sed -n ${n}p | cut -d" " -f2)" = "label=$l" ] && grep "^PASS " "$Q/out" | sed -n ${n}p | grep -q " est_s=$s\$"'
@@ -81,6 +81,16 @@ run status RUN_ID="$ID"; t "status next" eval '[ $rc = 0 ] && grep -qx "done_hos
 pack=$Q/pack; mkdir -p "$pack/results/screening-next"; echo x > "$pack/results/screening-next/index.csv"; touch "$Q/s3/DONE"; tar czf "$Q/s3/phase1.tgz" -C "$pack" results
 run collect RUN_ID="$ID"; t "collect next: into results/screening-next/<run id>, one phase is enough" eval '[ $rc = 0 ] && [ -s "$R/results/screening-next/$ID/host-1/phase1.tgz" ] && [ "$(cat "$R/results/screening-next/$ID/hosts_launched")" = 2 ]'
 run teardown RUN_ID="$ID" AWS_REGION=r; t "teardown next" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
+
+# ---- the run id and the host role: uploads are allowed only under art2-r*, and no old round may own the id ----
+# The host role lets s3:PutObject only on a key that starts art2-r, so a run id that does not start so fails its first upload.
+t "run id next: starts art2-r (the upload pattern of the host role)" eval '[[ "$ID" == art2-r* ]]'
+t "run id next: is not the id of an old round (art2-r<digit>-, art2-cmp-)" eval '[[ "$ID" != art2-r[0-9]-* && "$ID" != art2-cmp-* ]]'
+t "run id next: the state file and the user-data header carry the same id" eval 'grep -qx "RUN_ID=$ID" "$Q/st/$ID.state" && header 0 | grep -q "RUN_ID=$ID "'
+for r in art2-next-1-1 art2-r6-1-1 art2-rnext-1-1x art2-rnext-1 art2-rnext--1-1 art2-rnext2-1-1 xart2-rnext-1-1 'art2-rnext-*-1'; do
+  reset; run teardown RUN_ID="$r" AWS_REGION=r; t "teardown: the run id '$r' is refused" eval '[ $rc = 64 ] && [ ! -s "$Q/aws.log" ] && grep -q "^bad RUN_ID:" "$Q/err"'
+done
+reset; run status RUN_ID=art2-rnext-9-9; t "status: an unknown art2-rnext run id gets as far as the state file" eval '[ $rc = 1 ] && grep -q "^no state " "$Q/err"'
 
 # ---- the files of the commit: the host measures GIT_SHA, so each file that decides what is measured must be the one checked here ----
 no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qxF -- "REFUSED: $1 is not the one in $SHA; commit and push it" "$Q/err"; }

@@ -8,6 +8,9 @@ set -eu
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
 export ROUND=${ROUND:-} PHASES=${PHASES:-2} ROUND_DIR
+# Lines cloud-init had written to its log before this script started (its network table, host-key fingerprints): the FAILED marker leaves them out.
+log0=$({ wc -l < /var/log/cloud-init-output.log; } 2>/dev/null || echo 0); log0=${log0//[!0-9]/}; : "${log0:=0}"
+P2=   # set in the second boot, where the output goes to the journal of the phase-2 unit and not to that log
 # The same table as round_files in round2_launch.sh. A ROUND that is not in it stops the host below, once DONE and the shutdown are set up.
 case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
@@ -62,6 +65,16 @@ export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/
 finish() {
   rc=$?; set +e; trap '' TERM  # a deadline that comes now must not stop the upload and DONE
   mkdir -p /opt/b/results/$ROUND_DIR; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
+  # A failure of any kind, also before the build, leaves a FAILED marker with the tail of the boot log in the bucket, and if even that cannot
+  # be sent, one line on the console: a host that stops in under two minutes must say why. Only what this script printed goes in: phase 1, the lines
+  # of the cloud-init log after log0 (the rest holds the host's address, MAC and host-key fingerprints); phase 2, the journal of its unit, shown
+  # as the message alone (-o cat: no host name). Neither holds a bucket name (see the top).
+  if [ "$rc" != 0 ]; then
+    { echo "exit=$rc phase=${PHASE_KEY:-start} host_index=${HOST_INDEX:-unset}"
+      if [ -n "$P2" ]; then journalctl -u round2-phase2.service --no-pager -n 40 -o cat 2>/dev/null
+      else tail -n +"$((log0+1))" /var/log/cloud-init-output.log 2>/dev/null | tail -n 40; fi; } > /tmp/FAILED
+    "$PUT" /tmp/FAILED FAILED || { m="round2: FAILED exit=$rc; the marker could not be uploaded"; echo "$m" >&2; echo "$m" > /dev/console; logger -t round2 "$m"; }
+  fi
   upload
   { echo "exit=$rc"; cat "$STATUS_FILE" 2>/dev/null; } > /tmp/DONE
   "$PUT" /tmp/DONE DONE || true
@@ -101,6 +114,7 @@ UNIT
   { for v in RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX; do echo "$v=${!v}"; done; } > "$ENVF"
   cp "$0" /opt/round2_user_data.sh
 else
+  P2=1
   left=$(( ( $(cat "$DEADLINE") - $(date +%s) ) / 60 ))
   [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
   shutdown -h +"$left"
