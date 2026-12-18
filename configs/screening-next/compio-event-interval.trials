@@ -1,0 +1,7 @@
+# Idea 1 (docs/screening-next-registration.md): compio event_interval 128, 512, 1024, 2048 around round 1's 256. Run with WORKLOADS=spawn.
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-ei128|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":128}
+compio-ei256|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256}
+compio-ei512|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":512}
+compio-ei1024|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":1024}
+compio-ei2048|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":2048}

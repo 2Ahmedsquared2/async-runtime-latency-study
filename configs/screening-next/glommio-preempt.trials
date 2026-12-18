@@ -1,0 +1,5 @@
+# Idea 7 (docs/screening-next-registration.md): glommio preempt_timer_us 100 and 1000, echo64 only. Run with WORKLOADS=echo64.
+# Never 10 us: it hangs (round 1). knob_sweep.sh stops a run after warm-up + measure + TRIAL_GRACE_S and records FAILED, so a hang costs one grace period.
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-preempt100us|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"preempt_timer_us":100}
+glommio-preempt1ms|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"preempt_timer_us":1000}

@@ -1,0 +1,6 @@
+# Idea 3 (docs/screening-next-registration.md): the base trial of each runtime, for the pass with only CPU idle states off.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+smol-base|target/release/async-runtime-latency|smol|
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
