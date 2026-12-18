@@ -1,7 +1,7 @@
 # The passes of ROUND=next (scripts/round2_launch.sh), run one after the other on each host. One line per pass:
 #   label|trials file (a path from the repository root)|WORKLOADS|settings
 # The settings are empty, or words of TRIAL_GRACE_S=<seconds> and TUNE_ONLY=idle. Nothing else is taken.
-# Pass of glommio feedback round 2 (A6, docs/round3-registration.md). The earlier passes ran as their own runs and are in git history.
+# Pass of glommio feedback round 2 (A6, docs/round3-registration.md). The five earlier passes all ran together in run art2-rnext-1797581222-25507 and are in git history.
 aws-glommio-r2|configs/screening-next/glommio-r2.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
 # Pass A/A: each runtime's base run twice under two names, for the run-to-run noise floor (audit 2026-12-18).
 aws-aa|configs/screening-next/aa.trials|spawn wake timer1ms echo64|

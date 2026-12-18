@@ -285,7 +285,8 @@ Ahmed decided on 2026-12-18 that glommio gets its feedback rounds before the fin
 page and `docs/feedback-rounds.md` ("The end") registered: a runtime with no winner in round 1 stops early and keeps its defaults,
 and glommio had no winner in round 1 (BETTER in no cell), so the registration stopped it at its defaults. The study reason: glommio
 never had rounds 2 to 4, so the final comparison would measure the other runtimes after a search and glommio without one, which is
-unfair to glommio. It replaces A5 for glommio (A5 stays for raw io_uring).
+unfair to glommio. It replaces A5 for glommio. For raw io_uring see the last point below: A5 is not carried out for it, a decision of
+the root manager that is pending Ahmed.
 - **Label.** Every glommio number that comes from a search round (round 2, 3 or 4 of glommio) is titled exploratory in the article.
   The registered rule would have stopped glommio at round 1; the article says so next to the numbers.
 - **Round 2 trials**, `configs/screening-next/glommio-r2.trials`, written by hand before any result: `glommio-base`, `glommio-pin3` (the
@@ -302,9 +303,10 @@ unfair to glommio. It replaces A5 for glommio (A5 stays for raw io_uring).
   runs, spawn wake timer1ms echo64). glommio pins itself through `pin_core`, so the host pass split is not reproduced. Each round is a
   separate run, and its verdicts compare each trial with `glommio-base` of the same run and host.
 - **Raw io_uring, a decision of the root manager of 2026-12-18, raised to Ahmed and not yet confirmed by him.** Raw io_uring gets no
-  feedback rounds: it stops and keeps its defaults as a reference floor, so A5 is not carried out for it. `make-comparison` needs a
-  "stops and keeps" line for every runtime, so `configs/round2/decisions.md` has one for uring. If Ahmed decides otherwise, the line is
-  removed and the rounds are registered here.
+  feedback rounds: it stops and keeps its defaults as a reference floor, so A5 is not carried out for it. The line in
+  `configs/round2/decisions.md` is a record kept by hand: no script reads that file. How the finals of glommio and of raw io_uring reach
+  `make-comparison` is decided in a later PR, after glommio's rounds. If Ahmed decides otherwise, the line is removed and the rounds are
+  registered here.
 - Rounds 3 and 4 of glommio follow `docs/feedback-rounds.md` (the best round 2 setup by its score rule, then the halfway neighbours of
   its numbers, then the combination), with trials written by hand by that rule and registered here before their run.
 The article prints this amendment next to every glommio number of the search.
