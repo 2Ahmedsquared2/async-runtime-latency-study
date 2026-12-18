@@ -79,7 +79,7 @@ The output JSON records the settings it ran with (`mini_knobs`) and the thread's
 | `cached_wakers`: `true` | One `Waker` per task slot instead of one per poll. | Step 4 above: noise level locally (point 3). |
 | `never_park`: `true` | Busy-poll with a zero timeout, never park (step 3). | Step 3 above. It burns a core at 100% when idle, so A8 keeps it out of the main final and reports it as its own labelled run. Refused together with `timer` or `spin_us`, which would have nothing to act on. |
 
-Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one switch into another): `spin_us` 1,000,000 (a huge spin is `never_park`), `event_interval` 65,536 (a huge one never polls I/O while the queue is busy), `timer_slack_ns` 2,147,483,647 (`prctl` returns a C int, so a larger value would read back wrong; the same cap applies to `ARL_TIMER_SLACK_NS`), `pin_core` 1023 (`CPU_SETSIZE`).
+Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one switch into another): `spin_us` 1,000,000 (a huge spin is `never_park`), `event_interval` 65,536 (a huge one never polls I/O while the queue is busy), `timer_slack_ns` 2,147,483,647 (`prctl` returns a C int, so a larger value would read back wrong; the same cap applies to `ARL_TIMER_SLACK_NS`), `pin_core` 1023 (`CPU_SETSIZE` minus 1, the highest core `core_affinity` accepts).
 
 Limits: one thread, no work stealing, no fairness, no timer cancellation, and it was written after the four workloads
 (spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in the claude-cto repo

@@ -135,15 +135,15 @@ mod tests {
 
     #[test]
     fn values_above_their_caps_are_refused_and_the_caps_themselves_pass() {
-        assert!(parse(&format!(r#"{{"spin_us":{}}}"#, SPIN_US_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"spin_us":{SPIN_US_MAX}}}"#)).is_ok());
         assert!(parse(&format!(r#"{{"spin_us":{}}}"#, SPIN_US_MAX + 1)).unwrap_err().contains("spin_us"));
-        assert!(parse(&format!(r#"{{"event_interval":{}}}"#, EVENT_INTERVAL_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"event_interval":{EVENT_INTERVAL_MAX}}}"#)).is_ok());
         assert!(parse(&format!(r#"{{"event_interval":{}}}"#, EVENT_INTERVAL_MAX + 1)).unwrap_err().contains("event_interval"));
         assert!(parse(&format!(r#"{{"timer_slack_ns":{}}}"#, crate::slack::MAX_NS)).is_ok());
         assert!(parse(&format!(r#"{{"timer_slack_ns":{}}}"#, crate::slack::MAX_NS + 1)).unwrap_err().contains("timer_slack_ns"));
         // The truncating case from the review: 2^32 + 1 would read back from prctl as 1.
         assert!(parse(r#"{"timer_slack_ns":4294967297}"#).is_err());
-        assert!(parse(&format!(r#"{{"pin_core":{}}}"#, PIN_CORE_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"pin_core":{PIN_CORE_MAX}}}"#)).is_ok());
         assert!(parse(&format!(r#"{{"pin_core":{}}}"#, PIN_CORE_MAX + 1)).unwrap_err().contains("pin_core"));
     }
 
