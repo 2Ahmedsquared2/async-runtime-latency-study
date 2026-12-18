@@ -1,0 +1,3 @@
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-ct|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread"}
+tokio-worker-driven|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_driven":true}
