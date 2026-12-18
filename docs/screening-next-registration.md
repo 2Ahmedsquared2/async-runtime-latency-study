@@ -124,6 +124,8 @@ before its first pass and, on a line that breaks the rule, exits 64 with nothing
 | `aws-unpinned` | `idle-only.trials` | spawn wake timer1ms echo64 | |
 | `aws-idleonly` | `idle-only.trials` | spawn wake timer1ms echo64 | `TUNE_ONLY=idle` |
 
+Glommio feedback round 2 (amendment A6 of `docs/round3-registration.md`) uses the same launcher with a passes file of one line, `aws-glommio-r2`, `glommio-r2.trials`, spawn wake timer1ms echo64, `TRIAL_GRACE_S=15`. The passes of the table above were run as their own runs.
+
 `aws-unpinned` and `aws-idleonly` run the same trials file on the same host, one after the other, and idle states are still on in
 `aws-unpinned`. So the idle-only baseline is the `aws-unpinned` pass of that host, run just before the tune. The comparison is
 within one host and with the pass order confounded, as above.

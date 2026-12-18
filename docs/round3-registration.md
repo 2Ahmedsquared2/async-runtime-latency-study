@@ -280,6 +280,35 @@ which never enters a final setup at all.
 A candidate that cannot be combined with its middle setup (`configs/round3/incompatible`) is left out, not changed.
 The article prints this section and the number of extra candidates per runtime.
 
+## Amendment A6: glommio gets feedback rounds 2 to 4, decided by Ahmed on 2026-12-18, written before any glommio round 2 number was opened
+Ahmed decided on 2026-12-18 that glommio gets its feedback rounds before the final comparison. This is a deviation from what this
+page and `docs/feedback-rounds.md` ("The end") registered: a runtime with no winner in round 1 stops early and keeps its defaults,
+and glommio had no winner in round 1 (BETTER in no cell), so the registration stopped it at its defaults. The study reason: glommio
+never had rounds 2 to 4, so the final comparison would measure the other runtimes after a search and glommio without one, which is
+unfair to glommio. It replaces A5 for glommio (A5 stays for raw io_uring).
+- **Label.** Every glommio number that comes from a search round (round 2, 3 or 4 of glommio) is titled exploratory in the article.
+  The registered rule would have stopped glommio at round 1; the article says so next to the numbers.
+- **Round 2 trials**, `configs/screening-next/glommio-r2.trials`, written by hand before any result: `glommio-base`, `glommio-pin3` (the
+  A3 transfer, round 1 measured it as no effect), `glommio-spin10` (the best round 1 score, wake 0.950 and 0.969, NO PRACTICAL
+  DIFFERENCE), `glommio-pin3-spin10` and `glommio-preempt10s` (`preempt_timer_us` 10000000: the timer cannot be switched off, so a long
+  one stands for off; 1 s had no effect in round 1). Left out: `preempt_timer_us` below 100 ms (1.8x worse at 1 ms and 100 us, and it hangs
+  at 100 us and 10 us), ring depth and io memory (no effect at 4x and 16x).
+- **No latency-queue trial.** A `glommio-lq100ms` trial needs a `latency_queue_ms` knob in `src/adapters.rs`. It was not wired:
+  the Rust could not be built or tested where this amendment was written (glommio does not build on macOS), and a knob that is not
+  run through `cargo test --locked` is not added. Read in the source, a `Latency::Matters` queue sets the preempt timer to its value, so
+  at 100 ms it would be the default timer; it is dropped and not replaced.
+- **One pass per round, not two.** The registered rounds run an unpinned and a pinned pass on two hosts. These rounds run through
+  `ROUND=next`, which has one phase, so each glommio round is one pass on two hosts (the label `aws-glommio-r2`, `TRIAL_GRACE_S=15`, 10
+  runs, spawn wake timer1ms echo64). glommio pins itself through `pin_core`, so the host pass split is not reproduced. Each round is a
+  separate run, and its verdicts compare each trial with `glommio-base` of the same run and host.
+- **Raw io_uring, a decision of the root manager of 2026-12-18, raised to Ahmed and not yet confirmed by him.** Raw io_uring gets no
+  feedback rounds: it stops and keeps its defaults as a reference floor, so A5 is not carried out for it. `make-comparison` needs a
+  "stops and keeps" line for every runtime, so `configs/round2/decisions.md` has one for uring. If Ahmed decides otherwise, the line is
+  removed and the rounds are registered here.
+- Rounds 3 and 4 of glommio follow `docs/feedback-rounds.md` (the best round 2 setup by its score rule, then the halfway neighbours of
+  its numbers, then the combination), with trials written by hand by that rule and registered here before their run.
+The article prints this amendment next to every glommio number of the search.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
