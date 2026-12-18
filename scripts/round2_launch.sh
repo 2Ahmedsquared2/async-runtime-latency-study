@@ -75,7 +75,8 @@ env_file() { local LC_ALL=C f=${AWS_ENV_FILE:-.env.aws} line k v n=0 seen=" " sk
   done < "$f"; }
 env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
-load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
+load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"
+  check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; check HOSTS '[1-9][0-9]{0,5}'; use_region; }   # the state file is read back like the launch values; older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
 check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext)-[0-9]+-[0-9]+'; }   # rnext and rcmp, not next and cmp: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.

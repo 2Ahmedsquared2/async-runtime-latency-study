@@ -201,6 +201,19 @@ cp "$Q/st/x.state" "$Q/outside.state"
 reset; run collect RUN_ID=../outside
 t "B12 collect reads no state file outside STATE_DIR" eval '[ $rc = 64 ] && no_aws'
 
+# ---- N1 (security review of PR 104): RESULTS_BUCKET and HOSTS read from a state file are checked as they are at launch ----
+SID=art2-r2-4-4
+for kv in 'RESULTS_BUCKET=b;id' 'RESULTS_BUCKET=$(id)' 'RESULTS_BUCKET=B' 'RESULTS_BUCKET=' 'HOSTS=0' 'HOSTS=1+9' 'HOSTS=x' 'HOSTS=1234567'; do
+  for verb in status collect; do
+    reset; rm -rf "$Q/repo/results"
+    case $kv in RESULTS_BUCKET=*) b=${kv#RESULTS_BUCKET=}; h=1 ;; *) b=b; h=${kv#HOSTS=} ;; esac
+    printf 'RUN_ID=%s\nSTART=0\nHOSTS=%q\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=%q\nROUND=2\nPHASES=2\n' "$SID" "$h" "$b" > "$Q/st/$SID.state"
+    run "$verb" RUN_ID=$SID
+    t "N1 $verb refuses a state file with $kv: no AWS call" eval '[ $rc = 64 ] && no_aws'
+  done
+done
+rm -f "$Q/st/$SID.state"
+
 # ---- values that size the spend or reach the host's root shell (security review of PR 69) ----
 for v in HOSTS=1+9 HOSTS=0 HOSTS=x 'RUST_VERSION=1.88.0;id' RUST_VERSION=stable 'RESULTS_BUCKET=b;id' 'RESULTS_BUCKET=$(id)' 'RESULTS_BUCKET=b c'; do
   reset; short "$v"
