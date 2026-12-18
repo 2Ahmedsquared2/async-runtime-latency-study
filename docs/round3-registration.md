@@ -287,20 +287,21 @@ The trials file and the decisions list of a round are written by a script, then 
 |---|---|---|
 | 3 | `scripts/round3_trials.py make` | `configs/round3/trials`, `configs/round3/decisions.md`, and the reports of rounds 1 and 2 |
 | 4 | `scripts/finetune_trials.py make-round4` | `configs/round4/trials`, `configs/round4/decisions.md` |
+| 5 | `scripts/finetune_trials.py make-round5` | `configs/round5/trials`, `configs/round5/decisions.md` |
 | comparison | `scripts/finetune_trials.py make-comparison` | `configs/comparison/trials`, `configs/comparison/decisions.md` |
 
 ```
 CONFIRM_LAUNCH=yes ROUND=3 ROUND1_REPORT=<path> ROUND2_REPORT=<path> scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=4 ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> scripts/round2_launch.sh launch
-CONFIRM_LAUNCH=yes ROUND=cmp ROUND1_RUN=<folder> ROUND2_RUN=<folder> ROUND3_RUN=<folder> ROUND4_RUN=<folder> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=4 ROUND3_RUN=<folder> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=5 ROUND4_RUN=<folder> scripts/round2_launch.sh launch
+CONFIRM_LAUNCH=yes ROUND=cmp ROUND5_RUN=<folder> scripts/round2_launch.sh launch
 ```
 - `ROUND1_REPORT` and `ROUND2_REPORT` are the committed `VERDICTS.md` of each round, as paths in the repository.
-- `ROUND1_RUN` to `ROUND4_RUN` are the folders of the runs that count, after `collect` and the report. They need not be committed: the
-  decisions list has the sha256 of every file that was read. In the comparison, `ROUND3_RUN` or `ROUND4_RUN` is left out when there
-  was no such round.
-- When a round counts as failed ("Which run counts" above), the comparison gets only the runs of the rounds before it, and
-  `FAILED_ROUND=<number> FAILED_RUNS="<folder> <folder>"` with the two runs that did not finish. When a result of the first one was
-  opened, `FAILED_RUNS` has that one run and `FAILED_OPENED=yes` goes with it.
+- `ROUND3_RUN`, `ROUND4_RUN` and `ROUND5_RUN` are the folder of the run just before the round that is launched, after `collect` and the
+  report. They need not be committed: the decisions list has the sha256 of every file that was read.
+- The comparison reads the run of round 5 for the runtimes that had a round 5, and the `stops and keeps` line in the decisions of
+  the earlier rounds for the others. It refuses, and writes nothing, for a runtime that has no such line yet (at the time of
+  writing glommio and uring); no setup is assumed for it.
 
 Before anything is started, the launcher runs the script's `check` on the trials file, compares the committed files with the commit
 that is launched, and runs the script again on the same reports or runs. It refuses to launch when a line other than the "Made by" line
