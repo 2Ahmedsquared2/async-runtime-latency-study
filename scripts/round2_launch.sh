@@ -195,17 +195,21 @@ estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}"
   for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:m)}
   END{printf "%d %d\n",n,s*k}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
-read_passes() { local line label tf wl st nn ss word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' labels=" " d=configs/screening-next; PASSLINES=(); PASSFILES=("$TRIALS"); N=0; EST_S=0
+#   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
+#   its first character is #, so a line that starts with white space is refused; label aws-[a-z0-9-]+; trials file configs/screening-next/[a-z0-9-]+.trials; WORKLOADS words of
+#   spawn wake timer1ms echo64; settings words of TRIAL_GRACE_S=<1 to 4 digits> and TUNE_ONLY=idle. Change one place and you change the other.
+read_passes() { local line label tf wl st nn ss word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' labels=" " d=configs/screening-next; PASSLINES=(); PASSFILES=("$TRIALS"); N=0; EST_S=0
   bad() { echo "REFUSED: $TRIALS, $1: $line" >&2; exit 1; }
   [ -f "$TRIALS" ] || { echo "REFUSED: $TRIALS is not there" >&2; exit 1; }
   while IFS= read -r line || [ -n "$line" ]; do
-    [[ ! "$line" =~ ^[[:space:]]*(#|$) ]] || continue
+    case $line in ''|'#'*) continue ;; esac
+    [[ ! "$line" =~ ^[[:space:]] ]] || bad "a line that starts with white space (a comment starts with # in the first column)"
     [[ "$line" =~ ^[^|]*\|[^|]*\|[^|]*\|[^|]*$ ]] || bad "a line that is not label|trials file|WORKLOADS|settings"
     IFS='|' read -r label tf wl st <<<"$line"
-    [[ "$label" =~ ^[a-z0-9-]+$ && "$labels" != *" $label "* ]] || bad "a label that is not new, or not lower-case letters, digits and -"
+    [[ "$label" =~ ^aws-[a-z0-9-]+$ && "$labels" != *" $label "* ]] || bad "a label that is not new, or not aws- and lower-case letters, digits and -"
     labels="$labels$label "
     [[ "$tf" =~ ^configs/screening-next/[a-z0-9-]+[.]trials$ && -f "$tf" ]] || bad "a trials file that is not a *.trials file of $d, as a path from the repository root"
-    [[ "$wl" =~ ^[a-z0-9\ ]*[a-z0-9][a-z0-9\ ]*$ ]] || bad "WORKLOADS that are not words of lower-case letters and digits"
+    [[ "$wl" =~ ^$wlw( $wlw)*$ ]] || bad "WORKLOADS that are not words of spawn, wake, timer1ms and echo64, one space apart"
     [[ "$st" =~ ^($word( $word)*)?$ ]] || bad "a setting that is not TRIAL_GRACE_S=<seconds> or TUNE_ONLY=idle"
     unbuilt "$tf"; PASSFILES+=("$tf")
     read -r nn ss < <(estimate "$wl" "$tf"); N=$((N+nn)); EST_S=$((EST_S+ss))

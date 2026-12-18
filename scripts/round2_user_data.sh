@@ -127,15 +127,31 @@ if [ ! -f "$MARK" ]; then
   mkdir -p results/$ROUND_DIR; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
   # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
   # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
+  # The rule for a line is the same one as read_passes in scripts/round2_launch.sh, and the whole file is checked before the first pass: a line that breaks it ends the host with exit 64.
+  # Blank only when empty, a comment only when its first character is #; label aws-[a-z0-9-]+; trials file configs/screening-next/[a-z0-9-]+.trials; WORKLOADS words of
+  # spawn wake timer1ms echo64; settings words of TRIAL_GRACE_S=<1 to 4 digits> and TUNE_ONLY=idle.
+  check_passes() {
+    local line label tf wl settings word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' n=0 labels=" "
+    while IFS= read -r line || [ -n "$line" ]; do
+      n=$((n+1))
+      case $line in ''|'#'*) continue ;; esac
+      IFS='|' read -r label tf wl settings <<<"$line"
+      if [[ "$line" =~ ^[^|]*\|[^|]*\|[^|]*\|[^|]*$ && "$label" =~ ^aws-[a-z0-9-]+$ && "$labels" != *" $label "* && "$tf" =~ ^configs/screening-next/[a-z0-9-]+[.]trials$ &&
+        "$wl" =~ ^$wlw( $wlw)*$ && "$settings" =~ ^($word( $word)*)?$ ]]; then labels="$labels$label "; else
+        echo "round2: passes file line $n is not label|trials file|WORKLOADS|settings as the rule allows; nothing was run" >&2; exit 64
+      fi
+    done < "$TRIALS_FILE"
+  }
   run_passes() {
     local label tf wl settings
+    check_passes
     while IFS='|' read -r label tf wl settings || [ -n "$label" ]; do
-      [ -n "$label" ] && [ "${label:0:1}" != "#" ] || continue
+      case $label in ''|'#'*) continue ;; esac
       (
         tune_only=""
         for kv in $settings; do
           case $kv in
-            TRIAL_GRACE_S=[0-9]*) export "$kv" ;;
+            TRIAL_GRACE_S=*) export "$kv" ;;
             TUNE_ONLY=idle) tune_only=idle ;;
             *) echo "round2: pass $label: setting '$kv' is not allowed" >&2; exit 64 ;;
           esac

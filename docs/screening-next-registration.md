@@ -104,8 +104,17 @@ was opened. Each of these is exploratory and has no frozen test plan.
 ## Launching the passes
 
 Registered 2026-12-18, before any host ran it. The passes run from `configs/screening-next/passes`, one line each:
-`label|trials file|WORKLOADS|settings`, the trials file as a path from the repository root. The settings field takes only
-`TRIAL_GRACE_S=<seconds>` and `TUNE_ONLY=idle`; anything else is refused by the launcher and by the host.
+`label|trials file|WORKLOADS|settings`, the trials file as a path from the repository root. One rule for a line, the same in
+the launcher (`plan` and `launch`) and on the host:
+
+- a line is blank only when it is empty, and a comment only when its first character is `#`; a line that starts with white space is refused;
+- the label is `aws-` and lower-case letters, digits and `-`, and each label appears once;
+- the trials file is `configs/screening-next/<name>.trials`, with `<name>` of lower-case letters, digits and `-`;
+- WORKLOADS are words of `spawn`, `wake`, `timer1ms` and `echo64`, one space apart;
+- the settings field is empty or words of `TRIAL_GRACE_S=<1 to 4 digits>` and `TUNE_ONLY=idle`, one space apart.
+
+The launcher refuses a line that breaks the rule at `plan` and at `launch`, before any aws call. The host checks the whole file
+before its first pass and, on a line that breaks the rule, exits 64 with nothing run (DONE says `exit=64`).
 
 | label | trials | workloads | settings |
 |---|---|---|---|
