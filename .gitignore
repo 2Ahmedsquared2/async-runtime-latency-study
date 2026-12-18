@@ -20,3 +20,4 @@ results/article2/
 /results/comparison/*/
 /results/screening-next/*/
 !/results/round2/report/
+bench-mini-out/
