@@ -1,0 +1,16 @@
+# A/A noise run: each runtime's base twice, under two names with the same settings. Every -aa ratio against its -base is noise.
+# contrast: tokio-aa|tokio-base
+# contrast: compio-aa|compio-base
+# contrast: smol-aa|smol-base
+# contrast: glommio-aa|glommio-base
+# contrast: monoio-aa|monoio-base
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-aa|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+smol-base|target/release/async-runtime-latency|smol|
+smol-aa|target/release/async-runtime-latency|smol|
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-aa|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-aa|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
