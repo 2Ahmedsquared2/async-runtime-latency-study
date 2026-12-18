@@ -34,10 +34,15 @@ def load(root):
     return rows
 
 
+def cell_key(r):
+    """A cell is one label (pass) on one host (index file): runs of different passes or hosts are never pooled."""
+    return (r.get("label", ""), r.get("_index", ""), r["runtime"], r["trial"], r["workload"])
+
+
 def summarize(rows, nb=10000, seed=20261211):
     rng = random.Random(seed); cells = {}
     for r in rows:
-        cells.setdefault((r["runtime"], r["trial"], r["workload"]), []).append(r)
+        cells.setdefault(cell_key(r), []).append(r)
     out = []
     for k in sorted(cells):
         rs = cells[k]; o = {"key": k, "n": len(rs)}
@@ -54,7 +59,7 @@ def summarize(rows, nb=10000, seed=20261211):
 
 def table(s):
     us = lambda x: "n/a" if x is None else f"{x/1000:.1f}"
-    L = ["| runtime | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] | mean us [95% CI] |", "|---|---|---|---|---|---|---|---|"]
+    L = ["| label | index | runtime | trial | workload | n | p50 us [95% CI] | p99 us [95% CI] | p99.9 us [95% CI] | mean us [95% CI] |", "|---|---|---|---|---|---|---|---|---|---|"]
     for o in s:
         f = lambda k: "n/a (count<100000)" if k == "p999_ns" and o[k][0] is None else f"{us(o[k][0])} [{us(o[k][1])}, {us(o[k][2])}]"
         L.append(f"| {' | '.join(o['key'])} | {o['n']} | {' | '.join(f(k) for k in COLS)} |")
@@ -63,6 +68,8 @@ def table(s):
 
 if __name__ == "__main__":
     root = sys.argv[1] if len(sys.argv) > 1 else "results/screening-next"; rows = load(root)
-    t = r1.header(rows, os.path.exists(os.path.join(root, "NOTE.md"))) + table(summarize(rows))
+    # the header counts cells with round 1's key: give it ours, so n per cell is not a pooled count
+    hdr_rows = [dict(r, trial="|".join(cell_key(r)[:2] + (r["trial"],))) for r in rows]
+    t = r1.header(hdr_rows, os.path.exists(os.path.join(root, "NOTE.md"))) + table(summarize(rows))
     print(t)
     if len(sys.argv) > 2: open(sys.argv[2], "w").write(t)

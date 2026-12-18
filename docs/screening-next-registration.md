@@ -41,7 +41,10 @@ the loop ran on, so a result file shows where it ran. Without the setting nothin
 
 ## Not done here
 
-No host has run it. The launcher scripts take a trials file path; this file has not been run through them yet.
+No host has run it. No launcher can run these files yet: `scripts/round2_launch.sh` and `scripts/round2_user_data.sh` pick the trials file
+from `ROUND` only (a fixed table, `configs/round$ROUND/trials`) and ignore any path passed in, so a `TRIALS=` setting is dropped
+without a word. Running a file from `configs/screening-next/` needs a launcher change and its mock-host test, which come in a
+follow-up PR.
 
 # Additions of 2026-12-18 (all exploratory)
 
@@ -54,6 +57,9 @@ was opened. Each of these is exploratory and has no frozen test plan.
 
 - File: `configs/screening-next/compio-event-interval.trials` (base, and 128, 256, 512, 1024, 2048; 256 is round 1's winner and
   is in it as the comparator). Run with `WORKLOADS=spawn`.
+- Grid differs from the explanations file (section 2(a) lists 128, 192, 384, 512, 2048): 192 and 384 are not run, 256 and 1024 are
+  added. The grid was set in the task brief, not derived from the mechanism. What it costs: the predicted step lies between 128 and
+  256, and this grid brackets it without resolving it; a step found there would need a follow-up at 192 to place it.
 - Mechanism (explanations, section 1.2): compio polls at most `event_interval` tasks, then makes a zero-timeout driver poll, an
   `io_uring_enter` syscall when the completion queue is empty. In `spawn` one sample is about two task polls, so with 61 about one
   sample in 30 pays the syscall (above 1%, so p99 is in the slow mode), and with 256 about one in 128 (below 1%, so p99 is in the
@@ -63,7 +69,8 @@ was opened. Each of these is exploratory and has no frozen test plan.
   4 us and needs about 2,000 to leave it; the mean falls about in proportion to the syscalls per sample.
 - Reporting: p50, p99, p99.9 and the mean. `scripts/screening_next_summary.py` prints all four per cell. The index files have no
   mean column, so it reads the mean from each run's JSON file; a cell where any run's file is missing prints n/a. It imports
-  `scripts/round1_percentiles.py` and does not change it, and no registered report of round 1 changes. p99.9 is n/a for a cell
+  `scripts/round1_percentiles.py` and does not change it. A cell is one label (pass) on one host (index file): passes and hosts are
+  never pooled, and the table has a label and an index column, and no registered report of round 1 changes. p99.9 is n/a for a cell
   with a run under 100,000 samples, as in round 1.
 
 ## Idea 3: a pass with only the CPU idle states turned off
@@ -88,7 +95,8 @@ was opened. Each of these is exploratory and has no frozen test plan.
 
 - File: `configs/screening-next/glommio-preempt.trials` (base, 100 us, 1000 us). Run with `WORKLOADS=echo64`. 10 us is not in it: it
   hangs (round 1, `rounds3-4-search-plan-2026-12-17.md` section 4). 1000 us is round 1's `glommio-preempt1ms` line unchanged,
-  here as the same-pass comparator.
+  here as the same-pass comparator. This differs from the explanations file (section 2(a) lists 100 and 250 us): 1000 us replaces
+  250 us because round 1 measured 1000 us, so it gives a same-pass comparator for a known result, at the price of not testing 250 us.
 - Mechanism (explanations, section 1.7): each expiry of the preempt timer forces a trip through the reactor, and with one task
   queue there is nothing to be fair to. 1 ms was 1.8x worse on echo64. The pass looks for where between 10 us and 1 ms the
   harm starts. Source: glommio 0.9.0 `src/reactor.rs` and `src/sys/uring.rs`, <https://docs.rs/crate/glommio/0.9.0/source/src/sys/uring.rs>.

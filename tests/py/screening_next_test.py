@@ -65,24 +65,24 @@ class Trials(unittest.TestCase):
                 self.assertEqual(seen.setdefault(n, l), l, f"{n} differs in {f.name}")
 
 
-def write_run(d, trial, wl, rep, p50, p99, p999, mean, count=200000):
-    f = d / "aws-unpinned" / trial / wl / f"rep{rep}.json"
+def write_run(d, trial, wl, rep, p50, p99, p999, mean, count=200000, label="aws-unpinned"):
+    f = d / label / trial / wl / f"rep{rep}.json"
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps({"p50": p50, "p99": p99, "p999": p999, "mean": mean, "count": count}))
     return f
 
 
-def write_index(d, rows):
+def write_index(d, rows, name="index-host0.csv"):
     hdr = "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
-    with open(d / "index-host0.csv", "w", newline="") as fh:
+    with open(d / name, "w", newline="") as fh:
         fh.write(hdr + "\n")
         w = csv.writer(fh)
         for r in rows:
             w.writerow(r)
 
 
-def row(trial, wl, rep, f, p50, p99, p999, count=200000):
-    return ["v", "aws-unpinned", trial, "compio", wl, rep, "{}", p50, p99, p999, count, "h", "c", str(f), 10, "s", 1, rep, 1]
+def row(trial, wl, rep, f, p50, p99, p999, count=200000, label="aws-unpinned"):
+    return ["v", label, trial, "compio", wl, rep, "{}", p50, p99, p999, count, "h", "c", str(f), 10, "s", 1, rep, 1]
 
 
 class Summary(unittest.TestCase):
@@ -123,6 +123,35 @@ class Summary(unittest.TestCase):
             o = s.summarize(s.load(str(d)), 50, 1)[0]
             self.assertIsNone(o["p999_ns"][0])
             self.assertEqual(o["mean_ns"][0], 2.0)
+
+    def test_two_labels_are_two_cells_not_one(self):
+        import screening_next_summary as s
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            rows = []
+            for label, p99, mean in (("aws-unpinned", 200000, 50000.0), ("aws-pinned", 8000, 3000.0)):
+                for rep in (1, 2, 3):
+                    f = write_run(d, "tokio-base", "timer1ms", rep, 1000, p99, p99, mean, label=label)
+                    rows.append(row("tokio-base", "timer1ms", rep, f, 1000, p99, p99, label=label))
+            write_index(d, rows)
+            out = s.summarize(s.load(str(d)), 50, 1)
+            self.assertEqual(len(out), 2)
+            self.assertEqual(sorted((o["p99_ns"][0], o["n"]) for o in out), [(8000, 3), (200000, 3)])
+            text = s.table(out)
+            self.assertIn("| aws-pinned |", text)
+            self.assertIn("| aws-unpinned |", text)
+            self.assertNotIn("104.0", text)
+
+    def test_two_hosts_are_two_cells_not_one(self):
+        import screening_next_summary as s
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            for name, p99 in (("index-host0.csv", 4000), ("index-host1.csv", 9000)):
+                rows = [row("x", "spawn", r, write_run(d, "x", "spawn", r, 1, p99, p99, 2.0), 1, p99, p99) for r in (1, 2, 3)]
+                write_index(d, rows, name)
+            out = s.summarize(s.load(str(d)), 50, 1)
+            self.assertEqual(sorted(o["p99_ns"][0] for o in out), [4000, 9000])
+            self.assertIn("index-host1.csv", s.table(out))
 
     def test_round_1_script_is_unchanged_by_this_pass(self):
         import round1_percentiles as r1

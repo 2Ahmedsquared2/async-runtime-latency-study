@@ -62,10 +62,33 @@ fn worker_driven_runs_the_future_on_a_runtime_worker() {
     let c = knob_cfg(serde_json::json!({"flavor":"multi_thread","worker_threads":2,"worker_driven":true}));
     let rt = tuned_rt::tokio_runtime(&c, 2).unwrap();
     assert!(tuned_rt::worker_driven(&c.settings).unwrap());
-    let name = tuned_rt::block_on_driven(&rt, true, async { thread_name() });
+    let caller = std::thread::current().id();
+    let (name, id, in_runtime) = tuned_rt::block_on_driven(&rt, true, async {
+        (thread_name(), std::thread::current().id(), tokio::runtime::Handle::try_current().is_ok())
+    });
+    // The test thread's own name contains "worker", so the name alone proves nothing: also a different thread.
     // tokio 1.54 names its workers "tokio-rt-worker" (older ones "tokio-runtime-worker").
-    assert!(name.contains("worker"), "ran on {name:?}");
-    assert!(tuned_rt::last_driven_thread().unwrap().contains("worker"));
+    assert!(name.starts_with("tokio-rt-worker") || name.starts_with("tokio-runtime-worker"), "ran on {name:?}");
+    assert_ne!(id, caller, "ran on the calling thread");
+    assert!(in_runtime);
+    assert_eq!(tuned_rt::last_driven_thread().unwrap(), name);
+}
+
+#[test]
+fn the_calling_thread_is_not_a_runtime_worker() {
+    // Guards the test above: block_on without a spawn runs on the caller, which is not a tokio worker.
+    let c = knob_cfg(serde_json::json!({"flavor":"multi_thread","worker_threads":2}));
+    let rt = tuned_rt::tokio_runtime(&c, 2).unwrap();
+    let name = tuned_rt::block_on_driven(&rt, false, async { thread_name() });
+    assert!(!name.starts_with("tokio-rt-worker") && !name.starts_with("tokio-runtime-worker"), "{name:?}");
+}
+
+#[test]
+fn a_frozen_tuned_config_with_worker_driven_is_refused() {
+    let c = knob_cfg(serde_json::json!({"flavor":"multi_thread","worker_driven":true}));
+    assert!(tuned_rt::refuse_worker_driven(&c).unwrap_err().contains("worker_driven"));
+    let c = knob_cfg(serde_json::json!({"flavor":"multi_thread"}));
+    assert!(tuned_rt::refuse_worker_driven(&c).is_ok());
 }
 
 #[test]

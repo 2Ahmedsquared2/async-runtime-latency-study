@@ -33,6 +33,21 @@ if run TUNE_ONLY=everything PIN_CPUS=3 ISOLATED_CPUS=3 > "$q/out2" 2>&1; then fa
 [ "$(idle 3)" = 000 ] || fail "a refused run still wrote idle states"
 grep -q 'TUNE_ONLY' "$q/out2" || fail "the refusal does not name TUNE_ONLY: $(cat "$q/out2")"
 
+# 2b. a CPU list that is not digits, ranges and commas is refused with exit 2 before anything is written, and never loops
+# (the list goes to awk, which counts from "abc" to "x" without end). timeout turns a hang into a failure.
+tmo() { if command -v timeout > /dev/null; then timeout 10 "$@"; else perl -e 'alarm 10; exec @ARGV' "$@"; fi; }
+for bad in abc 1-x "1,,2" "1-" "-3" "1-2-3" "1 2" '1;2' ; do
+  for var in PIN_CPUS ISOLATED_CPUS; do
+    rc=0; tmo env PATH="$q/bin:$PATH" SYSFS="$q/sys" TUNE_FILE="$q/tune3.txt" TUNE_ONLY=idle PIN_CPUS=1 ISOLATED_CPUS=1 "$var=$bad" scripts/round2_host_tune.sh > "$q/out3" 2>&1 || rc=$?
+    [ "$rc" = 2 ] || fail "$var='$bad' exited $rc, not 2: $(head -c 300 "$q/out3")"
+    grep -q 'CPU list' "$q/out3" || fail "$var='$bad': the refusal does not say CPU list: $(head -c 300 "$q/out3")"
+  done
+done
+# a good list in every accepted shape still works
+for ok in 1 1-2 0,2 0-1,3; do
+  run TUNE_ONLY=idle PIN_CPUS=$ok ISOLATED_CPUS=$ok > "$q/out4" 2>&1 || { cat "$q/out4"; fail "good list $ok refused"; }
+done
+
 # 3. DRY_RUN prints the idle writes and none of the other steps.
 DRY_RUN=1 TUNE_ONLY=idle PIN_CPUS=1 SYSFS="$q/sys" scripts/round2_host_tune.sh > "$q/dry" 2>&1
 grep -q 'DRY: sh -c echo 1 > .*cpu1/cpuidle/state1/disable' "$q/dry" || fail "dry run does not show the idle write: $(cat "$q/dry")"

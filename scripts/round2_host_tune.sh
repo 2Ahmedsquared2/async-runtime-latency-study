@@ -11,6 +11,9 @@ set -euo pipefail
 run() { if [ "${DRY_RUN:-0}" = 1 ]; then echo "DRY: $*"; else "$@"; fi; }
 cpulist() { tr , '\n' <<< "$1" | awk -F- '{for (i = $1; i <= $NF; i++) print i}'; }   # 1-3,5 -> one CPU a line
 ISO=${ISOLATED_CPUS:-2-5}; PIN=${PIN_CPUS:-$ISO}; SYS=${SYSFS:-/sys}; CPU=$SYS/devices/system/cpu
+# A CPU list is digits, ranges and commas. Anything else makes cpulist's awk count to infinity, as root, so refuse it first.
+LIST='^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$'
+[[ $PIN =~ $LIST && $ISO =~ $LIST ]] || { echo "bad CPU list: PIN_CPUS='$PIN' ISOLATED_CPUS='$ISO' (want digits, ranges and commas, such as 1-3,5)" >&2; exit 2; }
 ONLY=${TUNE_ONLY:-all}; [ "$ONLY" = all ] || [ "$ONLY" = idle ] || { echo "TUNE_ONLY must be idle or unset, not '$ONLY'" >&2; exit 2; }
 part=$SYS/fs/cgroup/bench.slice/cpuset.cpus.partition; wq=$SYS/devices/virtual/workqueue/cpumask
 # TUNE_FILE gets what the host has when this script ends, also after a failure: every value is read back, none is what was written.

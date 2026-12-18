@@ -9,7 +9,18 @@ use std::path::Path;
 
 pub fn load_frozen(lock: &Path, dir: &Path, runtime: &str, use_case: &str) -> Result<TunedConfig, String> {
     freeze::verify(lock, dir, &format!("{runtime}/{use_case}.json"))?;
-    tuned_config::load(dir, runtime, use_case)
+    let c = tuned_config::load(dir, runtime, use_case)?;
+    refuse_worker_driven(&c)?;
+    Ok(c)
+}
+
+/// `worker_driven` is applied only by the `tokio-knob` runtime. A frozen tuned config that sets it would be
+/// accepted by `tokio_runtime` and then ignored, so it is refused here instead.
+pub fn refuse_worker_driven(c: &TunedConfig) -> Result<(), String> {
+    if c.settings.contains_key("worker_driven") {
+        return Err("worker_driven is applied only by tokio-knob, not by a frozen tuned config".into());
+    }
+    Ok(())
 }
 
 fn num(v: &Value, n: usize, k: &str) -> Result<usize, String> {
