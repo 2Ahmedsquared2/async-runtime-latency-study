@@ -112,7 +112,9 @@ as_registered() { local f v n runs page=docs/round3-registration.md line more=($
     [ "$ROUND" = 4 ] || { FROM+=(--round4-trials configs/round4/trials); more+=(configs/round4/trials); }
   else   # cmp: the run of round 5 (compio's last round); the other runtimes' final setups come from the decisions lists of rounds 3 to 5
     v=ROUND5_RUN; [ -n "${!v:-}" ] || no "set $v to the folder of that run"
-    FROM=(--round5-run "${!v}"); more+=($MAKER scripts/round4_trials.py configs/round5/trials)
+    FROM=(--round5-run "${!v}"); more+=($MAKER scripts/round4_trials.py configs/round3/trials configs/round4/trials configs/round5/trials)
+    for f in configs/round{3,4,5}/decisions.md; do   # read only where there is one, here or in GIT_SHA
+      if [ -e "$f" ] || git cat-file -e "$GIT_SHA:$f" 2>/dev/null; then more+=("$f"); fi; done
   fi
   for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
     scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do

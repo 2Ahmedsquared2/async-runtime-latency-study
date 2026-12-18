@@ -135,6 +135,9 @@ for f in configs/round1/screening.trials configs/round2/trials configs/round3/in
   t "launch: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
 for r in 4 5; do for f in scripts/finetune_trials.py scripts/round4_trials.py scripts/round3_trials.py configs/round3/trials $(dec_of $r) $([ $r = 4 ] || echo configs/round4/trials); do
   cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=$r; t "launch $r: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done; done
+# cmp reads the trials and the decisions of rounds 3 to 5 (the trials that name the final setups); each is the one of GIT_SHA
+for f in scripts/finetune_trials.py scripts/round4_trials.py configs/round3/trials configs/round4/trials configs/round5/trials configs/round3/decisions.md configs/round4/decisions.md configs/round5/decisions.md $(dec_of cmp); do
+  cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=cmp; t "launch cmp: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
 cp "$R/$(file_of 4)" "$Q/keep"; echo "# changed" >> "$R/$(file_of 4)"; reset; launch ROUND=5; t "launch 5: refuses a changed trials file of round 4" no_host "REFUSED: $(file_of 4) is not the one in $SHA"; cp "$Q/keep" "$R/$(file_of 4)"
 for r in 4 5; do cp "$R/scripts/round2_user_data.sh" "$Q/keep"; echo "# changed" >> "$R/scripts/round2_user_data.sh"; reset; launch ROUND=$r
   t "launch $r: refuses a changed script for the host" no_host "REFUSED: scripts/round2_user_data.sh is not the one in $SHA"; cp "$Q/keep" "$R/scripts/round2_user_data.sh"; done
@@ -160,7 +163,7 @@ reset; launch ROUND=4 ROUND3_RUN=; t "launch 4: refuses without the finished run
 reset; launch ROUND=5 ROUND4_RUN=; t "launch 5: refuses without the finished run before it" no_host "REFUSED: set ROUND4_RUN"
 for r in 4 5; do reset; launch ROUND=$r ROUND1_RUN= ROUND2_RUN= ROUND$((r==4?4:3))_RUN=; t "launch $r: the runs of rounds 1 and 2 are not needed" eval '[ $rc = 0 ]'; done
 reset; launch ROUND=3 ROUND1_REPORT="$R/$REP1"; t "launch 3: refuses a report that is not a path of the commit" no_host "is not the one in $SHA"
-for r in 3 4 5; do M="$(maker $r) $(verb_of $r)"; T=$R/$(file_of $r) DEC=$(dec_of $r)
+for r in 3 4 5 cmp; do M="$(maker $r) $(verb_of $r)"; T=$R/$(file_of $r) DEC=$(dec_of $r)
   reset; launch ROUND=$r; t "launch $r: another Made by line is no difference" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ]'
   touch "$Q/no-make"; reset; launch ROUND=$r; t "launch $r: refuses when make refuses, with its reason" no_host "made-up reason: the report is INCOMPLETE"; good
   rm "${Q:?}/made.trials"; reset; launch ROUND=$r; t "launch $r: refuses when make writes no trials file" no_host "REFUSED: $M writes no trials file from these reports"; good
