@@ -126,3 +126,152 @@ fn for_steps_order() -> Vec<Vec<u32>> {
         let v = log.borrow().clone(); v
     })).collect()
 }
+
+// ---- mini-knob: each mechanism as its own switch (ARL_KNOBS, docs/mini-runtime.md) ----
+
+fn knob(raw: &str) -> mini::Runtime { mini::Runtime::try_new(Config::knobs(raw).unwrap()).unwrap() }
+
+/// Sleep 100 us on a runtime and return how long it took, best of `n`.
+fn best_100us_sleep(r: &mini::Runtime, n: usize) -> Duration {
+    r.block_on(async { let mut best = Duration::MAX;
+        for _ in 0..n { let t = Instant::now(); mini::sleep(Duration::from_micros(100)).await; best = best.min(t.elapsed()); }
+        best })
+}
+
+#[test]
+fn knob_empty_is_the_base_and_changes_no_step() {
+    let c = Config::knobs("{}").unwrap();
+    let s1 = Config::step(1, 1);
+    assert_eq!((c.pin, c.busy_poll, c.cached_wakers), (s1.pin, s1.busy_poll, s1.cached_wakers));
+    assert_eq!(c.tuning, Default::default());
+    assert_eq!(Config::step(4, 1).tuning, Default::default(), "MINI_STEP configs carry no tuning");
+}
+
+#[test]
+fn knob_unknown_key_or_value_is_refused() {
+    assert!(Config::knobs(r#"{"driver":"uring"}"#).is_err());
+    assert!(Config::knobs(r#"{"timer":"wheel"}"#).is_err());
+}
+
+#[test]
+fn knob_base_rounds_a_100us_sleep_up_to_the_millisecond() {
+    let late = best_100us_sleep(&knob("{}"), 5);
+    assert!(late >= Duration::from_micros(900), "base parks with a whole-millisecond timeout, got {late:?}");
+}
+
+#[test]
+fn knob_pwait2_and_timerfd_wake_a_100us_sleep_in_under_a_millisecond() {
+    for t in ["pwait2", "timerfd"] {
+        let r = knob(&format!(r#"{{"timer":"{t}"}}"#));
+        let late = best_100us_sleep(&r, 20);
+        assert!(late < Duration::from_micros(800), "{t}: {late:?}");
+        assert!(r.stats().blocking_waits > 0, "{t} still parks");
+    }
+}
+
+#[test]
+fn knob_timerfd_and_pwait2_keep_timers_in_deadline_order() {
+    for t in ["pwait2", "timerfd"] {
+        let order = with_timeout(10, move || knob(&format!(r#"{{"timer":"{t}"}}"#)).block_on(async {
+            let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let hs: Vec<_> = [3u32, 1, 2].into_iter().map(|ms| { let l = log.clone();
+                mini::spawn(async move { mini::sleep(Duration::from_millis(ms as u64)).await; l.borrow_mut().push(ms) }) }).collect();
+            for h in hs { h.await }
+            let v = log.borrow().clone(); v }));
+        assert_eq!(order, vec![1, 2, 3], "{t}");
+    }
+}
+
+#[test]
+fn knob_slack_is_set_and_read_back() {
+    let (set, got) = with_timeout(10, || {
+        let r = knob(r#"{"timer_slack_ns":1}"#);
+        // SAFETY: prctl with integer arguments only.
+        (r.timer_slack_ns(), unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) })
+    });
+    assert_eq!((set, got), (Some(1), 1));
+    assert_eq!(knob("{}").timer_slack_ns(), None);
+}
+
+#[test]
+fn knob_pin_core_pins_the_thread() {
+    let r = knob(r#"{"pin_core":1}"#);
+    assert_eq!(r.config().pin, Some(1));
+    assert_eq!(affinity(), vec![1]);
+}
+
+/// One task that yields `n` times: the run queue never empties until it ends.
+async fn yield_n(n: u32) {
+    let mut left = n;
+    std::future::poll_fn(|cx| { if left == 0 { return std::task::Poll::Ready(()); } left -= 1; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await
+}
+
+#[test]
+fn knob_event_interval_polls_io_once_per_n_task_polls() {
+    let run = |raw: &str| { let r = knob(raw); r.block_on(async { mini::spawn(yield_n(1000)).await }); r.stats() };
+    let (base, ei) = (run("{}"), run(r#"{"event_interval":61}"#));
+    assert!(base.io_polls >= base.polls / 2, "base polls I/O after every batch: {base:?}");
+    assert!(ei.io_polls <= ei.polls / 61 + 3, "event_interval 61: {ei:?}");
+}
+
+#[test]
+fn knob_event_interval_still_serves_io_while_the_queue_never_empties() {
+    with_timeout(20, || knob(r#"{"event_interval":61}"#).block_on(async {
+        let ev = std::sync::Arc::new(event_listener::Event::new());
+        let l = ev.listen();
+        let e2 = ev.clone();
+        let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(5)); e2.notify(1); });
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let d2 = done.clone();
+        mini::spawn(async move { l.await; d2.set(true) });
+        // Spinner: only I/O (the eventfd) can wake the other task, so this ends only if I/O is polled.
+        while !done.get() { yield_n(1).await }
+        th.join().unwrap();
+    }));
+}
+
+#[test]
+fn knob_spin_catches_a_wake_inside_the_window_without_parking() {
+    let r = knob(r#"{"spin_us":200000}"#);
+    r.block_on(async {
+        let ev = std::sync::Arc::new(event_listener::Event::new());
+        let l = ev.listen();
+        let e2 = ev.clone();
+        let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(5)); e2.notify(1); });
+        l.await;
+        th.join().unwrap();
+    });
+    assert_eq!(r.stats().blocking_waits, 0, "the wake came inside the spin window");
+}
+
+#[test]
+fn knob_spin_parks_once_the_window_has_passed() {
+    let r = knob(r#"{"spin_us":1000}"#);
+    r.block_on(async {
+        let ev = std::sync::Arc::new(event_listener::Event::new());
+        let l = ev.listen();
+        let e2 = ev.clone();
+        let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(40)); e2.notify(1); });
+        l.await;
+        th.join().unwrap();
+    });
+    assert!(r.stats().blocking_waits > 0, "40 ms is far past a 1 ms window");
+}
+
+#[test]
+fn knob_cached_wakers_allocates_one_waker_per_slot() {
+    let r = knob(r#"{"cached_wakers":true}"#);
+    r.block_on(async { for _ in 0..100 { mini::spawn(async { mini::sleep(Duration::from_micros(1)).await }).await } });
+    assert!(r.stats().waker_allocs <= 102, "{:?}", r.stats());
+    let r = knob("{}");
+    r.block_on(async { for _ in 0..100 { mini::spawn(async { mini::sleep(Duration::from_micros(1)).await }).await } });
+    assert!(r.stats().waker_allocs >= r.stats().polls);
+}
+
+#[test]
+fn knob_never_park_never_blocks() {
+    let r = knob(r#"{"never_park":true}"#);
+    r.block_on(async { mini::sleep(Duration::from_millis(3)).await });
+    assert_eq!(r.stats().blocking_waits, 0);
+    assert!(r.config().busy_poll);
+}
