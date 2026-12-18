@@ -24,8 +24,17 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     h
 }
 
+/// Stands in for `RefCell` in the echo arm when the body is spawned onto a multi-thread runtime
+/// (`worker_driven`): a `&RefCell` held across an await makes the future `!Send`. A second use while
+/// one is held still panics. The tokio-knob echo cells never reach that arm (they use `echo_tokio`).
+struct SendCell<T>(tokio::sync::Mutex<T>);
+impl<T> SendCell<T> {
+    fn new(v: T) -> Self { SendCell(tokio::sync::Mutex::new(v)) }
+    fn borrow_mut(&self) -> tokio::sync::MutexGuard<'_, T> { self.0.try_lock().expect("a second op started while one runs") }
+}
+
 macro_rules! workloads {
-    ($spawn:path, $detach:path, $sleep:expr, $listener:ty, $stream:ty, $rt:expr, $wl:expr, $w:expr, $m:expr) => {{
+    ($spawn:path, $detach:path, $sleep:expr, $listener:ty, $stream:ty, $rt:expr, $wl:expr, $w:expr, $m:expr, $cell:ty) => {{
         match $wl {
             "spawn" => measure($w, $m, || async { let t = Instant::now(); $spawn(async {}).await; t.elapsed().as_nanos() as u64 }).await,
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
@@ -58,7 +67,7 @@ macro_rules! workloads {
                 let c = <$stream>::connect(addr).await.unwrap();
                 let _ = c.set_nodelay(true);
                 // One cell for both: a second op while one runs panics here instead of sharing the buffer.
-                let io = std::cell::RefCell::new((c, vec![1u8; size]));
+                let io = <$cell>::new((c, vec![1u8; size]));
                 measure($w, $m, || { let mut io = io.borrow_mut(); async move {
                     let (c, b) = &mut *io;
                     let t = Instant::now(); write_all(c, b).await.unwrap(); read_exact(c, b).await.unwrap(); t.elapsed().as_nanos() as u64 } }).await
@@ -150,9 +159,9 @@ fn main() {
             wl_lib::uneven_smol(m).await
         }); cens = Some(u.censored); u.measured }
         ("tokio-mt", _) => tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
-            .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+            .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
         ("tokio-ct", _) => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-            .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+            .block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
         ("tokio-tuned", _) => {
             // Step 2: tuned tier from a frozen config (spec B1); use case from TUNED_UC.
             let uc = std::env::var("TUNED_UC").unwrap_or_else(|_| { eprintln!("tokio-tuned needs TUNED_UC=u1..u6"); std::process::exit(2) });
@@ -176,7 +185,7 @@ fn main() {
                 "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
                     r.block_on(wl_lib::echo_tokio(size, w, m)) }
-                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
             }
         }
         ("tokio-knob", _) => {
@@ -190,15 +199,23 @@ fn main() {
             let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
             if let Some(nd) = settings.get("nodelay").and_then(serde_json::Value::as_bool) { wl_lib::NODELAY.store(nd, std::sync::atomic::Ordering::Relaxed); }
             tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
-            match wl {
-                "fanout64" => r.block_on(async { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
-                "uneven" => { let u = r.block_on(async { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
+            let driven = async_runtime_latency::tuned_rt::worker_driven(&settings).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
+            // Owned copies: a worker-driven body is spawned, so it cannot borrow from `a`.
+            let (rt_s, wl_s) = (rt.to_string(), wl.to_string());
+            let h = match wl {
+                "fanout64" => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
+                "uneven" => { let u = async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
-                    r.block_on(wl_lib::echo_tokio(size, w, m)) }
-                _ => r.block_on(async { workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) }),
+                    async_runtime_latency::tuned_rt::block_on_driven(&r, driven, wl_lib::echo_tokio(size, w, m)) }
+                _ => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let (rt, wl) = (rt_s.as_str(), wl_s.as_str());
+                    workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, SendCell<_>) }),
+            };
+            if driven {
+                if let Some(t) = async_runtime_latency::tuned_rt::last_driven_thread() { tuned_meta.as_mut().unwrap()["measure_thread"] = t.into(); }
             }
+            h
         }
-        ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m) }),
+        ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
         ("ours", _) => {
             // v1 has no I/O driver yet (spec B5: I/O is a later PR). The echo arm
             // still has to type-check, so it gets tokio types but is refused first.
@@ -209,7 +226,7 @@ fn main() {
             let r = tpc::Runtime::new(tpc::Config { core: Some(core), ..tpc::Config::default() });
             eprintln!("runtime ours: pin = {:?}", r.pin());
             if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
-            r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m) })
+            r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) })
         }
         ("mini", _) => {
             // Staged own runtime (docs/mini-runtime.md): MINI_STEP selects the cumulative design.
@@ -217,7 +234,7 @@ fn main() {
             let step: u8 = std::env::var("MINI_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| { eprintln!("mini needs MINI_STEP"); std::process::exit(2) });
             let core: usize = std::env::var("MINI_CORE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
             let r = mini::Runtime::new(mini::Config::step(step, core));
-            let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m) });
+            let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
