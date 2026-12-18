@@ -73,4 +73,6 @@ defaults when those were best. Any other runtime takes the trial that its newest
 runtime has no such line yet (glommio and uring, until their rounds have run) the script names it, writes nothing, and the
 launcher refuses. No setup is assumed for it. `finetune_trials.py check comparison` checks the file. Run ids are `art2-rcmp-...`,
 and the launcher needs `ROUND5_RUN`, the collected run of round 5. The old `round4_trials.py make-comparison` followed an older
-rule and is removed.
+rule and is removed. A decisions file that has two "stops and keeps" lines for one runtime is refused. After a failed round the
+launcher refuses the comparison for now: the registration's rule that the comparison then uses the defaults of every runtime is
+not implemented.
