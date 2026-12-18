@@ -77,7 +77,16 @@ U
       rustup component add clippy
       python3.11 -m venv /opt/venv; /opt/venv/bin/pip -q install -r requirements-dev.txt; export PATH=/opt/venv/bin:$PATH
       # Clean environment: this shell exports STATUS_FILE, TRIAL_HOOK and the short-run settings, and the tests would use them.
-      rc=0; env -i HOME=/root PATH="$PATH" LANG=C.UTF-8 scripts/local-checks.sh > /tmp/gate.txt 2>&1 || rc=$?
+      # The log goes up every half minute while the checks run and once more on TERM, so a hang shows its last step (2026-12-18: the
+      # gate hung for 80 minutes and gate.txt, sent only at the end, never existed). 100 minutes leave 20 of the 120 for the setup
+      # above and for the notifier step; timeout ends the checks with 124 (137 when it has to kill) and gate.txt still goes up.
+      send_gate() { cp /tmp/gate.txt /tmp/sent; probe_put /tmp/sent gate.txt; }
+      trap 'send_gate; exit 143' TERM
+      echo "gate: started $(date +%s)" > /tmp/gate.txt
+      ( env -i HOME=/root PATH="$PATH" LANG=C.UTF-8 timeout -k 30 100m scripts/local-checks.sh ) >> /tmp/gate.txt 2>&1 & p=$!
+      while kill -0 $p 2>/dev/null; do send_gate; sleep 30; done
+      rc=0; wait $p || rc=$?
+      [ $rc != 124 ] && [ $rc != 137 ] || echo "gate: the checks timed out after 100 minutes (exit $rc)" >> /tmp/gate.txt
       echo "sha=$(git rev-parse HEAD) exit=$rc" >> /tmp/gate.txt; probe_put /tmp/gate.txt gate.txt
       notifier_step > /tmp/notifier.txt 2>&1 || true; probe_put /tmp/notifier.txt notifier.txt
       exit $rc ;;

@@ -75,4 +75,20 @@ rc=0; OUT=silent.csv RUNTIMES=uring-fixed FAKE_SILENT=1 bash "$s" > out 2>&1 || 
 [ "$rc" = 1 ] && grep -q ',0,refused$' silent.csv || fail "a run without a result was accepted"
 rc=0; OUT=ok.csv bash "$s" > out 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "wrote over ok.csv"
 rc=0; OUT=x.csv RUNTIMES=nope bash "$s" > out 2>&1 || rc=$?; [ "$rc" = 2 ] || fail "unknown runtime: exit $rc"
+# configs/round3/skip: a listed setting is in no pair and not in "all"; an unlisted one is. The list in the repo holds glommio-preempt10us.
+grep -q '^glommio-knob|glommio-preempt10us|' "$root/configs/round3/skip" || fail "the skip list does not hold glommio-preempt10us"
+! grep -q 'preempt10us' bad.csv || fail "a listed setting was run: $(grep preempt10us bad.csv | head -2)"
+grep -q ',glommio-ring32,' bad.csv || fail "an unlisted glommio setting was skipped too"
+echo '# nothing is skipped' > none.skip
+OUT=noskip.csv RUNTIMES=glommio-knob SKIP_FILE="$tmp/none.skip" bash "$s" > out 2>&1 || fail "no skip file: $(tail -3 out)"
+grep -q ',glommio-preempt10us,' noskip.csv || fail "with an empty skip list, preempt10us is not run"
+printf 'glommio-knob|glommio-ring32|only ring32\n' > one.skip
+OUT=one.csv RUNTIMES=glommio-knob SKIP_FILE="$tmp/one.skip" bash "$s" > out 2>&1 || fail "one.skip: $(tail -3 out)"
+! grep -q ',glommio-ring32,' one.csv && grep -q ',glommio-preempt10us,' one.csv || fail "a skip list of one setting skipped the wrong ones"
+# A row for a setting that does not exist, or without a reason, stops the run before anything starts.
+for bad in 'glommio-knob|glommio-nope|a reason' 'glommio-knob|glommio-ring32|' 'compio-knob|glommio-ring32|wrong runtime'; do
+  printf '%s\n' "$bad" > bad.skip; before="$(wc -l < log)"; rc=0
+  OUT=badskip.csv RUNTIMES=glommio-knob SKIP_FILE="$tmp/bad.skip" bash "$s" > out 2>&1 || rc=$?
+  [ "$rc" = 2 ] && [ ! -e badskip.csv ] && [ "$(wc -l < log)" = "$before" ] || fail "bad skip row '$bad': exit $rc"
+done
 echo "ok: round3_combo_check"
