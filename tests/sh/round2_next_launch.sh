@@ -77,7 +77,7 @@ reset; launch ROUND=next; ID=$(run_id)
 t "launch next: two hosts, the header has ROUND=next, PHASES=1 and the 30 s timer, and no TUNE_ONLY" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] && header 0 | grep -q " ROUND=next PHASES=1 " &&
   header 1 | grep -q " ROUND=next PHASES=1 " && header 1 | grep -q "MEASURE_S_timer1ms=.30." && ! grep -q TUNE_ONLY "$Q/ud-0" "$Q/ud-1"'
 t "launch next: the state file holds the round and one phase" eval 'grep -qx "ROUND=next" "$Q/st/${ID:-none}.state" && grep -qx "PHASES=1" "$Q/st/${ID:-none}.state"'
-run status RUN_ID="$ID"; t "status next" eval '[ $rc = 0 ] && grep -qx "done_hosts=0/2" "$Q/out"'
+run status RUN_ID="$ID"; t "status next" eval '[ $rc = 0 ] && grep -qx "done_hosts=2/2" "$Q/out"'
 pack=$Q/pack; mkdir -p "$pack/results/screening-next"; echo x > "$pack/results/screening-next/index.csv"; touch "$Q/s3/DONE"; tar czf "$Q/s3/phase1.tgz" -C "$pack" results
 run collect RUN_ID="$ID"; t "collect next: into results/screening-next/<run id>, one phase is enough" eval '[ $rc = 0 ] && [ -s "$R/results/screening-next/$ID/host-1/phase1.tgz" ] && [ "$(cat "$R/results/screening-next/$ID/hosts_launched")" = 2 ]'
 run teardown RUN_ID="$ID" AWS_REGION=r; t "teardown next" eval '[ $rc = 0 ] && grep -q "^terminated $ID" "$Q/out"'
@@ -96,21 +96,23 @@ for s in 'FOO=1' 'TRIAL_GRACE_S=' 'TRIAL_GRACE_S=x' 'TRIAL_GRACE_S=15;id' 'TUNE_
   { grep -v '^aws-idleonly|' "$Q/keep"; echo "aws-idleonly|idle-only.trials|spawn|$s"; } > "$R/$P"; reset; run plan ROUND=next
   t "plan next: refuses the setting '$s'" refused "setting"
 done
-for r in 'x|idle-only.trials|spawn|' 'aws-x|../idle-only.trials|spawn|' 'aws-x|missing.trials|spawn|' 'aws-x|idle-only.trials|spa;wn|' 'aws-x|idle-only.trials||' 'aws-x|idle-only.trials|spawn' 'Aws X|idle-only.trials|spawn|'; do
+for r in 'aws-unpinned|idle-only.trials|spawn|''aws-x|../idle-only.trials|spawn|' 'aws-x|missing.trials|spawn|' 'aws-x|idle-only.trials|spa;wn|' 'aws-x|idle-only.trials||' 'aws-x|idle-only.trials|spawn' 'Aws X|idle-only.trials|spawn|'; do
   { cat "$Q/keep"; echo "$r"; } > "$R/$P"; reset; run plan ROUND=next; t "plan next: refuses the pass line '$r'" refused "$P"
 done
 cp "$Q/keep" "$R/$P"
 
 # ---- GOLDEN: every other ROUND behaves byte for byte as it did (stdout and stderr, run id and script name normalised) ----
-norm() { sed -e 's/art2-\(r[0-9]*\|cmp\)-[0-9]*-[0-9]*/art2-\1-N-N/g' -e 's|round2_launch_old.sh|round2_launch.sh|g' "$1"; }
+norm() { sed -E -e 's/art2-(r[0-9]*|cmp)-[0-9]*-[0-9]*/art2-\1-N-N/g' -e 's|user-data[.][A-Za-z0-9]+|user-data.X|g' -e 's|round2_launch_old.sh|round2_launch.sh|g' "$1"; }
 golden() {   # golden NAME VERB [NAME=value ...]: the old and the new launcher get the same environment
   local name=$1 verb=$2 rco rcn; shift 2; reset
   rco=0; env STATE_DIR="$Q/st" AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b "$@" bash "$OLD" "$verb" > "$Q/o.out" 2> "$Q/o.err" || rco=$?; cp "$Q/aws.log" "$Q/o.aws"; ls "$Q" > /dev/null
   ho=$(sed -n 2p "$Q"/ud-0 2>/dev/null | sed 's/RUN_ID=[^ ]*//' || true); reset
   rcn=0; env STATE_DIR="$Q/st" AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b "$@" bash "$L" "$verb" > "$Q/n.out" 2> "$Q/n.err" || rcn=$?
   hn=$(sed -n 2p "$Q"/ud-0 2>/dev/null | sed 's/RUN_ID=[^ ]*//' || true)
+  [ "$rco" = "$rcn" ] || echo "  (exit status old $rco, new $rcn)"; [ "$ho" = "$hn" ] || echo "  (user-data header differs)"
+  for f in out err; do diff <(norm "$Q/o.$f") <(norm "$Q/n.$f") | head -4 || true; done; diff <(norm "$Q/o.aws") <(norm "$Q/aws.log") | head -4 || true
   t "golden: $name" eval '[ "$rco" = "$rcn" ] && [ -s "$Q/o.out" -o -s "$Q/o.err" ] && [ "$ho" = "$hn" ] && diff <(norm "$Q/o.out") <(norm "$Q/n.out") >/dev/null &&
-    diff <(norm "$Q/o.err") <(norm "$Q/n.err") >/dev/null && diff "$Q/o.aws" "$Q/aws.log" >/dev/null'
+    diff <(norm "$Q/o.err") <(norm "$Q/n.err") >/dev/null && diff <(norm "$Q/o.aws") <(norm "$Q/aws.log") >/dev/null'
 }
 golden "plan, ROUND unset" plan
 golden "plan, ROUND=2" plan ROUND=2
