@@ -7,16 +7,16 @@ q=$(mktemp -d "${TMPDIR:-/tmp}/combos.XXXXXX"); trap 'rm -rf "$q"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 sha=0123456789abcdef0123456789abcdef01234567
 
-# 1. The dry run of `gate` and `combos`: both plans, the hours and dollars of both deadlines, under $2, and no aws call.
+# 1. The dry run of `gate` (120 min) and `combos` (180 min): both plans, the hours and dollars of both deadlines, within $2, and no aws call.
 mkdir -p "$q/no"; printf '#!/bin/sh\necho "$*" >> "%s"\nexit 99\n' "$q/aws-called" > "$q/no/aws"; chmod +x "$q/no/aws"
 out=$(unset CONFIRM_LAUNCH; PATH="$q/no:$PATH" HOURLY_USD=0.357 scripts/host_check.sh launch gate combos 2>&1) || fail "dry run: $out"
 [ ! -e "$q/aws-called" ] || fail "the dry run called aws: $(cat "$q/aws-called")"
 [ "$(grep -c '^DRY RUN' <<<"$out")" = 2 ] && [ "$(grep -c '^PLAN ' <<<"$out")" = 2 ] || fail "not two plans: $out"
-[ "$(grep -o 'max_run_min=[0-9]*' <<<"$out" | tr '\n' ' ')" = "max_run_min=90 max_run_min=180 " ] || fail "deadlines: $out"
+[ "$(grep -o 'max_run_min=[0-9]*' <<<"$out" | tr '\n' ' ')" = "max_run_min=120 max_run_min=180 " ] || fail "deadlines: $out"
 grep -qF 'combos: the host ends itself after 180 min = 3.0 h, at most $1.07' <<<"$out" || fail "no hours and dollars for combos: $out"
-grep -qF 'TOTAL: 2 host(s), 4.5 h, at most $1.61' <<<"$out" || fail "no total: $out"
-# The launcher's own caps (status ends a host that reaches its cap) stay under $2 together.
-sed -n 's/^PLAN .* cap=\$\([0-9.]*\) total.*/\1/p' <<<"$out" | awk '{s+=$1} END{exit !(NR==2 && s<2)}' || fail "the caps are not under \$2 together: $out"
+grep -qF 'TOTAL: 2 host(s), 5.0 h, at most $1.78' <<<"$out" || fail "no total: $out"
+# The launcher's own caps (status ends a host that reaches its cap) stay within $2 together: 0.8 and 1.2 since the gate got 120 min.
+sed -n 's/^PLAN .* cap=\$\([0-9.]*\) total.*/\1/p' <<<"$out" | awk '{s+=$1} END{exit !(NR==2 && s<=2)}' || fail "the caps are not within \$2 together: $out"
 
 # 2. A launch against a fake aws: the host is told 180 minutes and the check `combos`.
 URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
@@ -40,6 +40,7 @@ mkdir -p "$q"/{bin,s3,repo/configs/round1,repo/configs/round2,repo/configs/round
 few() { awk -F'|' '/^#/ || $0=="" || $3=="uring-fixed" || $1 ~ /^monoio-(base|pin1|sqpoll|coop|defer|legacy)$/' "$1" > "$q/repo/$1"; }
 few configs/round1/screening.trials; few configs/round2/trials
 awk -F'|' '$1=="monoio-knob" && $2 ~ /^monoio-(sqpoll|coop|defer|legacy)$/ && $3 ~ /^monoio-(sqpoll|coop|defer|legacy)$/' configs/round3/incompatible > "$q/repo/configs/round3/incompatible"
+echo '# the mock has no glommio, so nothing to skip' > "$q/repo/configs/round3/skip"
 # The fake binary refuses as the code (2) and the kernel (3) do. $q/accept: it takes everything. $q/cut: the deadline comes at that run.
 cat > "$q/fake" <<S
 #!/bin/bash
