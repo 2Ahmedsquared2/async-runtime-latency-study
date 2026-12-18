@@ -45,7 +45,7 @@ git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g con
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD)
 
 reset() { rm -f "$Q"/ud-* "$Q"/st/*.state; : > "$Q/aws.log"; }
-run() { local verb=$1; shift; rc=0; env STATE_DIR="$Q/st" "$@" bash "$L" "$verb" > "$Q/out" 2> "$Q/err" || rc=$?; }
+run() { local verb=$1; shift; rc=0; env STATE_DIR="$Q/st" "$@" bash "$L" "$verb" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 launch() { run launch AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes GIT_SHA="$SHA" "$@"; }
 run_id() { sed -n 's/^PLAN run_id=\([^ ]*\) .*/\1/p' "$Q/out"; }
 header() { sed -n 2p "$Q/ud-$1" 2>/dev/null || true; }
@@ -100,6 +100,31 @@ i=configs/screening-next/idle-only.trials
 for r in "aws-unpinned|$i|spawn|" 'aws-x|idle-only.trials|spawn|' "aws-x|configs/screening-next/../screening-next/idle-only.trials|spawn|" 'aws-x|configs/screening-next/missing.trials|spawn|' "aws-x|$i|spa;wn|" "aws-x|$i||" "aws-x|$i|spawn" "Aws X|$i|spawn|"; do
   { cat "$Q/keep"; echo "$r"; } > "$R/$P"; reset; run plan ROUND=next; t "plan next: refuses the pass line '$r'" refused "$P"
 done
+# One strict rule for a passes line, the same one in round2_user_data.sh (round2_next_host.sh has these lines too): blank or comment only when empty or the first
+# character is #; label aws-[a-z0-9-]+; a *.trials file of configs/screening-next; WORKLOADS from spawn wake timer1ms echo64; settings TRIAL_GRACE_S=<1 to 4 digits> and TUNE_ONLY=idle.
+# Each bad line is refused at plan and at launch, and nothing is started.
+bad_line() {
+  { cat "$Q/keep"; printf '%s\n' "$1"; } > "$R/$P"
+  reset; run plan ROUND=next; t "plan next: refuses the bad line '$1'" refused "^REFUSED: $P, "
+  reset; launch ROUND=next; t "launch next: refuses the bad line '$1', nothing started" eval 'refused "^REFUSED: $P, " &&[ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ]'
+}
+bad_line ' # retired: aws-old|configs/round1/screening.trials|spawn|TRIAL_GRACE_S=1x'
+bad_line '   '
+bad_line $'\t# a tab before the comment'
+bad_line ' '
+while IFS= read -r r; do bad_line "$r"; done <<EOF
+retired-x|$i|spawn|
+aws-|$i|spawn|
+aws-X|$i|spawn|
+aws-x|configs/round1/screening.trials|spawn|
+aws-x|configs/screening-next/passes|spawn|
+aws-x|$i|spawn foo|
+aws-x|$i|spawn  wake|
+aws-x|$i|spawn|TRIAL_GRACE_S=1x
+aws-x|$i|spawn|TRIAL_GRACE_S=12345
+aws-x|$i|spawn|TUNE_ONLY=idle FOO=1
+aws-x|$i|spawn|TUNE_ONLY=idle  TRIAL_GRACE_S=5
+EOF
 cp "$Q/keep" "$R/$P"
 
 # ---- GOLDEN: every other ROUND behaves byte for byte as it did (stdout and stderr, run id and script name normalised) ----
@@ -117,8 +142,15 @@ golden() {   # golden NAME VERB [NAME=value ...]: the old and the new launcher g
 }
 golden "plan, ROUND unset" plan
 golden "plan, ROUND=2" plan ROUND=2
-golden "plan, ROUND=1" plan ROUND=1
+golden "plan, ROUND=1 (refused: the made-up file names a binary the host does not build)" plan ROUND=1
+# The made-up ROUND=1 file above names an unbuilt binary on purpose, so a ROUND=1 plan or launch never got past it. These cases use a second ROUND=1 file without that line.
+cp "$R/configs/round1/screening.trials" "$Q/round1.unbuilt"; printf '%s\n' '# made up, built binaries only' "a|$B|tokio-knob|A=1" "b|$B|smol|" > "$R/configs/round1/screening.trials"
+golden "plan, ROUND=1, built binaries only" plan ROUND=1
 golden "plan, ROUND=1 with settings" plan ROUND=1 RUNS=3 HOSTS=3 MEASURE_S_timer1ms=7 PHASES=1 WORKLOADS="spawn wake"
+golden "launch, ROUND=1 with the default number of hosts" launch ROUND=1 PHASES=1 RUNS=1 WORKLOADS=spawn MEASURE_S=1 CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
+golden "launch, ROUND=1 and its user-data header" launch ROUND=1 PHASES=1 RUNS=1 HOSTS=2 WORKLOADS=spawn MEASURE_S=1 SEED=40 CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
+t "golden: the ROUND=1 launch above reached two user-data headers" eval '[ "$(ls "$Q" | grep -c ^ud-)" = 2 ] && [ "$(sed -n 2p "$Q"/ud-0 | grep -c " ROUND=1 ")" = 1 ]'
+cp "$Q/round1.unbuilt" "$R/configs/round1/screening.trials"
 golden "plan, ROUND=2 over the budget" plan ROUND=2 BUDGET_USD=1
 golden "plan, ROUND=3 (refused)" plan ROUND=3
 golden "plan, ROUND=4 (refused)" plan ROUND=4
@@ -127,7 +159,6 @@ golden "plan, ROUND=cmp (refused)" plan ROUND=cmp
 golden "launch, ROUND=cmp (refused)" launch ROUND=cmp CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
 golden "plan, bad ROUND" plan ROUND=6
 golden "plan, bad ROUND next2" plan ROUND=next2
-golden "launch, ROUND=1 and its user-data header" launch ROUND=1 PHASES=1 RUNS=1 HOSTS=2 WORKLOADS=spawn MEASURE_S=1 SEED=40 CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
 golden "launch, ROUND=2 and its user-data header" launch ROUND=2 RUNS=1 WORKLOADS=spawn MEASURE_S=1 CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
 golden "teardown, bad run id" teardown RUN_ID=art2-next-1-1x
 golden "usage" nothing
