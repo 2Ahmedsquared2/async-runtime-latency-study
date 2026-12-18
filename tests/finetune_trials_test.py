@@ -348,8 +348,11 @@ BASELINE = {"compio": 'compio-base|target/release/async-runtime-latency|compio-k
             "tokio": 'tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}',
             "uring": 'uring-base|target/release/async-runtime-latency|uring-fixed|ARL_KNOBS={"registered":false}'}
 BIN = "|target/release/async-runtime-latency|"
-BODY_CMP = [BASELINE["compio"], "compio-final" + BIN + 'compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}', BASELINE["glommio"], BASELINE["monoio"],
-            "monoio-final" + BIN + 'monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3}', BASELINE["smol"], "smol-final" + BIN + "smol|ARL_SMOL_PIN_CORE=3", BASELINE["tokio"], BASELINE["uring"]]
+TWIN = {"compio": BASELINE["compio"].replace("compio-base", "compio-aa", 1), "smol": BASELINE["smol"].replace("smol-base", "smol-aa", 1)}
+BODY_CMP = [BASELINE["compio"], "compio-final" + BIN + 'compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}', TWIN["compio"], BASELINE["glommio"], BASELINE["monoio"],
+            "monoio-final" + BIN + 'monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3}', BASELINE["smol"], "smol-final" + BIN + "smol|ARL_SMOL_PIN_CORE=3", TWIN["smol"], BASELINE["tokio"], BASELINE["uring"]]
+BODY_AA = [BASELINE["compio"], TWIN["compio"], BASELINE["smol"], TWIN["smol"]]
+CON_AA = ["# contrast: compio-aa|compio-base", "# contrast: smol-aa|smol-base"]
 CON_CMP = [f"# contrast: {x}" for x in (
     "compio-final|glommio-base", "compio-final|monoio-final", "compio-final|smol-final", "compio-final|tokio-base", "glommio-base|monoio-final", "glommio-base|smol-final",
     "glommio-base|tokio-base", "monoio-final|smol-final", "monoio-final|tokio-base", "smol-final|tokio-base",
@@ -370,13 +373,16 @@ class Cmp:
         try: ft.main(["make-comparison", "--round5-run", str(self.d / "r5"), "--out", str(self.out), "--decisions", str(self.dec), "--configs", str(self.cfg), *more])
         except SystemExit as e: self.code = e.code
         c = self.cap.readouterr(); self.said, self.err = c.out, c.err; self.text = self.out.read_text() if self.out.exists() else ""
-        self.body = [l for l in self.text.splitlines() if l and (not l.startswith("#") or l.startswith("# contrast: "))]; return self
+        self.body = [l for l in self.text.splitlines() if l and (not l.startswith("#") or l.startswith("# contrast: "))]
+        self.aa_file = self.out.parent / "aa.trials"; self.aa = self.aa_file.read_text() if self.aa_file.exists() else ""
+        self.aa_body = [l for l in self.aa.splitlines() if l and (not l.startswith("#") or l.startswith("# contrast: "))]; return self
 
 
 def test_the_comparison_has_the_base_and_the_final_setup_of_every_runtime_and_the_registered_contrasts(tmp_path, capsys):
     c = Cmp(tmp_path, capsys).go()
     assert c.code == 0, c.err
     assert c.body == BODY_CMP + CON_CMP
+    assert c.aa_body == BODY_AA + CON_AA      # the twins are scored outside the Holm family, in a file of their own
     why = c.dec.read_text()      # one line per runtime says which file decided it
     assert "- compio: round 5 run: compio-best, score 0.500" in why
     assert "- smol: round4/decisions.md: smol-all" in why and "- tokio: round4/decisions.md: its defaults" in why and "- monoio: round5/decisions.md: monoio-best-pin-core-3" in why
@@ -404,6 +410,7 @@ def test_compio_stays_at_its_defaults_when_no_setup_of_round_5_beats_them(tmp_pa
         "glommio-base|tokio-base", "monoio-final|smol-final", "monoio-final|tokio-base", "smol-final|tokio-base", "compio-base|monoio-base", "compio-base|smol-base",
         "glommio-base|monoio-base", "glommio-base|smol-base", "monoio-base|smol-base", "monoio-base|tokio-base", "smol-base|tokio-base", "monoio-final|monoio-base", "smol-final|smol-base")]
     assert "compio-final" not in c.text
+    assert c.aa_body == BODY_AA + CON_AA and TWIN["compio"] in c.body
 
 
 def test_a_trial_the_decisions_name_and_no_file_has_is_refused(tmp_path, capsys):
@@ -416,6 +423,8 @@ def test_the_comparison_never_overwrites_a_file(tmp_path, capsys):
     c = Cmp(tmp_path, capsys); c.out.parent.mkdir(); c.out.write_text("old\n")
     c.go(); assert c.code == 2 and "exists" in c.err and c.out.read_text() == "old\n" and not c.dec.exists()
     c.out.unlink(); c.dec.write_text("old\n"); c.go(); assert c.code == 2 and c.dec.read_text() == "old\n" and not c.out.exists()
+    c.dec.unlink(); (c.out.parent / "aa.trials").write_text("old\n"); c.go()
+    assert c.code == 2 and "aa.trials" in c.err and (c.out.parent / "aa.trials").read_text() == "old\n" and not c.out.exists() and not c.dec.exists()
 
 
 @pytest.mark.parametrize("old, new", [
@@ -423,6 +432,7 @@ def test_the_comparison_never_overwrites_a_file(tmp_path, capsys):
     ("# contrast: smol-final|smol-base", "# contrast: smol-final|uring-base"), ("uring-base|" + REL, "uring-other|" + REL)])
 def test_check_comparison_refuses_another_shape(tmp_path, capsys, old, new):
     c = Cmp(tmp_path, capsys).go(); assert c.code == 0 and old in c.text; f = tmp_path / "x"
+    (tmp_path / "aa.trials").write_text(c.aa)
     f.write_text(c.text); ft.main(["check", "comparison", str(f)])
     f.write_text(c.text.replace(old, new))
     with pytest.raises(SystemExit) as e: ft.main(["check", "comparison", str(f)])
@@ -433,3 +443,59 @@ def test_two_stops_and_keeps_lines_for_one_runtime_in_a_file_are_refused(tmp_pat
     c = Cmp(tmp_path, capsys)
     p = c.cfg / "round4" / "decisions.md"; p.write_text(p.read_text() + "- smol: smol-all: again, so smol stops and keeps smol-all\n")
     c.go(); assert c.code == 2 and "smol" in c.err and "twice" in c.err and "round4/decisions.md" in c.err and not c.out.exists() and not c.dec.exists()
+
+
+# --- the A/A twins (A7): compio-aa and smol-aa are copies of their bases under another name, scored outside the Holm family ---
+def check_cmp(c, tmp, text=None, aa=None):
+    """Run check comparison on the made file (or changed text) with the aa.trials beside it (or changed text; None = no file)."""
+    d = tmp / "chk"; d.mkdir(exist_ok=True); f = d / "trials"; f.write_text(c.text if text is None else text)
+    if aa is not None: (d / "aa.trials").write_text(aa)
+    return ft.main(["check", "comparison", str(f)])
+
+
+def refused_cmp(c, tmp, why, **kw):
+    c.cap.readouterr()
+    with pytest.raises(SystemExit) as e: check_cmp(c, tmp, **kw)
+    assert e.value.code == 2 and why in c.cap.readouterr().err
+    if (tmp / "chk" / "aa.trials").exists(): (tmp / "chk" / "aa.trials").unlink()
+
+
+def test_the_twins_follow_their_base_and_final_lines_and_aa_trials_holds_the_two_pairs(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0, c.err
+    names = [l.split("|")[0] for l in c.text.splitlines() if l and not l.startswith("#")]
+    assert names[:3] == ["compio-base", "compio-final", "compio-aa"] and names.index("smol-aa") == names.index("smol-final") + 1
+    assert not any("-aa|" in l and l.startswith("# contrast") for l in c.text.splitlines())
+    check_cmp(c, tmp_path, aa=c.aa)
+
+
+def test_check_comparison_accepts_a_comparison_without_final_lines_but_with_twins(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys, r=R().set("compio-best", 1.2).set("compio-best-event-interval-153", 1.3).set("compio-best-event-interval-362", 1.1)).go()
+    assert c.code == 0, c.err; check_cmp(c, tmp_path, aa=c.aa)
+
+
+def test_a_twin_that_differs_from_its_base_in_more_than_the_name_is_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0
+    refused_cmp(c, tmp_path, "compio-aa", text=c.text.replace(TWIN["compio"], TWIN["compio"].replace("ARL_KNOBS={}", 'ARL_KNOBS={"pin_core":3}')), aa=c.aa)
+    refused_cmp(c, tmp_path, "smol-aa", text=c.text.replace(TWIN["smol"], TWIN["smol"] + "ARL_X=1"), aa=c.aa)
+
+
+def test_a_twin_of_another_runtime_or_a_missing_twin_is_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0
+    tok = BASELINE["tokio"].replace("tokio-base", "tokio-aa", 1)
+    refused_cmp(c, tmp_path, "tokio-aa", text=c.text.replace(BASELINE["tokio"] + "\n", BASELINE["tokio"] + "\n" + tok + "\n"), aa=c.aa)
+    refused_cmp(c, tmp_path, "smol-aa", text=c.text.replace(TWIN["smol"] + "\n", ""), aa=c.aa)
+    refused_cmp(c, tmp_path, "compio-aa", text=c.text.replace(TWIN["compio"] + "\n", ""), aa=c.aa)
+
+
+def test_an_aa_contrast_in_the_main_file_is_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0
+    refused_cmp(c, tmp_path, "compio-aa|compio-base", text=c.text + "# contrast: compio-aa|compio-base\n", aa=c.aa)
+
+
+def test_a_missing_or_mismatched_aa_trials_is_refused(tmp_path, capsys):
+    c = Cmp(tmp_path, capsys).go(); assert c.code == 0
+    refused_cmp(c, tmp_path, "aa.trials")
+    refused_cmp(c, tmp_path, "aa.trials", aa=c.aa.replace("# contrast: smol-aa|smol-base\n", ""))
+    refused_cmp(c, tmp_path, "aa.trials", aa=c.aa.replace(TWIN["smol"], TWIN["smol"] + "ARL_X=1"))
+    refused_cmp(c, tmp_path, "aa.trials", aa=c.aa.replace("compio-aa|compio-base", "compio-base|compio-aa"))
+    refused_cmp(c, tmp_path, "aa.trials", aa="")

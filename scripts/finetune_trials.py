@@ -236,7 +236,8 @@ def stops_of(f):
 def make_comparison(a):
     """A runtime that round 5 ran takes its best setup there. Any other takes what the newest decisions file says it "stops and keeps": that trial of the round
     before, or its defaults. One with no such line (glommio, the raw ring) stops the file: no defaults are assumed, its rounds have to run first."""
-    for f in (a.out, a.decisions):
+    aa_file = os.path.join(os.path.dirname(os.path.abspath(a.out)), "aa.trials")
+    for f in (a.out, a.decisions, aa_file):
         if os.path.exists(f): die(f"{f} exists; move it away first, so that an old file is never taken for a new one")
     if os.path.abspath(a.out) == os.path.abspath(a.decisions): die("--out and --decisions are one file")
     cfg = a.configs or os.path.join(r3.ROOT, "configs"); at = lambda *p: os.path.join(cfg, *p); used = []
@@ -265,21 +266,23 @@ def make_comparison(a):
         print("\n".join(l for s in final for l in line(s) or [f"{s}-base: its defaults"]))
         die(f"{', '.join(missing)}: no \"stops and keeps\" line in {', '.join(os.path.relpath(f, cfg) for f, _ in looked)} and no final setup from a run, so its feedback rounds "
             f"have to run first; no defaults are assumed. Nothing is written.")
-    body = [l for s in (*r4.RUNTIMES, r4.RAW) for l in [base[s].raw, *line(s)]]
+    body = [l for s in (*r4.RUNTIMES, r4.RAW) for l in [base[s].raw, *line(s), *([r4.twin(base[s])] if s in r4.AA else [])]]
     want = r4.pairs({s: f"{s}-final" if final[s] else f"{s}-base" for s in r4.RUNTIMES})
     sha = []
     for label, f in used:
         with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")
     made = ["Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.", *sha]; fin = [f"{s}: {why[s]}" for s in why]
     out = "\n".join([f"# {l}" for l in ["Comparison trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *fin]] + body + [f"# contrast: {x}" for x in want]) + "\n"
-    check_comparison(out, "the file made", known)
+    aa = r4.aa_text(r3.bases(r3.parse(out, "the file made"), "the file made"))
+    check_comparison(out, "the file made", known, aa)
     with open(a.decisions, "x") as fh: fh.write("\n".join(["# Decisions: finetune_trials.py make-comparison", "", *(f"- {l}" for l in made + fin), ""]) + "\n")
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "x") as fh: fh.write(out)
-    print("\n".join([*fin, f"{a.out}: {len(r4.active(out))} trials, {len(want)} contrasts"]))
+    with open(aa_file, "x") as fh: fh.write(aa)
+    print("\n".join([*fin, f"{a.out}: {len(r4.active(out))} trials, {len(want)} contrasts", f"{aa_file}: {len(r4.active(aa))} trials, {len(r4.AA)} contrasts, scored outside the Holm family"]))
 
 
-def check_comparison(text, where, known): r4.check("comparison", text, where, known)
+def check_comparison(text, where, known, aa=None): r4.check("comparison", text, where, known, aa)
 
 
 def main(argv):
@@ -294,7 +297,7 @@ def main(argv):
         m.add_argument("--round4-trials"); m.add_argument("--round3-run"); m.add_argument("--round4-run")
     a = p.parse_args(argv)
     if a.verb == "make-comparison": return make_comparison(a)
-    if a.verb == "check" and a.kind == "comparison": return check_comparison(r3.read(a.file), a.file, r3.known(r3.KNOWN))
+    if a.verb == "check" and a.kind == "comparison": return check_comparison(r3.read(a.file), a.file, r3.known(r3.KNOWN), r4.aa_beside(a.file))
     need = {"make-round4": ("round3_run", "round3_trials"), "make-round5": ("round3_trials", "round4_run", "round4_trials"), "check": ("round3_trials",)}[a.verb]
     for k in need:
         if not getattr(a, k): die(f"--{k.replace('_', '-')} is needed")
