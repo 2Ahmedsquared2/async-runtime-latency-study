@@ -126,10 +126,7 @@ impl Runtime {
             let mut ev = [libc::epoll_event { events: 0, u64: 0 }; 1];
             if epoll_pwait2(epfd, &mut ev, 0) < 0 {
                 let e = std::io::Error::last_os_error();
-                return Err(match e.raw_os_error() {
-                    Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => format!("NOT RUN: epoll_pwait2 is not available on this host: {e}"),
-                    _ => format!("mini: epoll_pwait2 probe: {e}"),
-                });
+                return Err(pwait2_probe_failure(e.raw_os_error().unwrap_or(0), &e.to_string()));
             }
         }
         Ok(rt)
@@ -180,8 +177,9 @@ impl Runtime {
             }
             self.fire_timers();
             let idle = c.sh.ready.lock().unwrap().is_empty();
-            // With an event interval, a busy queue is served I/O by the counter above, not after every batch.
-            if tn.event_interval.is_some() && !idle && !c.cfg.busy_poll { continue; }
+            // With an event interval, a busy queue is served I/O by the counter above, not after every
+            // batch. This holds under never_park too: that switch only removes the blocking wait.
+            if tn.event_interval.is_some() && !idle { continue; }
             if idle && !c.cfg.busy_poll && tn.spin_us > 0 && self.spin(Duration::from_micros(tn.spin_us)) { since_io = 0; continue; }
             let p = if !idle || c.cfg.busy_poll { Park::Millis(0) } else { mini_knobs::park(tn.timer, self.next_timer_in()) };
             self.poll_io(p);
@@ -271,6 +269,19 @@ impl Drop for Runtime {
         unsafe { libc::close(self.core.epfd); libc::close(self.core.sh.efd); if let Some(t) = self.core.tfd { libc::close(t); } }
     }
 }
+
+/// The message for a failed `epoll_pwait2` probe. ENOSYS (kernel before 5.11), EPERM (a seccomp
+/// filter) and EINVAL (a kernel that reads the call differently) mean this host cannot run the
+/// setting: "NOT RUN", which `main` turns into exit 3. Anything else is a failure.
+pub fn pwait2_probe_failure(errno: i32, text: &str) -> String {
+    match errno {
+        libc::ENOSYS | libc::EPERM | libc::EINVAL => format!("NOT RUN: epoll_pwait2 is not available on this host: {text}"),
+        _ => format!("mini: epoll_pwait2 probe: {text}"),
+    }
+}
+
+// The raw call hands the kernel a `libc::timespec`; the kernel reads a 64-bit `__kernel_timespec`.
+const _: () = assert!(std::mem::size_of::<libc::timespec>() == 16, "epoll_pwait2 needs a 64-bit time_t");
 
 /// `epoll_wait` with a nanosecond timeout. glibc has `epoll_pwait2` only on gnu, so this is the raw
 /// syscall (no signal mask). -1 and errno on an error, as `epoll_wait`.

@@ -215,6 +215,27 @@ fn knob_event_interval_polls_io_once_per_n_task_polls() {
 }
 
 #[test]
+fn knob_event_interval_acts_under_never_park() {
+    // never_park only removes the blocking wait; the interval still decides how often I/O is polled.
+    let r = knob(r#"{"never_park":true,"event_interval":61}"#);
+    r.block_on(async { mini::spawn(yield_n(1000)).await });
+    let s = r.stats();
+    assert!(s.io_polls <= s.polls / 61 + 3, "{s:?}");
+}
+
+#[test]
+fn probe_failure_maps_missing_syscall_errnos_to_not_run() {
+    for errno in [libc::ENOSYS, libc::EPERM, libc::EINVAL] {
+        let m = mini::pwait2_probe_failure(errno, "x");
+        assert!(m.starts_with("NOT RUN"), "errno {errno}: {m}");
+    }
+    for errno in [libc::EFAULT, libc::EBADF, libc::ENOMEM] {
+        let m = mini::pwait2_probe_failure(errno, "x");
+        assert!(!m.starts_with("NOT RUN"), "errno {errno} is a bug, not a missing syscall: {m}");
+    }
+}
+
+#[test]
 fn knob_event_interval_still_serves_io_while_the_queue_never_empties() {
     with_timeout(20, || knob(r#"{"event_interval":61}"#).block_on(async {
         let ev = std::sync::Arc::new(event_listener::Event::new());
