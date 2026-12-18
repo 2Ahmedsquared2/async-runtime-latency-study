@@ -107,3 +107,24 @@ def test_only_labels_keeps_other_labels_out_and_the_numbers_the_same(tmp_path):
     one = subprocess.run([sys.executable, VERDICT, f, "--trials", tf, "--workloads", "spawn", "--only-labels", "L1"], capture_output=True, text=True).stdout
     assert "| L2 |" in both and "| L2 |" not in one
     assert [l for l in both.splitlines() if l.startswith("| L1 |")] == [l for l in one.splitlines() if l.startswith("| L1 |")]
+
+
+def test_a_host_named_folder_above_the_run_does_not_pool_the_hosts(tmp_path):
+    base = tmp_path / "host-9-old"; base.mkdir()
+    run, out = str(base / "run"), str(tmp_path / "out"); os.mkdir(run); make_run(run)
+    o = score(run, make_root(str(tmp_path / "root")), out)
+    assert o.returncode == 0, o.stderr
+    s = open(f"{out}/SUMMARY.md").read()
+    for h in ("index-host0.csv", "index-host1.csv"): assert f"| aws-aa | {h} | glommio-knob | glommio-aa | echo64 | 6 |" in s, h
+    assert "index-host9.csv" not in s
+
+
+def test_an_index_line_without_a_comma_stops_with_a_plain_error(tmp_path):
+    run, out = str(tmp_path / "run"), str(tmp_path / "out"); os.mkdir(run); make_run(run)
+    tgz = os.path.join(run, "host-0", "phase1.tgz"); name = "results/screening-next/index.csv"
+    with tarfile.open(tgz) as t: body = t.extractfile(name).read()
+    data = body + b"garbage\n"
+    with tarfile.open(tgz, "w:gz") as t:
+        ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+    o = score(run, make_root(str(tmp_path / "root")), out)
+    assert o.returncode != 0 and "Traceback" not in o.stderr and "index.csv" in o.stderr

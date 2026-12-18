@@ -42,7 +42,9 @@ def main(a):
     if not idx: sys.exit(f"error: no index.csv under {run}/unpacked")
     have = set()
     for f in idx:
-        for ln in open(f).read().splitlines()[1:]: have.add(ln.split(",")[1])
+        for ln in open(f).read().splitlines()[1:]:
+            if "," not in ln: sys.exit(f"error: {f}: line without a comma: {ln[:60]}")
+            have.add(ln.split(",")[1])
     for label, _, _ in passes:
         if label not in have: print(f"warning: pass {label} has no rows in {run}", file=sys.stderr)
     os.makedirs(out, exist_ok=True)
@@ -54,7 +56,7 @@ def main(a):
         sys.stderr.write("".join(l + "\n" for l in r.stderr.splitlines() if l.startswith("warning")))
     with tempfile.TemporaryDirectory() as t:   # screening_next_summary reads index-host<i>.csv files from one folder
         for f in idx:
-            h = re.search(r"host-(\d+)", f)[1]; p = os.path.join(t, f"index-host{h}.csv")
+            h = re.match(r"host-(\d+)/", os.path.relpath(f, os.path.join(run, "unpacked")))[1]; p = os.path.join(t, f"index-host{h}.csv")
             with open(p, "a") as o, open(f) as i: o.write(i.read() if not os.path.exists(p) or not os.path.getsize(p) else "".join(i.readlines()[1:]))
         with open(os.path.join(out, "SUMMARY.md"), "w") as fh: fh.write(screening_next_summary.report(t))
     print(f"scored {len(passes)} pass(es) of {run}: {out}/<label>/VERDICTS.md and {out}/SUMMARY.md")
