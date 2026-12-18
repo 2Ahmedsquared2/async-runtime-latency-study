@@ -178,8 +178,7 @@ golden "plan, ROUND=2 over the budget" plan ROUND=2 BUDGET_USD=1
 golden "plan, ROUND=3 (refused)" plan ROUND=3
 golden "plan, ROUND=4 (refused)" plan ROUND=4
 golden "plan, ROUND=5 (refused)" plan ROUND=5
-golden "plan, ROUND=cmp (refused)" plan ROUND=cmp
-golden "launch, ROUND=cmp (refused)" launch ROUND=cmp CONFIRM_LAUNCH=yes GIT_SHA="$SHA"
+# ROUND=cmp is no longer refused, so it is no golden case of the old launcher; tests/sh/round3_launch.sh covers it
 golden "plan, bad ROUND" plan ROUND=6
 golden "plan, bad ROUND next2" plan ROUND=next2
 golden "launch, ROUND=2 and its user-data header" launch ROUND=2 RUNS=1 WORKLOADS=spawn MEASURE_S=1 CONFIRM_LAUNCH=yes GIT_SHA="$SHA"

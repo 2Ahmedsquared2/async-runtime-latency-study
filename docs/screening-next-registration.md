@@ -147,7 +147,7 @@ status in `DONE`; a run that hangs is recorded as `FAILED` and the passes go on.
 
 The run id is `art2-rnext-<time>-<pid>` (2026-12-18). It starts `art2-r` because the upload permission of a host is limited to
 keys that start `art2-r`; an id such as `art2-next-...` fails its first upload. It cannot collide with a past round, whose ids
-are `art2-r1-` to `art2-r5-`, and the launcher refuses any other form at `status`, `collect` and `teardown`.
+are `art2-r1-` to `art2-r5-` and `art2-rcmp-`, and the launcher refuses any other form at `status`, `collect` and `teardown`.
 
 The estimate of the plan is a lower bound (builds and per-run overhead are not counted): 22 trials, 9310 s per host, about 2.6 h,
 and `est_cost_usd=1.85` for the two hosts together at the placeholder rate of $0.357/h. The cap is `BUDGET_USD` (default 15, in

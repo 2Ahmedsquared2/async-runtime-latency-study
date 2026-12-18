@@ -12,15 +12,13 @@
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials, 3, 4 and 5 = configs/round<N>/trials, cmp = configs/comparison/trials),
 #      rounds 3, 4 and 5 have registered numbers instead of the defaults here (registered, below), and a trials file that
-#      scripts/round3_trials.py (round 3), scripts/finetune_trials.py (4, 5) or scripts/round4_trials.py (cmp) must pass; plan and launch of cmp are refused for now; with cmp, host i gets SEED+i, so each host has its own order
+#      scripts/round3_trials.py (round 3), scripts/finetune_trials.py (4, 5, cmp) must pass; with cmp, host i gets SEED+i, so each host has its own order
 #      ROUND1_REPORT, ROUND2_REPORT (launch of round 3 only): the committed VERDICTS.md of each round, as a path in the repository. The trials file and
 #      configs/round3/decisions.md must be what scripts/round3_trials.py make writes from them
 #      ROUND3_RUN (launch of round 4), ROUND4_RUN (launch of round 5): the folder of the run before it, collected and with its report; the trials file and
 #      decisions.md must be what scripts/finetune_trials.py writes from it and the trials files of the rounds before (docs/feedback-rounds.md).
-#      ROUND1_RUN to ROUND4_RUN (launch of cmp, refused for now): the folder of each run before it, collected and with its report. The trials file and
-#      decisions.md beside it must be what scripts/round4_trials.py writes from them; the decisions list has the sha256 of each file it read.
-#      cmp: leave ROUND3_RUN or ROUND4_RUN out when there was no such round. After a round that failed: FAILED_ROUND=N and
-#      FAILED_RUNS="<run> <run>", or one run and FAILED_OPENED=yes when a result of it was opened before it was launched again
+#      ROUND5_RUN (launch of cmp): the folder of the run of round 5, collected and with its report. The trials file and decisions.md beside it
+#      must be what scripts/finetune_trials.py make-comparison --round5-run writes (scripts/finetune_trials.py check comparison checks the file) from it. Its run ids start art2-rcmp- (the host role uploads only under art2-r*).
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -40,10 +38,7 @@ INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
 # A launch stops at such a line unless the registration page names it (as_registered).
 DEVIATIONS=""
 registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration, round $ROUND: $1=${!1} (registered: $2)"$'\n'; }
-case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp)
-  echo "REFUSED: the comparison (cmp) cannot be started yet, because its final setups still follow the older rule and not docs/feedback-rounds.md (see \"Comparison\" there); collect, status and teardown of a run that exists still work." >&2; exit 1 ;;
-esac
-case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345])
+case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   n=10; [ "$ROUND" != cmp ] || n=30
   registered RUNS $n; registered PHASES 2; registered HOSTS 2; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
@@ -82,17 +77,18 @@ env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-(r[1-5]|cmp|rnext)-[0-9]+-[0-9]+'; }   # rnext, not next: the host role may upload only under art2-r*
+check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext)-[0-9]+-[0-9]+'; }   # rnext and rcmp, not next and cmp: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-5]|cmp|next)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
-  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=cmp ;;
+  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=rcmp ;;
     next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=rnext ;; esac
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
   case $ROUND in 3) MAKER=scripts/round3_trials.py MAKE=make KIND="" CHECK_MORE=() ;; 5) CHECK_MORE+=(--round4-trials configs/round4/trials) ;;
-    cmp) MAKER=scripts/round4_trials.py MAKE=make-comparison KIND=comparison CHECK_MORE=() ;; esac; }
+    cmp) MAKER=scripts/finetune_trials.py MAKE=make-comparison KIND=comparison CHECK_MORE=() ;; esac
+  CHECKER=$MAKER; }
 # Rounds 3, 4 and cmp: the trials file is written after the rounds before it are read, and the report needs its contrasts.
-trials_ready() { local why name="round $ROUND" py=$MAKER after="the rounds before it"; [ "$ROUND" != 3 ] || after="rounds 1 and 2"; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
+trials_ready() { local why name="round $ROUND" py=$MAKER chk=$CHECKER after="the rounds before it"; [ "$ROUND" != 3 ] || after="rounds 1 and 2"; [ "$ROUND" != cmp ] || name="the comparison (cmp)"
   no() { echo "REFUSED: $1" >&2; exit 1; }
   [ -f "$TRIALS" ] || no "$name has no trials file yet: write it with $py after $after are read ($TRIALS)"
   why=$(awk -F'|' '/^# contrast: / {sub(/^# contrast: /, ""); c[++k]=$0; next} $1=="" || /^#/ {next} {on[$1]; n++}
@@ -101,8 +97,8 @@ trials_ready() { local why name="round $ROUND" py=$MAKER after="the rounds befor
       for(i=1;i<=k;i++) { if(split(c[i],p,"|")!=2) {print "a contrast that is not <trial>|<reference trial>: " c[i]; exit}
         for(j=1;j<=2;j++) if(!(p[j] in on)) {print "a contrast with a name that is not an active trial: " p[j]; exit} } }' "$TRIALS")
   [ -z "$why" ] || no "$TRIALS has $why"
-  [ -f $py ] || no "$py is not there, and it has to check $TRIALS"
-  python3 $py check $KIND "$TRIALS" ${CHECK_MORE[@]+"${CHECK_MORE[@]}"} >&2 || no "$py does not pass $TRIALS"; }
+  [ -f $chk ] || no "$chk is not there, and it has to check $TRIALS"
+  python3 $chk check $KIND "$TRIALS" ${CHECK_MORE[@]+"${CHECK_MORE[@]}"} >&2 || no "$chk does not pass $TRIALS"; }
 # Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
 # decides what is measured is the same here and there. Then the page of that commit has every DEVIATION line as a line of its own.
 as_registered() { local f v n runs page=docs/round3-registration.md line more=($DECISIONS); FROM=()
@@ -114,17 +110,11 @@ as_registered() { local f v n runs page=docs/round3-registration.md line more=($
     v=ROUND$((ROUND-1))_RUN; [ -n "${!v:-}" ] || no "set $v to the folder of that run"
     FROM=(--round3-trials configs/round3/trials --round$((ROUND-1))-run "${!v}"); more+=($MAKER scripts/round4_trials.py configs/round3/trials)
     [ "$ROUND" = 4 ] || { FROM+=(--round4-trials configs/round4/trials); more+=(configs/round4/trials); }
-  else
-    more+=($MAKER)
-    for n in 1 2 3 4; do v=ROUND${n}_RUN; [ $n != "$ROUND" ] || break
-      if [ -z "${!v:-}" ]; then [ "$ROUND" = cmp ] || no "set $v to the folder of that run"; continue; fi   # cmp: the script knows which rounds it needs
-      FROM+=(--round$n-run "${!v}"); [ $n -lt 3 ] || more+=(configs/round$n/trials)
-    done
-    if [ "$ROUND" = cmp ]; then
-      [ -z "${FAILED_ROUND:-}" ] || FROM+=(--failed-round "$FAILED_ROUND")
-      IFS=' ' read -r -a runs <<<"${FAILED_RUNS:-}"; for f in ${runs[@]+"${runs[@]}"}; do FROM+=(--failed-run "$f"); done
-      [ "${FAILED_OPENED:-no}" != yes ] || FROM+=(--result-opened)
-    fi
+  else   # cmp: the run of round 5 (compio's last round); the other runtimes' final setups come from the decisions lists of rounds 3 to 5
+    v=ROUND5_RUN; [ -n "${!v:-}" ] || no "set $v to the folder of that run"
+    FROM=(--round5-run "${!v}"); more+=($MAKER scripts/round4_trials.py configs/round3/trials configs/round4/trials configs/round5/trials)
+    for f in configs/round{3,4,5}/decisions.md; do   # read only where there is one, here or in GIT_SHA
+      if [ -e "$f" ] || git cat-file -e "$GIT_SHA:$f" 2>/dev/null; then more+=("$f"); fi; done
   fi
   for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
     scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do
