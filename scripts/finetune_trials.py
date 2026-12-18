@@ -194,7 +194,7 @@ def make(a):
             fin.append(f"{s}: {top.name}: no new value is left and the middle setup has been measured, so {s} stops and keeps {top.name}{extra}"); continue
         new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb), *((f"{s}-best-{tag}", {**middle, k: x}) for tag, k, x in ex)]
         body += [b.raw, *(r3.line(name, b, c) for name, c in new)]; want += [f"{name}|{b.name}" for name, _ in new]
-        fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}; best so far {top.name}{extra}")
+        fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}{'; widened (A2 to A4): ' + ', '.join(f'{k[1]} {x}' for _, k, x in ex) if ex else ''}; best so far {top.name}{extra}")
     sha = []
     for label, f in used:
         with open(f, "rb") as fh: sha.append(f"{label}: sha256 {hashlib.sha256(fh.read()).hexdigest()}")
