@@ -94,6 +94,25 @@ def neighbours(rt, middle, tested):
     return sorted(set(out))
 
 
+# --- the widened search: amendments A2 to A4 of docs/round3-registration.md (approved 2026-12-17, after round 1, before any result of round 2) ---
+# A2: a setup that changes tokio's scheduler class to current_thread: the numbers that apply there are swept from their defaults by the halfway rule above.
+CLASS_DEFAULTS = {("knob", "event_interval"): 61, ("knob", "global_queue_interval"): 31}      # tokio docs for Builder, not re-checked for the locked version
+# A3: a setting BETTER on both hosts in one runtime, tried once on the best setup of every other runtime that accepts it (src/adapters.rs): smol's pin core 3.
+TRANSFERS = [(("knob", "pin_core"), "3", ("compio-knob", "monoio-knob", "glommio-knob", "uring-fixed"))]
+# A4: significant on both hosts in some cell, below the margin and WORSE in no cell of round 1 or 2: monoio's defer_taskrun (round 2: wake 0.91, both hosts).
+NEAR = [("monoio-knob", ("knob", "defer_taskrun"), "true")]
+
+
+def extras(rt, middle, tested):
+    """[(name part, setting, value text)] added to the neighbours of a middle setup in round 4. middle: {setting: value text}, tested: as for neighbours."""
+    out, tag = [], lambda k: k[1].lower().replace("_", "-")
+    if rt == "tokio-knob" and middle.get(("knob", "flavor")) == '"current_thread"':
+        for k, default in CLASS_DEFAULTS.items():
+            if k not in middle: out += [(f"{tag(k)}-{x}", k, str(x)) for _, x in neighbours(rt, {k: str(default)}, tested)]
+    fixed = [(k, x) for k, x, rts in TRANSFERS if rt in rts] + [(k, x) for r, k, x in NEAR if r == rt]
+    return out + [(f"{tag(k)}-{x}" if k[1] == "pin_core" else tag(k), k, x) for k, x in sorted(fixed) if k not in middle]
+
+
 def clash(rt, c, known):
     """Why a setup cannot be run, or "". A value no trial has is judged through its setting: sqpoll_idle_ms 10 is held to what sqpoll_idle_ms 100 was."""
     ks = {k for k, x in c.items() if x is not None}; ch = r3.settings(known)
@@ -123,7 +142,9 @@ def check(kind, text, where, earlier):
             if p is None: die(f"{where}: {name} is not a trial of {kind}: it is {s}-base, {s}-best{', ' + s + '-combined' if kind == 'round5' else ''} or a neighbour of one")
             diff = [k for k in {*c, *ch[p]} if c.get(k) != ch[p].get(k)]
             if len(diff) != 1: die(f"{where}: {name} must differ from {p} in exactly one setting, not {len(diff)}")
-            k = diff[0]; lim = TABLE.get((rt, *k)); x = num(k[0], c.get(k)); seen = tv.get(k, set()) | {num(k[0], ch[p].get(k))}
+            k = diff[0]
+            if kind == "round4" and p == f"{s}-best" and any(name == f"{p}-{tag}" and (k, c.get(k)) == (k2, x2) for tag, k2, x2 in extras(rt, ch[p], tv)): continue      # A2 to A4
+            lim = TABLE.get((rt, *k)); x = num(k[0], c.get(k)); seen = tv.get(k, set()) | {num(k[0], ch[p].get(k))}
             if lim is None or x is None or x in lim.special: die(f"{where}: {name}: {k[1]} is not a number that gets new values")
             if x in seen: die(f"{where}: {name}: the value {x} of {k[1]} is already tested")
             if (lim.lo is not None and x < lim.lo) or (lim.hi is not None and x > lim.hi) or (lim.pow2 and x & (x - 1)): die(f"{where}: {name}: {x} is outside what {k[1]} allows")
@@ -168,9 +189,10 @@ def make(a):
                 if combined == topc: combined = None
             else: extra = f"; {s}-best cannot be picked, so {top.name} takes its place and nothing is combined"
         middle = combined or topc; parent = "combined" if combined else "best"; nb = neighbours(rt, middle, tested_values(allt, rt))
-        if not nb and (rt, tuple(sorted((k, x) for k, x in middle.items() if x is not None))) in measured:
+        ex = [] if r5 else [e for e in extras(rt, middle, tested_values(allt, rt)) if not clash(rt, {**middle, e[1]: e[2]}, known)]      # A2 to A4, round 4 only; one that cannot be combined with the middle setup is left out
+        if not nb and not ex and (rt, tuple(sorted((k, x) for k, x in middle.items() if x is not None))) in measured:
             fin.append(f"{s}: {top.name}: no new value is left and the middle setup has been measured, so {s} stops and keeps {top.name}{extra}"); continue
-        new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb)]
+        new = [(f"{s}-best", topc), *([(f"{s}-combined", combined)] if combined else []), *((f"{s}-{parent}-{k[1].lower().replace('_', '-')}-{x}", {**middle, k: str(x)}) for k, x in nb), *((f"{s}-best-{tag}", {**middle, k: x}) for tag, k, x in ex)]
         body += [b.raw, *(r3.line(name, b, c) for name, c in new)]; want += [f"{name}|{b.name}" for name, _ in new]
         fin.append(f"{s}: {len(nb)} new values around {parent}{' (' + ', '.join(f'{k[1]} {x}' for k, x in nb) + ')' if nb else ''}; best so far {top.name}{extra}")
     sha = []
