@@ -27,6 +27,7 @@ def read_run(d, n, trials, used):
         for p in (1, 2):
             if not os.path.exists(os.path.join(d, h, f"phase{p}.tgz")): die(f"round {n}: {h} has no phase{p}.tgz, so the run is not complete")
             u = os.path.join(d, "unpacked", h, f"phase{p}", "results", f"round{n}"); rows = {}
+            if not os.path.isfile(os.path.join(u, "index.csv")): die(f"round {n}: {h} phase{p}: collected but not unpacked ({u} has no index.csv); run scripts/round2_all.sh on {d} first")
             with open(os.path.join(u, "index.csv"), newline="") as fh:
                 for r in csv.DictReader(fh):
                     where = f"round {n} {h} phase{p} index.csv"

@@ -81,10 +81,11 @@ boot() {
 }
 # collected PHASES: what the launcher's collect makes of the mock bucket: finished, partial or the exit status.
 mkdir -p "$q/col/.round2"; cp -R scripts "$q/col/"
+COLLECT_ID=art2-r1-1-1
 collected() {
-  local rc=0 out="$q/col/results/round1/r"; rm -rf "$q/col/results"
-  printf 'RUN_ID=r\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=%s\n' "$1" > "$q/col/.round2/r.state"
-  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=r STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 || rc=$?
+  local rc=0 out="$q/col/results/round1/$COLLECT_ID"; rm -rf "$q/col/results"   # collect refuses a run id the launcher would not write
+  printf 'RUN_ID=%s\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=%s\n' "$COLLECT_ID" "$1" > "$q/col/.round2/$COLLECT_ID.state"
+  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=$COLLECT_ID STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 || rc=$?
   if [ $rc = 0 ] && [ -s "$out/host-0/phase1.tgz" ]; then echo finished; elif [ $rc = 2 ] && [ ! -e "$out/host-0" ]; then echo partial; else echo "exit $rc"; fi
 }
 ran() { grep -Eq "$1" "$q/host/cmds"; }
@@ -251,7 +252,7 @@ env Q="$q" PATH="$q/bin:$PATH" SYSFS="$q/sysfs" ISOLATED_CPUS=1-3,33 PIN_CPUS=1-
 # B17: one key per trial, trials/<label>/<trial>/<workload>/rep<n>.json. Runs from before the fix have a longer key: collect still brings them.
 host; [ -s "$q/host/s3/trials/aws-unpinned/tokio-base/spawn/rep1.json" ] && [ ! -e "$q/host/s3/trials/results" ] || fail "B17: trial keys: $(cd "$q/host/s3" && find trials -type f | tr '\n' ' ')"
 old=trials/results/round1/aws-unpinned/tokio-base/spawn/rep1.json; mkdir -p "$(dirname "$q/host/s3/$old")"; echo '{}' > "$q/host/s3/$old"
-[ "$(collected 1)" = finished ] && [ -s "$q/col/results/round1/r/host-0/$old" ] || fail "B17: collect lost a trial with the old key"
+[ "$(collected 1)" = finished ] && [ -s "$q/col/results/round1/$COLLECT_ID/host-0/$old" ] || fail "B17: collect lost a trial with the old key"
 
 # B18: the log, which cloud-init copies to the console output, has no bucket name and no run id. Both boots.
 leak() { grep -E 's3://|amazonaws|(RESULTS_BUCKET|RUN_ID)=' "$q/host/log" | head -2; }
@@ -282,10 +283,11 @@ for c in 3:round3 4:round4 5:round5 cmp:comparison; do
   done_is 0 && grep -qx "results/$dir/index.csv" <<< "$part1" && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "round $r: two boots: $(why)"
   [ "$(tar xzOf "$q/host/s3/phase2.tgz" "results/$dir/index.csv" 2>/dev/null | grep -cE "^$dir,aws-(un)?pinned,tokio-(base|$dir),")" = 4 ] || fail "round $r: rows of both phases and both of its trials"
   [ -s "$q/host/s3/trials/aws-pinned/tokio-$dir/spawn/rep1.json" ] && tar tzf "$q/host/s3/partial.tgz" | grep -qx "results/$dir/tune.txt\|results/$dir/status.txt" || fail "round $r: trial uploads: $(cd "$q/host/s3" && find . -type f | tr '\n' ' ')"
-  printf 'RUN_ID=art2-x\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=%s\nPHASES=2\n' "$r" > "$q/col/.round2/art2-x.state"
-  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=art2-x STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 &&
-    bash "$q/col/scripts/round2_all.sh" "results/$dir/art2-x" >> "$q/col/log" 2>&1 || fail "round $r: collect and report: $(tail -3 "$q/col/log")"
-  for l in aws-unpinned aws-pinned; do grep -q "^| $l | tokio-$dir | tokio-base | spawn | 1/1 " "$q/col/results/$dir/art2-x/report/VERDICTS.md" 2>/dev/null || fail "round $r: $l is not in the report"; done
+  rid=art2-r$r-1-1   # the round in the id: art2-r3-1-1 ... art2-rcmp-1-1
+  printf 'RUN_ID=%s\nSTART=1\nHOSTS=1\nHOURLY_USD=1\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=%s\nPHASES=2\n' "$rid" "$r" > "$q/col/.round2/$rid.state"
+  env Q="$q" PATH="$q/bin:$PATH" RUN_ID=$rid STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 &&
+    bash "$q/col/scripts/round2_all.sh" "results/$dir/$rid" >> "$q/col/log" 2>&1 || fail "round $r: collect and report: $(tail -3 "$q/col/log")"
+  for l in aws-unpinned aws-pinned; do grep -q "^| $l | tokio-$dir | tokio-base | spawn | 1/1 " "$q/col/results/$dir/$rid/report/VERDICTS.md" 2>/dev/null || fail "round $r: $l is not in the report"; done
 done
 # A ROUND the host does not know, or none at all: nothing is measured, the log says why, and the host goes down with DONE.
 for r in 7 '' 'cmp2'; do
