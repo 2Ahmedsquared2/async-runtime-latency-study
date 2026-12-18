@@ -194,6 +194,9 @@ t "B12 teardown takes an art2-rcmp- run id (the comparison) and ends only that r
 reset; touch "$Q/lookup_fails"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5
 t "B12 teardown with a valid run-id still fails when the lookup fails" eval '[ $rc = 1 ] && says "DISCOVERY FAILED"'
 
+reset; run collect RUN_ID=x
+t "B12 collect refuses a wildcard from the state file, as status does: no download, no folder" eval '[ $rc = 64 ] && no_aws && [ ! -e "$Q/repo/results/round2" ]'
+
 cp "$Q/st/x.state" "$Q/outside.state"
 reset; run collect RUN_ID=../outside
 t "B12 collect reads no state file outside STATE_DIR" eval '[ $rc = 64 ] && no_aws'

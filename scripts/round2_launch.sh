@@ -280,7 +280,7 @@ case "$VERB" in
     echo "done_hosts=$done_n/$HOSTS"
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
-    load_state; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
+    load_state; check_run_id; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
     echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"
     for ((i=0; i<HOSTS; i++)); do
