@@ -37,6 +37,8 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
             "pinned" if v.is_boolean() => {}
             "pinned_cores" if v.is_u64() => {}
             "cfg" if v.is_string() => {}
+            // Applied by the caller through `block_on_driven`; read by `worker_driven`. Multi-thread only.
+            "worker_driven" if v.is_boolean() && s.get("flavor").and_then(Value::as_str) == Some("multi_thread") => {}
             "nodelay" if v.is_boolean() => {} // applied by the echo workload (workloads::NODELAY)
             "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }
@@ -69,6 +71,43 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
         });
     }
     b.enable_all().build().map_err(|e| e.to_string())
+}
+
+/// Whether the measuring future runs on a runtime worker (`"worker_driven": true`) instead of in
+/// `block_on` on the calling thread, which is not a worker of a multi-thread runtime. Default false.
+pub fn worker_driven(settings: &serde_json::Map<String, Value>) -> Result<bool, String> {
+    match settings.get("worker_driven") {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(format!("worker_driven: expected a bool, got {v}")),
+    }
+}
+
+static DRIVEN_THREAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Name of the thread the last worker-driven future started on, for the output record.
+pub fn last_driven_thread() -> Option<String> {
+    DRIVEN_THREAD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Run `f` to completion. With `worker` false this is exactly `rt.block_on(f)`. With `worker` true,
+/// `f` is spawned onto the runtime and awaited, so it runs on a worker thread: its own spawns then
+/// go to the worker's local queue (other workers may still steal them), instead of every spawn
+/// going through the remote (inject) queue and a cross-thread unpark. A panic in `f` is re-raised here.
+pub fn block_on_driven<F>(rt: &tokio::runtime::Runtime, worker: bool, f: F) -> F::Output
+where F: std::future::Future + Send + 'static, F::Output: Send + 'static {
+    if !worker { return rt.block_on(f); }
+    let joined = rt.block_on(async move {
+        tokio::spawn(async move {
+            *DRIVEN_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = std::thread::current().name().map(str::to_owned);
+            f.await
+        }).await
+    });
+    match joined {
+        Ok(v) => v,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => panic!("worker-driven task ended without a result: {e}"),
+    }
 }
 
 /// How the config pins threads, for the output record. For `pinned_cores: 1`
