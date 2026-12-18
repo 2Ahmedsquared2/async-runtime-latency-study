@@ -13,7 +13,7 @@ fn run(slack: &str, rt: &str) -> (std::process::Output, std::path::PathBuf) {
 #[test]
 fn bad_values_are_refused() {
     // 0 means "reset to the default 50 us" to the kernel; it would measure the baseline under a knob name.
-    for bad in ["0", "abc", "-1", "1.5", ""] {
+    for bad in ["0", "abc", "-1", "1.5", "", "2147483648", "4294967297"] {
         let (o, _) = run(bad, "tokio-mt");
         assert_eq!(o.status.code(), Some(2), "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
         assert!(String::from_utf8_lossy(&o.stderr).contains("ARL_TIMER_SLACK_NS"), "{bad:?}");

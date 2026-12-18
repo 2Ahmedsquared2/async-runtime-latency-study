@@ -19,7 +19,7 @@ pub enum TimerMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tuning {
     pub timer: TimerMode,
-    /// `prctl(PR_SET_TIMERSLACK)` for the runtime thread, in ns.
+    /// `prctl(PR_SET_TIMERSLACK)` on the thread that creates the runtime (later threads inherit it), in ns.
     pub slack_ns: Option<u64>,
     /// Poll I/O after every N task polls (and when idle); `None` polls after every batch.
     pub event_interval: Option<u32>,
@@ -29,6 +29,13 @@ pub struct Tuning {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parsed { pub tuning: Tuning, pub pin_core: Option<usize>, pub cached_wakers: bool, pub never_park: bool }
+
+/// Upper bounds: a value past one is a typo, and would make the switch act as another one
+/// (a huge `spin_us` is `never_park`, a huge `event_interval` never polls I/O).
+pub const SPIN_US_MAX: u64 = 1_000_000;
+pub const EVENT_INTERVAL_MAX: u64 = 65_536;
+/// `CPU_SETSIZE`: `core_affinity` panics on a core at or above it.
+pub const PIN_CORE_MAX: u64 = 1023;
 
 const KEYS: [&str; 7] = ["timer", "timer_slack_ns", "event_interval", "spin_us", "pin_core", "cached_wakers", "never_park"];
 
@@ -50,10 +57,13 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         None => TimerMode::Base,
         Some(v) => match v.as_str() { Some("builtin") => TimerMode::Base, Some("pwait2") => TimerMode::Pwait2, Some("timerfd") => TimerMode::Timerfd, _ => return Err(bad("timer", v)) },
     };
-    let event_interval = match pos("event_interval")? { None => None, Some(n) => Some(u32::try_from(n).map_err(|_| format!("event_interval {n} exceeds u32"))?) };
-    let pin_core = match pos("pin_core")? { None => None, Some(c) => Some(usize::try_from(c).map_err(|_| format!("pin_core {c} too large"))?) };
+    let capped = |key: &str, max: u64| -> Result<Option<u64>, String> {
+        match pos(key)? { Some(n) if n > max => Err(format!("{key} {n} is above the limit {max}")), v => Ok(v) }
+    };
+    let event_interval = capped("event_interval", EVENT_INTERVAL_MAX)?.map(|n| n as u32);
+    let pin_core = capped("pin_core", PIN_CORE_MAX)?.map(|c| c as usize);
     let p = Parsed {
-        tuning: Tuning { timer, slack_ns: pos("timer_slack_ns")?, event_interval, spin_us: pos("spin_us")?.unwrap_or(0) },
+        tuning: Tuning { timer, slack_ns: capped("timer_slack_ns", crate::slack::MAX_NS)?, event_interval, spin_us: capped("spin_us", SPIN_US_MAX)?.unwrap_or(0) },
         pin_core, cached_wakers: flag("cached_wakers")?, never_park: flag("never_park")?,
     };
     // A switch that cannot act must not look like one that did.
@@ -121,6 +131,20 @@ mod tests {
             r#"{"event_interval":4294967296}"#, "[]", "not json"] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn values_above_their_caps_are_refused_and_the_caps_themselves_pass() {
+        assert!(parse(&format!(r#"{{"spin_us":{}}}"#, SPIN_US_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"spin_us":{}}}"#, SPIN_US_MAX + 1)).unwrap_err().contains("spin_us"));
+        assert!(parse(&format!(r#"{{"event_interval":{}}}"#, EVENT_INTERVAL_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"event_interval":{}}}"#, EVENT_INTERVAL_MAX + 1)).unwrap_err().contains("event_interval"));
+        assert!(parse(&format!(r#"{{"timer_slack_ns":{}}}"#, crate::slack::MAX_NS)).is_ok());
+        assert!(parse(&format!(r#"{{"timer_slack_ns":{}}}"#, crate::slack::MAX_NS + 1)).unwrap_err().contains("timer_slack_ns"));
+        // The truncating case from the review: 2^32 + 1 would read back from prctl as 1.
+        assert!(parse(r#"{"timer_slack_ns":4294967297}"#).is_err());
+        assert!(parse(&format!(r#"{{"pin_core":{}}}"#, PIN_CORE_MAX)).is_ok());
+        assert!(parse(&format!(r#"{{"pin_core":{}}}"#, PIN_CORE_MAX + 1)).unwrap_err().contains("pin_core"));
     }
 
     #[test]

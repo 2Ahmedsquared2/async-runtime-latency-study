@@ -3,11 +3,15 @@
 //! threads. It is per thread and inherited by threads created afterwards, so it is set once in
 //! `main` before any runtime starts. Linux only.
 
+/// Largest slack accepted: `prctl` returns a C int, so a larger value would read back truncated
+/// (4294967297 as 1) and the output would record a slack the kernel did not use.
+pub const MAX_NS: u64 = i32::MAX as u64;
+
 /// Parse `ARL_TIMER_SLACK_NS`. 0 is refused: the kernel reads it as "reset to the default".
 pub fn parse(raw: &str) -> Result<u64, String> {
     match raw.trim().parse::<u64>() {
-        Ok(n) if n > 0 => Ok(n),
-        _ => Err(format!("ARL_TIMER_SLACK_NS: want a positive integer of nanoseconds, got {raw:?}")),
+        Ok(n) if (1..=MAX_NS).contains(&n) => Ok(n),
+        _ => Err(format!("ARL_TIMER_SLACK_NS: want 1 to 2147483647 nanoseconds, got {raw:?}")),
     }
 }
 
@@ -20,6 +24,9 @@ pub fn apply(ns: u64) -> Result<u64, String> {
     // SAFETY: as above; the return value is the slack in ns.
     let got = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };
     if got < 0 { return Err(format!("PR_GET_TIMERSLACK: {}", std::io::Error::last_os_error())); }
+    // The kernel keeps no more than it was given unless the thread has a real-time policy, where it
+    // ignores the setting; either way the recorded value must be the one in force.
+    if got as u64 != ns { return Err(format!("PR_GET_TIMERSLACK read back {got}, not the {ns} that was set")); }
     Ok(got as u64)
 }
 
@@ -33,7 +40,8 @@ mod tests {
     fn parse_accepts_positive_integers_only() {
         assert_eq!(parse("1"), Ok(1));
         assert_eq!(parse(" 50000 "), Ok(50_000));
-        for bad in ["0", "", "-1", "1.5", "x"] { assert!(parse(bad).is_err(), "{bad:?}"); }
+        assert_eq!(parse("2147483647"), Ok(2_147_483_647));
+        for bad in ["0", "", "-1", "1.5", "x", "2147483648", "4294967297"] { assert!(parse(bad).is_err(), "{bad:?}"); }
     }
     #[cfg(target_os = "linux")]
     #[test]
