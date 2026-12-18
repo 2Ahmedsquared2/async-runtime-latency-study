@@ -358,7 +358,8 @@ every claim allowed with A7 was allowed without it.
 - **Price.** Forecast, not a rule: 12 configurations at about 1.19 h each plus the raw pair, about 14.5-14.7 h per host, about
   $5.2 per host at $0.357 per hour, **about $15.5-15.8 for three hosts**, inside the $20 Ahmed set for the comparison.
 - **Registered numbers for `ROUND=cmp`: `HOSTS` 3 and `BUDGET_USD` 20.** These are the registered values of this round, written as
-  numbers here, not a deviation from it.
+  numbers here, not a deviation from it, so the "Deviation line" point above no longer applies to them; it still applies to
+  any other value that differs from what this page registers.
 - **How the A/A contrasts are scored (a decision the root manager made on Ahmed's behalf on 2026-12-18, under his standing order).**
   The two A/A contrasts (`compio-aa` against `compio-base`, `smol-aa` against `smol-base`) are in a second trials-format file,
   `configs/comparison/aa.trials`, which holds the two bases, the two twins and the 2 contrasts. It is scored by its own run of
