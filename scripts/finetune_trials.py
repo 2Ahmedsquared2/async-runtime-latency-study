@@ -99,7 +99,8 @@ def neighbours(rt, middle, tested):
 CLASS_DEFAULTS = {("knob", "event_interval"): 61, ("knob", "global_queue_interval"): 31}      # tokio docs for Builder, not re-checked for the locked version
 # A3: a setting BETTER on both hosts in one runtime, tried once on the best setup of every other runtime that accepts it (src/adapters.rs): smol's pin core 3.
 TRANSFERS = [(("knob", "pin_core"), "3", ("compio-knob", "monoio-knob", "glommio-knob", "uring-fixed"))]
-# A4: significant on both hosts in some cell, below the margin and WORSE in no cell of round 1 or 2: monoio's defer_taskrun (round 2: wake 0.91, both hosts).
+# A4: significant on both hosts in some cell, below the margin and WORSE in no cell of round 1 or in the art2-r2 run (the first ROUND=2 launch): monoio's defer_taskrun
+# (art2-r2: wake 0.91, both hosts). A side trial: it is measured and shown, and never enters a final setup (see side_names).
 NEAR = [("monoio-knob", ("knob", "defer_taskrun"), "true")]
 
 
@@ -111,6 +112,11 @@ def extras(rt, middle, tested):
             if k not in middle: out += [(f"{tag(k)}-{x}", k, str(x)) for _, x in neighbours(rt, {k: str(default)}, tested)]
     fixed = [(k, x) for k, x, rts in TRANSFERS if rt in rts] + [(k, x) for r, k, x in NEAR if r == rt]
     return out + [(f"{tag(k)}-{x}" if k[1] == "pin_core" else tag(k), k, x) for k, x in sorted(fixed) if k not in middle]
+
+
+def side_names(rt, s):
+    """The A4 trials of a runtime (short name s): measured and shown, never picked, never combined, never in a round 5 setup."""
+    return {f"{s}-best-{k[1].lower().replace('_', '-')}" for r, k, x in NEAR if r == rt}
 
 
 def clash(rt, c, known):
@@ -137,6 +143,10 @@ def check(kind, text, where, earlier):
             if clash(rt, c, known): die(f"{where}: {name}: {clash(rt, c, known)}")
             if name in middles:
                 if any(x is not None and (k, x) not in texts for k, x in c.items()): die(f"{where}: {name} holds a value that no trial so far has")
+                if kind == "round5":
+                    prev = earlier[-1]; pb = r3.bases(prev, "round 4")[rt]; was = r3.changes(prev[f"{s}-best"], pb) if f"{s}-best" in prev else {}
+                    for r, k, x in NEAR:
+                        if r == rt and c.get(k) == x and was.get(k) != x: die(f"{where}: {name} holds {k[1]} {x}, a side trial (A4) that never enters a final setup")
                 continue
             p = next((m for m in sorted(middles) if name.startswith(m + "-") and m in ch), None)
             if p is None: die(f"{where}: {name} is not a trial of {kind}: it is {s}-base, {s}-best{', ' + s + '-combined' if kind == 'round5' else ''} or a neighbour of one")
@@ -153,7 +163,8 @@ def check(kind, text, where, earlier):
     if sorted(r4.links(text)) != want: die(f"{where}: the contrasts are not the registered ones: every trial against its base")
 
 
-def note(r, top):
+def note(r, top, side=()):
+    if r.name in side: return "side trial, never kept"
     if r.score is None: return "no score: a cell has fewer than 5 runs, so it cannot be picked"
     if r.worse: return "cannot be picked: WORSE than the defaults on both hosts in " + ", ".join(f"{w} {lb}" for lb, w in r.worse)
     return "best" if r.name == top else ""
@@ -173,9 +184,9 @@ def make(a):
     measured = {(t.rt, tuple(sorted((k, x) for k, x in r3.changes(t, bk[t.rt]).items() if x is not None))) for ts in allt for t in ts.values()}
     body, want, dec, fin = [], [], [], []
     for rt, b in sorted(base.items(), key=lambda kv: kv[1].name):
-        s = r4.short(b); rank = ranked(res, rt, b.name); top = rank[0]
+        s = r4.short(b); side = side_names(rt, s) if r5 else set(); rank = [r for r in ranked(res, rt, b.name) if r.name not in side]; top = rank[0]
         dec += [f"## {s}", "", "| setup | score | note |", "|---|---|---|", f"| {b.name} | 1.000 | defaults |",
-                *(f"| {r.name} | {'-' if r.score is None else format(r.score, '.3f')} | {note(r, top.name)} |" for r in sorted(res.values(), key=lambda r: r.name) if r.rt == rt), ""]
+                *(f"| {r.name} | {'-' if r.score is None else format(r.score, '.3f')} | {note(r, top.name, side)} |" for r in sorted(res.values(), key=lambda r: r.name) if r.rt == rt), ""]
         if top.name == b.name: fin.append(f"{s}: defaults: the defaults are best, so {s} stops and keeps its defaults"); continue
         topc = r3.changes(cur[top.name], b); combined, parent, extra = None, "best", ""
         if r5:

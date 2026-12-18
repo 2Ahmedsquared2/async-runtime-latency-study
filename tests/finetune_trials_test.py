@@ -319,3 +319,21 @@ def test_round_4_holds_the_widened_candidates_and_check_takes_them(tmp_path, cap
     ft.main(["check", "round4", str(out), "--round3-trials", str(t3)])
     bad = tmp_path / "bad"; bad.write_text(out.read_text().replace('"pin_core":3', '"pin_core":2'))
     refused(lambda: ft.main(["check", "round4", str(bad), "--round3-trials", str(t3)]), capsys, "pin_core")
+
+
+def test_a4_is_a_side_trial_it_scores_best_and_is_still_not_kept_and_round_5_refuses_it_as_a_pick(tmp_path, capsys):
+    t3 = tmp_path / "t3"; t3.write_text(T3X); write_run(tmp_path / "r3", 3, T3X, R().set("monoio-all", .7))
+    t4, dec4 = tmp_path / "t4", tmp_path / "d4.md"
+    ft.main(["make-round4", "--round3-run", str(tmp_path / "r3"), "--round3-trials", str(t3), "--out", str(t4), "--decisions", str(dec4)])
+    assert "monoio-best-defer-taskrun" in t4.read_text()
+    write_run(tmp_path / "r4", 4, t4.read_text(), R().set("monoio-best", .7).set("monoio-best-defer-taskrun", .5).set("monoio-best-pin-core-3", .9))
+    out5, dec5 = tmp_path / "o5", tmp_path / "d5.md"
+    ft.main(["make-round5", "--round3-trials", str(t3), "--round4-trials", str(t4), "--round4-run", str(tmp_path / "r4"), "--out", str(out5), "--decisions", str(dec5)])
+    d = dec5.read_text()
+    assert "monoio: monoio-best: no new value is left" in d and "keeps monoio-best" in d and "defer" not in d.split("monoio: ")[1].splitlines()[0]
+    assert "| monoio-best-defer-taskrun | 0.500 | side trial, never kept |" in d and "| monoio-best | 0.700 | best |" in d
+    assert not out5.exists() or "defer_taskrun" not in out5.read_text()
+    bad = tmp_path / "bad5"
+    bad.write_text("\n".join([lnk("monoio-base", "monoio-knob"), lnk("monoio-best", "monoio-knob", timer="timerfd", defer_taskrun=True),
+                              "# contrast: monoio-best|monoio-base"]) + "\n")
+    refused(lambda: ft.main(["check", "round5", str(bad), "--round3-trials", str(t3), "--round4-trials", str(t4)]), capsys, "monoio-best", "side trial")
