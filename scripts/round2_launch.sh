@@ -19,6 +19,7 @@
 #      decisions.md must be what scripts/finetune_trials.py writes from it and the trials files of the rounds before (docs/feedback-rounds.md).
 #      ROUND5_RUN (launch of cmp): the folder of the run of round 5, collected and with its report. The trials file and decisions.md beside it
 #      must be what scripts/finetune_trials.py make-comparison --round5-run writes (scripts/finetune_trials.py check comparison checks the file) from it. Its run ids start art2-rcmp- (the host role uploads only under art2-r*).
+#      cmp registers HOSTS 3 and BUDGET_USD 20, and needs configs/comparison/aa.trials (the A/A twins, written beside the trials file) as well.
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -33,14 +34,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
-INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; BUDGET_USD=${BUDGET_USD:-15}
+INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp) ;; *) BUDGET_USD=${BUDGET_USD:-15} ;; esac   # plan and launch of cmp take 20 from `registered` below
 # A number of the registration: used when NAME is not set, and named (after the checks below) when NAME is set to something else.
 # A launch stops at such a line unless the registration page names it (as_registered).
 DEVIATIONS=""
 registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration, round $ROUND: $1=${!1} (registered: $2)"$'\n'; }
 case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   n=10; [ "$ROUND" != cmp ] || n=30
-  registered RUNS $n; registered PHASES 2; registered HOSTS 2; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
+  h=2; [ "$ROUND" != cmp ] || { h=3; registered BUDGET_USD 20; }   # cmp: 3 hosts (the A/A twins), $20 for the ~14.5 h forecast
+  registered RUNS $n; registered PHASES 2; registered HOSTS $h; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
 esac
 # next: the passes of configs/screening-next/passes, two hosts and the 30 s timer unless said otherwise
@@ -80,7 +82,7 @@ load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STA
 check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext)-[0-9]+-[0-9]+'; }   # rnext and rcmp, not next and cmp: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-5]|cmp|next)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
-  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; RID=rcmp ;;
+  case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; AA=configs/comparison/aa.trials; RID=rcmp ;;
     next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=rnext ;; esac
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
@@ -97,6 +99,7 @@ trials_ready() { local why name="round $ROUND" py=$MAKER chk=$CHECKER after="the
       for(i=1;i<=k;i++) { if(split(c[i],p,"|")!=2) {print "a contrast that is not <trial>|<reference trial>: " c[i]; exit}
         for(j=1;j<=2;j++) if(!(p[j] in on)) {print "a contrast with a name that is not an active trial: " p[j]; exit} } }' "$TRIALS")
   [ -z "$why" ] || no "$TRIALS has $why"
+  [ "$ROUND" != cmp ] || [ -f "$AA" ] || no "$name has no $AA yet: $py $MAKE writes it beside $TRIALS"
   [ -f $chk ] || no "$chk is not there, and it has to check $TRIALS"
   python3 $chk check $KIND "$TRIALS" ${CHECK_MORE[@]+"${CHECK_MORE[@]}"} >&2 || no "$chk does not pass $TRIALS"; }
 # Rounds 3, 4 and cmp, before the first aws call. The host measures the files of GIT_SHA, not the ones checked above, so each one that
@@ -116,6 +119,7 @@ as_registered() { local f v n runs page=docs/round3-registration.md line more=($
     for f in configs/round{3,4,5}/decisions.md; do   # read only where there is one, here or in GIT_SHA
       if [ -e "$f" ] || git cat-file -e "$GIT_SHA:$f" 2>/dev/null; then more+=("$f"); fi; done
   fi
+  [ "$ROUND" != cmp ] || more+=("$AA")
   for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
     scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
