@@ -21,6 +21,9 @@
 #      decisions.md beside it must be what scripts/round4_trials.py writes from them; the decisions list has the sha256 of each file it read.
 #      cmp: leave ROUND3_RUN or ROUND4_RUN out when there was no such round. After a round that failed: FAILED_ROUND=N and
 #      FAILED_RUNS="<run> <run>", or one run and FAILED_OPENED=yes when a result of it was opened before it was launched again
+#      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
+#      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
+#      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
 #      PHASES (2; 1 = unpinned only, no reboot), MAX_RUN_MIN (on-box deadline, at most the budget's),
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;

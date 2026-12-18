@@ -41,10 +41,7 @@ the loop ran on, so a result file shows where it ran. Without the setting nothin
 
 ## Not done here
 
-No host has run it. No launcher can run these files yet: `scripts/round2_launch.sh` and `scripts/round2_user_data.sh` pick the trials file
-from `ROUND` only (a fixed table, `configs/round$ROUND/trials`) and ignore any path passed in, so a `TRIALS=` setting is dropped
-without a word. Running a file from `configs/screening-next/` needs a launcher change and its mock-host test, which come in a
-follow-up PR.
+No host has run it. How it is launched is under "Launching the passes" at the end of this page.
 
 # Additions of 2026-12-18 (all exploratory)
 
@@ -85,10 +82,10 @@ was opened. Each of these is exploratory and has no frozen test plan.
   <https://docs.kernel.org/virt/guest-halt-polling.html>, <https://docs.kernel.org/admin-guide/pm/cpuidle.html>.
 - How the pass is meant to run: on a fresh host, no isolation, `PIN_CPUS` set to **all** CPUs of the host for the tune only, and
   not passed to `knob_sweep.sh`, so threads are not pinned. The label is its own (`aws-idleonly`). Compare it with the same
-  host's `aws-unpinned` pass (which runs before) and its `aws-pinned` pass: what it can say is how much of the gap between the two
-  an idle-state change alone gets, with pass order still confounded.
-- Not done: no launcher phase runs it yet. `round2_user_data.sh` has two phases (unpinned, then a reboot and pinned); a third
-  phase or a flag there is a change to the launcher and its mock-host test, and is left to the PR that launches this pass.
+  host's `aws-unpinned` pass, which runs just before it with the idle states still on: that is the idle-only baseline. What it can
+  say is how much of round 1's unpinned-to-pinned gap an idle-state change alone gets, with pass order still confounded
+  (`aws-idleonly` always runs second, after the host has been busy for hours).
+- Launched by `ROUND=next` (see "Launching the passes"), as the last pass on the host, after `aws-unpinned`.
   Whether the host exposes idle states at all is shown by `idle_states_off=` in `tune.txt`; if it reads `0 of 0` the pass is void.
 
 ## Idea 7: glommio `preempt_timer_us` 100 and 1000, echo64 only
@@ -103,3 +100,41 @@ was opened. Each of these is exploratory and has no frozen test plan.
 - Timeout: `knob_sweep.sh` already stops a run after warm-up + measure + `TRIAL_GRACE_S` (default 60 s), records it as `FAILED` in
   `status.txt` and goes on, so no new timeout is needed. If 100 us hangs, that costs 60 s a run; set `TRIAL_GRACE_S=15` for this pass.
   A hang is a result: it is counted and reported, not dropped.
+
+## Launching the passes
+
+Registered 2026-12-18, before any host ran it. The passes run from `configs/screening-next/passes`, one line each:
+`label|trials file|WORKLOADS|settings`, the trials file as a path from the repository root. The settings field takes only
+`TRIAL_GRACE_S=<seconds>` and `TUNE_ONLY=idle`; anything else is refused by the launcher and by the host.
+
+| label | trials | workloads | settings |
+|---|---|---|---|
+| `aws-next-tokio` | `screening.trials` | spawn wake timer1ms echo64 | |
+| `aws-next-compio` | `compio-event-interval.trials` | spawn | |
+| `aws-next-glommio` | `glommio-preempt.trials` | echo64 | `TRIAL_GRACE_S=15` |
+| `aws-unpinned` | `idle-only.trials` | spawn wake timer1ms echo64 | |
+| `aws-idleonly` | `idle-only.trials` | spawn wake timer1ms echo64 | `TUNE_ONLY=idle` |
+
+`aws-unpinned` and `aws-idleonly` run the same trials file on the same host, one after the other, and idle states are still on in
+`aws-unpinned`. So the idle-only baseline is the `aws-unpinned` pass of that host, run just before the tune. The comparison is
+within one host and with the pass order confounded, as above.
+
+Run it with the plan first, then the launch:
+
+```
+ROUND=next scripts/round2_launch.sh plan
+CONFIRM_LAUNCH=yes ROUND=next scripts/round2_launch.sh launch
+```
+
+`ROUND=next` starts two hosts (`HOSTS` defaults to 2 for it only), runs ten runs per cell, uses 30 s for `timer1ms`, and has one
+phase and no reboot: `PHASES=2` is refused. Each host runs the five passes in the order above, then uploads `phase1.tgz` and
+shuts down. `status` and `collect` take `ROUND=next` like the other rounds. A failed tune or sweep ends the host with its exit
+status in `DONE`; a run that hangs is recorded as `FAILED` and the passes go on.
+
+The estimate of the plan is a lower bound (builds and per-run overhead are not counted): 22 trials, 9310 s per host, about 2.6 h,
+and `est_cost_usd=1.85` for the two hosts together at the placeholder rate of $0.357/h. The cap is `BUDGET_USD` (default 15, in
+total across hosts); `plan` and `launch` refuse when the estimate does not fit the on-box deadline `MAX_RUN_MIN`, and `status`
+tears the run down when the spend passes the budget. Launching needs Ahmed's approval for AWS.
+
+Before it launches, the launcher checks that the passes file, every trials file it names and the four host scripts are the same
+as in `GIT_SHA`, since the host measures that commit.
