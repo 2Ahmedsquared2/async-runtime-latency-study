@@ -69,6 +69,7 @@ The output JSON records the settings it ran with (`mini_knobs`) and the thread's
 
 | Switch (values in the A8 draft) | What it does | Where the idea comes from |
 |---|---|---|
+| `timer`: `"builtin"` | The base's whole-millisecond `epoll_wait`, named out loud. Same as leaving `timer` out. | The base. |
 | `timer`: `"pwait2"` | Parks in `epoll_pwait2` with a nanosecond timeout, so a 100 µs sleep is not rounded up to 1 ms. | Point 1 of "What this means" above: whole-millisecond parking is what costs `mini` its sub-millisecond timers. The A8 draft also cites a large monoio timerfd gain; that figure is in the design note, not checked here. |
 | `timer`: `"timerfd"` | One `timerfd` in the epoll set, armed to the earliest deadline, then `epoll_wait(-1)`. | Same. |
 | `timer_slack_ns`: `1` | `prctl(PR_SET_TIMERSLACK)` on the runtime thread, so the kernel adds 1 ns instead of its default 50 µs to a timed wait. | Not tried on any runtime in the study before. Same switch as `ARL_TIMER_SLACK_NS` (`src/slack.rs`). |
@@ -83,5 +84,5 @@ Limits: one thread, no work stealing, no fairness, no timer cancellation, and it
 (`projects/article-2/knowledge/own-runtime-design-2026-12-18.md`), not in this one.
 
 Check: `tests/sh/mini_knob_smoke.sh [binary]` runs every workload for the base and for each single switch (0.1 s warmup, 0.2 s measure), and fails
-if any run exits non-zero, if the output JSON does not name the settings it ran with, if `timer_slack_ns` is not recorded, or if an unknown key is
+if any run exits non-zero, if the output JSON does not name the settings it ran with, if `mini_timer_slack_ns` is not recorded for the `timer_slack_ns` switch, or if an unknown key is
 not refused with exit 2. It needs Linux and a release build; `scripts/local-checks.sh` runs it with the other shell tests.
