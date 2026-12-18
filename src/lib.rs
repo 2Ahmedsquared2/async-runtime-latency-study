@@ -9,6 +9,7 @@ pub mod hl;
 pub mod mini;
 pub mod placement;
 pub mod replay;
+pub mod slack;
 pub mod tpc;
 pub mod tuned_config;
 pub mod tuned_rt;

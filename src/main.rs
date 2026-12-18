@@ -112,6 +112,10 @@ fn main() {
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
+    // Timer slack is per thread and inherited, so it goes first, before any runtime makes a thread.
+    let slack = std::env::var("ARL_TIMER_SLACK_NS").ok().map(|raw| {
+        async_runtime_latency::slack::parse(&raw).and_then(async_runtime_latency::slack::apply).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) })
+    });
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     if rt == "smol" { smol_env(); }
@@ -255,6 +259,7 @@ fn main() {
         Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
         None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
     };
+    if let Some(n) = slack { o["timer_slack_ns"] = n.into(); }
     if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
@@ -265,7 +270,7 @@ fn main() {
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 9] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+    const KNOWN: [&str; 10] = ["ARL_TIMER_SLACK_NS", "ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
         "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
