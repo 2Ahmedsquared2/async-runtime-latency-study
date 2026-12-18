@@ -201,12 +201,12 @@ read_passes() { local line label tf wl st nn ss word='(TRIAL_GRACE_S=[0-9]{1,4}|
     IFS='|' read -r label tf wl st <<<"$line"
     [[ "$label" =~ ^[a-z0-9-]+$ && "$labels" != *" $label "* ]] || bad "a label that is not new, or not lower-case letters, digits and -"
     labels="$labels$label "
-    [[ "$tf" =~ ^[a-z0-9-]+[.]trials$ && -f "$d/$tf" ]] || bad "a trials file that is not a *.trials file of $d"
+    [[ "$tf" =~ ^configs/screening-next/[a-z0-9-]+[.]trials$ && -f "$tf" ]] || bad "a trials file that is not a *.trials file of $d, as a path from the repository root"
     [[ "$wl" =~ ^[a-z0-9\ ]*[a-z0-9][a-z0-9\ ]*$ ]] || bad "WORKLOADS that are not words of lower-case letters and digits"
     [[ "$st" =~ ^($word( $word)*)?$ ]] || bad "a setting that is not TRIAL_GRACE_S=<seconds> or TUNE_ONLY=idle"
-    unbuilt "$d/$tf"; PASSFILES+=("$d/$tf")
-    read -r nn ss < <(estimate "$wl" "$d/$tf"); N=$((N+nn)); EST_S=$((EST_S+ss))
-    PASSLINES+=("PASS label=$label trials_file=$d/$tf trials=$nn workloads=\"$wl\" settings=\"$st\" est_s=$ss")
+    unbuilt "$tf"; PASSFILES+=("$tf")
+    read -r nn ss < <(estimate "$wl" "$tf"); N=$((N+nn)); EST_S=$((EST_S+ss))
+    PASSLINES+=("PASS label=$label trials_file=$tf trials=$nn workloads=\"$wl\" settings=\"$st\" est_s=$ss")
   done < "$TRIALS"
   [ ${#PASSLINES[@]} -gt 0 ] || { echo "REFUSED: $TRIALS has no pass" >&2; exit 1; }; }
 # ROUND=next, before the first aws call: the host measures the files of GIT_SHA, so each one that decides what is measured is the same here and there.

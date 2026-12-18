@@ -75,7 +75,7 @@ t "plan next: PHASES=1 and HOSTS=1 given by hand are fine" eval '[ $rc = 0 ] && 
 # ---- launch, status, collect ----
 reset; launch ROUND=next; ID=$(run_id)
 t "launch next: two hosts, the header has ROUND=next, PHASES=1 and the 30 s timer, and no TUNE_ONLY" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] && header 0 | grep -q " ROUND=next PHASES=1 " &&
-  header 1 | grep -q " ROUND=next PHASES=1 " && header 1 | grep -q "MEASURE_S_timer1ms=.30." && ! grep -q TUNE_ONLY "$Q/ud-0" "$Q/ud-1"'
+  header 1 | grep -q " ROUND=next PHASES=1 " && header 1 | grep -q "MEASURE_S_timer1ms=.30." && ! header 0 | grep -q TUNE_ONLY && ! header 1 | grep -q TUNE_ONLY'
 t "launch next: the state file holds the round and one phase" eval 'grep -qx "ROUND=next" "$Q/st/${ID:-none}.state" && grep -qx "PHASES=1" "$Q/st/${ID:-none}.state"'
 run status RUN_ID="$ID"; t "status next" eval '[ $rc = 0 ] && grep -qx "done_hosts=2/2" "$Q/out"'
 pack=$Q/pack; mkdir -p "$pack/results/screening-next"; echo x > "$pack/results/screening-next/index.csv"; touch "$Q/s3/DONE"; tar czf "$Q/s3/phase1.tgz" -C "$pack" results
@@ -93,10 +93,11 @@ reset; launch ROUND=next; t "launch next: the unchanged files go through" eval '
 # ---- the settings field takes TRIAL_GRACE_S=<n> and TUNE_ONLY=idle, nothing else ----
 cp "$R/$P" "$Q/keep"
 for s in 'FOO=1' 'TRIAL_GRACE_S=' 'TRIAL_GRACE_S=x' 'TRIAL_GRACE_S=15;id' 'TUNE_ONLY=all' 'PIN_CPUS=0-1' 'TRIAL_GRACE_S=15 FOO=1' 'TRIAL_GRACE_S=15|more'; do
-  { grep -v '^aws-idleonly|' "$Q/keep"; echo "aws-idleonly|idle-only.trials|spawn|$s"; } > "$R/$P"; reset; run plan ROUND=next
+  { grep -v '^aws-idleonly|' "$Q/keep"; echo "aws-idleonly|configs/screening-next/idle-only.trials|spawn|$s"; } > "$R/$P"; reset; run plan ROUND=next
   t "plan next: refuses the setting '$s'" refused "setting"
 done
-for r in 'aws-unpinned|idle-only.trials|spawn|''aws-x|../idle-only.trials|spawn|' 'aws-x|missing.trials|spawn|' 'aws-x|idle-only.trials|spa;wn|' 'aws-x|idle-only.trials||' 'aws-x|idle-only.trials|spawn' 'Aws X|idle-only.trials|spawn|'; do
+i=configs/screening-next/idle-only.trials
+for r in "aws-unpinned|$i|spawn|" 'aws-x|idle-only.trials|spawn|' "aws-x|configs/screening-next/../screening-next/idle-only.trials|spawn|" 'aws-x|configs/screening-next/missing.trials|spawn|' "aws-x|$i|spa;wn|" "aws-x|$i||" "aws-x|$i|spawn" "Aws X|$i|spawn|"; do
   { cat "$Q/keep"; echo "$r"; } > "$R/$P"; reset; run plan ROUND=next; t "plan next: refuses the pass line '$r'" refused "$P"
 done
 cp "$Q/keep" "$R/$P"

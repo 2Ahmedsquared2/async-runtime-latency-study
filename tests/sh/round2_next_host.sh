@@ -1,7 +1,8 @@
 # round2_user_data.sh with ROUND=next on a mock host: the passes of configs/screening-next/passes run in order, each with only the
 # settings it names, and a failed tune or sweep ends in DONE with its exit status (docs/screening-next-registration.md).
 # Same mock host as round2_host_failures.sh: the script under test runs as a copy with every path moved under $q and every system
-# command a stub; the checks before the first run stop the test if either is not so. The passes file here is a fixture of five passes.
+# command a stub; the checks before the first run stop the test if either is not so. The passes file is the real one (configs/screening-next/passes);
+# only the trials files it names are replaced by small ones, so the two cannot drift apart.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 q=$(mktemp -d "${TMPDIR:-/tmp}/r2next.XXXXXX"); trap 'rm -rf "$q"' EXIT
@@ -15,13 +16,7 @@ printf '%s\n' "tokio-a|$B|tokio-knob|" > "$sn/screening.trials"
 printf '%s\n' "compio-a|$B|compio-knob|" > "$sn/compio-event-interval.trials"
 printf '%s\n' "glommio-a|$B|glommio-knob|" > "$sn/glommio-preempt.trials"
 printf '%s\n' "tokio-base|$B|tokio-knob|" "smol-base|$B|smol|" > "$sn/idle-only.trials"
-cat > "$sn/passes" <<'P'
-aws-next-tokio|configs/screening-next/screening.trials|spawn wake timer1ms echo64|
-aws-next-compio|configs/screening-next/compio-event-interval.trials|spawn|
-aws-next-glommio|configs/screening-next/glommio-preempt.trials|echo64|TRIAL_GRACE_S=15
-aws-unpinned|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|
-aws-idleonly|configs/screening-next/idle-only.trials|spawn wake timer1ms echo64|TUNE_ONLY=idle
-P
+cmp -s configs/screening-next/passes "$sn/passes" || die "the passes file in the mock repo is not the real one"
 cp "$sn/passes" "$q/passes.good"
 for c in 0 1 2 3; do mkdir -p "$q/sys/cpu$c/topology"; echo "$((c%2)),$((c%2+2))" > "$q/sys/cpu$c/topology/thread_siblings_list"; done
 
