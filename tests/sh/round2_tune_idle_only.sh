@@ -36,7 +36,7 @@ grep -q 'TUNE_ONLY' "$q/out2" || fail "the refusal does not name TUNE_ONLY: $(ca
 # 2b. a CPU list that is not digits, ranges and commas is refused with exit 2 before anything is written, and never loops
 # (the list goes to awk, which counts from "abc" to "x" without end). timeout turns a hang into a failure.
 tmo() { if command -v timeout > /dev/null; then timeout 10 "$@"; else perl -e 'alarm 10; exec @ARGV' "$@"; fi; }
-for bad in abc 1-x "1,,2" "1-" "-3" "1-2-3" "1 2" '1;2' ; do
+for bad in abc 1-x "1,,2" "1-" "-3" "1-2-3" "1 2" '1;2' 0-99999999999 99999 1-12345 5-3 "1,9-2" 00000-0 ; do
   for var in PIN_CPUS ISOLATED_CPUS; do
     rc=0; tmo env PATH="$q/bin:$PATH" SYSFS="$q/sys" TUNE_FILE="$q/tune3.txt" TUNE_ONLY=idle PIN_CPUS=1 ISOLATED_CPUS=1 "$var=$bad" scripts/round2_host_tune.sh > "$q/out3" 2>&1 || rc=$?
     [ "$rc" = 2 ] || fail "$var='$bad' exited $rc, not 2: $(head -c 300 "$q/out3")"

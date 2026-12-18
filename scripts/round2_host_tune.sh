@@ -12,8 +12,15 @@ run() { if [ "${DRY_RUN:-0}" = 1 ]; then echo "DRY: $*"; else "$@"; fi; }
 cpulist() { tr , '\n' <<< "$1" | awk -F- '{for (i = $1; i <= $NF; i++) print i}'; }   # 1-3,5 -> one CPU a line
 ISO=${ISOLATED_CPUS:-2-5}; PIN=${PIN_CPUS:-$ISO}; SYS=${SYSFS:-/sys}; CPU=$SYS/devices/system/cpu
 # A CPU list is digits, ranges and commas. Anything else makes cpulist's awk count to infinity, as root, so refuse it first.
-LIST='^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$'
-[[ $PIN =~ $LIST && $ISO =~ $LIST ]] || { echo "bad CPU list: PIN_CPUS='$PIN' ISOLATED_CPUS='$ISO' (want digits, ranges and commas, such as 1-3,5)" >&2; exit 2; }
+# At most 4 digits a number (a range of 99999999999 would keep cpulist busy for hours) and a range runs upward (5-3 gives no CPU).
+LIST='^[0-9]{1,4}(-[0-9]{1,4})?(,[0-9]{1,4}(-[0-9]{1,4})?)*$'
+bad_list() { echo "bad CPU list: PIN_CPUS='$PIN' ISOLATED_CPUS='$ISO' (want up to 4 digits a number, ranges that go up, commas, such as 1-3,5)" >&2; exit 2; }
+[[ $PIN =~ $LIST && $ISO =~ $LIST ]] || bad_list
+for part_ in ${PIN//,/ } ${ISO//,/ }; do
+  # 10# stops a leading zero from being read as octal
+  [[ $part_ != *-* ]] || [ $((10#${part_%-*})) -le $((10#${part_#*-})) ] || bad_list
+done
+[ -n "$(cpulist "$PIN")" ] && [ -n "$(cpulist "$ISO")" ] || bad_list
 ONLY=${TUNE_ONLY:-all}; [ "$ONLY" = all ] || [ "$ONLY" = idle ] || { echo "TUNE_ONLY must be idle or unset, not '$ONLY'" >&2; exit 2; }
 part=$SYS/fs/cgroup/bench.slice/cpuset.cpus.partition; wq=$SYS/devices/virtual/workqueue/cpumask
 # TUNE_FILE gets what the host has when this script ends, also after a failure: every value is read back, none is what was written.

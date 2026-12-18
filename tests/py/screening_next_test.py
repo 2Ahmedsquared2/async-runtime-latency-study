@@ -153,6 +153,18 @@ class Summary(unittest.TestCase):
             self.assertEqual(sorted(o["p99_ns"][0] for o in out), [4000, 9000])
             self.assertIn("index-host1.csv", s.table(out))
 
+    def test_header_does_not_say_the_hosts_are_pooled(self):
+        import screening_next_summary as s
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            for name, p99 in (("index-host0.csv", 4000), ("index-host1.csv", 9000)):
+                rows = [row("x", "spawn", r, write_run(d, "x", "spawn", r, 1, p99, p99, 2.0), 1, p99, p99) for r in (1, 2, 3)]
+                write_index(d, rows, name)
+            text = s.report(str(d))
+            self.assertNotIn("pooled", text)
+            self.assertNotIn("interchangeable", text)
+            self.assertIn("one label on one host", text)
+
     def test_round_1_script_is_unchanged_by_this_pass(self):
         import round1_percentiles as r1
         self.assertNotIn("mean", r1.table([]))

@@ -92,6 +92,29 @@ fn a_frozen_tuned_config_with_worker_driven_is_refused() {
 }
 
 #[test]
+fn load_frozen_refuses_a_frozen_config_that_sets_worker_driven() {
+    // A config that IS in the lock, so only the worker_driven refusal can make load_frozen fail.
+    let tmp = std::env::temp_dir().join(format!("tunedrt-wd-{}", std::process::id()));
+    std::fs::create_dir_all(tmp.join("tokio")).unwrap();
+    let (_, dir) = dirs();
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("tokio/u6.json")).unwrap()).unwrap();
+    v["settings"]["worker_driven"] = serde_json::json!(true);
+    std::fs::write(tmp.join("tokio/u6.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let lock = tmp.join("FROZEN.lock");
+    std::fs::write(&lock, async_runtime_latency::freeze::lock_line(&tmp, "tokio/u6.json").unwrap()).unwrap();
+    // The same file with the key removed loads, so the failure below is the key and nothing else.
+    v["settings"].as_object_mut().unwrap().remove("worker_driven");
+    std::fs::create_dir_all(tmp.join("ok/tokio")).unwrap();
+    std::fs::write(tmp.join("ok/tokio/u6.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let ok_lock = tmp.join("ok.lock");
+    std::fs::write(&ok_lock, async_runtime_latency::freeze::lock_line(&tmp.join("ok"), "tokio/u6.json").unwrap()).unwrap();
+    assert!(tuned_rt::load_frozen(&ok_lock, &tmp.join("ok"), "tokio", "u6").is_ok());
+    let e = tuned_rt::load_frozen(&lock, &tmp, "tokio", "u6").unwrap_err();
+    assert!(e.contains("worker_driven"), "{e}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn not_worker_driven_stays_on_the_calling_thread() {
     let c = knob_cfg(serde_json::json!({"flavor":"multi_thread","worker_threads":2}));
     let rt = tuned_rt::tokio_runtime(&c, 2).unwrap();

@@ -66,10 +66,22 @@ def table(s):
     return "\n".join(L) + "\n"
 
 
-if __name__ == "__main__":
-    root = sys.argv[1] if len(sys.argv) > 1 else "results/screening-next"; rows = load(root)
+POOLED = "The {h} hosts are pooled and runs are treated as interchangeable, so the intervals ignore host-to-host\ndifferences and may be too narrow if the hosts differ.\n"
+
+
+def report(root):
+    rows = load(root)
     # the header counts cells with round 1's key: give it ours, so n per cell is not a pooled count
     hdr_rows = [dict(r, trial="|".join(cell_key(r)[:2] + (r["trial"],))) for r in rows]
-    t = r1.header(hdr_rows, os.path.exists(os.path.join(root, "NOTE.md"))) + table(summarize(rows))
+    hdr = r1.header(hdr_rows, os.path.exists(os.path.join(root, "NOTE.md")))
+    hosts = len({r["_index"] for r in rows})
+    # round 1 pools hosts; here each cell is one label on one host, so its pooled-hosts sentence is false
+    hdr = hdr.replace(POOLED.format(h=hosts), "Each cell is one label on one host (one index file); runs of different labels or hosts are never mixed in one row.\n")
+    return hdr + table(summarize(rows))
+
+
+if __name__ == "__main__":
+    root = sys.argv[1] if len(sys.argv) > 1 else "results/screening-next"
+    t = report(root)
     print(t)
     if len(sys.argv) > 2: open(sys.argv[2], "w").write(t)
