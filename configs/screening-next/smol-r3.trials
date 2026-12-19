@@ -1,0 +1,15 @@
+# smol round 3 under A9 (docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 2's best is smol-all = ARL_SMOL_PIN_CORE=3 (score 0.855, configs/round4/decisions.md). pin_core names a CPU, so the registered
+# rule gives no trial. A9 rule S2: round-1 settings not yet combined with pin3, the three with the lowest round-1 score
+# (results/reports/art2-r1-1797225983-64029/VERDICTS.md, aws-unpinned): ARL_SMOL_NODELAY=0 1.001, ARL_SMOL_RCVBUF=16384 1.004,
+# ARL_SMOL_SNDBUF=16384 1.004 (ties at 1.004 by name: rcvbuf16k, sndbuf16k, threads1). SMOL_THREADS above 1 is WORSE on both hosts.
+# Exploratory like all A9 numbers. Run with the pass aws-smol-r3 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+smol-base|target/release/async-runtime-latency|smol|
+smol-pin3|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3
+smol-pin3-nodelayoff|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
+smol-pin3-rcvbuf16k|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_RCVBUF=16384
+smol-pin3-sndbuf16k|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_SNDBUF=16384
+# contrast: smol-pin3|smol-base
+# contrast: smol-pin3-nodelayoff|smol-base
+# contrast: smol-pin3-rcvbuf16k|smol-base
+# contrast: smol-pin3-sndbuf16k|smol-base

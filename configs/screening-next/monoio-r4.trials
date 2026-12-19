@@ -1,0 +1,18 @@
+# monoio round 4 under A9 (docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 3's best is monoio-best-pin-core-3 = timer timerfd + pin_core 3 (score 0.631, configs/round5/decisions.md); monoio stopped
+# with no number left. A9: S1 base and best; monoio-timerfd alone (gap G2: timerfd against timerfd+pin3 in one run); rule S2:
+# round-1 settings not yet combined with the best, the three with the lowest round-1 score (results/reports/art2-r1-1797225983-64029/
+# VERDICTS.md, aws-unpinned): cq_entries 4096 1.027, coop_taskrun 1.031, entries 4096 1.034 (best of 64/256/4096).
+# defer_taskrun stays out (A4); legacy and sqpoll are WORSE on both hosts. One round only. Exploratory like all A9 numbers.
+# Run with the pass aws-monoio-r4 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-timerfd-pin3|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3}
+monoio-timerfd|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd"}
+monoio-timerfd-pin3-cq4096|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"cq_entries":4096}
+monoio-timerfd-pin3-coop|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+monoio-timerfd-pin3-entries4096|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"entries":4096}
+# contrast: monoio-timerfd-pin3|monoio-base
+# contrast: monoio-timerfd|monoio-base
+# contrast: monoio-timerfd-pin3-cq4096|monoio-base
+# contrast: monoio-timerfd-pin3-coop|monoio-base
+# contrast: monoio-timerfd-pin3-entries4096|monoio-base

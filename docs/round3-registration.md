@@ -404,6 +404,61 @@ every claim allowed with A7 was allowed without it.
   alongside the comparison. It is labelled exploratory and is never ranked, never in a Holm family and never in a claim. Its trials
   file comes in a later PR.
 
+## Amendment A9: tokio, smol and monoio get feedback rounds to round 4, decided by Ahmed on 2026-12-19, written before any A9 run
+This follows A7 directly; this file has no A8.
+
+Ahmed's decision, relayed by the root manager on 2026-12-19: "tokio, smol and monoio do not stop early: each goes to round 4,
+like glommio under A6." This is a deviation from docs/feedback-rounds.md, which stopped them (tokio at its defaults, smol after
+round 2, monoio after round 3) because nothing was left to try. Every number of these rounds is exploratory: a search, never a
+result. Only the comparison makes a result. The article says that these rounds were added after the earlier rounds were read.
+
+The registered rule gives these three no trial: tokio's best is its defaults, and the best setups of smol (ARL_SMOL_PIN_CORE=3) and
+monoio (timer timerfd, pin_core 3) hold no amount to take neighbours of, because pin_core names a CPU. A9 registers where the
+candidates come from:
+- S1. Every round file holds the runtime's base and its best setup. tokio's best is the base, so its second line is tokio-aa, the
+  base under another name.
+- S2. Round-1 settings not yet combined with the best. Of each setting round 1 tested and the best does not hold, the value with
+  the lowest round-1 score (the score of docs/feedback-rounds.md, from the aws-unpinned rows of
+  results/reports/art2-r1-1797225983-64029/VERDICTS.md, compared rounded to three digits), added to the best setup, one change at a
+  time. Left out: values WORSE than the defaults on both hosts in any cell; pin_core; flavor current_thread; defer_taskrun (A4);
+  pairs in configs/round3/incompatible; settings not runnable on the hosts. The three with the lowest score go in; ties as in
+  docs/feedback-rounds.md. The cap of three is a cost choice.
+- S3. Settings named in the prior-art survey that an adapter takes and round 1 did not test. None qualifies: the tokio intervals
+  were tested in round 1, and timer slack, kernel busy polling, NAPI, C-states and isolcpus are no setting of an adapter.
+- S4. Round 4 of tokio and smol follows "Round 3 to 4" of docs/feedback-rounds.md unchanged, on the round-3 run. The round-4
+  neighbours are exactly what `finetune_trials.neighbours` computes over the tested values of all trials files of the rounds
+  (`configs/round1` through `configs/round5`, and `configs/screening-next`); a default that no trials file names does not count as
+  tested. The file is written by script from the scored round-3 run.
+- monoio gets one round, its round 4: S1, S2, and timer timerfd alone beside timerfd with pin_core 3.
+
+Rounds: tokio round 3 and 4, smol round 3 and 4, monoio round 4. Each is one ROUND=next pass on 2 hosts, 10 runs, spawn wake
+timer1ms echo64, TRIAL_GRACE_S=15, contrasts against the runtime's base in the same run, scored with the functions of
+scripts/finetune_trials.py. Trials: configs/screening-next/tokio-r3.trials, smol-r3.trials, monoio-r4.trials (round 3), and the
+round-4 files the script writes. The three round-3 passes (aws-tokio-r3, aws-smol-r3, aws-monoio-r4) are in configs/screening-next/passes
+and run in one launch, back to back. A runtime's final setup is the best score of its last A9 round, or its defaults when those are
+best, and it goes into the comparison under docs/feedback-rounds.md. Every S2 candidate was within the A/A floor of the defaults
+in round 1; the expected outcome is the finals the registered rule already gave.
+
+Checked when the files were built, still before any A9 run:
+- The round-1 scores were recomputed with the repo's own reader and score (scripts/round3_trials.py read_report; the worst host of
+  the geometric mean of the four p99 ratios, as scripts/finetune_trials.py evaluate computes it). The order of the S2 candidates is the
+  same as the researcher's: tokio workers1 0.981, keepalive 0.998, gqi127 1.000; smol nodelayoff 1.001, rcvbuf16k 1.004, sndbuf16k
+  1.004 (smol-threads1 also 1.004, behind them by name); monoio cq4096 1.027, coop 1.031, entries4096 1.034. tests/a9_trials_test.py repeats
+  that computation.
+- tokio 1.54.1 source (the locked version): thread_keep_alive defaults to 10 s (runtime/blocking/pool.rs, KEEP_ALIVE), so 100 ms is
+  100 times shorter. global_queue_interval has no fixed default on the multi-thread scheduler: unset, the worker tunes it between 2 and
+  127 from the task poll time (runtime/scheduler/multi_thread/stats.rs), so 127 is the tuner's top end, and 31 is the default of the
+  current-thread scheduler only. worker_threads unset is std::thread::available_parallelism(), 8 on the registered c7i.2xlarge (the
+  instance's published vCPU count, not read on a host). Round 1 tested global_queue_interval 1 (`configs/round1/screening.trials`,
+  tokio-gqi1), so the lower side of gqi 127 is not an edge: below is halfway to that tested 1, which is 11; above is the edge,
+  double, 254.
+- The round-4 neighbours `finetune_trials.neighbours` computes from those tested values: tokio `global_queue_interval` 127 gives 11
+  and 254; tokio `thread_keep_alive_ms` 100 gives 50 and 200; smol `ARL_SMOL_RCVBUF` 16384 and `ARL_SMOL_SNDBUF` 16384 each give
+  8192 and 32768; tokio `worker_threads` 1 gives none.
+- smol's RCVBUF and SNDBUF defaults are the kernel's: not read from a host, and Linux documents tcp_rmem at 131072 and tcp_wmem at
+  16384 as defaults, which would make SNDBUF=16384 the default size with autotuning switched off. Not verified on the hosts; the round
+  stays as registered. No trials file names another value, so the neighbours of 16384 are half and double, 8192 and 32768.
+
 ## Amendment A10: a second, tuned comparison (cmp2), decided by Ahmed on 2026-12-19, written before any cmp result was read
 Written before any A10 run exists and before any result of cmp was opened. Everything under A10 is exploratory, with one exception:
 cmp2, the only place where A10 makes a claim. Ahmed's direction: "push every runtime to be as fast as possible", and the aim is that
