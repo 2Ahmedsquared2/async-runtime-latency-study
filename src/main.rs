@@ -266,6 +266,7 @@ fn main() {
     use std::io::Write as _;
     let text = async_runtime_latency::append_record_fields(&o, &[
         ("timerslack_ns", match timerslack_ns { Some(n) => serde_json::Value::from(n), None => serde_json::Value::Null }),
+        ("allocator", serde_json::Value::from(async_runtime_latency::tuned_rt::linked_allocator())),
     ]);
     std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }

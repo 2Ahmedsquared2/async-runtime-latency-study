@@ -92,7 +92,7 @@ fn timerslack_is_read_back_on_linux() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["timerslack_ns"].as_u64(), Some(12345));
-    assert_appended(&text, &["timerslack_ns"]);
+    assert_appended(&text, &["timerslack_ns", "allocator"]);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -112,7 +112,7 @@ fn timerslack_is_ignored_off_linux() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v["timerslack_ns"].is_null(), "{v}");
-    assert_appended(&text, &["timerslack_ns"]);
+    assert_appended(&text, &["timerslack_ns", "allocator"]);
 }
 
 #[test]
@@ -126,5 +126,20 @@ fn record_carries_timerslack_ns_after_existing_fields() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v.get("timerslack_ns").is_some(), "{text}");
-    assert_appended(&text, &["timerslack_ns"]);
+    assert_appended(&text, &["timerslack_ns", "allocator"]);
+}
+
+#[test]
+fn record_names_the_linked_allocator() {
+    let name = async_runtime_latency::tuned_rt::linked_allocator();
+    assert_eq!(name, if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" });
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    assert!(manifest.contains("optional = true"), "mimalloc stays an optional dependency");
+    assert!(manifest.contains("mimalloc = [\"dep:mimalloc\"]"));
+    assert!(!manifest.lines().any(|l| l.trim_start().starts_with("default")));
+    let (o, text) = trial(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["allocator"].as_str(), Some(name));
+    assert_appended(&text, &["timerslack_ns", "allocator"]);
 }
