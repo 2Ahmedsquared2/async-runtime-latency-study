@@ -98,6 +98,10 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
     if p.never_park && (timer != TimerMode::Base || p.tuning.spin_us > 0) {
         return Err("never_park never parks: timer and spin_us have nothing to act on".into());
     }
+    // With event_interval the busy path continues before the skip block, so skip_idle_poll never acts.
+    if p.skip_idle_poll && p.tuning.event_interval.is_some() {
+        return Err("skip_idle_poll cannot act when event_interval is set".into());
+    }
     Ok(p)
 }
 
@@ -604,6 +608,14 @@ mod tests {
         assert!(parse(r#"{"never_park":true,"timer":"pwait2"}"#).is_err());
         assert!(parse(r#"{"never_park":true,"event_interval":61,"pin_core":3}"#).is_ok());
         assert!(parse(r#"{"never_park":false,"spin_us":10}"#).is_ok());
+    }
+
+    #[test]
+    fn skip_idle_poll_with_event_interval_is_refused() {
+        assert_eq!(parse(r#"{"event_interval":61,"skip_idle_poll":true}"#).unwrap_err(),
+            "skip_idle_poll cannot act when event_interval is set");
+        assert!(parse(r#"{"event_interval":61}"#).is_ok());
+        assert!(parse(r#"{"skip_idle_poll":true}"#).is_ok());
     }
 
     #[test]
