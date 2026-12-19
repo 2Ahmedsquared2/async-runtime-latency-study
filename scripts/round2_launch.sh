@@ -9,7 +9,7 @@
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
 # Env: AWS_REGION (launch, and teardown with no state file; a run keeps the region in its state file, and that one wins),
 #      INSTANCE_PROFILE, RESULTS_BUCKET (best in AWS_REGION, see below), INSTANCE_TYPE (c7i.2xlarge; no other type is launched, in any round), HOURLY_USD (PLACEHOLDER 0.357),
-#      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
+#      BUDGET_USD (15, total across hosts; registered 15 in rounds 3 to 5 and 20 in cmp; above 50 is refused in every round, whatever the page says), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials, 3, 4 and 5 = configs/round<N>/trials, cmp = configs/comparison/trials),
 #      rounds 3, 4, 5 and cmp have registered numbers instead of the defaults here (registered, below; HOURLY_USD is one: 0.357), and a trials file that
 #      scripts/round3_trials.py (round 3), scripts/finetune_trials.py (4, 5, cmp) must pass; with cmp, host i gets SEED+i, so each host has its own order
@@ -42,7 +42,8 @@ DEVIATIONS=""
 registered() { [ -n "${!1:-}" ] || printf -v "$1" %s "$2"; [ "${!1}" = "$2" ] || DEVIATIONS="${DEVIATIONS}DEVIATION from the registration, round $ROUND: $1=${!1} (registered: $2)"$'\n'; }
 case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   n=10; [ "$ROUND" != cmp ] || n=30
-  h=2; [ "$ROUND" != cmp ] || { h=3; registered BUDGET_USD 20; }   # cmp: 3 hosts (the A/A twins), $20 for the ~14.5 h forecast
+  h=2; b=15; [ "$ROUND" != cmp ] || { h=3; b=20; }   # cmp: 3 hosts (the A/A twins), $20 for the ~14.5 h forecast; rounds 3 to 5: $15. Another budget is a DEVIATION line
+  registered BUDGET_USD $b
   registered RUNS $n; registered PHASES 2; registered HOSTS $h; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge
   registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
@@ -238,6 +239,8 @@ case "$VERB" in
       HOURLY_USD=0.357
     fi
     for v in BUDGET_USD HOURLY_USD; do check $v '[0-9]{1,6}([.][0-9]{1,6})?'; done   # awk reads "15 usd" as 15, and both go into the state file
+    # a ceiling in every round, before any aws call, that no page line unlocks: the budget sets the deadline (MAX_RUN_MIN), and the largest registered one is 20 (cmp; Article 2 has $300 in all)
+    awk -v b="$BUDGET_USD" 'BEGIN{exit !(b<=50)}' || { echo "REFUSED: ROUND=$ROUND: BUDGET_USD=$BUDGET_USD is above the ceiling of 50; no registration line unlocks it" >&2; exit 1; }
     # a lower rate than the registered one stretches the deadline (MAX_RUN_MIN) and the budget guard: at 0.000001 the guard never trips. A rate deviation may only go up, in every round, whatever the page says
     awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is below the registered 0.357; a lower rate would stretch the deadline and the budget guard" >&2; exit 1; }
     # the type and the rate set the cost, the deadline and the budget guard. Rounds 3, 4, 5 and cmp refuse another type above and register the rate
@@ -294,6 +297,8 @@ case "$VERB" in
       --query 'Reservations[].Instances[].[Tags[?Key==`host-index`]|[0].Value,State.Name]' --output text
     done_n=0; for ((i=0; i<HOSTS; i++)); do aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 && done_n=$((done_n+1)); done
     echo "done_hosts=$done_n/$HOSTS"
+    # a state file of an earlier launch may carry a rate below the registered 0.357: count at least that, and never refuse, because a refusal would also stop the teardown below
+    awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || HOURLY_USD=0.357
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
     load_state; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
