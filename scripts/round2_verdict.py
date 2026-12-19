@@ -203,7 +203,7 @@ def main(a):
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
-    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost)) if "--a7" in a else {}
+    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n) if "--a7" in a else {}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *ext.values())
@@ -224,10 +224,10 @@ def family(runs, labels, act, wls): return {(lb, kn, bs, w): (runs.get((lb, kn, 
 
 # --- Amendment A7 (docs/round3-registration.md): the noise floor, ties and host agreement. Only with --a7; without it nothing here runs. ---
 A7_TWIN = {"one": "compio", "two": "smol"}                      # the A/A twin of each group: first in the alphabet (A7, "A/A twins")
-A7_ONE = {"compio", "glommio", "monoio", "uring"}               # runtimes that run the measured task on one thread (registration, groups point)
+A7_ONE = {"compio", "glommio", "monoio", "uring"}               # one thread (registration, groups point). uring never reaches a cell: round4_trials.pairs uses RUNTIMES only, and A7 puts raw io_uring in no group
 A7_HEAD = ("A7 columns (docs/round3-registration.md, amendment A7): floor = max(r, 1/r, hi, 1/lo) of the same-run A/A twin of the group; "
            "beyond = the pair's gap max(r, 1/r) is above it; tie = within it (printed even when the verdict says BETTER or WORSE); "
-           "hosts = the reading over all hosts (ranked only when BETTER or WORSE and beyond the floor on every host).")
+           "hosts = the reading over all hosts (ranked only when BETTER or WORSE and beyond the floor on all three hosts).")
 
 def a7_groups(lines):
     """{trial name: 'one' | 'two'}. A tokio trial follows its flavor; smol is always in the second group."""
@@ -244,7 +244,9 @@ def a7_floors(runs, labels, wls):
     out = {}
     for r in verdicts(fam):
         lb, kn, _, w = r["key"]; g = "one" if kn.startswith(A7_TWIN["one"]) else "two"
-        x = r["ratio"]; out[lb, g, w] = (None if x is None else max(x, 1 / x, r["ci"][1], 1 / r["ci"][0]), r["verdict"] in ("BETTER", "WORSE"))
+        x, ci, bad = r["ratio"], r["ci"], r["verdict"] in ("BETTER", "WORSE")
+        if x is None or x == 0 or ci is None or ci[0] == 0: out[lb, g, w] = (None, bad)
+        else: out[lb, g, w] = (max(x, 1 / x, ci[1], 1 / ci[0]), bad)
     return out
 
 def a7_cells(r, grp, floors):
@@ -258,23 +260,26 @@ def a7_cells(r, grp, floors):
     fs = [floors[lb, g, w] for g in sorted({grp[kn], grp[bs]})]
     if any(f is None for f, _ in fs): return "-", "-", "no rank"
     fl = max(f for f, _ in fs)
-    if any(bad for _, bad in fs): return f"{fl:.3f}", "-", "no rank"
+    if any(floors[lb, g, w][1] for g in A7_TWIN): return f"{fl:.3f}", "-", "no rank"
     if r["ratio"] is None: return f"{fl:.3f}", "-", "-"
+    if r["ratio"] == 0: return f"{fl:.3f}", "-", "no rank"
     out = max(r["ratio"], 1 / r["ratio"]) > fl
     return f"{fl:.3f}", "yes" if out else "no", "-" if out else "tie"
 
-def a7_hosts(parts, whole):
-    """The reading of one pair over all hosts. parts: [(verdict, tie cell)] per host; whole: False when a host of the run is missing."""
+def a7_hosts(parts, whole, nhosts):
+    """The reading of one pair over all hosts. parts: [(verdict, tie cell)] per host; whole: False when a host of the run is missing.
+    nhosts: len(every), the hosts of the run. Ranked only when that is 3 and all 3 agree."""
     if not whole: return "incomplete run"
     if any(t == "no rank" for _, t in parts): return "no rank"
     kind = [("tie" if t == "tie" or v == "NO PRACTICAL DIFFERENCE" else v if v in ("BETTER", "WORSE") else "-") for v, t in parts]; n = len(kind)
     if kind.count("tie") == n: return "tie"
     for v in ("BETTER", "WORSE"):
-        if kind.count(v) == n: return f"ranked {v}"
+        if kind.count(v) == n == 3 and nhosts == 3: return f"ranked {v}"
+    if nhosts < 3 and any(kind.count(v) == n for v in ("BETTER", "WORSE")): return "fewer than 3 hosts"
     if any(2 <= kind.count(v) < n for v in ("BETTER", "WORSE")): return "hosts disagree"
     return "not separated"
 
-def a7_prepare(by_host, labels, act, wls, grp, whole):
+def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts):
     """{host: {"res": verdicts, "cells": {key: (floor, beyond, tie)}, "hosts": {key: reading over all hosts}}}, each host scored once."""
     out = {}
     for h, runs in by_host.items():
@@ -285,7 +290,7 @@ def a7_prepare(by_host, labels, act, wls, grp, whole):
             if k[1].endswith("-aa") and k[2] == k[1][:-3] + "-base":
                 bad = [x for x in out if out[x]["cells"][k][2] == "A/A failed"]
                 out[h]["hosts"][k] = f"A/A failed on {len(bad)} of {len(out)} host(s)" if bad else "A/A stable"
-            else: out[h]["hosts"][k] = a7_hosts([(next(r["verdict"] for r in out[x]["res"] if r["key"] == k), out[x]["cells"][k][2]) for x in out], whole)
+            else: out[h]["hosts"][k] = a7_hosts([(next(r["verdict"] for r in out[x]["res"] if r["key"] == k), out[x]["cells"][k][2]) for x in out], whole, nhosts)
     return out
 
 def report(runs, labels, act, nr, wls, pairs=False, a7=None):

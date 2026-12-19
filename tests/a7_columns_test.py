@@ -25,10 +25,10 @@ smol-aa|b|smol|
 """
 
 
-def csv_rows(final, compio_aa=1.0, noise=NOISY):
-    """final: multiplier of compio-final against compio-base on this host. compio_aa: multiplier of the compio twin."""
+def csv_rows(final, compio_aa=1.0, noise=NOISY, smol_aa=1.0):
+    """final: multiplier of compio-final against compio-base on this host. compio_aa, smol_aa: multipliers of the twins."""
     out = []
-    spec = [("compio-base", 1.0, 0.01), ("compio-aa", compio_aa, noise), ("smol-base", 1.0, 0.01), ("smol-aa", 1.0, noise),
+    spec = [("compio-base", 1.0, 0.01), ("compio-aa", compio_aa, noise), ("smol-base", 1.0, 0.01), ("smol-aa", smol_aa, noise),
             ("compio-final", final, 0.01), ("monoio-base", 1.0, 0.01)]
     for t, m, j in spec:
         xs = runs(m, 10, j)
@@ -37,11 +37,11 @@ def csv_rows(final, compio_aa=1.0, noise=NOISY):
     return out
 
 
-def run(tmp, finals, trials=TRIALS, compio_aa=(1.0, 1.0, 1.0), extra=("--a7",), name="main"):
+def run(tmp, finals, trials=TRIALS, compio_aa=(1.0, 1.0, 1.0), extra=("--a7",), name="main", smol_aa=(1.0, 1.0, 1.0)):
     fs = []
     for i, m in enumerate(finals):
         d = os.path.join(tmp, name, f"host-{i}"); os.makedirs(d, exist_ok=True)
-        fs.append(write(d, "index.csv", csv_rows(m, compio_aa[i])))
+        fs.append(write(d, "index.csv", csv_rows(m, compio_aa[i], smol_aa=smol_aa[i])))
     tf = os.path.join(tmp, name + ".trials"); open(tf, "w").write(trials)
     return subprocess.run([sys.executable, SCRIPT, *fs, "--trials", tf, "--workloads", "spawn", *extra], capture_output=True, text=True, cwd=tempfile.gettempdir())
 
@@ -101,12 +101,70 @@ def test_the_aa_rows_themselves(tmp_path):
 
 def test_a_failed_aa_ranks_nothing_on_that_host(tmp_path):
     o = run(str(tmp_path), (0.3, 0.3, 0.3), compio_aa=(1.0, 1.0, 3.0)); assert o.returncode == 0, o.stderr
-    # that twin (3.0 times its base, spread 0.5) is not stable on host-2: pairs of the compio group rank nothing there, and so nowhere
+    # that twin (3.0 times its base, spread 0.5) is not stable on host-2: the cell ranks no pair there, and so nowhere
     assert row(o.stdout, "compio-final", "compio-base", 2)[-2] == "no rank", o.stdout
     assert row(o.stdout, "compio-final", "compio-base", 0)[-1] == "no rank"
     a = run(str(tmp_path), (1.0, 1.0, 1.0), trials=AA_TRIALS, compio_aa=(1.0, 1.0, 3.0), name="aa")
     assert row(a.stdout, "compio-aa", "compio-base", 2)[-2] == "A/A failed", a.stdout
     assert row(a.stdout, "compio-aa", "compio-base", 0)[-2] == "A/A stable"
+
+
+def test_a_failed_smol_twin_blocks_a_compio_pair_on_that_host(tmp_path):
+    # the cell is (host, pass, workload): a smol-twin failure blocks a compio-group pair on that host too
+    o = run(str(tmp_path), (0.3, 0.3, 0.3), smol_aa=(1.0, 1.0, 3.0)); assert o.returncode == 0, o.stderr
+    c = row(o.stdout, "compio-final", "compio-base", 2)
+    assert c[-2] == "no rank" and c[-4] == row(o.stdout, "compio-final", "compio-base", 0)[-4] and float(c[-4]) > 1, c
+    assert row(o.stdout, "compio-final", "compio-base", 0)[-1] == "no rank"
+    a = run(str(tmp_path), (1.0, 1.0, 1.0), trials=AA_TRIALS, smol_aa=(1.0, 1.0, 3.0), name="aa")
+    assert a.returncode == 0, a.stderr
+    assert row(a.stdout, "smol-aa", "smol-base", 2)[-2] == "A/A failed", a.stdout
+    assert row(a.stdout, "compio-aa", "compio-base", 2)[-2] == "A/A stable"
+
+
+def test_fewer_than_three_hosts_never_ranks(tmp_path):
+    one = run(str(tmp_path), (0.3,), name="one"); two = run(str(tmp_path), (0.3, 0.3), name="two")
+    assert one.returncode == 0 and two.returncode == 0, (one.stderr, two.stderr)
+    for o in (one, two):
+        lines = [l for l in o.stdout.splitlines() if l.startswith("| L |")]
+        assert lines and all("ranked" not in l for l in lines), o.stdout
+    assert row(two.stdout, "compio-final", "compio-base", 0)[-1] == "fewer than 3 hosts"
+    one_row = [l for l in one.stdout.splitlines() if l.startswith("| L | compio-final | compio-base |")]
+    assert len(one_row) == 1 and one_row[0].strip("|").split("|")[-1].strip() == "fewer than 3 hosts", one.stdout
+
+
+def test_a_vanishing_aa_ratio_is_no_rank_not_an_error(tmp_path):
+    # p99 values the parser accepts: the twin is 5e-324 and its base is 1e300, so the A/A ratio underflows to 0
+    rows = []
+    for t, x in (("compio-base", 1e300), ("compio-aa", 5e-324), ("smol-base", 1000.0), ("smol-aa", 1000.0),
+                 ("compio-final", 1000.0), ("monoio-base", 1000.0)):
+        rows += [["v1", "L", t, "r", "spawn", i, "", 1, x, 1, 1, "h", "c", "f"] for i in range(10)]
+    fs = []
+    for i in range(3):
+        d = os.path.join(str(tmp_path), "z", f"host-{i}"); os.makedirs(d)
+        fs.append(write(d, "index.csv", rows))
+    tf = os.path.join(str(tmp_path), "z.trials"); open(tf, "w").write(TRIALS)
+    o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", tf, "--workloads", "spawn", "--a7"], capture_output=True, text=True)
+    assert o.returncode == 0, o.stderr
+    assert "ZeroDivisionError" not in (o.stderr + o.stdout)
+    hit = [l for l in o.stdout.splitlines() if l.startswith("| L | compio-final | compio-base |")]
+    assert len(hit) == 3 and all("no rank" in l for l in hit), o.stdout
+
+
+def test_a_vanishing_pair_ratio_is_no_rank_not_an_error(tmp_path):
+    # the twins match, so a floor exists; the pair itself is 5e-324 against 1e300 and must not divide by zero
+    rows = []
+    for t, x in (("compio-base", 1e300), ("compio-aa", 1e300), ("smol-base", 1000.0), ("smol-aa", 1000.0),
+                 ("compio-final", 5e-324), ("monoio-base", 1000.0)):
+        rows += [["v1", "L", t, "r", "spawn", i, "", 1, x, 1, 1, "h", "c", "f"] for i in range(10)]
+    fs = []
+    for i in range(3):
+        d = os.path.join(str(tmp_path), "p", f"host-{i}"); os.makedirs(d)
+        fs.append(write(d, "index.csv", rows))
+    tf = os.path.join(str(tmp_path), "p.trials"); open(tf, "w").write(TRIALS)
+    o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", tf, "--workloads", "spawn", "--a7"], capture_output=True, text=True)
+    assert o.returncode == 0, o.stderr
+    hit = [l for l in o.stdout.splitlines() if l.startswith("| L | compio-final | compio-base |")]
+    assert len(hit) == 3 and all("no rank" in l for l in hit), o.stdout
 
 
 def test_a_missing_twin_gives_no_floor_and_no_rank(tmp_path):
