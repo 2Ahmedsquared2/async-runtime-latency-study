@@ -53,8 +53,9 @@ fn run(rt: &str, wl: &str) -> serde_json::Value {
 
 #[test]
 fn timer_cells_report_early_wakeups_and_other_cells_do_not() {
-    for rt in ["tokio-ct", "smol", "mini", "glommio-knob", "monoio-knob", "compio-knob", "busypoll"] {
+    for rt in ["tokio-ct", "smol", "mini", "glommio-knob", "monoio-knob", "compio-knob", "busypoll", "floor"] {
         for wl in ["timer100us", "timer1ms"] {
+            if rt == "floor" && wl == "timer100us" { continue; }
             let v = run(rt, wl);
             let n = v["early_wakeups"].as_u64().unwrap_or_else(|| panic!("{rt}/{wl}: no early_wakeups"));
             assert!(n <= v["count"].as_u64().unwrap(), "{rt}/{wl}: {n} early of {}", v["count"]);

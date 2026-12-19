@@ -51,6 +51,20 @@ fn each_workload_returns_samples_and_writes_runtime_floor() {
             v["count"].as_u64().unwrap() > 0,
             "floor/{wl} recorded nothing: {v}"
         );
+        let p50 = v["p50"].as_u64().unwrap_or_else(|| panic!("{wl}: no p50: {v}"));
+        match wl {
+            "timer1ms" => {
+                assert_eq!(v["early_wakeups"].as_u64(), Some(0), "timer1ms spin cannot be early: {v}");
+                assert!(p50 < 1_000_000, "timer1ms p50 {p50} ns is not lateness: {v}");
+            }
+            "spawn" => assert!(p50 < 10_000, "spawn p50 {p50} ns: {v}"),
+            "wake" => assert!(p50 < 1_000_000, "wake p50 {p50} ns: {v}"),
+            "echo64" => {
+                assert!(p50 < 1_000_000, "echo64 p50 {p50} ns: {v}");
+                assert!(p50 > 0, "echo64 p50 must be > 0: {v}");
+            }
+            _ => {}
+        }
     }
 }
 
