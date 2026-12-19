@@ -75,6 +75,36 @@ pub fn refuse_monoio_spinner_on_builtin_timer(spinner_us: u64, wl: &str, timerfd
     }
 }
 
+/// glommio takes a wake from another thread only when it parks or preempts.
+pub fn refuse_glommio_spinner_on_wake(spinner_us: u64, wl: &str) -> Result<(), String> {
+    if spinner_us > 0 && wl == "wake" {
+        Err("spinner_us on glommio wake is refused: glommio takes a wake sent from another thread only when it parks or preempts, so a yielding spinner holds the wake until it stops".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// monoio and glommio handle timers and cross-thread wakes only in park or preemption.
+pub fn refuse_never_ending_spinner(runtime: &str, spinner_us: u64) -> Result<(), String> {
+    if spinner_us == SPINNER_FOREVER && (runtime == "monoio-knob" || runtime == "glommio-knob") {
+        Err(format!("spinner_us=\"forever\" on {runtime} is refused: the runtime handles timers and cross-thread wakes only in park or preemption, so a never-ending spinner starves the measurement"))
+    } else {
+        Ok(())
+    }
+}
+
+/// tokio-knob needs an explicit flavor when a W2 timer or driven knob is set.
+pub fn refuse_tokio_missing_flavor(k: &Map<String, Value>) -> Result<(), String> {
+    if k.contains_key("flavor") {
+        return Ok(());
+    }
+    if k.contains_key("timer") || k.contains_key("driven") {
+        Err("timer or driven needs flavor".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn parse_driven(k: &Map<String, Value>) -> Result<Option<bool>, String> {
     match k.get("driven") {
         None => Ok(None),

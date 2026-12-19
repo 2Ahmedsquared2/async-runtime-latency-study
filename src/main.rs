@@ -212,6 +212,7 @@ fn main() {
             let c = async_runtime_latency::tuned_config::TunedConfig { runtime: "tokio".into(), use_case: "knob".into(), tier: "knob".into(),
                 allocator: async_runtime_latency::tuned_rt::linked_allocator().into(), settings: settings.clone(), rationale: "knob sweep".into() };
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            async_runtime_latency::w2::refuse_tokio_missing_flavor(&settings).unwrap_or_else(|e| knob_exit(&e));
             let timerfd = async_runtime_latency::w2::parse_timer(&settings, rt, wl).unwrap_or_else(|e| knob_exit(&e));
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&settings).unwrap_or_else(|e| knob_exit(&e));
             let driven = tokio_driven(&settings).unwrap_or_else(|e| knob_exit(&e));
