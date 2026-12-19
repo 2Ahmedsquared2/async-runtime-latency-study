@@ -102,14 +102,13 @@ fn floor_refuses_timer_spinner_and_driven_knobs() {
 }
 
 #[test]
-fn unknown_workload_is_refused_with_nonzero_exit_and_no_record() {
+fn unknown_workload_is_refused_with_exit_2_and_no_record() {
     let out = out_path("unknown");
     let o = Command::new(bin())
         .args(["floor", "no-such-workload", "0.02", "0.05", out.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_ne!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(!o.status.success());
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(
         !out.exists(),
         "unknown workload must not write a record: {}",
