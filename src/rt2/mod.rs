@@ -604,3 +604,25 @@ impl Future for YieldNow {
         }
     }
 }
+
+/// Parse `ARL_KNOBS` for the harness arm. Unknown keys are refused.
+pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    for (key, val) in k {
+        match key.as_str() {
+            "idle" => {
+                cfg.idle = match val.as_str() {
+                    Some("never_park") => Idle::NeverPark,
+                    Some("park") => Idle::Park,
+                    _ => return Err("idle must be \"never_park\" or \"park\"".into()),
+                };
+            }
+            "pin_core" => {
+                let n = val.as_u64().ok_or_else(|| "pin_core must be a non-negative integer".to_string())?;
+                cfg.pin_core = Some(usize::try_from(n).map_err(|_| "pin_core does not fit in usize".to_string())?);
+            }
+            other => return Err(format!("unsupported setting {other}")),
+        }
+    }
+    Ok(cfg)
+}
