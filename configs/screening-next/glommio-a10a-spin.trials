@@ -1,0 +1,13 @@
+# A10 Round A (docs/round3-registration.md, amendment A10): each applicable lever alone on the runtime's cmp final. One lever per trial against
+# the cmp final; every trial is contrasted with the base, and the -aa twin of the base gives the floor max(r, 1/r, hi, 1/lo) per cell.
+# Exploratory, like every A10 number. Every spinner trial is read together with its cpu_ms. Written by hand from the rule: no maker verb exists for A10.
+# name|binary|runtime|ENV=VAL;ENV2=VAL2
+# glommio pass 2, timer1ms only: spinner_us 1000 (50 did nothing on any runtime in the diagnostic run). glommio-knob accepts a spinner on timer1ms only and up to the 1000 us interval; "forever" is refused.
+# A win here is timer-only and is refused on the other workloads, which is a cost and is said as one. Run with the pass aws-glommio-a10a-spin.
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-aa|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-final-spin1000|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7,"spinner_us":1000}
+# contrast: glommio-aa|glommio-base
+# contrast: glommio-final|glommio-base
+# contrast: glommio-final-spin1000|glommio-base
