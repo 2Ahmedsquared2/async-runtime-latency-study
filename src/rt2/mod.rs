@@ -64,24 +64,37 @@ pub(crate) struct Local {
     pub prewake: Duration,
     pub io: net::Io,
     pub epfd: i32,
+    /// Nesting depth of children run inline from `JoinHandle::poll`.
+    pub inline_depth: u32,
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<*mut Local>> = const { RefCell::new(None) };
+    /// Null outside `block_on`. A `Cell` of a raw pointer: no borrow flag, no destructor.
+    static CURRENT: Cell<*mut Local> = const { Cell::new(ptr::null_mut()) };
     static IS_OWNER: Cell<bool> = const { Cell::new(false) };
     static OWNER_ID: Cell<u8> = const { Cell::new(0) };
 }
 
+#[inline]
 pub(crate) fn local_ptr() -> *mut Local {
-    CURRENT.with(|c| c.borrow().expect("rt2: not inside Runtime::block_on"))
+    let p = CURRENT.with(Cell::get);
+    assert!(!p.is_null(), "rt2: not inside Runtime::block_on");
+    p
 }
 
+#[inline]
 pub(crate) fn local_ptr_if_present() -> Option<*mut Local> {
-    CURRENT.with(|c| *c.borrow())
+    let p = CURRENT.with(Cell::get);
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
 }
 
 /// Run `f` with exclusive access to `Local`. Callers must not poll a future
 /// or wake a task while the borrow is live: those paths re-enter this function.
+#[inline]
 pub(crate) fn with_local<R>(f: impl FnOnce(&mut Local) -> R) -> R {
     let ptr = local_ptr();
     // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
@@ -202,6 +215,7 @@ impl Runtime {
                 prewake,
                 io: net::Io::new(),
                 epfd,
+                inline_depth: 0,
             }),
             shared,
             parks: Cell::new(0),
@@ -220,7 +234,7 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {
         let mut guard = self.local.borrow_mut();
         let local_ptr: *mut Local = &mut *guard;
-        CURRENT.with(|c| *c.borrow_mut() = Some(local_ptr));
+        CURRENT.with(|c| c.set(local_ptr));
         let runtime_id = with_local(|l| l.runtime_id);
         IS_OWNER.with(|o| o.set(true));
         OWNER_ID.with(|o| o.set(runtime_id));
@@ -353,11 +367,11 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
-        CURRENT.with(|c| *c.borrow_mut() = Some(&mut *local));
+        CURRENT.with(|c| c.set(&raw mut *local));
         for index in local.slab.live_indices() {
             drop_slot(&mut local.slab, index);
         }
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        CURRENT.with(|c| c.set(ptr::null_mut()));
         unregister(local.runtime_id);
         close_parker(&self.shared);
     }
@@ -595,18 +609,42 @@ fn close_parker(shared: &Shared) {
 fn close_parker(_shared: &Shared) {}
 
 /// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
+///
+/// `fresh` is a one-entry cache of the queue's tail: the task `spawn` just
+/// added. It counts as queued and keeps its FIFO place (any later push moves
+/// it into the list first), but its spawner can claim it back in O(1) with
+/// [`LocalQueue::take_fresh`] and run it inline when it awaits the handle.
 pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
+    fresh: u32,
 }
 
 impl LocalQueue {
     pub(crate) fn new() -> Self {
-        LocalQueue { head: NIL, tail: NIL }
+        LocalQueue { head: NIL, tail: NIL, fresh: NIL }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.head == NIL
+        self.head == NIL && self.fresh == NIL
+    }
+
+    /// Append an already-flagged slot to the list.
+    fn link(&mut self, slab: &mut Slab, index: u32) {
+        if self.tail == NIL {
+            self.head = index;
+        } else {
+            slab.get_mut(self.tail).next = index;
+        }
+        self.tail = index;
+    }
+
+    fn flush_fresh(&mut self, slab: &mut Slab) {
+        if self.fresh != NIL {
+            let f = self.fresh;
+            self.fresh = NIL;
+            self.link(slab, f);
+        }
     }
 
     /// Push `index` unless it is already queued. Owner thread only: plain writes.
@@ -619,20 +657,43 @@ impl LocalQueue {
             slot.queued = true;
             slot.next = NIL;
         }
-        if self.tail == NIL {
-            self.head = index;
-            self.tail = index;
-        } else {
-            slab.get_mut(self.tail).next = index;
-            self.tail = index;
+        self.flush_fresh(slab);
+        self.link(slab, index);
+    }
+
+    /// Queue a task `spawn` just wrote, as the claimable `fresh` tail.
+    pub(crate) fn push_fresh(&mut self, slab: &mut Slab, index: u32) {
+        {
+            let slot = slab.get_mut(index);
+            slot.queued = true;
+            slot.next = NIL;
         }
+        self.flush_fresh(slab);
+        self.fresh = index;
+    }
+
+    /// Claim `index` back from the `fresh` place. True means it is no longer
+    /// queued and the caller must poll it or push it again.
+    pub(crate) fn take_fresh(&mut self, slab: &mut Slab, index: u32) -> bool {
+        if self.fresh != index {
+            return false;
+        }
+        self.fresh = NIL;
+        slab.get_mut(index).queued = false;
+        true
     }
 
     /// Pop the oldest index and clear its queued flag *before* the caller polls,
     /// so a wake that races with the poll can re-queue the slot.
     pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
         if self.head == NIL {
-            return None;
+            let index = self.fresh;
+            if index == NIL {
+                return None;
+            }
+            self.fresh = NIL;
+            slab.get_mut(index).queued = false;
+            return Some(index);
         }
         let index = self.head;
         let next = slab.get(index).next;
