@@ -204,6 +204,14 @@ fn workloads_read_elapsed_before_mark_wake() {
 }
 
 #[test]
+fn monoio_spinner_on_wake_is_refused() {
+    for k in [r#"{"spinner_us":50}"#, r#"{"spinner_us":"forever"}"#] {
+        let err = refuse("monoio-knob", "wake", k);
+        assert!(err.contains("spinner_us") && err.contains("park"), "{k}: {err}");
+    }
+}
+
+#[test]
 fn monoio_spinner_on_builtin_timer_is_refused() {
     for wl in ["timer1ms", "timer100us"] {
         let err = refuse("monoio-knob", wl, r#"{"spinner_us":50}"#);

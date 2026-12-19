@@ -20,7 +20,7 @@ On tokio, `spinner_us` is accepted only together with `driven=true`. Without tha
 
 On tokio, `spinner_us` also needs `worker_threads=1`. With more than one worker, another idle worker may hold the I/O driver in `epoll_wait`, so the spinning worker's park cannot poll the driver and the spin buys nothing.
 
-On monoio-knob, `spinner_us` on `timer1ms` or `timer100us` is refused unless `timer=timerfd`. The builtin timer wheel is processed only after a park, so a yielding spinner starves it.
+On monoio-knob, `spinner_us` on `timer1ms` or `timer100us` is refused unless `timer=timerfd`. The builtin timer wheel is processed only after a park, so a yielding spinner starves it. `spinner_us` on monoio `wake` is refused for the same reason: monoio 0.2 takes a wake sent from another thread only inside park, so a spinner holds the wake until the spin window ends (with `"forever"`, the trial hangs). For monoio the never-park lever is therefore not available on wake; that is a result about monoio's design, not a missing trial.
 
 Reference: glommio `spin_before_park`.
 

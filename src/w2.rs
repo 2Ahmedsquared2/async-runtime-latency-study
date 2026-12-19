@@ -68,6 +68,8 @@ pub fn refuse_tokio_spinner_workers(spinner_us: u64, settings: &Map<String, Valu
 pub fn refuse_monoio_spinner_on_builtin_timer(spinner_us: u64, wl: &str, timerfd: bool) -> Result<(), String> {
     if spinner_us > 0 && (wl == "timer1ms" || wl == "timer100us") && !timerfd {
         Err("spinner_us on monoio timer workloads needs timer=timerfd: the builtin timer wheel is processed only after a park, so a yielding spinner starves it".into())
+    } else if spinner_us > 0 && wl == "wake" {
+        Err("spinner_us on monoio wake is refused: monoio takes a wake sent from another thread only inside park, so a yielding spinner holds the wake until it stops".into())
     } else {
         Ok(())
     }
