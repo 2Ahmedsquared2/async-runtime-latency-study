@@ -3,7 +3,7 @@
 //! sharing that file cost 3 to 4 percent on spawn in two AWS benches. Timer slack is not a switch
 //! here; the harness already applies `ARL_TIMERSLACK_NS` (W1) before any runtime starts.
 use serde_json::{Map, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -37,16 +37,24 @@ pub struct Tuning {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Parsed { pub tuning: Tuning, pub pin_core: Option<usize>, pub cached_wakers: bool, pub never_park: bool }
+pub struct Parsed {
+    pub tuning: Tuning, pub pin_core: Option<usize>, pub cached_wakers: bool, pub never_park: bool,
+    pub local_queue: bool, pub reuse_batch: bool, pub skip_idle_poll: bool, pub io_every: u32,
+}
 
 /// Upper bounds: a value past one is a typo, and would make the switch act as another one
 /// (a huge `spin_us` is `never_park`, a huge `event_interval` never polls I/O).
 pub const SPIN_US_MAX: u64 = 1_000_000;
 pub const EVENT_INTERVAL_MAX: u64 = 65_536;
+/// Same cap as `event_interval`: a huge `io_every` would starve I/O while the queue stays busy.
+pub const IO_EVERY_MAX: u64 = 65_536;
+/// Default `io_every` when `skip_idle_poll` is on and `io_every` is omitted (tokio's `event_interval`).
+pub const IO_EVERY_DEFAULT: u32 = 61;
 /// `CPU_SETSIZE`: `core_affinity` panics on a core at or above it.
 pub const PIN_CORE_MAX: u64 = 1023;
 
-const KEYS: [&str; 6] = ["timer", "event_interval", "spin_us", "pin_core", "cached_wakers", "never_park"];
+const KEYS: [&str; 10] = ["timer", "event_interval", "spin_us", "pin_core", "cached_wakers", "never_park",
+    "local_queue", "reuse_batch", "skip_idle_poll", "io_every"];
 
 /// A key or value that is not understood is refused: a trial whose knob is silently ignored would
 /// measure the base under another name.
@@ -71,9 +79,20 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
     };
     let event_interval = capped("event_interval", EVENT_INTERVAL_MAX)?.map(|n| n as u32);
     let pin_core = capped("pin_core", PIN_CORE_MAX)?.map(|c| c as usize);
+    let skip_idle_poll = flag("skip_idle_poll")?;
+    // `io_every` only bounds how long `skip_idle_poll` may skip I/O; without that switch it would do nothing.
+    let io_every = match k.get("io_every") {
+        None => IO_EVERY_DEFAULT,
+        Some(_) if !skip_idle_poll => return Err("io_every is accepted only with skip_idle_poll".into()),
+        Some(v) => match capped("io_every", IO_EVERY_MAX)? {
+            Some(n) => n as u32,
+            None => return Err(bad("io_every", v)),
+        },
+    };
     let p = Parsed {
         tuning: Tuning { timer, event_interval, spin_us: capped("spin_us", SPIN_US_MAX)?.unwrap_or(0) },
         pin_core, cached_wakers: flag("cached_wakers")?, never_park: flag("never_park")?,
+        local_queue: flag("local_queue")?, reuse_batch: flag("reuse_batch")?, skip_idle_poll, io_every,
     };
     // A switch that cannot act must not look like one that did.
     if p.never_park && (timer != TimerMode::Base || p.tuning.spin_us > 0) {
@@ -112,13 +131,17 @@ pub fn park(mode: TimerMode, remaining: Option<Duration>) -> Park {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Config { pub pin: Option<usize>, pub busy_poll: bool, pub cached_wakers: bool, pub tuning: Tuning }
+pub struct Config {
+    pub pin: Option<usize>, pub busy_poll: bool, pub cached_wakers: bool, pub tuning: Tuning,
+    pub local_queue: bool, pub reuse_batch: bool, pub skip_idle_poll: bool, pub io_every: u32,
+}
 impl Config {
     /// The `mini-knob` runtime: the step 1 design plus the switches in `raw` (ARL_KNOBS JSON). An
     /// unknown key or value is an error, so a knob that is not wired cannot pass for the base.
     pub fn knobs(raw: &str) -> Result<Self, String> {
         let p = parse(raw)?;
-        Ok(Config { pin: p.pin_core, busy_poll: p.never_park, cached_wakers: p.cached_wakers, tuning: p.tuning })
+        Ok(Config { pin: p.pin_core, busy_poll: p.never_park, cached_wakers: p.cached_wakers, tuning: p.tuning,
+            local_queue: p.local_queue, reuse_batch: p.reuse_batch, skip_idle_poll: p.skip_idle_poll, io_every: p.io_every })
     }
 }
 
@@ -138,9 +161,21 @@ fn must(call: &str, r: i64, harmless: i32) {
 }
 const MAIN: usize = usize::MAX;
 
-struct Shared { ready: Mutex<VecDeque<usize>>, efd: RawFd, notified: AtomicBool, owner: std::thread::ThreadId, busy: bool }
+struct Shared {
+    ready: Mutex<VecDeque<usize>>, efd: RawFd, notified: AtomicBool, owner: std::thread::ThreadId, busy: bool,
+    local_queue: bool, local: UnsafeCell<VecDeque<usize>>,
+}
+// SAFETY: `local` is touched only on the owner thread (`push` when `current().id() == owner`, and the
+// run-loop drain / idle check). Other threads use only the mutex-protected `ready` queue, so the
+// `UnsafeCell` is never aliased across threads.
+unsafe impl Sync for Shared {}
 impl Shared {
     fn push(&self, id: usize) {
+        if self.local_queue && std::thread::current().id() == self.owner {
+            // SAFETY: only the owner thread touches the local queue.
+            unsafe { (*self.local.get()).push_back(id); }
+            return;
+        }
         self.ready.lock().unwrap().push_back(id);
         if !self.busy && std::thread::current().id() != self.owner && !self.notified.swap(true, SeqCst) {
             let one: u64 = 1;
@@ -149,6 +184,21 @@ impl Shared {
             // EAGAIN: the counter is full, so the eventfd is readable and the wake-up happens anyway.
             must("eventfd write", r as i64, libc::EAGAIN);
         }
+    }
+    /// Drain the local queue first, then the locked one. `{}` never calls this: it still collects the locked queue.
+    fn drain_into(&self, batch: &mut Vec<usize>) {
+        if self.local_queue {
+            // SAFETY: the run loop drains on the owner thread; only that thread touches the local queue.
+            batch.extend(unsafe { (*self.local.get()).drain(..) });
+        }
+        batch.extend(self.ready.lock().unwrap().drain(..));
+    }
+    fn is_idle(&self) -> bool {
+        if self.local_queue {
+            // SAFETY: idle is checked on the owner thread; only that thread touches the local queue.
+            if !unsafe { (*self.local.get()).is_empty() } { return false; }
+        }
+        self.ready.lock().unwrap().is_empty()
     }
 }
 struct TaskWaker { id: usize, sh: Arc<Shared> }
@@ -164,6 +214,7 @@ struct Core {
     tasks: RefCell<Vec<Option<Task>>>, free: RefCell<Vec<usize>>,
     timers: RefCell<BinaryHeap<std::cmp::Reverse<(Instant, u64)>>>, twakers: RefCell<HashMap<u64, Waker>>, tseq: Cell<u64>,
     io: RefCell<HashMap<RawFd, Io>>, stats: Cell<Stats>, wakers: RefCell<HashMap<usize, Waker>>,
+    batch: RefCell<Vec<usize>>,
 }
 thread_local! { static CUR: RefCell<Option<Rc<Core>>> = const { RefCell::new(None) }; }
 fn cur() -> Rc<Core> { CUR.with(|c| c.borrow().clone().expect("mini-knob: not inside Runtime::block_on")) }
@@ -190,11 +241,13 @@ impl Runtime {
             return Err("mini-knob: epoll/eventfd/timerfd failed".into());
         }
         let tfd = want_tfd.then_some(tfd);
-        let sh = Arc::new(Shared { ready: Mutex::new(VecDeque::new()), efd, notified: AtomicBool::new(false), owner: std::thread::current().id(), busy: cfg.busy_poll });
+        let sh = Arc::new(Shared { ready: Mutex::new(VecDeque::new()), efd, notified: AtomicBool::new(false), owner: std::thread::current().id(), busy: cfg.busy_poll,
+            local_queue: cfg.local_queue, local: UnsafeCell::new(VecDeque::new()) });
         // From here `Drop` closes the fds, so an early return is clean.
         let rt = Runtime { core: Rc::new(Core { cfg, sh, epfd, tfd, tasks: RefCell::new(Vec::new()), free: RefCell::new(Vec::new()),
             timers: RefCell::new(BinaryHeap::new()), twakers: RefCell::new(HashMap::new()), tseq: Cell::new(0),
-            io: RefCell::new(HashMap::new()), stats: Cell::new(Stats::default()), wakers: RefCell::new(HashMap::new()) }) };
+            io: RefCell::new(HashMap::new()), stats: Cell::new(Stats::default()), wakers: RefCell::new(HashMap::new()),
+            batch: RefCell::new(Vec::new()) }) };
         for fd in [Some(efd), tfd].into_iter().flatten() {
             let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: fd as u64 };
             // SAFETY: valid epfd/fd and a live epoll_event.
@@ -234,10 +287,19 @@ impl Runtime {
         c.sh.push(MAIN);
         let tn = c.cfg.tuning;
         let mut since_io = 0u32; // task polls since the last I/O poll, for event_interval
+        let mut skipped = 0u32; // busy batches since the last I/O poll, for skip_idle_poll
         loop {
             // Drain a snapshot of the run queue (FIFO), one lock per batch.
-            let batch: Vec<usize> = c.sh.ready.lock().unwrap().drain(..).collect();
-            for id in batch {
+            // `{}` keeps today's allocate-and-collect path. The fast switches reuse a Vec and/or drain the local queue first.
+            let batch = if !c.cfg.local_queue && !c.cfg.reuse_batch {
+                c.sh.ready.lock().unwrap().drain(..).collect()
+            } else {
+                let mut b = if c.cfg.reuse_batch { std::mem::take(&mut *c.batch.borrow_mut()) } else { Vec::new() };
+                b.clear();
+                c.sh.drain_into(&mut b);
+                b
+            };
+            for &id in &batch {
                 let w = self.waker(id);
                 let mut cx = Context::from_waker(&w);
                 let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
@@ -252,11 +314,18 @@ impl Runtime {
                 since_io += 1;
                 if tn.io_due(since_io) { self.poll_io(Park::Millis(0)); since_io = 0; }
             }
+            if c.cfg.reuse_batch { *c.batch.borrow_mut() = batch; }
             self.fire_timers();
-            let idle = c.sh.ready.lock().unwrap().is_empty();
+            let idle = c.sh.is_idle();
             // With an event interval, a busy queue is served I/O by the counter above, not after every
             // batch. This holds under never_park too: that switch only removes the blocking wait.
             if tn.event_interval.is_some() && !idle { continue; }
+            // Skip the non-blocking poll while tasks stay ready, but at most `io_every` batches in a row.
+            if c.cfg.skip_idle_poll && !idle {
+                skipped += 1;
+                if skipped <= c.cfg.io_every { continue; }
+            }
+            skipped = 0;
             if idle && !c.cfg.busy_poll && tn.spin_us > 0 && self.spin(Duration::from_micros(tn.spin_us)) { since_io = 0; continue; }
             let p = if !idle || c.cfg.busy_poll { Park::Millis(0) } else { park(tn.timer, self.next_timer_in()) };
             self.poll_io(p);
@@ -269,7 +338,7 @@ impl Runtime {
         loop {
             self.poll_io(Park::Millis(0));
             self.fire_timers();
-            if !self.core.sh.ready.lock().unwrap().is_empty() { return true; }
+            if !self.core.sh.is_idle() { return true; }
             if Instant::now() >= end { return false; }
         }
     }
@@ -484,7 +553,8 @@ mod tests {
     #[test]
     fn empty_knobs_are_the_base() {
         let p = parse("{}").unwrap();
-        assert_eq!(p, Parsed { tuning: Tuning::default(), pin_core: None, cached_wakers: false, never_park: false });
+        assert_eq!(p, Parsed { tuning: Tuning::default(), pin_core: None, cached_wakers: false, never_park: false,
+            local_queue: false, reuse_batch: false, skip_idle_poll: false, io_every: IO_EVERY_DEFAULT });
         assert_eq!(p.tuning.timer, TimerMode::Base);
     }
 
@@ -495,6 +565,10 @@ mod tests {
         assert_eq!((p.pin_core, p.cached_wakers, p.never_park), (Some(3), true, false));
         assert_eq!(parse(r#"{"timer":"pwait2"}"#).unwrap().tuning.timer, TimerMode::Pwait2);
         assert!(parse(r#"{"never_park":true}"#).unwrap().never_park);
+        let q = parse(r#"{"local_queue":true,"reuse_batch":true,"skip_idle_poll":true,"io_every":8}"#).unwrap();
+        assert!(q.local_queue && q.reuse_batch && q.skip_idle_poll);
+        assert_eq!(q.io_every, 8);
+        assert_eq!(parse(r#"{"skip_idle_poll":true}"#).unwrap().io_every, IO_EVERY_DEFAULT);
     }
 
     #[test]
@@ -504,7 +578,9 @@ mod tests {
         assert!(parse(r#"{"event_interval":"61"}"#).unwrap_err().contains("unsupported value event_interval"));
         for bad in [r#"{"timer":"wheel"}"#, r#"{"timer":1}"#, r#"{"event_interval":0}"#, r#"{"spin_us":0}"#,
             r#"{"spin_us":-5}"#, r#"{"spin_us":1.5}"#, r#"{"pin_core":0}"#, r#"{"cached_wakers":"yes"}"#, r#"{"never_park":1}"#,
-            r#"{"event_interval":4294967296}"#, "[]", "not json"] {
+            r#"{"event_interval":4294967296}"#, "[]", "not json",
+            r#"{"local_queue":"yes"}"#, r#"{"reuse_batch":1}"#, r#"{"skip_idle_poll":"on"}"#,
+            r#"{"io_every":61}"#, r#"{"skip_idle_poll":true,"io_every":0}"#, r#"{"skip_idle_poll":true,"io_every":65537}"] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
     }
@@ -517,6 +593,8 @@ mod tests {
         assert!(parse(&format!(r#"{{"event_interval":{}}}"#, EVENT_INTERVAL_MAX + 1)).unwrap_err().contains("event_interval"));
         assert!(parse(&format!(r#"{{"pin_core":{PIN_CORE_MAX}}}"#)).is_ok());
         assert!(parse(&format!(r#"{{"pin_core":{}}}"#, PIN_CORE_MAX + 1)).unwrap_err().contains("pin_core"));
+        assert!(parse(&format!(r#"{{"skip_idle_poll":true,"io_every":{IO_EVERY_MAX}}}"#)).is_ok());
+        assert!(parse(&format!(r#"{{"skip_idle_poll":true,"io_every":{}}}"#, IO_EVERY_MAX + 1)).unwrap_err().contains("io_every"));
     }
 
     #[test]
