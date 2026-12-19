@@ -127,7 +127,7 @@ fn main() {
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     if rt == "smol" { smol_env(); }
     let h = match (rt, wl) {
-        ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed", _)
+        ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed" | "floor", _)
             if w2_knob_present() => {
             eprintln!("timer, spinner_us and driven are not {rt} settings");
             std::process::exit(2);

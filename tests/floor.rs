@@ -88,6 +88,20 @@ fn echo_bytes_round_trip_unchanged() {
 }
 
 #[test]
+fn floor_refuses_timer_spinner_and_driven_knobs() {
+    for knobs in [r#"{"timer":"timerfd"}"#, r#"{"spinner_us":1}"#, r#"{"driven":true}"#] {
+        let out = out_path("knobs");
+        let o = Command::new(bin())
+            .args(["floor", "timer1ms", "0.02", "0.05", out.to_str().unwrap()])
+            .env("ARL_KNOBS", knobs)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2), "{knobs}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(!out.exists(), "refused knob must not write a record: {}", out.display());
+    }
+}
+
+#[test]
 fn unknown_workload_is_refused_with_nonzero_exit_and_no_record() {
     let out = out_path("unknown");
     let o = Command::new(bin())
