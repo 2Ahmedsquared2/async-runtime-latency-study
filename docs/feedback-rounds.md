@@ -74,6 +74,8 @@ is fixed text that cites A7 (the untuned floor). The named trial is found in the
 file. A runtime with no line there falls back to the decisions files as before. Re-running `write-final` replaces only that runtime's line, so a
 runtime that gets another round is updated alone. The launcher refuses the file and the trials files beside it unless they are the ones of the commit.
 
+**Deviation (two sources disagree):** a finals line is not checked against the decisions files, so the two sources can name different setups without an A6 or A9 line and the finals line wins.
+
 **Comparison:** `ROUND=cmp` measures each runtime's defaults and its final setup again, on new hosts. `finetune_trials.py
 make-comparison --round5-run <folder>` writes the trials file. A runtime that round 5 ran takes the best setup there, or its
 defaults when those were best. Any other runtime takes the trial that its newest decisions file says it "stops and keeps". If a
