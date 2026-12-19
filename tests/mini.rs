@@ -383,7 +383,7 @@ fn knob_fast_queue_unknown_values_are_refused() {
 }
 
 #[cfg(feature = "mini-knob")]
-fn spawn_await_n(n: usize) {
+async fn spawn_await_n(n: usize) {
     for _ in 0..n { let _ = async_runtime_latency::mini_knob::spawn(async { 1u32 }).await; }
 }
 
@@ -396,7 +396,7 @@ fn knob_fast_queue_spawn_heavy_completes() {
         r#"{"skip_idle_poll":true}"#,
         r#"{"local_queue":true,"reuse_batch":true,"skip_idle_poll":true}"#,
     ] {
-        with_timeout(20, move || knob(raw).block_on(async { spawn_await_n(10_000) }));
+        with_timeout(20, move || knob(raw).block_on(spawn_await_n(10_000)));
     }
 }
 
