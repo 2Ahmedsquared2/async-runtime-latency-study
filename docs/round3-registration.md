@@ -516,6 +516,60 @@ any trial of it has run in A10. Raise it with Ahmed at the next chance.
 - **What stays.** The closed list of A10 is otherwise unchanged. No other lever is added by this amendment. The status of the number is exploratory,
   like every A10 number.
 
+## Amendment A12: throughput (T0, T1, T2a, T2b), asked for by Ahmed on 2026-12-19, parameters set by the root manager, written before any throughput workload was run
+No throughput workload exists in the harness at the time of writing (every workload so far is closed-loop, one operation at a time), and no
+number of this kind has been seen. Everything below is fixed before the first one is produced.
+
+- **Who and why.** Ahmed asked for this on 2026-12-19: a runtime is latency and throughput, so measure throughput on the defaults and on the
+  latency finals, then try to raise it, on tokio, smol, monoio, glommio and compio, with `uring-fixed` as the baseline and `mini-knob` and
+  `rt2` beside them. The reason it is registered: every round in this study is written down before its data, and a throughput claim such as
+  "X gives 2x" can only be checked if the workload, the metric, the test and the levers were fixed first.
+- **Parameters decided on Ahmed's behalf by the root manager on 2026-12-19**, inside his standing order (decide, log it, tell him after), to
+  be raised with him at the next chance: the bounds below (MST1ms primary, MST100us secondary), 64 connections, up to 4 server cores,
+  loopback; c7i.4xlarge for the scaling tier, with the 96 vCPU quota he approved earlier; a ceiling of $100 for all of A12 and $30 per
+  launch; batching (K8) is its own column and is never called a runtime setting.
+- **Workloads**, new names, never called echo64: `echo64r`, `echo4kr` (64 connections), `feed64` (4 producers, one stage, 4 subscribers),
+  `spawnstorm` (fan-out 8). The server is the runtime, confined to S cores; the generator is the same plain-thread code for every runtime on
+  other cores; loopback TCP; one binary per comparison. One hyperthread per physical core is used.
+- **Load is open-loop.** Requests follow a fixed, evenly spaced schedule. Latency is counted from the intended send time. The uncorrected
+  histogram is stored beside it and never used in a claim. A 2 s closed-loop probe seeds the search and is never a result. Poisson arrivals
+  are not run.
+- **Metrics.** MST1ms is the highest offered rate, found by a 7-step bisection (0.5 s warm-up and 3 s measured per step), where achieved is at
+  least 99% of offered, corrected p99 is at most 1 ms and nothing is lost. MST100us is the same search at 100 us (secondary; the full search
+  only in T2b, elsewhere read off the curve and marked coarse). Curve: idle (1,000 ops/s), 25, 50, 75 and 90% of the run's own MST1ms, and
+  burst (the 50% schedule released in 10 ms groups); p50, p75 and p99 at each point, p99.9 only above 100,000 samples. Server CPU time,
+  generator CPU time and ops per server CPU second are printed beside every number.
+- **Valid step.** The generator's own lag (intended send to the moment its thread reaches the request, not counting time blocked on a full
+  socket) has p99 at most 50 us, else the step is invalid and the run is dropped and counted. The null server's MST1ms must be at least twice
+  the highest runtime's on that host and workload, else that workload's numbers on that host are not results.
+- **Rounds.** T0: each runtime's base twice and the null server; sets the twin floor and the common ladder (25, 50, 75, 90% of the lowest base
+  MST1ms among the five runtimes), which is written into this file with a date before T1; T0 numbers make no claim. T1: base, twin and
+  latency final per runtime, plus `uring-base` with a twin, the null server, `mini-knob`, and `rt2` only if merged before the T1 commit;
+  10 runs, full curve; one-core tier on all four workloads, scaling tier (S = 1, 2, 4) on `echo64r` and `feed64`. T2a: each lever of the closed
+  list K1 to K15 alone, MST only, 5 runs, exploratory. T2b: per runtime base, twin, latency final and throughput final (the T2a levers that
+  beat the twin floor, together), 10 runs, full curve, both bounds, and each lever left out once. The lever list is closed; a lever not on
+  it needs a new amendment before it runs. Its ids and priors are in the plan (`projects/article-2/knowledge/throughput-plan-2026-12-19.md`,
+  section 4, in the workspace repo, not this one).
+- **Claims** come only from T1 and T2b. Unit: one MST per run. Effect: ratio of the medians of 10 runs, bootstrap 95% interval, permutation
+  test, Holm within host and workload. A win needs the interval's low end above 1.05 and above that host's twin floor
+  (`max(r, 1/r, hi, 1/lo)`, as A7), on both hosts. Hosts are never pooled. A factor is printed as measured: "2x" is written only when the low
+  end of the interval is at least 2.0 on both hosts; a small win is called small. If the twin floor at 10 runs is above 5% on a workload,
+  T1 runs 20 runs there and a note is added here before T1.
+- **Equal cores.** A ratio is a speed-up only between trials with the same S. A ratio between different S, or where one side uses more
+  server CPU time than 1.25 times the other, is called scaling and printed with both CPU figures.
+- **Classes.** Batching (K8) changes the application code on the runtime's interface, not a runtime setting; it has its own column and is
+  applied to every runtime in the same binary. A lever that burns a core (SQPOLL) prints that core.
+- **Not in A12.** Kernel bypass, a second machine and a real NIC, Poisson arrivals, more than 4 server cores, connection counts other than
+  64. Each needs its own amendment and its own workload name.
+- **Said before the data.** Most latency finals are expected to be 1.0x on throughput at one core. tokio's final (`worker_threads 1`) is
+  expected to lose to its default on the scaling tier; that would be a cost of the latency tuning, labelled scaling, not speed. K8 is the
+  only lever expected to reach 2x at equal cores; K13 may on the raw ring. Loopback has no NIC and no interrupts, and the sender's CPU does
+  part of the receiver's work; the results are for loopback. All factors and times in the plan are priors, not measurements. `feed64` on
+  `uring-fixed` only if built.
+- **Budget.** $100 for all of A12, $30 per launch. c7i.4xlarge for the scaling tier, c7i.2xlarge for the one-core tier, within the 96 vCPU
+  quota. Every launch is run by a fresh `aws` agent with its own teardown.
+- **Status of every number.** T0 makes no claim. T2a is exploratory. Claims come from T1 and T2b by the rule above.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
