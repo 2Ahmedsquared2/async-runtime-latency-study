@@ -78,6 +78,8 @@ struct Shared {
     inbox: Inbox,
     ready: ReadyFlag,
     parked: AtomicBool,
+    /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
+    overflow: AtomicBool,
     idle: Idle,
     #[cfg(target_os = "linux")]
     efd: i32,
@@ -87,7 +89,15 @@ struct Shared {
     owner_thread: std::thread::Thread,
 }
 
-static REGISTRY: [AtomicPtr<Shared>; MAX_RUNTIMES] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_RUNTIMES];
+/// One registry entry. `inflight` counts remote wakers that may still touch `ptr`'s target:
+/// `Runtime::drop` nulls `ptr`, waits for `inflight` to reach zero, and only then frees `Shared`.
+struct Entry {
+    ptr: AtomicPtr<Shared>,
+    inflight: AtomicUsize,
+}
+
+static REGISTRY: [Entry; MAX_RUNTIMES] =
+    [const { Entry { ptr: AtomicPtr::new(ptr::null_mut()), inflight: AtomicUsize::new(0) } }; MAX_RUNTIMES];
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -97,7 +107,7 @@ fn register(shared: *const Shared) -> u8 {
         if id == 0 {
             continue;
         }
-        let slot = &REGISTRY[id];
+        let slot = &REGISTRY[id].ptr;
         if slot.compare_exchange(ptr::null_mut(), shared.cast_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
             return u8::try_from(id).expect("runtime id");
         }
@@ -105,20 +115,30 @@ fn register(shared: *const Shared) -> u8 {
     panic!("rt2: too many concurrent runtimes");
 }
 
+/// Remove the runtime from the registry, then wait until no remote waker is inside
+/// `with_shared` for this id. After this returns nothing can reach `Shared` through the registry.
 fn unregister(id: u8) {
-    REGISTRY[usize::from(id)].store(ptr::null_mut(), Ordering::Release);
+    let entry = &REGISTRY[usize::from(id)];
+    entry.ptr.swap(ptr::null_mut(), Ordering::SeqCst);
+    while entry.inflight.load(Ordering::SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
 }
 
-fn lookup(id: u8) -> Option<&'static Shared> {
-    let p = REGISTRY[usize::from(id)].load(Ordering::Acquire);
-    if p.is_null() {
-        None
-    } else {
-        // SAFETY: the pointer was stored by `register` from an `Arc<Shared>` that
-        // lives until `unregister`. A wake after drop sees null or a still-live
-        // runtime; `unregister` happens in `Drop` after the owner has stopped.
-        Some(unsafe { &*p })
+/// Run `f` on the runtime's `Shared` if it is still registered. The in-flight count is raised
+/// before the pointer is read (both SeqCst), so either this call sees null or `unregister` sees
+/// the count and waits for `f` to finish. `f` must not block.
+fn with_shared(id: u8, f: impl FnOnce(&Shared)) {
+    let entry = &REGISTRY[usize::from(id)];
+    entry.inflight.fetch_add(1, Ordering::SeqCst);
+    let p = entry.ptr.load(Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: `p` came from `register` for a `Shared` that `Runtime` keeps alive until after
+        // `unregister` returns, and `unregister` returns only once `inflight` is zero. We hold a
+        // count, so the target is live until the decrement below.
+        f(unsafe { &*p });
     }
+    entry.inflight.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// One executor, owned by the thread that calls [`Runtime::block_on`].
@@ -136,6 +156,11 @@ impl Runtime {
     /// Like [`Runtime::with_config`], but a failed core pin is an `Err`, not a panic.
     pub fn try_with_config(cfg: Config) -> Result<Self, String> {
         if let Some(core) = cfg.pin_core {
+            // `core_affinity` aborts the process on an id outside the CPU set, so check first.
+            let known = core_affinity::get_core_ids().is_some_and(|ids| ids.iter().any(|c| c.id == core));
+            if !known {
+                return Err(format!("core {core} is not in this process's CPU set; refusing to run"));
+            }
             if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
                 return Err(format!("pinning to core {core} failed; refusing to run"));
             }
@@ -159,6 +184,7 @@ impl Runtime {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
             parked: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
             idle: cfg.idle,
             #[cfg(target_os = "linux")]
             efd,
@@ -248,7 +274,7 @@ impl Runtime {
                 match self.cfg.idle {
                     Idle::NeverPark => {
                         while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
-                            if !self.shared.inbox.is_empty() {
+                            if !self.shared.inbox.is_empty() || self.shared.overflow.load(Ordering::SeqCst) {
                                 break;
                             }
                             std::hint::spin_loop();
@@ -261,6 +287,9 @@ impl Runtime {
     }
 
     fn drain_inbox(&self) {
+        // Take the flag before draining: a wake dropped after this swap sets it again and
+        // `ready`, so the next pass sees it. Everything dropped before it is covered below.
+        let overflowed = self.shared.overflow.swap(false, Ordering::SeqCst);
         while let Some(v) = self.shared.inbox.pop() {
             let (generation, index) = unpack_inbox(v);
             with_local(|local| {
@@ -278,13 +307,26 @@ impl Runtime {
                 local.queue.push(&mut local.slab, index);
             });
         }
+        if overflowed {
+            // Some wakes were dropped on a full inbox. Poll everything that could be waiting;
+            // a spurious poll of a pending future is allowed.
+            with_local(|local| {
+                for index in local.slab.live_indices() {
+                    if local.slab.get(index).state == task::ST_FUTURE {
+                        local.queue.push(&mut local.slab, index);
+                    }
+                }
+                local.poll_main = true;
+            });
+        }
     }
 
     fn park(&self) {
         self.shared.parked.store(true, Ordering::SeqCst);
         let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
             && !self.shared.ready.load()
-            && self.shared.inbox.is_empty();
+            && self.shared.inbox.is_empty()
+            && !self.shared.overflow.load(Ordering::SeqCst);
         if idle {
             park_wait(&self.shared);
         }
@@ -493,7 +535,8 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn push(&self, value: u64) {
+    /// Try to enqueue `value`. Returns `false` when the ring is full; never blocks.
+    pub(crate) fn try_push(&self, value: u64) -> bool {
         loop {
             let pos = self.tail.load(Ordering::Relaxed);
             let cell = &self.cells[pos & self.mask];
@@ -511,11 +554,13 @@ impl Inbox {
                     // the consumer will not read it until we publish seq = pos+1.
                     unsafe { *cell.value.get() = value };
                     cell.seq.store(pos.wrapping_add(1), Ordering::Release);
-                    return;
+                    return true;
                 }
+            } else if diff < 0 {
+                // The cell still holds an unconsumed value from one lap ago: the ring is full.
+                return false;
             } else {
-                // diff < 0: the ring is full, so wait for the owner to drain a slot.
-                // diff > 0: another producer took this position, so reload the tail.
+                // Another producer took this position, so reload the tail.
                 std::hint::spin_loop();
             }
         }
@@ -596,12 +641,15 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
         });
         return;
     }
-    let Some(shared) = lookup(runtime_id) else { return };
-    shared.inbox.push(pack_inbox(generation, index));
-    shared.ready.set();
-    if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
-        notify_parker(shared);
-    }
+    with_shared(runtime_id, |shared| {
+        if !shared.inbox.try_push(pack_inbox(generation, index)) {
+            shared.overflow.store(true, Ordering::SeqCst);
+        }
+        shared.ready.set();
+        if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
+            notify_parker(shared);
+        }
+    });
 }
 
 /// High-water slot count of the current runtime's slab.

@@ -434,3 +434,92 @@ fn stale_waker_woken_from_another_thread_does_nothing() {
         });
     });
 }
+
+/// A remote wake racing `Runtime::drop` must never touch freed state.
+/// (Run under Miri or a sanitizer for the strongest check; here a crash or hang fails it.)
+#[test]
+fn remote_wake_racing_runtime_drop_is_safe() {
+    with_timeout(60, || {
+        for _ in 0..300 {
+            let r = rt();
+            let w = r.block_on(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+            let go = Arc::new(AtomicBool::new(false));
+            let threads: Vec<_> = (0..3)
+                .map(|_| {
+                    let w = w.clone();
+                    let go = go.clone();
+                    std::thread::spawn(move || {
+                        while !go.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        for _ in 0..200 {
+                            w.wake_by_ref();
+                        }
+                    })
+                })
+                .collect();
+            go.store(true, Ordering::Release);
+            drop(r);
+            for t in threads {
+                t.join().unwrap();
+            }
+        }
+    });
+}
+
+/// More remote wakes than the inbox holds, while the owner is blocked joining the waker thread,
+/// must neither block the waker thread nor lose a later wake.
+#[test]
+fn full_inbox_does_not_block_wakers_and_loses_no_wake() {
+    with_timeout(20, || {
+        rt().block_on(async {
+            let stored = Arc::new(Mutex::new(None::<Waker>));
+            let st = stored.clone();
+            let woke = Arc::new(AtomicBool::new(false));
+            let wk = woke.clone();
+            let b = rt2::spawn(std::future::poll_fn(move |cx| {
+                if wk.load(Ordering::SeqCst) {
+                    Poll::Ready(7u32)
+                } else {
+                    *st.lock().unwrap() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }));
+            rt2::yield_now().await; // b is polled once and has stored its waker
+            let wb = stored.lock().unwrap().take().expect("b stored its waker");
+            let main_waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+            let wk2 = woke.clone();
+            let t = std::thread::spawn(move || {
+                for _ in 0..70_000 {
+                    main_waker.wake_by_ref();
+                }
+                // The ring is full here: this wake of b cannot be queued.
+                wk2.store(true, Ordering::SeqCst);
+                wb.wake();
+            });
+            t.join().unwrap(); // owner blocked, so nothing drains
+            assert_eq!(b.await, 7);
+        });
+    });
+}
+
+/// A `pin_core` outside the CPU set is refused as an `Err`, not an abort in `core_affinity`.
+#[test]
+fn pin_core_out_of_range_is_an_error() {
+    let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096) });
+    assert!(r.is_err(), "pin_core 4096 must be refused");
+}
+
+/// The harness arm exits 2 for it and writes no record.
+#[test]
+fn harness_exits_2_for_an_out_of_range_pin_core() {
+    let out = std::env::temp_dir().join(format!("rt2-pin-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args(["rt2", "spawn", "0.02", "0.05", out.to_str().unwrap()])
+        .env("ARL_KNOBS", r#"{"pin_core":4096}"#)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out.exists(), "no record may be written");
+}
