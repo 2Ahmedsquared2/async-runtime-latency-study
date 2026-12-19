@@ -295,6 +295,13 @@ sf "START=$((now-45*H))
 " 1 0.357 50 "BUDGET_USD=15
 "; go
 t "state: a repeated key is read as its last line (budget 15 at 45 h trips; 50 would not)" eval 'tripped && once'
+# A line that is missing is not a key with a default: status runs with HOSTS=1 and BUDGET_USD=15 set by the launcher's own defaults, and must not count them.
+printf 'RUN_ID=%s\nSTART=%s\nHOURLY_USD=0.357\nBUDGET_USD=20\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$((now-20*H))" > "$Q/st/$ID.state"
+reset; for i in 8 9 10; do echo "i-$i $ID" >> "$Q/live"; done; run status RUN_ID=$ID AWS_REGION=r
+t "state: no HOSTS line, 3 live hosts at 20 h (21.42 against a cap of 20), trips the guard and terminates each host once" eval 'tripped && [ "$(grep -c "^terminated $ID" "$Q/out")" = 1 ] && [ "$(grep -c "terminate-instances" "$Q/aws.log")" = 3 ] && ! grep -q "^done_hosts=0/1" "$Q/out"'
+printf 'RUN_ID=%s\nSTART=%s\nHOSTS=1\nHOURLY_USD=0.357\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$((now-5*H))" > "$Q/st/$ID.state"
+go
+t "state: no BUDGET_USD line counts as a budget of 0 and tears down once" eval 'tripped && once'
 sf "START=$((now-30*H))
 " 1 "'0.357'" "'15'" "# a comment
 

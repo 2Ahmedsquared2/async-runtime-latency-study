@@ -82,10 +82,10 @@ env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
 # The state file is read as data, never run: only the keys the launcher writes, one KEY=VALUE per line, blanks trimmed and one pair of quotes taken off.
 # Any other line (a command, a comment) is skipped and the last line of a key wins. A RUN_ID line must be the run asked for.
-# What is missing stays empty, for status to count against the run. Older state files have no ROUND, PHASES or region: the region is then the environment's.
+# START, HOSTS, HOURLY_USD, BUDGET_USD and RESULTS_BUCKET are cleared first, so a line the file lacks stays empty (whatever the environment or the defaults said) and status counts it against the run. Older state files have no ROUND, PHASES or region: the region is then the environment's.
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }
   local LC_ALL=C _l _k _v; ROUND=2; PHASES=2
-  for _k in START HOSTS HOURLY_USD BUDGET_USD RESULTS_BUCKET; do [ -n "${!_k+set}" ] || printf -v "$_k" ''; done
+  for _k in START HOSTS HOURLY_USD BUDGET_USD RESULTS_BUCKET; do printf -v "$_k" ''; done   # always: the defaults above (HOSTS=1, BUDGET_USD=15) are for plan and launch, not for a run already started
   while IFS= read -r _l || [ -n "$_l" ]; do
     _l=${_l%$'\r'}; _l=${_l#"${_l%%[![:space:]]*}"}; _k=${_l%%=*}; _v=${_l#*=}; [ "$_k" != "$_l" ] || continue
     _v=${_v#"${_v%%[![:space:]]*}"}; _v=${_v%"${_v##*[![:space:]]}"}
