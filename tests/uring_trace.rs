@@ -42,7 +42,7 @@ fn accepted_flags(rt: &str, knobs: &str) -> Option<(u32, serde_json::Value)> {
     let hex = line.split_whitespace().find_map(|w| w.strip_prefix("flags=0x")).unwrap();
     Some((u32::from_str_radix(hex, 16).unwrap(), v))
 }
-const SQPOLL: u32 = 1 << 1; const COOP: u32 = 1 << 8; const SINGLE: u32 = 1 << 12; const DEFER: u32 = 1 << 13;
+const SQPOLL: u32 = 1 << 1; const SQ_AFF: u32 = 1 << 2; const COOP: u32 = 1 << 8; const SINGLE: u32 = 1 << 12; const DEFER: u32 = 1 << 13;
 fn sq_thread(v: &serde_json::Value) -> i64 { v["uring_probe"]["rings"][0]["sq_thread"].as_i64().unwrap_or_else(|| panic!("no uring_probe: {v}")) }
 
 #[test] fn monoio_default_sets_no_flags() { if let Some((f, v)) = accepted_flags("monoio-knob", "{}") { assert_eq!(f & (SQPOLL | COOP | DEFER), 0); assert_eq!(sq_thread(&v), -1); } }
@@ -51,6 +51,14 @@ fn sq_thread(v: &serde_json::Value) -> i64 { v["uring_probe"]["rings"][0]["sq_th
 #[test] fn monoio_defer_taskrun_takes_effect() { if let Some((f, v)) = accepted_flags("monoio-knob", r#"{"defer_taskrun":true}"#) { assert_eq!(f & (SINGLE | DEFER), SINGLE | DEFER, "{f:#x}"); assert_eq!(sq_thread(&v), -1); } }
 #[test] fn compio_sqpoll_takes_effect() { if let Some((f, v)) = accepted_flags("compio-knob", r#"{"sqpoll_idle_ms":10}"#) { assert_ne!(f & SQPOLL, 0, "{f:#x}"); assert!(sq_thread(&v) > 0, "{v}"); } }
 #[test] fn compio_default_has_no_sq_thread() { if let Some((f, v)) = accepted_flags("compio-knob", "{}") { assert_eq!(f & SQPOLL, 0); assert_eq!(sq_thread(&v), -1); } }
+
+// uring-fixed needs `registered`; `{}` is refused. Same registered:false base as the W3 ring tests.
+#[test] fn uring_fixed_default_sets_no_flags() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false}"#) { assert_eq!(f & (COOP | DEFER | SINGLE | SQPOLL | SQ_AFF), 0, "{f:#x}"); } }
+#[test] fn uring_fixed_coop_taskrun_takes_effect() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false,"coop_taskrun":true}"#) { assert_ne!(f & COOP, 0, "{f:#x}"); } }
+#[test] fn uring_fixed_defer_taskrun_takes_effect() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false,"defer_taskrun":true}"#) { assert_eq!(f & (SINGLE | DEFER), SINGLE | DEFER, "{f:#x}"); } }
+#[test] fn uring_fixed_single_issuer_takes_effect() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false,"single_issuer":true}"#) { assert_ne!(f & SINGLE, 0, "{f:#x}"); assert_eq!(f & DEFER, 0, "{f:#x}"); } }
+#[test] fn uring_fixed_sqpoll_takes_effect() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false,"sqpoll_idle_ms":10}"#) { assert_ne!(f & SQPOLL, 0, "{f:#x}"); } }
+#[test] fn uring_fixed_sqpoll_cpu_takes_effect() { if let Some((f, _)) = accepted_flags("uring-fixed", r#"{"registered":false,"sqpoll_idle_ms":10,"sq_thread_cpu":0}"#) { assert_eq!(f & (SQPOLL | SQ_AFF), SQPOLL | SQ_AFF, "{f:#x}"); } }
 
 // A2 fault injection: a kernel refusal of setup or register_buffers is NOT RUN (exit 3);
 // any other errno is a plain failure (exit 2). Neither may write a result file.

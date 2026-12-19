@@ -43,13 +43,21 @@ fn record_or_not_run(rt: &str, knobs: &str) -> Option<serde_json::Value> {
     Some(serde_json::from_str(&text).unwrap_or_else(|e| panic!("{rt} {knobs}: {e}: {text}")))
 }
 
-fn probe_flags(v: &serde_json::Value) -> Vec<String> {
-    v["uring_probe"]["flags"]
+fn probe_list(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v["uring_probe"][key]
         .as_array()
-        .unwrap_or_else(|| panic!("uring_probe.flags missing: {v}"))
+        .unwrap_or_else(|| panic!("uring_probe.{key} missing: {v}"))
         .iter()
-        .map(|f| f.as_str().unwrap_or_else(|| panic!("flag is not a string: {v}")).to_string())
+        .map(|f| f.as_str().unwrap_or_else(|| panic!("{key} entry is not a string: {v}")).to_string())
         .collect()
+}
+
+fn probe_flags(v: &serde_json::Value) -> Vec<String> {
+    probe_list(v, "flags")
+}
+
+fn probe_requested(v: &serde_json::Value) -> Vec<String> {
+    probe_list(v, "requested")
 }
 
 fn enters_per_rt(v: &serde_json::Value) -> f64 {
@@ -114,9 +122,20 @@ fn each_setup_flag_is_in_the_probe_or_not_run() {
     ];
     for (knobs, flag) in cases {
         let Some(v) = record_or_not_run("uring-fixed", knobs) else { continue };
-        let flags = probe_flags(&v);
-        assert!(flags.iter().any(|f| f == flag), "{knobs}: {flag} not in {flags:?}: {v}");
+        // sqpoll and single_issuer are read back from the kernel params; the rest
+        // cannot be, so they belong under requested, not flags.
+        let proved = flag == "sqpoll" || flag == "single_issuer";
+        let listed = if proved { probe_flags(&v) } else { probe_requested(&v) };
+        assert!(listed.iter().any(|f| f == flag), "{knobs}: {flag} not in {listed:?}: {v}");
+        if !proved {
+            let flags = probe_flags(&v);
+            assert!(
+                !flags.iter().any(|f| f == flag),
+                "{knobs}: {flag} listed as a kernel fact in flags {flags:?}: {v}"
+            );
+        }
         if flag == "defer_taskrun" {
+            let flags = probe_flags(&v);
             assert!(
                 flags.iter().any(|f| f == "single_issuer"),
                 "defer_taskrun must also set single_issuer: {flags:?}: {v}"
