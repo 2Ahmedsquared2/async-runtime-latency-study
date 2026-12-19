@@ -21,7 +21,7 @@ what does it cost you? We also wanted to know whether the runtimes end up ranked
 their defaults.
 
 Runtimes: tokio, smol, compio, monoio and glommio. A raw io_uring loop runs as a reference floor on echo64 only. Ahmed's own
-runtime, `mini`, is described further down but has no AWS numbers yet.
+runtime, `mini`, is described further down. On AWS it has numbers for its defaults only.
 
 Workloads (one run is 30 s of one of these):
 - **spawn**: `spawn(async {}).await`, about 0.2 to 8 us per sample.
@@ -166,9 +166,10 @@ All ratios here are p99, host 0 / host 1, and come from search rounds. They were
 ### Raw io_uring
 
 The raw io_uring loop gets no feedback rounds and stays at its defaults as an untuned reference on echo64.
-`configs/screening-next/finals.md` records this as A7, Ahmed, 2026-12-18. `configs/comparison/decisions.md` still says "decision
-of the root manager, raised to Ahmed and not yet confirmed by him". Those two files disagree, and the draft does not settle which
-is right.
+`configs/screening-next/finals.md` (line 8) records this as A7, Ahmed, 2026-12-18, and the registration says the same
+(`docs/round3-registration.md:402`, "Ahmed, 2026-12-18 ~22:15Z"). `configs/round2/decisions.md` (line 3) still says "decision of
+the root manager, 2026-12-18, raised to Ahmed and not yet confirmed by him". `configs/comparison/decisions.md` (line 30) only says
+"its defaults". The files disagree, and this draft does not settle which is right (see "Decisions and who made them").
 
 ## Search finals (exploratory)
 
@@ -227,29 +228,126 @@ was put down to extra per-loop code. Its fix was never measured, and in hindsigh
 
 ## Ahmed's runtime: `mini`
 
-<!-- MINI: the design section was not written in this pass (context limit). Source to write it from: docs/mini-runtime.md
-(design steps, MINI_STEP=n, LOCAL findings) and src/mini.rs. -->
+<!-- MINI-AWS: mini-knob's AWS rounds have not run. Fill from their scored report: run ids, cells and verdicts of each setting
+against `mini-knob {}` inside one `--features mini-knob` build, and CPU time for every setting that busy-polls. Until then there is
+no AWS number for a tuned `mini`, and no claim that it is the fastest anywhere. -->
 
-Status: `mini` has **no AWS numbers yet**. What exists is a local findings table (`docs/mini-runtime.md`, marked LOCAL), the two
-same-host benches above, and a knob version (`mini-knob`) that is being moved behind a cargo feature. Its rounds are meant to run
-"by the same rules" as the other runtimes (`docs/feedback-rounds.md`). From the bench work we know the shape of a spawn sample in
-`mini`: about 3 task polls, 2 batches and 2 zero-timeout `epoll_wait` calls, with no I/O, no timer and no parking
-(`mini-spawn-regression-2026-12-18.md`). That is why spawn is the workload where loop code shows first.
+**What it is.** `mini` is Ahmed's own runtime (`src/mini.rs`, 299 lines at main). One thread. Ready tasks sit in a FIFO run queue
+behind a mutex. The loop runs a batch of them, then makes one zero-timeout `epoll_wait` to pick up I/O. Sockets are its own
+`TcpListener` and `TcpStream` on edge-triggered epoll. Timers live in a binary heap. When nothing is ready, the thread parks in
+`epoll_wait` until the next deadline, rounded up to whole milliseconds because that is all `epoll_wait` takes, and another thread
+wakes it by writing to an eventfd in the same epoll set. There is no work stealing, no fairness, no timer cancellation, and it was
+written after the four workloads were known (`docs/mini-runtime.md`, Limits, on branch `a2-mini-knob-v2`). It is a rig for testing
+one mechanism at a time, not a runtime you should ship.
+
+Four design steps build on each other (`MINI_STEP=n`, `docs/mini-runtime.md`):
+- **s1**: the design above, unpinned.
+- **s2**: pin the runtime thread to core 1.
+- **s3**: busy-poll. `epoll_wait` with timeout 0 on every loop, never park, no eventfd writes. This burns a core when idle.
+- **s4**: one cached `Waker` per task slot instead of a new one on every poll.
+
+**`mini-knob`** is a copy of `mini` with each of those mechanisms as its own switch, read from `ARL_KNOBS` (on branch
+`a2-mini-knob-v2`, not merged at the time of writing). Each switch comes from something another runtime showed: `timer`
+(`pwait2` or `timerfd`, so a park is not rounded to whole milliseconds; monoio), `event_interval` 61 or 256 (compio),
+`spin_us` 10 or 50 before parking (glommio), `pin_core` 3 (smol), `cached_wakers` (step 4) and `never_park` (step 3). Its base,
+`ARL_KNOBS={}`, is step s1. An unknown key or value exits 2, so a trial cannot run with a switch that did nothing.
+
+**Why `mini-knob` is behind a feature.** That is the layout finding above. Per `docs/mini-runtime.md` on `a2-mini-knob-v2`, sharing
+`mini`'s code cost 3 to 4% on spawn in two AWS benches, and three later benches found plain `mini` about 3% slower whenever
+`mini-knob` was compiled into the same binary, with `src/mini.rs` byte-identical to main. That page does not name the runs; the one
+named in this draft is `art2-r2-1797656648-3452`. So the copy is behind the cargo feature `mini-knob`, off by default, and a default
+binary has no `mini-knob` arm at all (it fails as an unknown runtime). `mini` rounds compare settings against `mini-knob {}` inside
+one `--features mini-knob` build, so both arms share one layout. The root manager made this call on Ahmed's behalf (see the
+decisions table).
+
+### What has been measured
+
+**On AWS, defaults only.** Two `bench-mini` runs, one host each (c7i class, 8 vCPU, Xeon 8488C), the knob copy with empty settings
+(the s1 design), idle load, 10 runs of 5 s (`projects/article-2/knowledge/results-table-2026-12-19.md`, section 4; folders
+`results/bench-mini/<run>`). There is no tuned `mini` on AWS, so there is no AWS speed-up.
+
+| workload | run `art2-r2-1797628431-95082` p50 / p99 (us) | run `art2-r2-1797636981-65416` p50 / p99 (us) |
+|---|---|---|
+| wake | 4.12 / 4.38 | 3.75 / 4.04 |
+| spawn | 0.53 / 0.56 | 0.54 / 0.59 |
+| timer1ms | 76.29 / 197.69 | 76.51 / 246.85 |
+| echo64 | 4.18 / 4.42 | 3.87 / 4.38 |
+
+Same code, and the two runs differ by up to 25% at p99 on timer1ms. That is run-to-run spread on one host. Both run folders also hold
+a `FAILED` marker next to a complete summary, and nobody has looked into why yet.
+
+**Locally, s1 to s4.** A 2-vCPU cloud VM, not AWS, 5 runs per cell, measured before PR 83 put syscall checks inside the timed part
+(`results/mini-local/local/`, read in the results table, section 4; per-step deltas in `docs/mini-runtime.md`). p50 / p99 in us:
+
+| workload | s1 | s4 |
+|---|---|---|
+| wake | 5.67 / 6.04 | 0.76 / 0.92 |
+| spawn | 0.52 / 0.55 | 0.47 / 0.49 |
+| timer1ms | 54.91 / 56.99 | 0.47 / 0.58 |
+| echo64 | 5.26 / 5.59 | 5.22 / 5.52 |
+
+Almost all of that is s3, the busy-poll. Pinning alone moved wake by +0.1 us p50 with a CI that includes 0. Busy-polling then cut
+wake by 4.9 us p50 and brought timer1ms to within 0.4 us of the no-runtime floor. Cached wakers were at noise level
+(`docs/mini-runtime.md`, findings table and points 1 to 3). s4 buys its tail with a fully busy core, which none of the parked finals
+above do.
+
+### Against the others, where that means anything
+
+The other runtimes' finals come from three different runs on other hosts (results table, section 2), and `mini` has only its
+defaults on AWS. So this is a rough placement, not a ranking:
+- **spawn: not winnable yet.** `mini` defaults 0.53 / 0.54 us p50 against glommio's final 0.09 / 0.08 us (host 0 / host 1), about six
+  to seven times slower. monoio and compio finals sit at 0.20 to 0.22 us. Busy-polling barely moved spawn locally (0.52 to 0.47 us).
+  The gap is the boxed task, the `Rc` join state and the mutex-guarded queue (`docs/mini-runtime.md`, point 5), and no switch in
+  `mini-knob` touches those. A spawn sample in `mini` is about 3 task polls, 2 batches and 2 zero-timeout `epoll_wait` calls
+  (`mini-spawn-regression-2026-12-18.md`), so loop code shows here first.
+- **wake: looks winnable at one core.** `mini` defaults 4.12 / 3.75 us p50, slower than smol's final (2.53 / 2.71) and tokio's
+  (2.71 / 2.85). Locally, busy-polling took `mini`'s wake to 0.76 us p50. If even part of that holds on AWS it would sit under every
+  final above. That is a guess from a 2-vCPU VM, and the price is a whole core.
+- **timer1ms: looks winnable at one core.** `mini` defaults 76 us p50 against compio's final 23.8 / 24.8 us. Locally, busy-polling
+  gave 0.47 us. On AWS the closest evidence is the exploratory spinner run (`art2-r2-1797660779-96856`, one run per case), where a busy
+  core took the other runtimes' timer1ms p99 to 1.5 to 7.4 us. Same lever, same cost.
+- **echo64: a tie at most.** `mini` defaults 4.18 / 3.87 us p50 against monoio's final 3.94 / 3.96 us, and s4 did nothing for echo
+  locally. We have not checked that `mini` and the other runtimes lay out the echo client and server the same way.
+
+A busy-polling `mini` should be compared against the A10 spinner rounds, which pay the same core, not against the parked finals.
 
 ## Decisions and who made them
 
-From `docs/research-log.md`, the decisions files and the project progress log:
-- Ahmed, 2026-12-18 (A7, per `configs/screening-next/finals.md`): raw io_uring stays the untuned floor. The comparison decisions
-  file still says it is unconfirmed (see above).
-- Rounds 3 to 5 and the glommio rounds (A6) followed the written rule. The research log records "Decisions. None new." for the
-  glommio rounds. The tie-break that put glommio's spin10 first in round 3 was name order, not a measured win.
-- Root manager, on Ahmed's behalf, 2026-12-19: the 3% `mini` spawn gap is code layout, and `mini-knob` goes behind a feature.
-  It still has to be raised with Ahmed.
-- tokio current_thread was excluded by the WORSE rule as written. Round 2 findings raised to Ahmed whether the article should
-  report it as a described alternative. This draft does that and does not rank it.
+Every decision that shaped the rounds, with who made it and where it is written. "reg" is `docs/round3-registration.md`; "log" is
+`docs/research-log.md`; "progress" is `projects/article-2/progress.md` in the workspace repo, not this one. A decision the root
+manager made on Ahmed's behalf is still to be raised with him. Where two sources disagree, both are listed and neither is picked.
 
-<!-- DECISIONS: check the rest of Ahmed's approvals (A2-A10) against docs/research-log.md and the registration amendments; only
-the two log entries above were read for this draft. -->
+| decision | who | date | source |
+|---|---|---|---|
+| compio's `event_interval` table gets an upper neighbour (91 and 512 after 256 won), a table fix after round 1 | not named | 2026-12-17 | reg:252 |
+| A2 class change, A3 transfers, A4 near-winners (side trials only), A5 round 2 for glommio and raw io_uring | "approved", approver not named | 2026-12-17 | reg:259 |
+| A6: glommio gets feedback rounds 2 to 4 | Ahmed | 2026-12-18 | reg:287 |
+| Raw io_uring gets no feedback rounds and stays the untuned floor | root manager, then Ahmed (see conflict 1) | 2026-12-18 | reg:292, reg:309, reg:402, `configs/screening-next/finals.md`:8, `configs/round2/decisions.md`:3 |
+| A7: noise floor, a third host, ties, failed rounds rerun, no fall back to defaults in the comparison | Ahmed | 2026-12-18, ~21:30Z | reg:343 |
+| A8: registration of the `mini-knob` rounds | see conflict 2 | 2026-12-18 | `projects/article-2/knowledge/own-runtime-design-2026-12-18.md`:115; `docs/mini-runtime.md` on `a2-mini-knob-v2`; reg:408 |
+| glommio round 2 to 3: nothing new, round 3 follows A6 | the rule | 2026-12-18 | log:30 |
+| glommio round 3 to 4: spin10 first by name order, a tie-break, not a measured win | the rule | 2026-12-18 | log:58 |
+| launch guards: only c7i.2xlarge in every round, and a $50 ceiling per round | root manager, on Ahmed's behalf | 2026-12-18 | progress:139, 147, 165, 168 |
+| A9: tokio, smol and monoio get feedback rounds to round 4 | Ahmed, relayed by the root manager | 2026-12-19 | reg:407, reg:410 |
+| tokio and smol stop at round 3 by the maker's rule (no neighbour, setup already measured) | root manager applying the rule (see conflict 3) | 2026-12-19 | reg:529-533 |
+| A10: a second, tuned comparison (cmp2); no runtime stops early | Ahmed | 2026-12-19 | reg:462, reg:467 |
+| A10 defaults: the $300 cap is not binding (per-run guards stay), no patching of third-party runtimes, network echo left for its own amendment | root manager, on Ahmed's behalf | 2026-12-19 | reg:469 |
+| Spinner refusals: on monoio and glommio the spinner runs only on the timer workloads and only up to the timer interval; `spinner_us` capped at 1 s; a monoio wake refusal | root manager, while fixing gate findings on PR 124 | 2026-12-19 | progress:211, progress:215 |
+| The 3% `mini` spawn gap is code layout; `mini-knob` is a copy behind a cargo feature | root manager, on Ahmed's behalf | 2026-12-19 | progress:223; `docs/mini-runtime.md` on `a2-mini-knob-v2` |
+| tokio current_thread excluded by the WORSE rule; the article reports it as a described alternative and does not rank it | the rule; the reporting question raised to Ahmed | round 2 | `configs/round4/decisions.md`, round 2 findings section 5 (line not checked) |
+
+Conflicts between sources:
+1. **Raw io_uring as the floor.** `configs/screening-next/finals.md`:8 and reg:402 say Ahmed, 2026-12-18 (~22:15Z), and reg:309 says he
+   confirmed it. `configs/round2/decisions.md`:3 says "raised to Ahmed and not yet confirmed by him", and reg:292, in the same A6
+   section as reg:309, still says "pending Ahmed".
+2. **A8.** The design page says "APPROVED by Ahmed 2026-12-18 ~21:45Z in chat" (line 115, and its title). `docs/mini-runtime.md` on
+   `a2-mini-knob-v2` says A8 "is PROPOSED and awaiting Ahmed's decision. It is not approved". The registration has no A8 at all
+   (reg:408).
+3. **Round 4 for every runtime.** A9 quotes Ahmed as "each goes to round 4" (reg:410), and progress:184 records "his order: every
+   runtime to round 4". The A9 outcome stops tokio and smol at round 3 under the maker's rule (reg:529-533). A10 then says no runtime
+   stops early (reg:467), which reopens them under cmp2.
+4. **How many benches showed the layout effect.** This draft names one run (`art2-r2-1797656648-3452`). `docs/mini-runtime.md` on
+   `a2-mini-knob-v2` speaks of two benches at 3 to 4% and three later ones at about 3%, without run ids.
 
 ## Limits
 
