@@ -113,6 +113,10 @@ impl LocalQueue {
     }
 }
 
+/// Schedule a wake of `(runtime, generation, index)`. Owner path and inbox
+/// path are filled in with `block_on`; until then a wake is a no-op.
+pub(crate) fn schedule_wake(_runtime_id: u8, _generation: u32, _index: u32) {}
+
 /// High-water slot count of the current runtime's slab.
 pub fn slab_capacity() -> usize {
     0

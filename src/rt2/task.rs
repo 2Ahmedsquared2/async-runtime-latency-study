@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::pin::Pin;
 use std::ptr;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 /// Inline storage of one slot. Matches the largest size class in the build plan.
 pub(crate) const INLINE_SIZE: usize = 256;
@@ -167,6 +167,55 @@ pub(crate) unsafe fn dealloc_body<T>(ptr: *mut u8) {
     }
     // SAFETY: caller guarantees `ptr` was allocated with `Layout::new::<T>()`.
     unsafe { dealloc(ptr, layout) }
+}
+
+/// Reserved index for the `block_on` future, which does not live in the slab.
+pub(crate) const MAIN: u32 = u32::MAX;
+
+/// Pack `(runtime id, generation, slot index)` into the `RawWaker` data word.
+/// Index occupies the low 32 bits, generation the next 24, runtime id the top 8.
+/// The runtime tag is what lets a wake from another thread find the inbox;
+/// index and generation are the identity the slot checks.
+pub(crate) fn pack_waker(runtime_id: u8, generation: u32, index: u32) -> *const () {
+    let gen24 = generation & 0x00ff_ffff;
+    let bits = u64::from(index) | (u64::from(gen24) << 32) | (u64::from(runtime_id) << 56);
+    let bits = usize::try_from(bits).expect("rt2 wakers need a 64-bit pointer");
+    ptr::without_provenance(bits)
+}
+
+pub(crate) fn unpack_waker(data: *const ()) -> (u8, u32, u32) {
+    let bits = u64::try_from(data.addr()).expect("pointer bits fit in u64");
+    let index = u32::try_from(bits & 0xffff_ffff).expect("low 32 bits");
+    let generation = u32::try_from((bits >> 32) & 0x00ff_ffff).expect("24-bit generation");
+    let runtime_id = u8::try_from(bits >> 56).expect("top 8 bits");
+    (runtime_id, generation, index)
+}
+
+unsafe fn waker_clone(data: *const ()) -> RawWaker {
+    RawWaker::new(data, &WAKER_VTABLE)
+}
+
+unsafe fn waker_wake(data: *const ()) {
+    let (id, generation, index) = unpack_waker(data);
+    crate::rt2::schedule_wake(id, generation, index);
+}
+
+unsafe fn waker_wake_by_ref(data: *const ()) {
+    let (id, generation, index) = unpack_waker(data);
+    crate::rt2::schedule_wake(id, generation, index);
+}
+
+unsafe fn waker_drop(_data: *const ()) {}
+
+static WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
+
+/// Build a waker whose clone is a copy and whose drop is a no-op. No refcount.
+pub(crate) fn waker_for(runtime_id: u8, generation: u32, index: u32) -> Waker {
+    let data = pack_waker(runtime_id, generation, index);
+    // SAFETY: `data` is a packed integer, not a dereferenceable pointer. The
+    // vtable clone copies that integer, drop does nothing, and wake unpacks it
+    // and schedules by index and generation. No allocation and no refcount.
+    unsafe { Waker::from_raw(RawWaker::new(data, &WAKER_VTABLE)) }
 }
 
 /// Await for the task's output.
