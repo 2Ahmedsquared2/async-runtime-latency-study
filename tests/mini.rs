@@ -456,3 +456,41 @@ fn knob_skip_idle_poll_io_counts_over_1000_spawns() {
     assert_eq!(io(r#"{"skip_idle_poll":true,"io_every":1}"#), 1000, "io_every 1 polls every other busy batch");
 }
 
+/// Task B parks, another thread wakes it and is joined, then the owner spawns A.
+/// `{}` is FIFO on the shared queue. `local_queue` drains the owner spawn first.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_local_queue_polls_owner_spawn_before_completed_remote_wake() {
+    let order = |raw: &'static str| with_timeout(10, move || {
+        knob(raw).block_on(async {
+            let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let parked = std::rc::Rc::new(std::cell::Cell::new(false));
+            let ev = std::sync::Arc::new(event_listener::Event::new());
+            let listener = ev.listen();
+            let log_b = log.clone();
+            let parked_b = parked.clone();
+            let hb = async_runtime_latency::mini_knob::spawn(async move {
+                let mut listener = std::pin::pin!(listener);
+                std::future::poll_fn(|cx| {
+                    match std::future::Future::poll(listener.as_mut(), cx) {
+                        std::task::Poll::Pending => { parked_b.set(true); std::task::Poll::Pending }
+                        std::task::Poll::Ready(()) => std::task::Poll::Ready(()),
+                    }
+                }).await;
+                log_b.borrow_mut().push("B-remote");
+            });
+            while !parked.get() { yield_n(1).await; }
+            let e2 = ev.clone();
+            std::thread::spawn(move || e2.notify(1)).join().unwrap();
+            let log_a = log.clone();
+            let ha = async_runtime_latency::mini_knob::spawn(async move { log_a.borrow_mut().push("A-owner"); });
+            ha.await;
+            hb.await;
+            let order = log.borrow().clone();
+            order
+        })
+    });
+    assert_eq!(order("{}"), vec!["B-remote", "A-owner"]);
+    assert_eq!(order(r#"{"local_queue":true}"#), vec!["A-owner", "B-remote"]);
+}
+
