@@ -1,0 +1,31 @@
+# Decisions: finetune_trials.py make-comparison
+
+- Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.
+- round 1 trials: sha256 704e4a856716ffa799e745a1bc65fc0c83eed8f1f0db33a65fd838ca87a850fe
+- round 2 trials: sha256 88169736663ea0745bc55d7885ad5b02064728288c2d86e241a7fc8dc26847aa
+- round 3 trials: sha256 048c982431c6c2b68c4aa6a1b453bea51d67352ad87374f58d1c625e2a6e62e3
+- round 4 trials: sha256 d86df91d8a505defb8556607ba00b69dadec6848d1a4ad73e409dc574fed422a
+- round 5 trials: sha256 6a243b5419a78b8661020337c47a5f285f495fd65168b7f42a853225fa750044
+- round 5 host-0 phase1 index.csv: sha256 401eef3ccc550e2598338ec21520f97814dff1af460af083b22532bcf73a2c54
+- round 5 host-0 phase1 status.txt: sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- round 5 host-0 phase2 index.csv: sha256 3951218ce5bf49ed845792131442e3d03bb7eda891833d30495cad67a8945ac9
+- round 5 host-0 phase2 status.txt: sha256 21f18ff0583244b3363689ac3760801c4c5299b131022d9b627e7f3f8051bd17
+- round 5 host-1 phase1 index.csv: sha256 825c37b6b457d6bb8f249b4499cb83263bfc1c4270f9459e87ec5c42f80ca884
+- round 5 host-1 phase1 status.txt: sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- round 5 host-1 phase2 index.csv: sha256 aa7fc2f4898778e395e7157911181f90228f838d22a60ae772553c3633b9da21
+- round 5 host-1 phase2 status.txt: sha256 21f18ff0583244b3363689ac3760801c4c5299b131022d9b627e7f3f8051bd17
+- decisions round5: sha256 bb400aa5a0a09e84da69f69c24715d7b518687f5c00380cd326897960afc9398
+- decisions round4: sha256 d7df717280208b65e01da1f20b2daf5e6f7002be78a4b8a72626c45d732cf8dd
+- decisions round3: sha256 f8c6de3ea594be13bbab92ff447982242762f87c9d54d87e65c9656f16d358e4
+- finals: sha256 2f53143cdb4ea1971814dcd519f6a0618789642b3d95c8722abcfa6edb80bc26
+- trials of glommio-pin3-spin7: sha256 753fc8a2100be289c41568a0cb483e4f62759da119ed9988772cf0c19ffb6110
+- trials of monoio-timerfd-pin3-coop: sha256 e4b78de4d25eef12b0ca1e47f36597d6712fbe24feb44cf0f176c21b8a89e71f
+- trials of smol-pin3-nodelayoff: sha256 a85c2fca8a48cf1fa18db2f9237b9ff1b4414f838c9905bfdd4d9f3eb3de25c5
+- trials of tokio-workers1: sha256 d6189af191da8e2a0262f191b9634dd321244febb3e7d5cee9718cb8638f7a20
+- compio: round 5 run: compio-best, score 0.487
+- glommio: screening-next/finals.md: glommio-pin3-spin7
+- monoio: screening-next/finals.md: monoio-timerfd-pin3-coop
+- smol: screening-next/finals.md: smol-pin3-nodelayoff
+- tokio: screening-next/finals.md: tokio-workers1
+- uring: screening-next/finals.md: its defaults
+
