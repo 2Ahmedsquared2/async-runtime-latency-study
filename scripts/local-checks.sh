@@ -44,6 +44,9 @@ step cargo test --release --locked
 # so the default binary in target/release stays the one every other check and bench uses.
 step cargo clippy --release --all-targets --locked --features mini-knob --target-dir target/mini-knob -- -D warnings
 step cargo test --release --locked --features mini-knob --target-dir target/mini-knob
+# rt2 is behind its own feature too; without these steps the gate never compiles or runs src/rt2.
+step cargo clippy --release --all-targets --locked --features rt2 --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2 --target-dir target/rt2
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -52,7 +55,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=10
+EXPECTED=12
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1

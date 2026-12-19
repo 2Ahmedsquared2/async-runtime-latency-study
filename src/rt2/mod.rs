@@ -1,0 +1,732 @@
+//! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
+
+mod task;
+
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::future::Future;
+use std::pin::Pin;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
+
+pub use task::{spawn, JoinHandle};
+
+const MAX_RUNTIMES: usize = 256;
+const INBOX_CAP: usize = 65_536;
+
+/// Idle policy for [`Runtime::block_on`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Idle {
+    /// Spin on the ready flag; never enter the kernel while idle.
+    #[default]
+    NeverPark,
+    /// Park on eventfd + `epoll_wait` (Linux).
+    Park,
+}
+
+/// Runtime settings. Defaults match the harness arm with no `ARL_KNOBS`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub idle: Idle,
+    pub pin_core: Option<usize>,
+}
+
+/// Owner-only executor state. Not `Sync`: only the runtime thread touches it.
+pub(crate) struct Local {
+    pub slab: Slab,
+    pub queue: LocalQueue,
+    pub runtime_id: u8,
+    /// Never reused, unlike `runtime_id`; `JoinHandle` checks it.
+    pub uid: u64,
+    pub poll_main: bool,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<*mut Local>> = const { RefCell::new(None) };
+    static IS_OWNER: Cell<bool> = const { Cell::new(false) };
+    static OWNER_ID: Cell<u8> = const { Cell::new(0) };
+}
+
+pub(crate) fn local_ptr() -> *mut Local {
+    CURRENT.with(|c| c.borrow().expect("rt2: not inside Runtime::block_on"))
+}
+
+pub(crate) fn local_ptr_if_present() -> Option<*mut Local> {
+    CURRENT.with(|c| *c.borrow())
+}
+
+/// Run `f` with exclusive access to `Local`. Callers must not poll a future
+/// or wake a task while the borrow is live: those paths re-enter this function.
+pub(crate) fn with_local<R>(f: impl FnOnce(&mut Local) -> R) -> R {
+    let ptr = local_ptr();
+    // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
+    // until the `Runtime` is dropped. The owner is the only mutator of `Local`.
+    // The borrow ends before `f` returns, so a later re-entry is a fresh borrow.
+    f(unsafe { &mut *ptr })
+}
+
+pub(crate) fn with_local_if_present<R>(f: impl FnOnce(&mut Local) -> R) -> Option<R> {
+    let ptr = local_ptr_if_present()?;
+    // SAFETY: same as `with_local`; the pointer is live while TLS is set.
+    Some(f(unsafe { &mut *ptr }))
+}
+
+/// Shared state reachable from a waker on any thread.
+struct Shared {
+    inbox: Inbox,
+    ready: ReadyFlag,
+    parked: AtomicBool,
+    /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
+    overflow: AtomicBool,
+    idle: Idle,
+    #[cfg(target_os = "linux")]
+    efd: i32,
+    #[cfg(target_os = "linux")]
+    epfd: i32,
+    #[cfg(not(target_os = "linux"))]
+    owner_thread: std::thread::Thread,
+}
+
+/// One registry entry. `inflight` counts remote wakers that may still touch `ptr`'s target:
+/// `Runtime::drop` nulls `ptr`, waits for `inflight` to reach zero, and only then frees `Shared`.
+struct Entry {
+    ptr: AtomicPtr<Shared>,
+    inflight: AtomicUsize,
+}
+
+static REGISTRY: [Entry; MAX_RUNTIMES] =
+    [const { Entry { ptr: AtomicPtr::new(ptr::null_mut()), inflight: AtomicUsize::new(0) } }; MAX_RUNTIMES];
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+
+fn register(shared: *const Shared) -> u8 {
+    for _ in 0..MAX_RUNTIMES {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) % MAX_RUNTIMES;
+        if id == 0 {
+            continue;
+        }
+        let slot = &REGISTRY[id].ptr;
+        if slot.compare_exchange(ptr::null_mut(), shared.cast_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return u8::try_from(id).expect("runtime id");
+        }
+    }
+    panic!("rt2: too many concurrent runtimes");
+}
+
+/// Remove the runtime from the registry, then wait until no remote waker is inside
+/// `with_shared` for this id. After this returns nothing can reach `Shared` through the registry.
+fn unregister(id: u8) {
+    let entry = &REGISTRY[usize::from(id)];
+    entry.ptr.swap(ptr::null_mut(), Ordering::SeqCst);
+    while entry.inflight.load(Ordering::SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
+}
+
+/// Run `f` on the runtime's `Shared` if it is still registered. The in-flight count is raised
+/// before the pointer is read (both SeqCst), so either this call sees null or `unregister` sees
+/// the count and waits for `f` to finish. `f` must not block.
+fn with_shared(id: u8, f: impl FnOnce(&Shared)) {
+    let entry = &REGISTRY[usize::from(id)];
+    entry.inflight.fetch_add(1, Ordering::SeqCst);
+    let p = entry.ptr.load(Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: `p` came from `register` for a `Shared` that `Runtime` keeps alive until after
+        // `unregister` returns, and `unregister` returns only once `inflight` is zero. We hold a
+        // count, so the target is live until the decrement below.
+        f(unsafe { &*p });
+    }
+    entry.inflight.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// One executor, owned by the thread that calls [`Runtime::block_on`].
+pub struct Runtime {
+    cfg: Config,
+    local: RefCell<Local>,
+    shared: Arc<Shared>,
+}
+
+impl Runtime {
+    pub fn new() -> Self {
+        Self::with_config(Config::default())
+    }
+
+    /// Like [`Runtime::with_config`], but a failed core pin is an `Err`, not a panic.
+    pub fn try_with_config(cfg: Config) -> Result<Self, String> {
+        if let Some(core) = cfg.pin_core {
+            // `core_affinity` aborts the process on an id outside the CPU set, so check first.
+            let known = core_affinity::get_core_ids().is_some_and(|ids| ids.iter().any(|c| c.id == core));
+            if !known {
+                return Err(format!("core {core} is not in this process's CPU set; refusing to run"));
+            }
+            if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
+                return Err(format!("pinning to core {core} failed; refusing to run"));
+            }
+        }
+        Ok(Self::build(cfg))
+    }
+
+    /// Panics if `cfg.pin_core` cannot be applied. The harness arm uses `try_with_config`.
+    pub fn with_config(cfg: Config) -> Self {
+        Self::try_with_config(cfg).unwrap_or_else(|e| panic!("rt2: {e}"))
+    }
+
+    fn build(cfg: Config) -> Self {
+        #[cfg(target_os = "linux")]
+        let (efd, epfd) = if cfg.idle == Idle::Park {
+            open_parker()
+        } else {
+            (-1, -1)
+        };
+        let shared = Arc::new(Shared {
+            inbox: Inbox::new(INBOX_CAP),
+            ready: ReadyFlag::new(),
+            parked: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
+            idle: cfg.idle,
+            #[cfg(target_os = "linux")]
+            efd,
+            #[cfg(target_os = "linux")]
+            epfd,
+            #[cfg(not(target_os = "linux"))]
+            owner_thread: std::thread::current(),
+        });
+        let runtime_id = register(Arc::as_ptr(&shared));
+        Runtime {
+            cfg,
+            local: RefCell::new(Local {
+                slab: Slab::new(),
+                queue: LocalQueue::new(),
+                runtime_id,
+                uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+                poll_main: false,
+            }),
+            shared,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn block_on<F: Future>(&self, f: F) -> F::Output {
+        let mut guard = self.local.borrow_mut();
+        let local_ptr: *mut Local = &mut *guard;
+        // Restore what was current before on every exit (return or panic), so a
+        // nested `block_on` hands back its outer runtime and nothing keeps a
+        // pointer to a `Runtime` that may move afterwards.
+        struct Reset {
+            current: Option<*mut Local>,
+            is_owner: bool,
+            owner_id: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CURRENT.with(|c| *c.borrow_mut() = self.current);
+                IS_OWNER.with(|o| o.set(self.is_owner));
+                OWNER_ID.with(|o| o.set(self.owner_id));
+            }
+        }
+        let _reset = Reset {
+            current: CURRENT.with(|c| *c.borrow()),
+            is_owner: IS_OWNER.with(Cell::get),
+            owner_id: OWNER_ID.with(Cell::get),
+        };
+        CURRENT.with(|c| *c.borrow_mut() = Some(local_ptr));
+        let runtime_id = with_local(|l| l.runtime_id);
+        IS_OWNER.with(|o| o.set(true));
+        OWNER_ID.with(|o| o.set(runtime_id));
+        // `guard` stays live so `Local` is not borrowed through the `RefCell`
+        // again; the loop talks to `Local` only through the TLS pointer.
+        let _guard = &guard;
+        with_local(|l| l.poll_main = true);
+        let mut f = std::pin::pin!(f);
+        let main_waker = waker_for(runtime_id, 0, MAIN);
+        loop {
+            self.drain_inbox();
+            loop {
+                let next = with_local(|l| l.queue.pop(&mut l.slab));
+                let Some(index) = next else { break };
+                poll_slot(index, runtime_id);
+            }
+            let poll_main = with_local(|l| {
+                if l.poll_main {
+                    l.poll_main = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if poll_main {
+                let mut cx = Context::from_waker(&main_waker);
+                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+            self.drain_inbox();
+            let idle = with_local(|l| l.queue.is_empty() && !l.poll_main);
+            if idle {
+                if self.shared.ready.take() {
+                    continue;
+                }
+                match self.cfg.idle {
+                    Idle::NeverPark => {
+                        while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
+                            if !self.shared.inbox.is_empty() || self.shared.overflow.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Idle::Park => self.park(),
+                }
+            }
+        }
+    }
+
+    fn drain_inbox(&self) {
+        // Take the flag before draining: a wake dropped after this swap sets it again and
+        // `ready`, so the next pass sees it. Everything dropped before it is covered below.
+        let overflowed = self.shared.overflow.swap(false, Ordering::SeqCst);
+        while let Some(v) = self.shared.inbox.pop() {
+            let (generation, index) = unpack_inbox(v);
+            with_local(|local| {
+                if index == MAIN {
+                    local.poll_main = true;
+                    return;
+                }
+                if usize::try_from(index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
+                    return;
+                }
+                let slot = local.slab.get(index);
+                if slot.generation != generation || slot.state != task::ST_FUTURE {
+                    return;
+                }
+                local.queue.push(&mut local.slab, index);
+            });
+        }
+        if overflowed {
+            // Some wakes were dropped on a full inbox. Poll everything that could be waiting;
+            // a spurious poll of a pending future is allowed.
+            with_local(|local| {
+                for index in local.slab.live_indices() {
+                    if local.slab.get(index).state == task::ST_FUTURE {
+                        local.queue.push(&mut local.slab, index);
+                    }
+                }
+                local.poll_main = true;
+            });
+        }
+    }
+
+    fn park(&self) {
+        self.shared.parked.store(true, Ordering::SeqCst);
+        let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
+            && !self.shared.ready.load()
+            && self.shared.inbox.is_empty()
+            && !self.shared.overflow.load(Ordering::SeqCst);
+        if idle {
+            park_wait(&self.shared);
+        }
+        self.shared.parked.store(false, Ordering::SeqCst);
+        drain_eventfd(&self.shared);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let mut local = self.local.borrow_mut();
+        let runtime_id = local.runtime_id;
+        // From here until `CURRENT` is restored, `Local` is reached only through this raw
+        // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
+        // from the `RefMut` would alias it.
+        let local_ptr: *mut Local = &mut *local;
+        let prev = CURRENT.with(|c| c.borrow_mut().replace(local_ptr));
+        // The owner flags must name this runtime too, or a teardown `Drop` that wakes a task of an
+        // enclosing runtime takes the owner path into this runtime's slab and the wake is lost.
+        let prev_is_owner = IS_OWNER.with(|o| o.replace(true));
+        let prev_owner_id = OWNER_ID.with(|o| o.replace(runtime_id));
+        // A task whose `Drop` panics must not stop the others from being dropped or leave the
+        // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
+        let mut first_panic = None;
+        // A `Drop` may spawn a task, so repeat until nothing is live.
+        loop {
+            let live = with_local(|l| l.slab.live_indices());
+            if live.is_empty() {
+                break;
+            }
+            for index in live {
+                let r = std::panic::catch_unwind(|| drop_slot(index));
+                if let Err(p) = r {
+                    first_panic.get_or_insert(p);
+                }
+            }
+        }
+        CURRENT.with(|c| *c.borrow_mut() = prev);
+        IS_OWNER.with(|o| o.set(prev_is_owner));
+        OWNER_ID.with(|o| o.set(prev_owner_id));
+        unregister(runtime_id);
+        close_parker(&self.shared);
+        // Re-raising while already unwinding would abort; the first panic is the one that counts.
+        if let Some(p) = first_panic {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    }
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_parker() -> (i32, i32) {
+    // SAFETY: plain syscalls creating fds owned by this runtime and closed in Drop.
+    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    // SAFETY: as above.
+    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    assert!(efd >= 0 && epfd >= 0, "rt2: eventfd/epoll_create1 failed");
+    let mut ev = libc::epoll_event { events: u32::try_from(libc::EPOLLIN).expect("EPOLLIN fits in u32"), u64: 0 };
+    // SAFETY: `epfd` and `efd` are live descriptors we just created; `ev` is a live epoll_event.
+    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, efd, &mut ev) };
+    assert_eq!(rc, 0, "rt2: epoll_ctl ADD eventfd failed");
+    (efd, epfd)
+}
+
+#[cfg(target_os = "linux")]
+fn park_wait(shared: &Shared) {
+    let mut ev = libc::epoll_event { events: 0, u64: 0 };
+    // SAFETY: `epfd` is the runtime's epoll fd; `ev` is a live buffer of one event; timeout -1 waits.
+    let n = unsafe { libc::epoll_wait(shared.epfd, &mut ev, 1, -1) };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINTR) {
+            panic!("rt2: epoll_wait: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn park_wait(_shared: &Shared) {
+    std::thread::park();
+}
+
+#[cfg(target_os = "linux")]
+fn drain_eventfd(shared: &Shared) {
+    if shared.efd < 0 {
+        return;
+    }
+    let mut buf = 0u64;
+    // SAFETY: reading 8 bytes from our eventfd into a live `u64`.
+    let r = unsafe { libc::read(shared.efd, ptr::from_mut(&mut buf).cast(), 8) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            panic!("rt2: eventfd read: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drain_eventfd(_shared: &Shared) {}
+
+#[cfg(target_os = "linux")]
+fn notify_parker(shared: &Shared) {
+    if shared.efd < 0 {
+        return;
+    }
+    let one = 1u64;
+    // SAFETY: writing 8 bytes from a live `u64` into our eventfd.
+    let r = unsafe { libc::write(shared.efd, ptr::from_ref(&one).cast(), 8) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            eprintln!("rt2: eventfd write: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_parker(shared: &Shared) {
+    shared.owner_thread.unpark();
+}
+
+#[cfg(target_os = "linux")]
+fn close_parker(shared: &Shared) {
+    if shared.epfd >= 0 {
+        // SAFETY: closing fds this runtime created.
+        unsafe {
+            libc::close(shared.epfd);
+            libc::close(shared.efd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn close_parker(_shared: &Shared) {}
+
+/// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
+pub(crate) struct LocalQueue {
+    head: u32,
+    tail: u32,
+}
+
+impl LocalQueue {
+    pub(crate) fn new() -> Self {
+        LocalQueue { head: NIL, tail: NIL }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head == NIL
+    }
+
+    /// Push `index` unless it is already queued. Owner thread only: plain writes.
+    pub(crate) fn push(&mut self, slab: &mut Slab, index: u32) {
+        {
+            let slot = slab.get_mut(index);
+            if slot.queued {
+                return;
+            }
+            slot.queued = true;
+            slot.next = NIL;
+        }
+        if self.tail == NIL {
+            self.head = index;
+            self.tail = index;
+        } else {
+            slab.get_mut(self.tail).next = index;
+            self.tail = index;
+        }
+    }
+
+    /// Pop the oldest index and clear its queued flag *before* the caller polls,
+    /// so a wake that races with the poll can re-queue the slot.
+    pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
+        if self.head == NIL {
+            return None;
+        }
+        let index = self.head;
+        let next = slab.get(index).next;
+        self.head = next;
+        if next == NIL {
+            self.tail = NIL;
+        }
+        let slot = slab.get_mut(index);
+        slot.queued = false;
+        slot.next = NIL;
+        Some(index)
+    }
+}
+
+/// Bounded MPSC of packed `(generation, index)` values. Producers are any
+/// thread; the consumer is the owner. Each cell is an `AtomicUsize` sequence
+/// and an `UnsafeCell` payload (Vyukov / crossbeam bounded queue).
+pub(crate) struct Inbox {
+    mask: usize,
+    cells: Box<[QCell]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+struct QCell {
+    seq: AtomicUsize,
+    value: UnsafeCell<u64>,
+}
+
+// SAFETY: `Inbox` is shared across threads. Producers publish a value only
+// after claiming a cell with a CAS on `tail`, and they store the sequence
+// with Release so the consumer's Acquire load sees the payload. The consumer
+// is the single owner thread. `UnsafeCell` is not accessed concurrently for
+// the same cell: a cell is written only while its sequence equals the claimed
+// position, and read only after the sequence is the position plus one.
+unsafe impl Sync for Inbox {}
+// SAFETY: the queue can move to the owner thread; contents are atomics and
+// `UnsafeCell` payloads that the Sync impl already serialises.
+unsafe impl Send for Inbox {}
+
+impl Inbox {
+    pub(crate) fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two() && capacity >= 2);
+        let mut cells = Vec::with_capacity(capacity);
+        for i in 0..capacity {
+            cells.push(QCell { seq: AtomicUsize::new(i), value: UnsafeCell::new(0) });
+        }
+        Inbox {
+            mask: capacity - 1,
+            cells: cells.into_boxed_slice(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Try to enqueue `value`. Returns `false` when the ring is full; never blocks.
+    pub(crate) fn try_push(&self, value: u64) -> bool {
+        loop {
+            let pos = self.tail.load(Ordering::Relaxed);
+            let cell = &self.cells[pos & self.mask];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let pos_i = isize::try_from(pos).expect("queue pos");
+            let seq_i = isize::try_from(seq).expect("queue seq");
+            let diff = seq_i.wrapping_sub(pos_i);
+            if diff == 0 {
+                if self
+                    .tail
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    // SAFETY: we exclusively own this cell after the successful CAS;
+                    // the consumer will not read it until we publish seq = pos+1.
+                    unsafe { *cell.value.get() = value };
+                    cell.seq.store(pos.wrapping_add(1), Ordering::Release);
+                    return true;
+                }
+            } else if diff < 0 {
+                // The cell still holds an unconsumed value from one lap ago: the ring is full.
+                return false;
+            } else {
+                // Another producer took this position, so reload the tail.
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    pub(crate) fn pop(&self) -> Option<u64> {
+        let pos = self.head.load(Ordering::Relaxed);
+        let cell = &self.cells[pos & self.mask];
+        let seq = cell.seq.load(Ordering::Acquire);
+        let pos_i = isize::try_from(pos).expect("queue pos");
+        let seq_i = isize::try_from(seq).expect("queue seq");
+        let diff = seq_i.wrapping_sub(pos_i.wrapping_add(1));
+        if diff == 0 {
+            // SAFETY: the producer published this cell with Release on seq;
+            // we observed that with Acquire, and we are the only consumer.
+            let value = unsafe { *cell.value.get() };
+            cell.seq.store(pos.wrapping_add(self.mask).wrapping_add(1), Ordering::Release);
+            self.head.store(pos.wrapping_add(1), Ordering::Relaxed);
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) fn pack_inbox(generation: u32, index: u32) -> u64 {
+    u64::from(index) | (u64::from(generation) << 32)
+}
+
+pub(crate) fn unpack_inbox(v: u64) -> (u32, u32) {
+    let index = u32::try_from(v & 0xffff_ffff).expect("low 32");
+    let generation = u32::try_from(v >> 32).expect("high 32");
+    (generation, index)
+}
+
+/// Ready flag the owner loads every spin loop. Set by a remote wake.
+pub(crate) struct ReadyFlag(AtomicBool);
+
+impl ReadyFlag {
+    pub(crate) fn new() -> Self {
+        ReadyFlag(AtomicBool::new(false))
+    }
+    pub(crate) fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+    pub(crate) fn load(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Schedule a wake of `(runtime, generation, index)`.
+///
+/// On the owner thread this pushes to the local queue with no atomics.
+/// From any other thread it goes to the lock-free inbox and sets `ready`.
+pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
+    let owner = IS_OWNER.with(Cell::get) && OWNER_ID.with(Cell::get) == runtime_id;
+    if owner {
+        with_local_if_present(|local| {
+            if index == MAIN {
+                local.poll_main = true;
+                return;
+            }
+            if usize::try_from(index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
+                return;
+            }
+            let slot = local.slab.get(index);
+            if slot.generation != generation || slot.state != task::ST_FUTURE {
+                return;
+            }
+            local.queue.push(&mut local.slab, index);
+        });
+        return;
+    }
+    with_shared(runtime_id, |shared| {
+        if !shared.inbox.try_push(pack_inbox(generation, index)) {
+            shared.overflow.store(true, Ordering::SeqCst);
+        }
+        shared.ready.set();
+        if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
+            notify_parker(shared);
+        }
+    });
+}
+
+/// High-water slot count of the current runtime's slab.
+pub fn slab_capacity() -> usize {
+    with_local(|l| l.slab.capacity())
+}
+
+/// Yield once: re-queue the current task and return `Pending`.
+pub async fn yield_now() {
+    YieldNow { yielded: false }.await
+}
+
+struct YieldNow {
+    yielded: bool,
+}
+
+impl Future for YieldNow {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// Parse `ARL_KNOBS` for the harness arm. Unknown keys are refused.
+pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    for (key, val) in k {
+        match key.as_str() {
+            "idle" => {
+                cfg.idle = match val.as_str() {
+                    Some("never_park") => Idle::NeverPark,
+                    Some("park") => Idle::Park,
+                    _ => return Err("idle must be \"never_park\" or \"park\"".into()),
+                };
+            }
+            "pin_core" => {
+                let n = val.as_u64().ok_or_else(|| "pin_core must be a non-negative integer".to_string())?;
+                cfg.pin_core = Some(usize::try_from(n).map_err(|_| "pin_core does not fit in usize".to_string())?);
+            }
+            other => return Err(format!("unsupported setting {other}")),
+        }
+    }
+    Ok(cfg)
+}
