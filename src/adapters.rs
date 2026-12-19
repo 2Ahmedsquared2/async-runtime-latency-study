@@ -9,18 +9,28 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// ARL_KNOBS object. Unknown keys are refused by each adapter's `check`.
+/// W2 optional fields: `timer`, `spinner_us` (`"forever"` = never stop), and tokio `driven`.
 pub type Knobs = Map<String, Value>;
 pub use crate::uring_fixed::{run as uring_fixed, uring_refusal};
 fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
     for (key, v) in k {
         if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
         // A value of the wrong type would be read as "not set" below and measure the baseline.
-        let ok = match key.as_str() { "driver" | "timer" => v.is_string(), "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(), _ => v.is_u64() };
+        let ok = match key.as_str() {
+            "driver" | "timer" => v.is_string(),
+            "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(),
+            "spinner_us" => v.is_u64() || v.as_str() == Some("forever"),
+            _ => v.is_u64(),
+        };
         if !ok { return Err(format!("unsupported value {key}={v}")); }
     }
     Ok(())
 }
 fn num(k: &Knobs, n: &str) -> Option<u64> { k.get(n).and_then(Value::as_u64) }
+fn refuse_timer_here(k: &Knobs, runtime: &str) -> Result<(), String> {
+    if k.contains_key("timer") { Err(format!("timer is not a {runtime} setting")) } else { Ok(()) }
+}
 fn nodelay(k: &Knobs) -> bool { k.get("nodelay").and_then(Value::as_bool).unwrap_or(true) }
 fn timer_d(wl: &str) -> Duration { if wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) } }
 fn echo_size(wl: &str) -> usize { if wl == "echo64" { 64 } else { 4096 } }
@@ -34,13 +44,16 @@ fn pin(k: &Knobs) -> Result<(), String> {
 /// Warm up for `w`, then record `body` (ns) for `m`. Inline so `.await` works in `body`.
 /// `cpu_ms` is sampled after warmup and charged when the measured loop ends, before teardown.
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
-    let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; }
+    let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; crate::w2::mark_wake(); }
     EARLY_WAKEUPS.store(0, Relaxed);
+    crate::w2::reset_timerfd_reads();
     let mut h = hist();
     let cpu = crate::proc_cpu_us();
+    let vcsw = crate::thread_vcsw();
     let end = Instant::now() + $m;
-    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); }
+    while Instant::now() < end { let v: u64 = $body; crate::w2::mark_wake(); record_ns(&mut h, v); }
     crate::charge_measured_cpu(cpu);
+    crate::charge_measured_vcsw(vcsw);
     h }}; }
 
 /// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
@@ -57,7 +70,12 @@ impl Notifier {
 impl Drop for Notifier { fn drop(&mut self) { self.tx.take(); if let Some(t) = self.th.take() { let _ = t.join(); } } }
 
 pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us"])?;
+    check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us", "spinner_us"])?;
+    refuse_timer_here(k, "glommio-knob")?;
+    let spinner_us = crate::w2::parse_spinner_us(k)?;
+    crate::w2::refuse_glommio_spinner_on_wake(spinner_us, wl)?;
+    crate::w2::refuse_never_ending_spinner("glommio-knob", spinner_us)?;
+    crate::w2::refuse_spinner_past_interval("glommio-knob", spinner_us, wl)?;
     use glommio::{LocalExecutorBuilder, Placement};
     let place = match num(k, "pin_core") { Some(c) => Placement::Fixed(c as usize), None => Placement::Unbound };
     let mut b = LocalExecutorBuilder::new(place);
@@ -66,7 +84,14 @@ pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogra
     if let Some(kb) = num(k, "io_memory_kb") { b = b.io_memory(kb as usize * 1024); }
     if let Some(us) = num(k, "preempt_timer_us") { b = b.preempt_timer(Duration::from_micros(us)); }
     let (wl, nd) = (wl.to_string(), nodelay(k));
-    b.spawn(move || async move { glommio_body(&wl, w, m, nd).await }).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?
+    b.spawn(move || async move { with_spinner_glommio(spinner_us, glommio_body(&wl, w, m, nd)).await }).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?
+}
+async fn with_spinner_glommio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
+    let spin = crate::w2::activate_spinner(us);
+    if let Some(s) = spin.clone() { glommio::spawn_local(async move { s.run(futures_lite::future::yield_now).await; }).detach(); }
+    let h = body.await;
+    crate::w2::deactivate_spinner();
+    h
 }
 async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
     use futures_lite::{AsyncReadExt, AsyncWriteExt};
@@ -90,10 +115,14 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 }
 
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"])?;
+    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us"])?;
     pin(k)?;
+    let spinner_us = crate::w2::parse_spinner_us(k)?;
     let nd = nodelay(k);
     let tfd = match k.get("timer").and_then(Value::as_str) { None | Some("builtin") => false, Some("timerfd") => true, Some(t) => return Err(format!("unknown timer {t}")) };
+    crate::w2::refuse_monoio_spinner_on_builtin_timer(spinner_us, wl, tfd)?;
+    crate::w2::refuse_never_ending_spinner("monoio-knob", spinner_us)?;
+    crate::w2::refuse_spinner_past_interval("monoio-knob", spinner_us, wl)?;
     let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
     match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
         "uring" => {
@@ -106,11 +135,11 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
             if let Some(c) = num(k, "cq_entries") { urb.setup_cqsize(u32::try_from(c).map_err(|_| format!("cq_entries {c} exceeds u32"))?); }
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
-            b.enable_timer().build().map_err(not_run)?.block_on(monoio_body(wl, w, m, nd, tfd))
+            b.enable_timer().build().map_err(not_run)?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
         }
         "legacy" => {
             for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
-            monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(monoio_body(wl, w, m, nd, tfd))
+            monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
         }
         d => Err(format!("unknown monoio driver {d}")),
     }
@@ -120,15 +149,15 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
 fn not_run(e: std::io::Error) -> String {
     match e.raw_os_error() { Some(libc::EINVAL | libc::EPERM | libc::ENOSYS) => format!("NOT RUN: kernel refused io_uring setup: {e}"), _ => format!("io_uring setup failed: {e}") }
 }
-/// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd and read it through the runtime.
-async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<(), String> {
+/// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd at the intended deadline and read it through the runtime.
+async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<Instant, String> {
     use std::os::fd::AsRawFd;
-    let its = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-        it_value: libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ } };
-    // SAFETY: valid timerfd, pointer to a live itimerspec.
-    let r = unsafe { libc::timerfd_settime(f.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
-    if r != 0 { return Err(format!("timerfd_settime: {}", std::io::Error::last_os_error())); }
-    let (r, _) = f.read_at(vec![0u8; 8], 0).await; r.map(|_| ()).map_err(|e| format!("timerfd read: {e}"))
+    let deadline = Instant::now() + d;
+    crate::w2::timerfd_arm_deadline(f.as_raw_fd(), deadline)?;
+    let (r, _) = f.read_at(vec![0u8; 8], 0).await;
+    r.map_err(|e| format!("timerfd read: {e}"))?;
+    crate::w2::TIMERFD_READS.fetch_add(1, Relaxed);
+    Ok(deadline)
 }
 fn timerfd() -> Result<monoio::fs::File, String> {
     use std::os::fd::FromRawFd;
@@ -137,12 +166,19 @@ fn timerfd() -> Result<monoio::fs::File, String> {
     if fd < 0 { return Err(format!("timerfd_create: {}", std::io::Error::last_os_error())); }
     monoio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(fd) }).map_err(|e| e.to_string())
 }
+async fn with_spinner_monoio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
+    let spin = crate::w2::activate_spinner(us);
+    if let Some(s) = spin.clone() { drop(monoio::spawn(async move { s.run(crate::w2::yield_once).await; })); }
+    let h = body.await;
+    crate::w2::deactivate_spinner();
+    h
+}
 async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) -> Result<Histogram<u64>, String> {
     record_uring_probe();
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let deadline = timerfd_sleep(&f, d).await?; crate::w2::late_after_deadline(deadline, d) }) }
         "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
@@ -224,8 +260,10 @@ fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit"])?;
+    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us"])?;
+    refuse_timer_here(k, "compio-knob")?;
     pin(k)?;
+    let spinner_us = crate::w2::parse_spinner_us(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
     if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
     let mut p = compio::driver::ProactorBuilder::new();
@@ -236,7 +274,14 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
-    rt.block_on(async move { compio_body(&wl, w, m, nd).await })
+    rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await })
+}
+async fn with_spinner_compio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
+    let spin = crate::w2::activate_spinner(us);
+    if let Some(s) = spin.clone() { compio::runtime::spawn(async move { s.run(crate::w2::yield_once).await; }).detach(); }
+    let h = body.await;
+    crate::w2::deactivate_spinner();
+    h
 }
 async fn compio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Histogram<u64>, String> {
     record_uring_probe();
