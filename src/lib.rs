@@ -173,3 +173,33 @@ pub fn charge_measured_cpu(before_us: u64) {
 pub fn measured_cpu_ms() -> u64 {
     MEASURED_CPU_MS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Voluntary context switches of the calling thread.
+pub fn thread_vcsw() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: rusage is a C struct that getrusage(RUSAGE_THREAD) fills in for this thread.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+        if rc != 0 {
+            eprintln!("getrusage(RUSAGE_THREAD) failed: {}", std::io::Error::last_os_error());
+            std::process::exit(2);
+        }
+        u64::try_from(usage.ru_nvcsw).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+static MEASURED_VCSW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Store voluntary context switches of this thread since `before` as `measured_thread_vcsw`.
+pub fn charge_measured_vcsw(before: u64) {
+    MEASURED_VCSW.store(thread_vcsw().saturating_sub(before), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn measured_thread_vcsw() -> u64 {
+    MEASURED_VCSW.load(std::sync::atomic::Ordering::Relaxed)
+}

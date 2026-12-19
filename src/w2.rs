@@ -2,14 +2,27 @@
 //! tokio's `driven` measuring position. Unknown values are refused so a typo
 //! never silently measures the baseline.
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `spinner_us: "forever"` keeps the spinner yielding for the whole run.
 pub const SPINNER_FOREVER: u64 = u64::MAX;
 
-static ACTIVE: Mutex<Option<Arc<Spinner>>> = Mutex::new(None);
+/// One relaxed load on the knob-free path: no spinner, no lock, no stamp.
+static SPINNER_ON: AtomicBool = AtomicBool::new(false);
+static LAST_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+static SPINNER_US: AtomicU64 = AtomicU64::new(0);
+static STOP: AtomicBool = AtomicBool::new(true);
+static WAKE: event_listener::Event = event_listener::Event::new();
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+/// Successful 8-byte timerfd reads in the measured section.
+pub static TIMERFD_READS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ns() -> u64 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
 
 pub fn parse_timer(k: &Map<String, Value>, runtime: &str, wl: &str) -> Result<bool, String> {
     let Some(v) = k.get("timer") else { return Ok(false); };
@@ -41,6 +54,25 @@ pub fn refuse_tokio_spinner_without_driven(spinner_us: u64, driven: bool) -> Res
     }
 }
 
+/// With more than one worker, an idle worker may hold the I/O driver in `epoll_wait`.
+pub fn refuse_tokio_spinner_workers(spinner_us: u64, settings: &Map<String, Value>) -> Result<(), String> {
+    if spinner_us == 0 { return Ok(()); }
+    match settings.get("worker_threads").and_then(Value::as_u64) {
+        Some(1) => Ok(()),
+        Some(n) => Err(format!("spinner_us needs worker_threads=1: another idle worker may hold the I/O driver in epoll_wait (got worker_threads={n})")),
+        None => Err("spinner_us needs worker_threads=1: another idle worker may hold the I/O driver in epoll_wait".into()),
+    }
+}
+
+/// monoio processes its timer wheel only after a park, so a yielding spinner starves builtin sleeps.
+pub fn refuse_monoio_spinner_on_builtin_timer(spinner_us: u64, wl: &str, timerfd: bool) -> Result<(), String> {
+    if spinner_us > 0 && (wl == "timer1ms" || wl == "timer100us") && !timerfd {
+        Err("spinner_us on monoio timer workloads needs timer=timerfd: the builtin timer wheel is processed only after a park, so a yielding spinner starves it".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn parse_driven(k: &Map<String, Value>) -> Result<Option<bool>, String> {
     match k.get("driven") {
         None => Ok(None),
@@ -61,53 +93,41 @@ fn linux_timerfd() -> Result<(), String> {
 }
 
 pub fn mark_wake() {
-    if let Some(s) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { s.mark(); }
+    if !SPINNER_ON.load(Relaxed) { return; }
+    LAST_WAKE_NS.store(now_ns(), Release);
+    WAKE.notify(usize::MAX);
 }
 
 pub fn activate_spinner(us: u64) -> Option<Arc<Spinner>> {
     if us == 0 { return None; }
-    let s = Arc::new(Spinner::new(us));
-    s.mark();
-    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
-    Some(s)
+    SPINNER_US.store(us, Relaxed);
+    STOP.store(false, Release);
+    LAST_WAKE_NS.store(now_ns(), Release);
+    SPINNER_ON.store(true, Release);
+    Some(Arc::new(Spinner))
 }
 
 pub fn deactivate_spinner() {
-    if let Some(s) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() { s.stop(); }
+    STOP.store(true, Release);
+    SPINNER_ON.store(false, Release);
+    WAKE.notify(usize::MAX);
 }
 
-pub struct Spinner {
-    us: u64,
-    origin: Instant,
-    last_ns: AtomicU64,
-    stop: AtomicBool,
-    ev: event_listener::Event,
-}
+pub struct Spinner;
 
 impl Spinner {
-    fn new(us: u64) -> Self {
-        Spinner { us, origin: Instant::now(), last_ns: AtomicU64::new(0), stop: AtomicBool::new(false), ev: event_listener::Event::new() }
-    }
-    fn mark(&self) {
-        self.last_ns.store(self.origin.elapsed().as_nanos() as u64, Release);
-        self.ev.notify(usize::MAX);
-    }
-    fn stop(&self) {
-        self.stop.store(true, Release);
-        self.ev.notify(usize::MAX);
-    }
     fn spinning(&self) -> bool {
-        if self.us == SPINNER_FOREVER { return true; }
-        let last = self.last_ns.load(Acquire);
-        let now = self.origin.elapsed().as_nanos() as u64;
-        now.saturating_sub(last) < self.us.saturating_mul(1_000)
+        let us = SPINNER_US.load(Relaxed);
+        if us == SPINNER_FOREVER { return true; }
+        let last = LAST_WAKE_NS.load(Acquire);
+        now_ns().saturating_sub(last) < us.saturating_mul(1_000)
     }
     /// Yield until `spinner_us` after the last measured wake, then wait for the next wake.
     pub async fn run<Y, Fut>(&self, mut yield_now: Y)
     where Y: FnMut() -> Fut, Fut: std::future::Future<Output = ()> {
-        while !self.stop.load(Acquire) {
-            let listener = self.ev.listen();
-            if self.stop.load(Acquire) { break; }
+        while !STOP.load(Acquire) {
+            let listener = WAKE.listen();
+            if STOP.load(Acquire) { break; }
             if self.spinning() {
                 drop(listener);
                 yield_now().await;
@@ -116,6 +136,25 @@ impl Spinner {
             }
         }
     }
+}
+
+pub fn timerfd_reads() -> u64 {
+    TIMERFD_READS.load(Relaxed)
+}
+
+pub fn reset_timerfd_reads() {
+    TIMERFD_READS.store(0, Relaxed);
+}
+
+/// Lateness from the intended deadline, so the arming syscall is outside the sample.
+pub fn late_after_deadline(deadline: Instant, d: Duration) -> u64 {
+    let now = Instant::now();
+    let elapsed = if now >= deadline {
+        d + now.duration_since(deadline)
+    } else {
+        d.saturating_sub(deadline.duration_since(now))
+    };
+    crate::workloads::timer_late_ns(elapsed, d, &crate::workloads::EARLY_WAKEUPS)
 }
 
 /// One-shot `CLOCK_MONOTONIC` timerfd, same arming as monoio's `timerfd_sleep`.
@@ -129,13 +168,31 @@ pub fn timerfd_open() -> Result<std::os::fd::OwnedFd, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn timerfd_arm(fd: std::os::fd::RawFd, d: Duration) -> Result<(), String> {
+fn add_duration(ts: libc::timespec, d: Duration) -> libc::timespec {
+    let mut nsec = ts.tv_nsec as i128 + d.subsec_nanos() as i128;
+    let mut sec = ts.tv_sec as i128 + d.as_secs() as i128;
+    if nsec >= 1_000_000_000 {
+        sec += nsec / 1_000_000_000;
+        nsec %= 1_000_000_000;
+    }
+    libc::timespec { tv_sec: sec as _, tv_nsec: nsec as _ }
+}
+
+/// Arm `fd` to fire at `deadline` (`TFD_TIMER_ABSTIME` on `CLOCK_MONOTONIC`).
+#[cfg(target_os = "linux")]
+pub fn timerfd_arm_deadline(fd: std::os::fd::RawFd, deadline: Instant) -> Result<(), String> {
+    let mut now_ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes a timespec for CLOCK_MONOTONIC.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) };
+    if rc != 0 { return Err(format!("clock_gettime: {}", std::io::Error::last_os_error())); }
+    let now = Instant::now();
+    let wait = if deadline > now { deadline.duration_since(now) } else { Duration::ZERO };
     let its = libc::itimerspec {
         it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-        it_value: libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ },
+        it_value: add_duration(now_ts, wait),
     };
     // SAFETY: valid timerfd, pointer to a live itimerspec.
-    let r = unsafe { libc::timerfd_settime(fd, 0, &its, std::ptr::null_mut()) };
+    let r = unsafe { libc::timerfd_settime(fd, libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut()) };
     if r != 0 { return Err(format!("timerfd_settime: {}", std::io::Error::last_os_error())); }
     Ok(())
 }
@@ -147,29 +204,34 @@ pub fn timerfd_read_count(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
     if n < 0 { return Err(std::io::Error::last_os_error()); }
     if n != 8 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "timerfd read")); }
+    TIMERFD_READS.fetch_add(1, Relaxed);
     Ok(())
 }
 
-/// Await timerfd readability through tokio's `AsyncFd`, then read the 8-byte expiry count.
+/// Arm at `now + d`, await timerfd readability through tokio's `AsyncFd`, then read the expiry count.
+/// Returns the intended deadline so lateness is measured from that instant.
 #[cfg(target_os = "linux")]
-pub async fn tokio_timerfd_sleep(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, d: Duration) -> Result<(), String> {
+pub async fn tokio_timerfd_sleep(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, d: Duration) -> Result<Instant, String> {
     use std::os::fd::AsRawFd;
-    timerfd_arm(fd.as_raw_fd(), d)?;
+    let deadline = Instant::now() + d;
+    timerfd_arm_deadline(fd.as_raw_fd(), deadline)?;
     loop {
         let mut guard = fd.readable().await.map_err(|e| format!("timerfd readable: {e}"))?;
         match guard.try_io(|inner| timerfd_read_count(inner.as_raw_fd())) {
-            Ok(r) => return r.map_err(|e| format!("timerfd read: {e}")),
+            Ok(r) => return r.map(|()| deadline).map_err(|e| format!("timerfd read: {e}")),
             Err(_) => continue,
         }
     }
 }
 
-/// Await timerfd readability through `async_io::Async` (`smol::Async`), then read the expiry count.
+/// Arm at `now + d`, await timerfd readability through `async_io::Async` (`smol::Async`), then read the expiry count.
 #[cfg(target_os = "linux")]
-pub async fn smol_timerfd_sleep(fd: &smol::Async<std::os::fd::OwnedFd>, d: Duration) -> Result<(), String> {
+pub async fn smol_timerfd_sleep(fd: &smol::Async<std::os::fd::OwnedFd>, d: Duration) -> Result<Instant, String> {
     use std::os::fd::AsRawFd;
-    timerfd_arm(fd.as_raw_fd(), d)?;
-    fd.read_with(|inner| timerfd_read_count(inner.as_raw_fd())).await.map_err(|e| format!("timerfd read: {e}"))
+    let deadline = Instant::now() + d;
+    timerfd_arm_deadline(fd.as_raw_fd(), deadline)?;
+    fd.read_with(|inner| timerfd_read_count(inner.as_raw_fd())).await.map_err(|e| format!("timerfd read: {e}"))?;
+    Ok(deadline)
 }
 
 /// monoio and the other thread-per-core runtimes have no public `yield_now`; this is the usual one-poll yield.

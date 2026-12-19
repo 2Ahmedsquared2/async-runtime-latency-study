@@ -18,11 +18,14 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     let end = Instant::now() + warm;
     while Instant::now() < end { op().await; async_runtime_latency::w2::mark_wake(); }
     wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    async_runtime_latency::w2::reset_timerfd_reads();
     let mut h = wl_lib::hist();
     let cpu = async_runtime_latency::proc_cpu_us();
+    let vcsw = async_runtime_latency::thread_vcsw();
     let end = Instant::now() + meas;
     while Instant::now() < end { let ns = op().await; async_runtime_latency::w2::mark_wake(); wl_lib::record_ns(&mut h, ns); }
     async_runtime_latency::charge_measured_cpu(cpu);
+    async_runtime_latency::charge_measured_vcsw(vcsw);
     h
 }
 
@@ -213,6 +216,7 @@ fn main() {
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&settings).unwrap_or_else(|e| knob_exit(&e));
             let driven = tokio_driven(&settings).unwrap_or_else(|e| knob_exit(&e));
             async_runtime_latency::w2::refuse_tokio_spinner_without_driven(spinner_us, driven).unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::refuse_tokio_spinner_workers(spinner_us, &settings).unwrap_or_else(|e| knob_exit(&e));
             let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| knob_exit(&e));
             if let Some(nd) = settings.get("nodelay").and_then(serde_json::Value::as_bool) { wl_lib::NODELAY.store(nd, std::sync::atomic::Ordering::Relaxed); }
             tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator(),
@@ -254,12 +258,18 @@ fn main() {
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&k).unwrap_or_else(|e| knob_exit(&e));
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             smol_env();
-            smol::block_on(async {
-                let spin = SmolSpinner::start(spinner_us);
-                let h = if timerfd { smol_timer1ms(w, m).await } else { smol_workloads(wl, w, m).await };
-                spin.stop();
-                h
-            })
+            if wl == "uneven" {
+                let u = smol::block_on(smol_with_spinner(spinner_us, async {
+                    let _ = wl_lib::uneven_smol(w).await;
+                    wl_lib::uneven_smol(m).await
+                }));
+                cens = Some(u.censored);
+                u.measured
+            } else {
+                smol::block_on(smol_with_spinner(spinner_us, async {
+                    if timerfd { smol_timer1ms(w, m).await } else { smol_workloads(wl, w, m).await }
+                }))
+            }
         }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
         ("ours", _) => {
@@ -304,11 +314,17 @@ fn main() {
     };
     if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
+    let timerfd_used = o.get("knobs").and_then(|k| k.get("timer")).and_then(|t| t.as_str()) == Some("timerfd");
+    if timerfd_used {
+        o["timer_source"] = "timerfd".into();
+        o["timerfd_reads"] = async_runtime_latency::w2::timerfd_reads().into();
+    }
     use std::io::Write as _;
     let text = async_runtime_latency::append_record_fields(&o, &[
         ("timerslack_ns", match timerslack_ns { Some(n) => serde_json::Value::from(n), None => serde_json::Value::Null }),
         ("allocator", serde_json::Value::from(async_runtime_latency::tuned_rt::linked_allocator())),
         ("cpu_ms", serde_json::Value::from(async_runtime_latency::measured_cpu_ms())),
+        ("measured_thread_vcsw", serde_json::Value::from(async_runtime_latency::measured_thread_vcsw())),
     ]);
     std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }
@@ -359,15 +375,15 @@ impl TokioSpinner {
 }
 impl Drop for TokioSpinner { fn drop(&mut self) { async_runtime_latency::w2::deactivate_spinner(); } }
 
-struct SmolSpinner;
-impl SmolSpinner {
-    fn start(us: u64) -> Self {
-        if let Some(s) = async_runtime_latency::w2::activate_spinner(us) {
-            smol::spawn(async move { s.run(futures_lite::future::yield_now).await; }).detach();
-        }
-        SmolSpinner
-    }
-    fn stop(self) { async_runtime_latency::w2::deactivate_spinner(); }
+/// Drive the spinner on the same `block_on` thread as the measured body.
+/// `smol::spawn` would run it on the global `smol-1` thread and leave this thread parking.
+async fn smol_with_spinner<T>(us: u64, body: impl std::future::Future<Output = T>) -> T {
+    let Some(s) = async_runtime_latency::w2::activate_spinner(us) else { return body.await; };
+    let ex = smol::LocalExecutor::new();
+    ex.spawn(async move { s.run(futures_lite::future::yield_now).await; }).detach();
+    let v = ex.run(body).await;
+    async_runtime_latency::w2::deactivate_spinner();
+    v
 }
 
 async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
@@ -378,9 +394,8 @@ async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64
         let fd = unsafe { tokio::io::unix::AsyncFd::register(raw) }.unwrap_or_else(|e| knob_exit(&format!("timerfd AsyncFd: {e}")));
         let d = Duration::from_millis(1);
         measure(w, m, || async {
-            let t = Instant::now();
-            async_runtime_latency::w2::tokio_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
-            wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS)
+            let deadline = async_runtime_latency::w2::tokio_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::late_after_deadline(deadline, d)
         }).await
     }
     #[cfg(not(target_os = "linux"))]
@@ -397,9 +412,8 @@ async fn smol_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64>
         let fd = smol::Async::new(raw).unwrap_or_else(|e| knob_exit(&format!("timerfd Async: {e}")));
         let d = Duration::from_millis(1);
         measure(w, m, || async {
-            let t = Instant::now();
-            async_runtime_latency::w2::smol_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
-            wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS)
+            let deadline = async_runtime_latency::w2::smol_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::late_after_deadline(deadline, d)
         }).await
     }
     #[cfg(not(target_os = "linux"))]
@@ -419,10 +433,7 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
             let _ = wl_lib::fanout_smol(64, w).await;
             wl_lib::fanout_smol(64, m).await
         }
-        "uneven" => {
-            let _ = wl_lib::uneven_smol(w).await;
-            wl_lib::uneven_smol(m).await.measured
-        }
+        "uneven" => unreachable!("uneven is handled by the caller so the censored histogram stays in the record"),
         _ => workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, "smol", wl, w, m, std::cell::RefCell<_>),
     }
 }

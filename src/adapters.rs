@@ -46,11 +46,14 @@ fn pin(k: &Knobs) -> Result<(), String> {
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
     let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; crate::w2::mark_wake(); }
     EARLY_WAKEUPS.store(0, Relaxed);
+    crate::w2::reset_timerfd_reads();
     let mut h = hist();
     let cpu = crate::proc_cpu_us();
+    let vcsw = crate::thread_vcsw();
     let end = Instant::now() + $m;
     while Instant::now() < end { let v: u64 = $body; crate::w2::mark_wake(); record_ns(&mut h, v); }
     crate::charge_measured_cpu(cpu);
+    crate::charge_measured_vcsw(vcsw);
     h }}; }
 
 /// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
@@ -114,6 +117,7 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let nd = nodelay(k);
     let tfd = match k.get("timer").and_then(Value::as_str) { None | Some("builtin") => false, Some("timerfd") => true, Some(t) => return Err(format!("unknown timer {t}")) };
+    crate::w2::refuse_monoio_spinner_on_builtin_timer(spinner_us, wl, tfd)?;
     let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
     match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
         "uring" => {
@@ -140,15 +144,15 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
 fn not_run(e: std::io::Error) -> String {
     match e.raw_os_error() { Some(libc::EINVAL | libc::EPERM | libc::ENOSYS) => format!("NOT RUN: kernel refused io_uring setup: {e}"), _ => format!("io_uring setup failed: {e}") }
 }
-/// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd and read it through the runtime.
-async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<(), String> {
+/// timerfd sleep: arm a one-shot CLOCK_MONOTONIC timerfd at the intended deadline and read it through the runtime.
+async fn timerfd_sleep(f: &monoio::fs::File, d: Duration) -> Result<Instant, String> {
     use std::os::fd::AsRawFd;
-    let its = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-        it_value: libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ } };
-    // SAFETY: valid timerfd, pointer to a live itimerspec.
-    let r = unsafe { libc::timerfd_settime(f.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
-    if r != 0 { return Err(format!("timerfd_settime: {}", std::io::Error::last_os_error())); }
-    let (r, _) = f.read_at(vec![0u8; 8], 0).await; r.map(|_| ()).map_err(|e| format!("timerfd read: {e}"))
+    let deadline = Instant::now() + d;
+    crate::w2::timerfd_arm_deadline(f.as_raw_fd(), deadline)?;
+    let (r, _) = f.read_at(vec![0u8; 8], 0).await;
+    r.map_err(|e| format!("timerfd read: {e}"))?;
+    crate::w2::TIMERFD_READS.fetch_add(1, Relaxed);
+    Ok(deadline)
 }
 fn timerfd() -> Result<monoio::fs::File, String> {
     use std::os::fd::FromRawFd;
@@ -169,7 +173,7 @@ async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) ->
     use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
     Ok(match wl {
         "spawn" => lp!(w, m, { let t = Instant::now(); monoio::spawn(async {}).await; t.elapsed().as_nanos() as u64 }),
-        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let t = Instant::now(); timerfd_sleep(&f, d).await?; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
+        "timer100us" | "timer1ms" if tfd => { let d = timer_d(wl); let f = timerfd()?; lp!(w, m, { let deadline = timerfd_sleep(&f, d).await?; crate::w2::late_after_deadline(deadline, d) }) }
         "timer100us" | "timer1ms" => { let d = timer_d(wl); lp!(w, m, { let t = Instant::now(); monoio::time::sleep(d).await; timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS) }) }
         "wake" => { let n = Notifier::new(); lp!(w, m, { let l = n.ev.listen(); n.tx.as_ref().unwrap().send(()).unwrap(); l.await; n.lag() }) }
         "echo64" | "echo4k" => {
