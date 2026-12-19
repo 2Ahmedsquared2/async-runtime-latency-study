@@ -348,7 +348,7 @@ fn main() {
             let k: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
             let cfg = async_runtime_latency::rt2::config_from_knobs(&k).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
-            let r = async_runtime_latency::rt2::Runtime::with_config(cfg);
+            let r = async_runtime_latency::rt2::Runtime::try_with_config(cfg).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
             r.block_on(async { workloads!(rt2_spawn, rt2_detach, rt2_sleep_unsupported, Rt2NoIo, Rt2NoIo, rt, wl, w, m, std::cell::RefCell<_>) })
         }
         ("mini", _) => {

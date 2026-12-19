@@ -1,9 +1,13 @@
 //! Tests for the `rt2` runtime (`--features rt2`).
 #![cfg(feature = "rt2")]
+// Several tests return a `JoinHandle` out of `block_on` on purpose, to use it on another runtime.
+#![allow(clippy::async_yields_async)]
 
 use async_runtime_latency::rt2::{self, Config, Idle, Runtime};
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -12,10 +16,18 @@ use std::time::Duration;
 /// A hang must fail the test rather than stall the suite.
 fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs)).expect("rt2 test timed out")
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(v) => v,
+        // The closure panicked: re-raise its own panic so `should_panic(expected)` sees it.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+            Err(p) => std::panic::resume_unwind(p),
+            Ok(()) => panic!("rt2 test closure ended without a result"),
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("rt2 test timed out"),
+    }
 }
 
 fn rt() -> Runtime {
@@ -172,6 +184,253 @@ fn waker_cloned_and_woken_after_the_task_finished_is_harmless() {
             w.wake();
             c.wake_by_ref();
             assert_eq!(rt2::spawn(async { 9u32 }).await, 9);
+        });
+    });
+}
+
+fn park_rt() -> Runtime {
+    Runtime::with_config(Config { idle: Idle::Park, pin_core: None })
+}
+
+type BWaker = Rc<RefCell<Option<Waker>>>;
+
+/// Task B stores its waker and waits for `done`. Returns B's handle, the flag and the waker slot.
+async fn spawn_waiting_b() -> (rt2::JoinHandle<()>, Rc<Cell<bool>>, BWaker) {
+    let done = Rc::new(Cell::new(false));
+    let bw: BWaker = Rc::new(RefCell::new(None));
+    let (d, w) = (done.clone(), bw.clone());
+    let hb = rt2::spawn(std::future::poll_fn(move |cx| {
+        if d.get() {
+            Poll::Ready(())
+        } else {
+            *w.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }));
+    rt2::yield_now().await; // B is polled once and its waker is stored
+    (hb, done, bw)
+}
+
+/// A task that wakes itself, wakes B, and completes in the same poll.
+fn self_waking_finisher(done: Rc<Cell<bool>>, bw: BWaker) -> impl Future<Output = u32> {
+    std::future::poll_fn(move |cx| {
+        cx.waker().wake_by_ref();
+        done.set(true);
+        bw.borrow_mut().take().unwrap().wake();
+        Poll::Ready(42u32)
+    })
+}
+
+#[test]
+fn self_wake_then_complete_detached_does_not_cut_the_run_queue() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let (hb, done, bw) = spawn_waiting_b().await;
+            drop(rt2::spawn(self_waking_finisher(done, bw)));
+            hb.await; // B is queued behind the finished task and must still run
+        });
+    });
+}
+
+#[test]
+fn self_wake_then_complete_then_output_taken_does_not_cut_the_run_queue() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let (hb, done, bw) = spawn_waiting_b().await;
+            let ha = rt2::spawn(self_waking_finisher(done, bw));
+            // X runs after A in the queue and takes A's output while A's stale entry is queued.
+            let hx = rt2::spawn(ha);
+            assert_eq!(hx.await, 42);
+            hb.await;
+        });
+    });
+}
+
+#[test]
+fn self_wake_then_complete_then_handle_dropped_does_not_cut_the_run_queue() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let (hb, done, bw) = spawn_waiting_b().await;
+            let ha = rt2::spawn(self_waking_finisher(done, bw));
+            let hx = rt2::spawn(async move { drop(ha) });
+            hx.await;
+            hb.await;
+        });
+    });
+}
+
+#[test]
+#[should_panic(expected = "different runtime")]
+fn a_handle_polled_in_another_runtime_panics() {
+    with_timeout(10, || {
+        let ra = rt();
+        let h = ra.block_on(async {
+            let h = rt2::spawn(async { 1u32 });
+            rt2::yield_now().await;
+            h
+        });
+        let rb = rt();
+        rb.block_on(async {
+            let _h2 = rt2::spawn(async { 2u32 });
+            rt2::yield_now().await;
+            h.await
+        })
+    });
+}
+
+#[test]
+fn a_handle_dropped_in_another_runtime_does_nothing() {
+    with_timeout(10, || {
+        let ra = rt();
+        let h = ra.block_on(async {
+            let h = rt2::spawn(async { 1u32 });
+            rt2::yield_now().await;
+            h
+        });
+        let rb = rt();
+        rb.block_on(async {
+            let h2 = rt2::spawn(async { 2u32 });
+            rt2::yield_now().await;
+            drop(h); // must not touch runtime B's slot 0
+            assert_eq!(h2.await, 2);
+        });
+    });
+}
+
+#[test]
+fn a_handle_dropped_after_the_runtime_moved_is_safe() {
+    with_timeout(10, || {
+        let r = rt();
+        let h = r.block_on(async {
+            let h = rt2::spawn(async { 1u32 });
+            rt2::yield_now().await;
+            h
+        });
+        let moved = Box::new(r); // the Runtime (and its Local) changes address
+        drop(h); // CURRENT must not point at the old address
+        drop(moved);
+    });
+}
+
+#[test]
+fn nested_block_on_restores_the_outer_runtime() {
+    with_timeout(10, || {
+        let outer = rt();
+        outer.block_on(async {
+            let inner = rt();
+            inner.block_on(async { rt2::spawn(async {}).await });
+            // Back on the outer runtime: spawn must land here, not in `inner`.
+            assert_eq!(rt2::spawn(async { 5u32 }).await, 5);
+        });
+    });
+}
+
+#[test]
+fn join_handle_is_not_send() {
+    trait AmbiguousIfSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+    // Compiles only while `JoinHandle<u32>` is not `Send` (a `Send` type makes this call ambiguous).
+    <rt2::JoinHandle<u32> as AmbiguousIfSend<_>>::check();
+}
+
+/// A remote wake sent a little after the owner goes idle must reach a parked owner.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn remote_wake_reaches_a_parked_owner() {
+    with_timeout(60, || {
+        park_rt().block_on(async {
+            for _ in 0..500 {
+                let slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+                let s2 = slot.clone();
+                let t = std::thread::spawn(move || {
+                    let w = loop {
+                        if let Some(w) = s2.lock().unwrap().take() {
+                            break w;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    std::thread::sleep(Duration::from_micros(200));
+                    w.wake();
+                });
+                let mut armed = false;
+                std::future::poll_fn(|cx| {
+                    if armed {
+                        Poll::Ready(())
+                    } else {
+                        armed = true;
+                        *slot.lock().unwrap() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                t.join().unwrap();
+            }
+        });
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn remote_wake_storm_under_park() {
+    with_timeout(60, || {
+        park_rt().block_on(async {
+            let slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let slot2 = slot.clone();
+            let worker = std::thread::spawn(move || {
+                for () in rx {
+                    loop {
+                        if let Some(w) = slot2.lock().unwrap().take() {
+                            w.wake();
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            for _ in 0..20_000 {
+                WaitRemote { slot: slot.clone(), tx: tx.clone(), armed: false }.await;
+            }
+            drop(tx);
+            worker.join().unwrap();
+        });
+    });
+}
+
+/// A stale waker (its slot reused by a live task) woken from another thread must not poll the new task.
+#[test]
+fn stale_waker_woken_from_another_thread_does_nothing() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let stale = rt2::spawn(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone()))).await;
+            let polls = Arc::new(AtomicUsize::new(0));
+            let p = polls.clone();
+            let release = Arc::new(AtomicBool::new(false));
+            let rel = release.clone();
+            let live = Arc::new(Mutex::new(None::<Waker>));
+            let live2 = live.clone();
+            let h = rt2::spawn(std::future::poll_fn(move |cx| {
+                p.fetch_add(1, Ordering::SeqCst);
+                *live2.lock().unwrap() = Some(cx.waker().clone());
+                if rel.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
+            rt2::yield_now().await;
+            let before = polls.load(Ordering::SeqCst);
+            std::thread::spawn(move || stale.wake()).join().unwrap();
+            for _ in 0..4 {
+                rt2::yield_now().await;
+            }
+            assert_eq!(polls.load(Ordering::SeqCst), before, "a stale remote wake must not poll the reused slot");
+            release.store(true, Ordering::SeqCst);
+            live.lock().unwrap().take().unwrap().wake();
+            h.await;
         });
     });
 }

@@ -40,6 +40,8 @@ pub(crate) struct Slot {
     pub state: u8,
     pub queued: bool,
     pub detached: bool,
+    /// The body is gone but the index is still linked in the run queue: free the slot when it is popped.
+    pub pending_free: bool,
     pub boxed_future: bool,
     pub boxed_output: bool,
     pub join_waker: Option<Waker>,
@@ -56,6 +58,7 @@ impl Slot {
             state: ST_EMPTY,
             queued: false,
             detached: false,
+            pending_free: false,
             boxed_future: false,
             boxed_output: false,
             join_waker: None,
@@ -121,6 +124,7 @@ impl Slab {
         slot.generation = slot.generation.wrapping_add(1) & GEN_MASK;
         slot.queued = false;
         slot.detached = false;
+        slot.pending_free = false;
         slot.join_waker = None;
         slot.vtable = None;
         slot.heap = ptr::null_mut();
@@ -128,6 +132,19 @@ impl Slab {
         slot.boxed_output = false;
         slot.next = NIL;
         self.free.push(index);
+    }
+
+    /// Give a slot back after its body is gone. A slot whose index is still
+    /// linked in the run queue must not be freed: `free_slot` would cut the
+    /// queue there. It is marked and freed when `pop` hands it out.
+    pub(crate) fn release(&mut self, index: u32) {
+        let slot = self.get_mut(index);
+        debug_assert_eq!(slot.state, ST_EMPTY);
+        if slot.queued {
+            slot.pending_free = true;
+        } else {
+            self.free_slot(index);
+        }
     }
 
     pub(crate) fn live_indices(&self) -> Vec<u32> {
@@ -288,9 +305,12 @@ unsafe fn take_output_f<T: 'static>(slot: *mut Slot, dst: *mut ()) {
 /// `spawn` or wake, which re-enters the runtime.
 pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
     let (generation, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
-        let generation = local.slab.get(index).generation;
-        let state = local.slab.get(index).state;
-        let vtable = local.slab.get(index).vtable;
+        let slot = local.slab.get(index);
+        let (generation, state, vtable, pending_free) = (slot.generation, slot.state, slot.vtable, slot.pending_free);
+        if pending_free {
+            // The task finished while its index was still queued; this is that entry.
+            local.slab.free_slot(index);
+        }
         (generation, state, vtable, local.slab.ptr_mut(index))
     });
     if state != ST_FUTURE {
@@ -331,7 +351,7 @@ pub(crate) fn drop_slot(slab: &mut Slab, index: u32) {
     let vtable = unsafe { (*slot_ptr).vtable.expect("live task has a vtable") };
     // SAFETY: drop_body drops the future or the output according to state.
     unsafe { (vtable.drop_body)(slot_ptr) };
-    slab.free_slot(index);
+    slab.release(index);
 }
 
 /// Reserved index for the `block_on` future, which does not live in the slab.
@@ -384,11 +404,17 @@ pub(crate) fn waker_for(runtime_id: u8, generation: u32, index: u32) -> Waker {
 }
 
 /// Await for the task's output. Dropping it detaches the task.
+///
+/// A handle belongs to the runtime that spawned it and to that thread: it is
+/// `!Send`, and polling it on another runtime panics.
 pub struct JoinHandle<T> {
     index: u32,
     generation: u32,
+    /// Unique per `Runtime`, so a handle cannot read another runtime's slot.
+    runtime_uid: u64,
     taken: bool,
-    _t: PhantomData<T>,
+    // `*const ()` makes the handle `!Send` and `!Sync`.
+    _t: PhantomData<(T, *const ())>,
 }
 
 // The output lives in the slab slot, never inside the handle, so moving the handle moves no `T`.
@@ -399,6 +425,10 @@ impl<T> Future for JoinHandle<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
         crate::rt2::with_local(|local| {
+            assert!(
+                local.uid == this.runtime_uid,
+                "rt2: JoinHandle polled on a different runtime than the one that spawned it"
+            );
             let slot = local.slab.get_mut(this.index);
             if slot.generation != this.generation {
                 panic!("rt2: JoinHandle polled after its slot was reused");
@@ -409,7 +439,7 @@ impl<T> Future for JoinHandle<T> {
                 let slot_ptr = ptr::from_mut(slot);
                 // SAFETY: the slot holds `T` in ST_OUTPUT; `out` is a valid write for `T`.
                 unsafe { (vtable.take_output)(slot_ptr, out.as_mut_ptr().cast()) };
-                local.slab.free_slot(this.index);
+                local.slab.release(this.index);
                 this.taken = true;
                 // SAFETY: take_output wrote a live `T` into `out`.
                 Poll::Ready(unsafe { out.assume_init() })
@@ -429,6 +459,9 @@ impl<T> Drop for JoinHandle<T> {
             return;
         }
         crate::rt2::with_local_if_present(|local| {
+            if local.uid != self.runtime_uid {
+                return;
+            }
             if usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
                 return;
             }
@@ -453,8 +486,9 @@ fn task_drop_and_free(local: &mut crate::rt2::Local, index: u32) {
 /// Spawn `fut` onto the current runtime. The child goes through the run queue.
 pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
     crate::rt2::with_local(|local| {
+        let runtime_uid = local.uid;
         let index = local.slab.alloc();
-        let generation = {
+        let (generation, runtime_uid) = {
             let slot = local.slab.get_mut(index);
             slot.state = ST_FUTURE;
             slot.detached = false;
@@ -474,9 +508,9 @@ pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
                 // SAFETY: `p` is valid for `F`.
                 unsafe { ptr::write(p.cast::<F>(), fut) };
             }
-            slot.generation
+            (slot.generation, runtime_uid)
         };
         local.queue.push(&mut local.slab, index);
-        JoinHandle { index, generation, taken: false, _t: PhantomData }
+        JoinHandle { index, generation, runtime_uid, taken: false, _t: PhantomData }
     })
 }

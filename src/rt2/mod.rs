@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
@@ -38,6 +38,8 @@ pub(crate) struct Local {
     pub slab: Slab,
     pub queue: LocalQueue,
     pub runtime_id: u8,
+    /// Never reused, unlike `runtime_id`; `JoinHandle` checks it.
+    pub uid: u64,
     pub poll_main: bool,
 }
 
@@ -87,6 +89,7 @@ struct Shared {
 
 static REGISTRY: [AtomicPtr<Shared>; MAX_RUNTIMES] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_RUNTIMES];
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
 fn register(shared: *const Shared) -> u8 {
     for _ in 0..MAX_RUNTIMES {
@@ -130,13 +133,22 @@ impl Runtime {
         Self::with_config(Config::default())
     }
 
-    pub fn with_config(cfg: Config) -> Self {
+    /// Like [`Runtime::with_config`], but a failed core pin is an `Err`, not a panic.
+    pub fn try_with_config(cfg: Config) -> Result<Self, String> {
         if let Some(core) = cfg.pin_core {
-            assert!(
-                core_affinity::set_for_current(core_affinity::CoreId { id: core }),
-                "rt2: pinning to core {core} failed; refusing to run"
-            );
+            if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
+                return Err(format!("pinning to core {core} failed; refusing to run"));
+            }
         }
+        Ok(Self::build(cfg))
+    }
+
+    /// Panics if `cfg.pin_core` cannot be applied. The harness arm uses `try_with_config`.
+    pub fn with_config(cfg: Config) -> Self {
+        Self::try_with_config(cfg).unwrap_or_else(|e| panic!("rt2: {e}"))
+    }
+
+    fn build(cfg: Config) -> Self {
         #[cfg(target_os = "linux")]
         let (efd, epfd) = if cfg.idle == Idle::Park {
             open_parker()
@@ -162,6 +174,7 @@ impl Runtime {
                 slab: Slab::new(),
                 queue: LocalQueue::new(),
                 runtime_id,
+                uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
                 poll_main: false,
             }),
             shared,
@@ -175,17 +188,30 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {
         let mut guard = self.local.borrow_mut();
         let local_ptr: *mut Local = &mut *guard;
+        // Restore what was current before on every exit (return or panic), so a
+        // nested `block_on` hands back its outer runtime and nothing keeps a
+        // pointer to a `Runtime` that may move afterwards.
+        struct Reset {
+            current: Option<*mut Local>,
+            is_owner: bool,
+            owner_id: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CURRENT.with(|c| *c.borrow_mut() = self.current);
+                IS_OWNER.with(|o| o.set(self.is_owner));
+                OWNER_ID.with(|o| o.set(self.owner_id));
+            }
+        }
+        let _reset = Reset {
+            current: CURRENT.with(|c| *c.borrow()),
+            is_owner: IS_OWNER.with(Cell::get),
+            owner_id: OWNER_ID.with(Cell::get),
+        };
         CURRENT.with(|c| *c.borrow_mut() = Some(local_ptr));
         let runtime_id = with_local(|l| l.runtime_id);
         IS_OWNER.with(|o| o.set(true));
         OWNER_ID.with(|o| o.set(runtime_id));
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                IS_OWNER.with(|o| o.set(false));
-            }
-        }
-        let _reset = Reset;
         // `guard` stays live so `Local` is not borrowed through the `RefCell`
         // again; the loop talks to `Local` only through the TLS pointer.
         let _guard = &guard;
@@ -270,11 +296,11 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
-        CURRENT.with(|c| *c.borrow_mut() = Some(&mut *local));
+        let prev = CURRENT.with(|c| c.borrow_mut().replace(&mut *local));
         for index in local.slab.live_indices() {
             drop_slot(&mut local.slab, index);
         }
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        CURRENT.with(|c| *c.borrow_mut() = prev);
         unregister(local.runtime_id);
         close_parker(&self.shared);
     }
@@ -537,13 +563,13 @@ impl ReadyFlag {
         ReadyFlag(AtomicBool::new(false))
     }
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.store(true, Ordering::SeqCst);
     }
     pub(crate) fn take(&self) -> bool {
-        self.0.swap(false, Ordering::AcqRel)
+        self.0.swap(false, Ordering::SeqCst)
     }
     pub(crate) fn load(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::SeqCst)
     }
 }
 
