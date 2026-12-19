@@ -786,3 +786,43 @@ fn foreign_join_waker_drop_during_runtime_drop() {
     });
     assert_eq!(n.load(Ordering::SeqCst), 1);
 }
+
+struct WakeOnDrop(Waker);
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.wake_by_ref();
+    }
+}
+
+#[test]
+fn detached_output_drop_that_wakes_the_main_task_is_safe() {
+    rt().block_on(async {
+        let w = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+        drop(rt2::spawn(async move { WakeOnDrop(w) }));
+        rt2::yield_now().await;
+        rt2::yield_now().await;
+    });
+}
+
+#[test]
+#[allow(clippy::async_yields_async, clippy::redundant_async_block)]
+fn detached_task_awaiting_a_handle_is_dropped_with_the_runtime() {
+    let r = rt();
+    r.block_on(async {
+        let inner = rt2::spawn(std::future::pending::<()>());
+        drop(rt2::spawn(async move { inner.await }));
+        rt2::yield_now().await;
+    });
+    drop(r);
+}
+
+#[test]
+#[allow(clippy::async_yields_async)]
+fn dropping_a_handle_whose_output_is_a_handle_is_safe() {
+    rt().block_on(async {
+        let outer = rt2::spawn(async { rt2::spawn(async { 1u8 }) });
+        rt2::yield_now().await;
+        rt2::yield_now().await;
+        drop(outer);
+    });
+}
