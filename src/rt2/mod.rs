@@ -7,7 +7,7 @@
 
 mod task;
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,9 +33,39 @@ pub struct Config {
     pub pin_core: Option<usize>,
 }
 
+/// Owner-only executor state. Not `Sync`: only the runtime thread touches it.
+pub(crate) struct Local {
+    pub slab: Slab,
+    pub queue: LocalQueue,
+    pub runtime_id: u8,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<*mut Local>> = const { RefCell::new(None) };
+    static IS_OWNER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn with_local<R>(f: impl FnOnce(&mut Local) -> R) -> R {
+    CURRENT.with(|c| {
+        let ptr = c.borrow().expect("rt2: not inside Runtime::block_on");
+        // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
+        // until `block_on` returns. The owner is the only mutator of `Local`.
+        f(unsafe { &mut *ptr })
+    })
+}
+
+pub(crate) fn with_local_if_present<R>(f: impl FnOnce(&mut Local) -> R) -> Option<R> {
+    CURRENT.with(|c| {
+        let ptr = (*c.borrow())?;
+        // SAFETY: same as `with_local`; the pointer is live while TLS is set.
+        Some(f(unsafe { &mut *ptr }))
+    })
+}
+
 /// One executor, owned by the thread that calls [`Runtime::block_on`].
 pub struct Runtime {
-    _cfg: Config,
+    cfg: Config,
+    local: RefCell<Local>,
 }
 
 impl Runtime {
@@ -44,11 +74,20 @@ impl Runtime {
     }
 
     pub fn with_config(cfg: Config) -> Self {
-        Runtime { _cfg: cfg }
+        if let Some(core) = cfg.pin_core {
+            assert!(
+                core_affinity::set_for_current(core_affinity::CoreId { id: core }),
+                "rt2: pinning to core {core} failed; refusing to run"
+            );
+        }
+        Runtime {
+            cfg,
+            local: RefCell::new(Local { slab: Slab::new(), queue: LocalQueue::new(), runtime_id: 0 }),
+        }
     }
 
     pub fn config(&self) -> &Config {
-        &self._cfg
+        &self.cfg
     }
 
     pub fn block_on<F: Future>(&self, _f: F) -> F::Output {
@@ -238,7 +277,7 @@ pub(crate) fn schedule_wake(_runtime_id: u8, _generation: u32, _index: u32) {}
 
 /// High-water slot count of the current runtime's slab.
 pub fn slab_capacity() -> usize {
-    0
+    with_local(|l| l.slab.capacity())
 }
 
 /// Yield once: re-queue the current task and return `Pending`.
