@@ -206,6 +206,32 @@ async fn yield_n(n: u32) {
     std::future::poll_fn(|cx| { if left == 0 { return std::task::Poll::Ready(()); } left -= 1; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await
 }
 
+/// Queue `tasks` ready tasks in one batch that starts on a chunk boundary, and record
+/// `(spawn order, io_polls)` as each is polled. `yield_n(interval - 1)` is `interval` polls
+/// (the last one spawns), so that poll fills the open chunk and the batch starts at zero.
+fn io_seen_in_one_batch(interval: u32, tasks: u32) -> (Vec<(u32, u64)>, u64) {
+    let r = knob(&format!(r#"{{"event_interval":{interval}}}"#));
+    let p = std::ptr::from_ref(&r);
+    r.block_on(async {
+        yield_n(interval - 1).await;
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut hs = Vec::with_capacity(tasks as usize);
+        for i in 0..tasks {
+            let seen = seen.clone();
+            hs.push(mini::spawn(async move {
+                // SAFETY: `p` points at `r`, alive on this thread until `block_on` returns.
+                // The task only reads counters.
+                let io = unsafe { &*p }.stats().io_polls;
+                seen.borrow_mut().push((i, io));
+            }));
+        }
+        for h in hs { h.await; }
+        // SAFETY: same pointer, still inside `block_on`.
+        let after = unsafe { &*p }.stats().io_polls;
+        (seen.borrow().clone(), after)
+    })
+}
+
 #[test]
 fn knob_event_interval_polls_io_once_per_n_task_polls() {
     let run = |raw: &str| { let r = knob(raw); r.block_on(async { mini::spawn(yield_n(1000)).await }); r.stats() };
@@ -221,6 +247,34 @@ fn knob_event_interval_acts_under_never_park() {
     r.block_on(async { mini::spawn(yield_n(1000)).await });
     let s = r.stats();
     assert!(s.io_polls <= s.polls / 61 + 3, "{s:?}");
+}
+
+#[test]
+fn knob_event_interval_exact_batch_polls_io_once_after_the_chunk() {
+    let (log, after) = with_timeout(10, || io_seen_in_one_batch(4, 4));
+    assert_eq!(log.iter().map(|t| t.0).collect::<Vec<_>>(), (0..4).collect::<Vec<_>>(), "FIFO");
+    let io = log[0].1;
+    assert!(log.iter().all(|t| t.1 == io), "a chunk of exactly the interval has no I/O inside it: {log:?}");
+    assert_eq!(after, io + 1, "I/O is polled once, after that chunk");
+}
+
+#[test]
+fn knob_event_interval_one_past_the_chunk_polls_io_before_the_extra_task() {
+    let (log, after) = with_timeout(10, || io_seen_in_one_batch(4, 5));
+    assert_eq!(log.iter().map(|t| t.0).collect::<Vec<_>>(), (0..5).collect::<Vec<_>>(), "FIFO");
+    let io = log[0].1;
+    assert!(log[..4].iter().all(|t| t.1 == io), "{log:?}");
+    assert_eq!(log[4].1, io + 1, "the task past the interval runs after one I/O poll: {log:?}");
+    assert_eq!(after, log[4].1, "the leftover task does not start another I/O poll: {log:?} after {after}");
+}
+
+#[test]
+fn knob_event_interval_one_polls_io_between_every_task() {
+    let (log, after) = with_timeout(10, || io_seen_in_one_batch(1, 3));
+    assert_eq!(log.iter().map(|t| t.0).collect::<Vec<_>>(), vec![0, 1, 2], "FIFO");
+    assert_eq!(log[1].1, log[0].1 + 1, "{log:?}");
+    assert_eq!(log[2].1, log[1].1 + 1, "{log:?}");
+    assert_eq!(after, log[2].1 + 1, "each task is its own chunk, so I/O is polled after the last one too: {log:?}");
 }
 
 #[test]
