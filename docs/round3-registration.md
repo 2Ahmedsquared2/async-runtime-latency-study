@@ -489,6 +489,19 @@ cmp2, the only place where A10 makes a claim. Ahmed's direction: "push every run
 - **Said before the data**: echo64 is expected to give no large factor; P2, P6, H3 may give none at p99; A10 candidates were chosen
   after four rounds of data.
 
+## Amendment A11: tokio lever P6, `flavor: current_thread`, decided by the root manager on 2026-12-19, written before any currentthread number exists
+Decided by the root manager on Ahmed's standing order (decide inside the cap, log it, tell him after), dated 2026-12-19, and recorded before
+any trial of it has run. Raise it with Ahmed at the next chance.
+
+- **The lever.** tokio gets one more A10 lever, P6: `flavor: current_thread`, with no other key. It is a trial of A10 Round A on the tokio cmp final,
+  `tokio-final-currentthread` in `configs/screening-next/tokio-a10a.trials`, contrasted with the base and with `tokio-final`.
+- **Why.** The Fable audit of 2026-12-19 (`knowledge/fable-10x-per-runtime-2026-12-19.md` in the workspace repo) found that tokio's measured future runs
+  in `block_on` on a thread that is not a worker of the multi-thread runtime, so spawn and echo measure a two-thread hop. `worker_threads: 1` therefore
+  never reached the measured path. A current-thread runtime runs the future and its tasks on one thread, which is the one-thread placement the other
+  runtimes already have. P4 (`driven`) is the other route to the same placement and stays.
+- **What stays.** The closed list of A10 is otherwise unchanged. No other lever is added by this amendment. The status of the number is exploratory,
+  like every A10 number.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 

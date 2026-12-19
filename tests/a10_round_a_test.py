@@ -1,7 +1,7 @@
 """configs/screening-next/*-a10a*.trials: amendment A10 Round A (docs/round3-registration.md), each applicable lever alone on a runtime's cmp final.
 finetune_trials.py check refuses these files by design (every lever is a value no earlier round tested), so the rules the binary applies to a cell
 (docs/knobs.md, src/w2.rs) are checked here against every trial and every workload of its pass: a refused cell would be FAILED in the sweep."""
-import json, os, re
+import json, os, re, subprocess
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 NEXT = os.path.join(ROOT, "configs", "screening-next")
@@ -43,7 +43,7 @@ def passes():
     """Active lines plus the lines of an earlier launch kept in the header as `# launch N: <line>`."""
     out = {}
     for l in open(os.path.join(NEXT, "passes")):
-        l = l.strip(); m = re.match(r"# launch \d: (aws-.*)", l)
+        l = l.strip(); m = re.match(r"# launch \d(?: \(\w+\))?: (aws-.*)", l)
         l = m[1] if m else ("" if l.startswith("#") else l)
         if l: out[l.split("|")[0]] = l.split("|")
     return out
@@ -87,6 +87,7 @@ def test_every_file_has_a_base_an_aa_twin_the_cmp_final_and_its_contrasts():
         if short == "smol":                                                  # a knob-arm lever is also read against the knob arm alone
             want |= {f"{n}|smol-final-knobpath" for n in lever if "ARL_KNOBS" in t[n][2]}
             want.add("smol-final-knobpath|smol-final")
+            if "smol-final-timerfd-spin1000" in t: want.add("smol-final-timerfd-spin1000|smol-final-timerfd")   # the spinner on timerfd, isolated
         assert set(got) == want, (name, set(got) ^ want)
 
 
@@ -147,13 +148,38 @@ def test_smol_levers_keep_the_final_s_pin_and_nodelay():
 
 
 def test_launches_are_split_in_two_commits_by_passes_file_history():
-    """The active lines are launch 2 (compio, monoio, glommio); launch 1 (tokio, smol) is kept in the header as `# launch 1: <line>`."""
+    """Launch 1 (tokio, smol) is one commit, launch 2 (compio, monoio, glommio) the next. The active lines are one launch's; the other's are kept in the
+    header, launch 1 as `# launch 1 (<sha>): <line>` once launch 2 is active, where <sha> is the commit that launch 1 is run from."""
+    L1 = {"aws-tokio-a10a", "aws-tokio-a10a-timer", "aws-smol-a10a", "aws-smol-a10a-timer"}
+    L2 = {"aws-compio-a10a", "aws-monoio-a10a", "aws-monoio-a10a-spin", "aws-glommio-a10a", "aws-glommio-a10a-spin"}
     text = open(os.path.join(NEXT, "passes")).read()
-    held = {m[1].split("|")[0] for m in re.finditer(r"^# launch 1: (aws-.*)$", text, re.M)}
     active = {l.split("|")[0] for l in text.splitlines() if l.startswith("aws-")}
-    assert "A10 Round A" in text and "Launch 2" in text
-    assert held == {"aws-tokio-a10a", "aws-tokio-a10a-timer", "aws-smol-a10a", "aws-smol-a10a-timer"}
-    assert active == {"aws-compio-a10a", "aws-monoio-a10a", "aws-monoio-a10a-spin", "aws-glommio-a10a", "aws-glommio-a10a-spin"}
+    held1 = {m[2].split("|")[0] for m in re.finditer(r"^# launch 1 \((\w+)\): (aws-.*)$", text, re.M)}
+    held2 = {m[1].split("|")[0] for m in re.finditer(r"^# launch 2: (aws-.*)$", text, re.M)}
+    assert "A10 Round A" in text
+    assert (active, held2) == (L1, L2) or (active, held1) == (L2, L1), (active, held1, held2)
+
+
+def _git(*a):
+    return subprocess.run(["git", "-C", ROOT, *a], capture_output=True, text=True)
+
+
+def test_the_named_launch_1_commit_has_the_same_tokio_and_smol_files_as_head():
+    """Launch 1 is run from the named sha: a host measures the trials files of that commit, so a stale sha would run the files from before a fix."""
+    text = open(os.path.join(NEXT, "passes")).read()
+    shas = set(re.findall(r"^# launch 1 \((\w+)\): aws-", text, re.M))
+    if not shas: return                       # this commit is launch 1 itself: its files are the ones it runs
+    assert len(shas) == 1, shas
+    sha = shas.pop()
+    if _git("rev-parse", "--git-dir").returncode != 0 or _git("cat-file", "-e", sha + "^{commit}").returncode != 0:
+        import unittest; raise unittest.SkipTest(f"git history with {sha} is not available (shallow clone or no git): the launch 1 sha is not checked")
+    names = ["tokio-a10a", "tokio-a10a-timer", "smol-a10a", "smol-a10a-timer"]
+    for n in names:
+        rel = f"configs/screening-next/{n}.trials"
+        r = _git("show", f"{sha}:{rel}")
+        assert r.returncode == 0 and r.stdout == open(os.path.join(ROOT, rel)).read(), f"{rel} at {sha} differs from head"
+    then = _git("show", f"{sha}:configs/screening-next/passes").stdout
+    assert {l.split("|")[0] for l in then.splitlines() if l.startswith("aws-")} == {f"aws-{n}" for n in names}, "launch 1 is not what the sha has active"
 
 
 def test_no_spinner_of_50_us_and_the_tokio_timerfd_cells_name_flavor_and_workers():

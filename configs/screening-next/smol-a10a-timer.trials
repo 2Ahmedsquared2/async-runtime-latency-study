@@ -20,3 +20,4 @@ smol-final-timerfd-spin1000|target/release/async-runtime-latency|smol|ARL_SMOL_P
 # contrast: smol-final-timerfd-spin1000|smol-base
 # contrast: smol-final-timerfd-spin1000|smol-final
 # contrast: smol-final-timerfd-spin1000|smol-final-knobpath
+# contrast: smol-final-timerfd-spin1000|smol-final-timerfd
