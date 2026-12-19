@@ -9,7 +9,18 @@ glommio-aa|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
 glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
 glommio-final-slack1|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7};ARL_TIMERSLACK_NS=1
 glommio-final-mimalloc|target/release-mimalloc/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-final-spbp50|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":50}
+glommio-final-spbp200|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":200}
+glommio-final-spbp1000|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000}
 # contrast: glommio-aa|glommio-base
 # contrast: glommio-final|glommio-base
 # contrast: glommio-final-slack1|glommio-base
 # contrast: glommio-final-mimalloc|glommio-base
+# contrast: glommio-final-slack1|glommio-final
+# contrast: glommio-final-mimalloc|glommio-final
+# contrast: glommio-final-spbp50|glommio-base
+# contrast: glommio-final-spbp50|glommio-final
+# contrast: glommio-final-spbp200|glommio-base
+# contrast: glommio-final-spbp200|glommio-final
+# contrast: glommio-final-spbp1000|glommio-base
+# contrast: glommio-final-spbp1000|glommio-final

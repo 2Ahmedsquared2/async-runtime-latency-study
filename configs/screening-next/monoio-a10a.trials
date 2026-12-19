@@ -13,3 +13,5 @@ monoio-final-mimalloc|target/release-mimalloc/async-runtime-latency|monoio-knob|
 # contrast: monoio-final|monoio-base
 # contrast: monoio-final-slack1|monoio-base
 # contrast: monoio-final-mimalloc|monoio-base
+# contrast: monoio-final-slack1|monoio-final
+# contrast: monoio-final-mimalloc|monoio-final

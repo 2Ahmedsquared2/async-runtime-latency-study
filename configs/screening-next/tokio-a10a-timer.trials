@@ -15,3 +15,6 @@ tokio-final-timerfd-driven-spin1000|target/release/async-runtime-latency|tokio-k
 # contrast: tokio-final-timerfd|tokio-base
 # contrast: tokio-final-timerfd-driven|tokio-base
 # contrast: tokio-final-timerfd-driven-spin1000|tokio-base
+# contrast: tokio-final-timerfd|tokio-final
+# contrast: tokio-final-timerfd-driven|tokio-final
+# contrast: tokio-final-timerfd-driven-spin1000|tokio-final

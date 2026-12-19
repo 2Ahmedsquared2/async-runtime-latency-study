@@ -11,6 +11,16 @@ FILES = {"tokio-a10a": "tokio-knob", "tokio-a10a-timer": "tokio-knob", "smol-a10
          "monoio-a10a": "monoio-knob", "monoio-a10a-spin": "monoio-knob", "glommio-a10a": "glommio-knob", "glommio-a10a-spin": "glommio-knob"}
 ALL4 = "spawn wake timer1ms echo64"
 PASS_WL = {"tokio-a10a-timer": "timer1ms", "smol-a10a-timer": "timer1ms", "monoio-a10a-spin": "timer1ms", "glommio-a10a-spin": "timer1ms"}
+# The keys each runtime accepts in ARL_KNOBS: src/adapters.rs check() lists (glommio :73, monoio :118, compio :263), smol_knobs_ok in src/main.rs,
+# and the settings match in src/tuned_rt.rs for tokio.
+KEYS_OK = {
+    "tokio-knob": {"flavor", "pinned", "pinned_cores", "cfg", "worker_driven", "driven", "timer", "spinner_us", "nodelay", "worker_threads",
+                   "event_interval", "global_queue_interval", "max_blocking_threads", "thread_keep_alive_ms", "lifo_slot", "disable_lifo_slot"},
+    "smol": {"timer", "spinner_us"},
+    "glommio-knob": {"pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us", "spinner_us"},
+    "monoio-knob": {"pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us"},
+    "compio-knob": {"pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us"},
+}
 ENV_OK = {"ARL_KNOBS", "ARL_TIMERSLACK_NS", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY"}
 
 
@@ -42,6 +52,9 @@ def passes():
 def cell_refusal(rt, wl, k, e):
     """The reason the binary refuses this cell, or None (the rules of src/w2.rs, src/adapters.rs and main.rs)."""
     sp, timer = k.get("spinner_us", 0), k.get("timer")
+    ok = KEYS_OK[rt]
+    if rt == "smol" and e.get("ARL_KNOBS") is None: ok = set()
+    if set(k) - ok: return f"unsupported key {sorted(set(k) - ok)}"
     if timer == "timerfd" and rt in ("tokio-knob", "smol") and wl != "timer1ms": return "timerfd off timer1ms"
     if rt == "compio-knob" and timer: return "compio takes no timer"
     if sp:
@@ -52,7 +65,6 @@ def cell_refusal(rt, wl, k, e):
             if rt == "monoio-knob" and timer != "timerfd": return "monoio spinner needs timerfd"
     if rt == "tokio-knob" and (timer or k.get("driven")) and "flavor" not in k: return "needs flavor"
     if "driven" in k and k["driven"] and k.get("flavor") != "multi_thread": return "driven needs multi_thread"
-    if rt == "smol" and e.get("ARL_KNOBS") is not None and set(k) - {"timer", "spinner_us"}: return "smol takes timer and spinner_us only"
     if "ARL_TIMERSLACK_NS" in e and not 1 <= int(e["ARL_TIMERSLACK_NS"]) <= 2**31 - 1: return "slack out of range"
     return None
 
@@ -67,7 +79,15 @@ def test_every_file_has_a_base_an_aa_twin_the_cmp_final_and_its_contrasts():
         assert t[f"{short}-base"][2].get("ARL_KNOBS") == (f[f"{short}-base"][3].split("=", 1)[1] if "ARL_KNOBS=" in f[f"{short}-base"][3] else None), name
         assert t[f"{short}-final"][2] == dict(kv.split("=", 1) for kv in f[f"{short}-final"][3].split(";")), name
         lines = [l for l in open(os.path.join(NEXT, name + ".trials")) if l.startswith("# contrast: ")]
-        assert sorted(l[len("# contrast: "):].strip() for l in lines) == sorted(f"{n}|{short}-base" for n in t if n != f"{short}-base"), name
+        got = sorted(l[len("# contrast: "):].strip() for l in lines)
+        assert len(got) == len(set(got)), name
+        lever = [n for n in t if n not in (f"{short}-base", f"{short}-aa", f"{short}-final", "smol-final-knobpath")]
+        want = {f"{n}|{short}-base" for n in t if n != f"{short}-base"}      # every trial against the base, as before
+        want |= {f"{n}|{short}-final" for n in lever}                        # every lever against its own final: the lever contrast
+        if short == "smol":                                                  # a knob-arm lever is also read against the knob arm alone
+            want |= {f"{n}|smol-final-knobpath" for n in lever if "ARL_KNOBS" in t[n][2]}
+            want.add("smol-final-knobpath|smol-final")
+        assert set(got) == want, (name, set(got) ^ want)
 
 
 def test_every_trial_is_one_lever_on_the_final_and_only_known_variables():
@@ -81,7 +101,10 @@ def test_every_trial_is_one_lever_on_the_final_and_only_known_variables():
             if short == "tokio" and "driven" in levers:
                 assert levers <= {"driven", "timer", "spinner_us", "event_interval", "global_queue_interval"} and len(levers) <= 3, (n, levers)   # P3, P5 need P4: the label says driven
                 assert "-driven" in n, n
+            elif n == "tokio-final-currentthread": assert levers == {"flavor", "worker_threads"} and k == {"flavor": "current_thread"}, (n, k)   # one thread, no other key
+            elif n == "smol-final-timerfd-spin1000": assert levers == {"timer", "spinner_us"}, (n, levers)   # timerfd and the spinner together
             else: assert len(levers) == 1, (n, levers)
+            if "-driven" in n: assert k.get("driven") is True, n
 
 
 def test_no_cell_of_a_pass_is_refused_by_the_binary():
@@ -105,6 +128,9 @@ def test_the_refusal_rules_catch_a_bad_cell():
     assert cell_refusal("tokio-knob", "timer1ms", {"flavor": "multi_thread", "spinner_us": 50}, {})
     assert cell_refusal("smol", "spawn", {"timer": "timerfd"}, {"ARL_KNOBS": "{}"})
     assert cell_refusal("smol", "timer1ms", {"timer": "timerfd"}, {"ARL_KNOBS": "{}"}) is None
+    assert cell_refusal("compio-knob", "spawn", {"spiner_us": 1000}, {})                     # an unknown key
+    assert cell_refusal("smol", "spawn", {"pin_core": 3}, {"ARL_KNOBS": "{}"})
+    assert cell_refusal("compio-knob", "spawn", {"spinner_us": 1000}, {}) is None
 
 
 def test_smol_levers_keep_the_final_s_pin_and_nodelay():

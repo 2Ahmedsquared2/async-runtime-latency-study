@@ -9,7 +9,14 @@ smol-aa|target/release/async-runtime-latency|smol|
 smol-final|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
 smol-final-knobpath|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={}
 smol-final-timerfd|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={"timer":"timerfd"}
+smol-final-timerfd-spin1000|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={"timer":"timerfd","spinner_us":1000}
 # contrast: smol-aa|smol-base
 # contrast: smol-final|smol-base
 # contrast: smol-final-knobpath|smol-base
 # contrast: smol-final-timerfd|smol-base
+# contrast: smol-final-timerfd|smol-final
+# contrast: smol-final-timerfd|smol-final-knobpath
+# contrast: smol-final-knobpath|smol-final
+# contrast: smol-final-timerfd-spin1000|smol-base
+# contrast: smol-final-timerfd-spin1000|smol-final
+# contrast: smol-final-timerfd-spin1000|smol-final-knobpath

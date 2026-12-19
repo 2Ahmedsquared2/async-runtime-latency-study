@@ -11,3 +11,4 @@ monoio-final-spin1000|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS
 # contrast: monoio-aa|monoio-base
 # contrast: monoio-final|monoio-base
 # contrast: monoio-final-spin1000|monoio-base
+# contrast: monoio-final-spin1000|monoio-final

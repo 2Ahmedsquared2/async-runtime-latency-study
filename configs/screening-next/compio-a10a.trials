@@ -17,3 +17,7 @@ compio-final-mimalloc|target/release-mimalloc/async-runtime-latency|compio-knob|
 # contrast: compio-final-spin1000|compio-base
 # contrast: compio-final-spinforever|compio-base
 # contrast: compio-final-mimalloc|compio-base
+# contrast: compio-final-slack1|compio-final
+# contrast: compio-final-spin1000|compio-final
+# contrast: compio-final-spinforever|compio-final
+# contrast: compio-final-mimalloc|compio-final

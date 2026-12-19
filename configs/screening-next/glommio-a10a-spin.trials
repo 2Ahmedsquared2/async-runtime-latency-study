@@ -11,3 +11,4 @@ glommio-final-spin1000|target/release/async-runtime-latency|glommio-knob|ARL_KNO
 # contrast: glommio-aa|glommio-base
 # contrast: glommio-final|glommio-base
 # contrast: glommio-final-spin1000|glommio-base
+# contrast: glommio-final-spin1000|glommio-final
