@@ -54,3 +54,47 @@ n = 5 runs per cell, so CIs are wide at p99.9.
    until both use the same topology.
 5. Spawn is ~0.5 µs over the floor in every step: the boxed task, `Rc` join state and the mutex-guarded run queue. The next candidate change is
    a lock-free local run queue.
+
+## `mini-knob`: each mechanism as its own switch
+
+Status: **not yet measured.** Everything above is LOCAL and was measured before these switches existed. The registration for
+the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and no
+measured `mini-knob` run exists yet. The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
+
+Bench of this branch (run art2-r2-1797665980-93750, 10 reps per arm, spawn band ±2%): the default build equals main within noise
+at all four loads on every workload, so `mini` and every other runtime measure as before. The feature build's `mini-knob {}` is 4-6%
+slower than main's `mini` on spawn. That is the layout effect, so a `mini-knob` setting is only ever compared with `mini-knob {}` from the same feature binary.
+
+`mini-knob` is a **copy** of `mini` (`src/mini_knob.rs`), with its design choices as settings. It is a copy because sharing `mini`'s code cost 3 to 4 percent on spawn in two AWS benches: one with the base and tuned loops split, and one with a single loop. Plain `mini` is meant to be unchanged, so the switches live in the copy and `src/mini.rs` stays the file on main.
+
+The copy is behind the cargo feature `mini-knob`, off by default. Three later AWS benches found plain `mini` spawn about 3% slower than main whenever `mini-knob` was compiled into the same binary, even though `src/mini.rs` was byte-identical to main. The release build uses `lto = "fat"` and `codegen-units = 1`, so added code changes layout and inlining for every runtime in the binary. That is the effect in Mytkowicz et al. 2009, "Producing Wrong Data Without Doing Anything Obviously Wrong!": a measurement can move from layout alone. The default build therefore compiles the same runtime code as main. A default binary has no `mini-knob` arm at all, not even a refusal, since that arm would itself change the layout: it fails as an unknown runtime.
+
+Mini rounds compare `mini-knob` settings against `mini-knob` `{}` inside one binary built with `--features mini-knob`, so layout is the same on both arms.
+
+Run it as `ARL_KNOBS='<json>' <binary> mini-knob <workload> <warmup_s> <measure_s> <out.json>`, after `cargo build --release --features mini-knob`.
+The base is `ARL_KNOBS={}`: the step 1 design (park in `epoll_wait` with a whole-millisecond timeout, I/O polled after every batch, one `Waker`
+allocated per poll, unpinned). `MINI_STEP` and the `mini` runtime are unchanged. A key or value that is not in the table is refused with
+exit 2, so a trial can never run with a switch that did nothing. A kernel that refuses a switch exits 3 with `NOT RUN`; that trial has no score.
+The output JSON records the settings it ran with (`mini_knobs`).
+
+Timer slack is **not** a `mini-knob` switch. Use W1's `ARL_TIMERSLACK_NS` (parsed in `src/lib.rs` `parse_timerslack_ns`, applied in `main` before any runtime starts). The simpler choice was to drop PR 105's `timer_slack_ns` knob and its `src/slack.rs` / `ARL_TIMER_SLACK_NS`, and point at W1.
+
+| Switch (values in the A8 draft) | What it does | Where the idea comes from |
+|---|---|---|
+| `timer`: `"builtin"` | The base's whole-millisecond `epoll_wait`, named out loud. Same as leaving `timer` out. | The base. |
+| `timer`: `"pwait2"` | Parks in `epoll_pwait2` with a nanosecond timeout, so a 100 µs sleep is not rounded up to 1 ms. | Point 1 of "What this means" above: whole-millisecond parking is what costs `mini` its sub-millisecond timers. The A8 draft also cites a large monoio timerfd gain; that figure is in the design note, not checked here. |
+| `timer`: `"timerfd"` | One `timerfd` in the epoll set, armed to the earliest deadline, then `epoll_wait(-1)`. | Same. |
+| `event_interval`: `61`, `256` | Poll I/O after every N task polls instead of after every batch. Also acts under `never_park`. | compio's `event_interval`; 256 won round 1 for compio (`docs/round3-registration.md`, "Noticed after round 1"). For `mini` the base polls every batch, not every 61 polls, so `61` is also a change from base. |
+| `spin_us`: `10`, `50` | Before parking, spin for this long on the run queue and a zero-timeout poll. | glommio's spin-before-park; `glommio-spin10` was the best round 1 glommio score, wake 0.950 and 0.969, no practical difference (`docs/round3-registration.md`). |
+| `pin_core`: `3` | Pin the runtime thread to that core (core 0 is refused). | Step 2 above; `pin_core 3` in `docs/round3-registration.md`. The A8 draft cites a smol wake gain from pinning and none for compio or monoio; those numbers are in the design note, not checked here. |
+| `cached_wakers`: `true` | One `Waker` per task slot instead of one per poll. | Step 4 above: noise level locally (point 3). |
+| `never_park`: `true` | Busy-poll with a zero timeout, never park (step 3). | Step 3 above. It burns a core at 100% when idle, so A8 keeps it out of the main final and reports it as its own labelled run. Refused together with `timer` or `spin_us`, which would have nothing to act on. |
+
+Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one switch into another): `spin_us` 1,000,000 (a huge spin is `never_park`), `event_interval` 65,536 (a huge one never polls I/O while the queue is busy), `pin_core` 1023 (`CPU_SETSIZE` minus 1, the highest core `core_affinity` accepts). Timer slack uses W1's cap on `ARL_TIMERSLACK_NS` (1 through `i32::MAX`).
+
+Limits: one thread, no work stealing, no fairness, no timer cancellation, and it was written after the four workloads
+(spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in the claude-cto repo
+(`projects/article-2/knowledge/own-runtime-design-2026-12-18.md`), not in this one.
+
+Check: `src/mini.rs` is byte-identical to main (`tests/sh/mini_unchanged.sh`, and `mini_rs_matches_main` in `tests/mini.rs`). The default binary fails on `mini-knob` as an unknown runtime (`default_binary_refuses_mini_knob` in `tests/mini.rs`). `tests/mini.rs` cases for the switches run only with `--features mini-knob`. `tests/sh/mini_knob_smoke.sh [binary]` builds with `--features mini-knob` when no binary is given, then runs every workload for the base and for each single switch (0.1 s warmup, 0.2 s measure), and fails
+if any run exits non-zero, if the output JSON does not name the settings it ran with, if an unknown key is not refused with exit 2, or if `timer_slack_ns` is accepted as a switch. It needs Linux; `scripts/local-checks.sh` runs it with the other shell tests.
