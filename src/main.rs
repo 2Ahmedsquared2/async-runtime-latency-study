@@ -323,7 +323,10 @@ fn main() {
             // Each adapter charges cpu_ms around its measured loop, after warmup and before teardown.
             let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
             let mut meta = serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() });
-            if let Some(p) = async_runtime_latency::adapters::take_uring_probe() { meta["uring_probe"] = p; }
+            if let Some(p) = async_runtime_latency::adapters::take_uring_probe() {
+                if let Some(e) = p.get("enters_per_rt").cloned() { meta["enters_per_rt"] = e; }
+                meta["uring_probe"] = p;
+            }
             tuned_meta = Some(meta);
             h
         }
