@@ -7,8 +7,10 @@
 
 mod task;
 
+use std::cell::UnsafeCell;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use task::{Slab, NIL};
 
@@ -110,6 +112,123 @@ impl LocalQueue {
         slot.queued = false;
         slot.next = NIL;
         Some(index)
+    }
+}
+
+/// Bounded MPSC of packed `(generation, index)` values. Producers are any
+/// thread; the consumer is the owner. Each cell is an `AtomicUsize` sequence
+/// and an `UnsafeCell` payload (Vyukov / crossbeam bounded queue).
+pub(crate) struct Inbox {
+    mask: usize,
+    cells: Box<[Cell]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+struct Cell {
+    seq: AtomicUsize,
+    value: UnsafeCell<u64>,
+}
+
+// SAFETY: `Inbox` is shared across threads. Producers publish a value only
+// after claiming a cell with a CAS on `tail`, and they store the sequence
+// with Release so the consumer's Acquire load sees the payload. The consumer
+// is the single owner thread. `UnsafeCell` is not accessed concurrently for
+// the same cell: a cell is written only while its sequence equals the claimed
+// position, and read only after the sequence is the position plus one.
+unsafe impl Sync for Inbox {}
+// SAFETY: the queue can move to the owner thread; contents are atomics and
+// `UnsafeCell` payloads that the Sync impl already serialises.
+unsafe impl Send for Inbox {}
+
+impl Inbox {
+    pub(crate) fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two() && capacity >= 2);
+        let mut cells = Vec::with_capacity(capacity);
+        for i in 0..capacity {
+            cells.push(Cell { seq: AtomicUsize::new(i), value: UnsafeCell::new(0) });
+        }
+        Inbox {
+            mask: capacity - 1,
+            cells: cells.into_boxed_slice(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn push(&self, value: u64) {
+        loop {
+            let pos = self.tail.load(Ordering::Relaxed);
+            let cell = &self.cells[pos & self.mask];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let pos_i = isize::try_from(pos).expect("queue pos");
+            let seq_i = isize::try_from(seq).expect("queue seq");
+            let diff = seq_i.wrapping_sub(pos_i);
+            if diff == 0 {
+                if self.tail.compare_exchange_weak(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    // SAFETY: we exclusively own this cell after the successful CAS;
+                    // the consumer will not read it until we publish seq = pos+1.
+                    unsafe { *cell.value.get() = value };
+                    cell.seq.store(pos.wrapping_add(1), Ordering::Release);
+                    return;
+                }
+            } else if diff < 0 {
+                std::hint::spin_loop();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    pub(crate) fn pop(&self) -> Option<u64> {
+        let pos = self.head.load(Ordering::Relaxed);
+        let cell = &self.cells[pos & self.mask];
+        let seq = cell.seq.load(Ordering::Acquire);
+        let pos_i = isize::try_from(pos).expect("queue pos");
+        let seq_i = isize::try_from(seq).expect("queue seq");
+        let diff = seq_i.wrapping_sub(pos_i.wrapping_add(1));
+        if diff == 0 {
+            // SAFETY: the producer published this cell with Release on seq;
+            // we observed that with Acquire, and we are the only consumer.
+            let value = unsafe { *cell.value.get() };
+            cell.seq.store(pos.wrapping_add(self.mask).wrapping_add(1), Ordering::Release);
+            self.head.store(pos.wrapping_add(1), Ordering::Relaxed);
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) fn pack_inbox(generation: u32, index: u32) -> u64 {
+    u64::from(index) | (u64::from(generation) << 32)
+}
+
+pub(crate) fn unpack_inbox(v: u64) -> (u32, u32) {
+    let index = u32::try_from(v & 0xffff_ffff).expect("low 32");
+    let generation = u32::try_from(v >> 32).expect("high 32");
+    (generation, index)
+}
+
+/// Ready flag the owner loads every spin loop. Set by a remote wake.
+pub(crate) struct ReadyFlag(AtomicBool);
+
+impl ReadyFlag {
+    pub(crate) fn new() -> Self {
+        ReadyFlag(AtomicBool::new(false))
+    }
+    pub(crate) fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+    pub(crate) fn load(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 
