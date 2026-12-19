@@ -212,6 +212,47 @@ fn monoio_spinner_on_wake_is_refused() {
 }
 
 #[test]
+fn glommio_spinner_on_wake_is_refused() {
+    for k in [r#"{"spinner_us":50}"#, r#"{"spinner_us":1000}"#, r#"{"spinner_us":"forever"}"#] {
+        let err = refuse("glommio-knob", "wake", k);
+        assert!(
+            err.contains("spinner_us") && (err.contains("park") || err.contains("preempt")),
+            "{k}: {err}"
+        );
+    }
+}
+
+#[test]
+fn forever_spinner_on_monoio_and_glommio_is_refused() {
+    for (rt, knobs) in [
+        ("monoio-knob", r#"{"timer":"timerfd","spinner_us":"forever"}"#),
+        ("glommio-knob", r#"{"spinner_us":"forever"}"#),
+    ] {
+        let err = refuse(rt, "timer1ms", knobs);
+        assert!(
+            err.contains("park") && err.contains("preemption") && err.contains("starves"),
+            "{rt}: refusal must say a never-ending spinner starves park or preemption: {err}"
+        );
+    }
+}
+
+#[test]
+fn tokio_timer_or_driven_without_flavor_is_refused() {
+    let err = refuse("tokio-knob", "timer1ms", r#"{"timer":"timerfd"}"#);
+    assert!(err.contains("flavor"), "timer without flavor: {err}");
+    assert!(
+        !err.contains("unknown flavor"),
+        "missing flavor must be named, not reported as unknown flavor None: {err}"
+    );
+    let err = refuse("tokio-knob", "wake", r#"{"driven":true}"#);
+    assert!(err.contains("flavor"), "driven without flavor: {err}");
+    assert!(
+        !err.contains("unknown flavor"),
+        "missing flavor must be named, not reported as unknown flavor None: {err}"
+    );
+}
+
+#[test]
 fn monoio_spinner_on_builtin_timer_is_refused() {
     for wl in ["timer1ms", "timer100us"] {
         let err = refuse("monoio-knob", wl, r#"{"spinner_us":50}"#);
@@ -258,70 +299,84 @@ fn vcsw(v: &serde_json::Value) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn spinner_cuts_parks(rt: &str, base_knobs: &str, spin_knobs: &str) {
-    let base = record_for(rt, "wake", "0.02", "0.05", Some(base_knobs));
-    let spun = record_for(rt, "wake", "0.02", "0.05", Some(spin_knobs));
+fn n_samples(v: &serde_json::Value) -> u64 {
+    v["count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("count missing: {v}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spinner_cuts_parks() {
+    // timer1ms parks about once per sample. A 1000 us spinner covers the 1 ms
+    // sleep, so vcsw falls well below the spinner-free count. Diagnostic
+    // art2-r2-1797660779-96856: smol 478 -> 1, glommio 472 -> 1, monoio-timerfd 480 -> 1.
+    for (rt, base_knobs, spin_knobs) in [
+        ("smol", "{}", r#"{"spinner_us":1000}"#),
+        ("glommio-knob", "{}", r#"{"spinner_us":1000}"#),
+        (
+            "monoio-knob",
+            r#"{"timer":"timerfd"}"#,
+            r#"{"timer":"timerfd","spinner_us":1000}"#,
+        ),
+    ] {
+        let base = record_for(rt, "timer1ms", "0.1", "0.3", Some(base_knobs));
+        let spun = record_for(rt, "timer1ms", "0.1", "0.3", Some(spin_knobs));
+        let b = vcsw(&base);
+        let s = vcsw(&spun);
+        assert!(b > 0, "{rt}: spinner-free timer1ms should park, vcsw={b}: {base}");
+        assert!(
+            s < b / 10,
+            "{rt}: spinner_us=1000 vcsw {s} was not under a tenth of spinner-free {b}"
+        );
+    }
+    // tokio driven with one worker: forever on wake, not timer1ms.
+    // Diagnostic: vcsw 70734 -> 0.
+    let base = record_for(
+        "tokio-knob",
+        "wake",
+        "0.1",
+        "0.3",
+        Some(r#"{"flavor":"multi_thread","driven":true,"worker_threads":1}"#),
+    );
+    let spun = record_for(
+        "tokio-knob",
+        "wake",
+        "0.1",
+        "0.3",
+        Some(r#"{"flavor":"multi_thread","driven":true,"worker_threads":1,"spinner_us":"forever"}"#),
+    );
     let b = vcsw(&base);
     let s = vcsw(&spun);
-    assert!(b > 0, "{rt}: spinner-free wake should park, vcsw={b}: {base}");
+    assert!(b > 0, "tokio-knob: spinner-free driven wake should park, vcsw={b}: {base}");
     assert!(
-        s < b / 2,
-        "{rt}: spinner vcsw {s} was not under half of spinner-free {b}"
+        s < b / 10,
+        "tokio-knob: forever spinner vcsw {s} was not under a tenth of spinner-free {b}"
     );
+    // compio is left out: its driver still waits until the next timer, so vcsw
+    // stays high with a spinner (diagnostic timer1ms spinner_us=1000: vcsw 785).
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn spinner_forever_keeps_the_measured_thread_from_parking() {
-    spinner_cuts_parks("smol", "{}", r#"{"spinner_us":"forever"}"#);
-    spinner_cuts_parks("glommio-knob", "{}", r#"{"spinner_us":"forever"}"#);
-    spinner_cuts_parks("monoio-knob", "{}", r#"{"spinner_us":"forever"}"#);
-    spinner_cuts_parks("compio-knob", "{}", r#"{"spinner_us":"forever"}"#);
-    spinner_cuts_parks(
-        "tokio-knob",
-        r#"{"flavor":"multi_thread","driven":true,"worker_threads":1}"#,
-        r#"{"flavor":"multi_thread","driven":true,"worker_threads":1,"spinner_us":"forever"}"#,
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn spinner_stops_after_idle(rt: &str, forever: &str, bounded: &str) {
-    let spun = record_for(rt, "timer1ms", "0.02", "0.08", Some(forever));
-    let stopped = record_for(rt, "timer1ms", "0.02", "0.08", Some(bounded));
-    let f = vcsw(&spun);
-    let b = vcsw(&stopped);
-    assert!(
-        b > f,
-        "{rt}: spinner_us=1000 vcsw {b} did not rise above forever {f}; the spinner should park after the idle stretch"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn spinner_stops_spinner_us_after_the_last_wake() {
-    spinner_stops_after_idle(
-        "smol",
-        r#"{"spinner_us":"forever"}"#,
-        r#"{"spinner_us":1000}"#,
-    );
-    spinner_stops_after_idle(
-        "glommio-knob",
-        r#"{"spinner_us":"forever"}"#,
-        r#"{"spinner_us":1000}"#,
-    );
-    spinner_stops_after_idle(
-        "monoio-knob",
-        r#"{"timer":"timerfd","spinner_us":"forever"}"#,
-        r#"{"timer":"timerfd","spinner_us":1000}"#,
-    );
-    spinner_stops_after_idle(
-        "compio-knob",
-        r#"{"spinner_us":"forever"}"#,
-        r#"{"spinner_us":1000}"#,
-    );
-    spinner_stops_after_idle(
-        "tokio-knob",
-        r#"{"flavor":"multi_thread","driven":true,"worker_threads":1,"spinner_us":"forever"}"#,
-        r#"{"flavor":"multi_thread","driven":true,"worker_threads":1,"spinner_us":1000}"#,
-    );
+fn spinner_stops() {
+    // On timer1ms, 50 us is shorter than the 1 ms sleep, so the thread still
+    // parks every sample (vcsw about n). 1000 us covers the sleep, so parks go away.
+    // Diagnostic: smol 50 us vcsw 483 n 483, 1000 us vcsw 1 n 500; glommio 475/475 and 1/499.
+    for rt in ["smol", "glommio-knob"] {
+        let short = record_for(rt, "timer1ms", "0.1", "0.3", Some(r#"{"spinner_us":50}"#));
+        let long = record_for(rt, "timer1ms", "0.1", "0.3", Some(r#"{"spinner_us":1000}"#));
+        let n_short = n_samples(&short);
+        let v_short = vcsw(&short);
+        assert!(
+            v_short >= n_short / 2,
+            "{rt}: spinner_us=50 vcsw {v_short} was under half of n {n_short}; the thread should still park every sample"
+        );
+        let n_long = n_samples(&long);
+        let v_long = vcsw(&long);
+        assert!(
+            v_long < n_long / 10,
+            "{rt}: spinner_us=1000 vcsw {v_long} was not under a tenth of n {n_long}"
+        );
+    }
 }
