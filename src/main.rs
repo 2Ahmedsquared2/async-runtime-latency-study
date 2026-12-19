@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), mini-knob (copy of mini, one switch per mechanism; ARL_KNOBS; build with --features mini-knob), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -106,6 +106,16 @@ impl AsyncRwAny for async_runtime_latency::mini::TcpStream {
 }
 async fn mini_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { async_runtime_latency::mini::spawn(f).await }
 fn mini_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(async_runtime_latency::mini::spawn(f)); }
+
+#[cfg(feature = "mini-knob")]
+impl AsyncRwAny for async_runtime_latency::mini_knob::TcpStream {
+    async fn rexact(&mut self, b: &mut [u8]) -> std::io::Result<()> { self.read_exact(b).await }
+    async fn wall(&mut self, b: &[u8]) -> std::io::Result<()> { self.write_all(b).await }
+}
+#[cfg(feature = "mini-knob")]
+async fn mini_knob_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { async_runtime_latency::mini_knob::spawn(f).await }
+#[cfg(feature = "mini-knob")]
+fn mini_knob_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(async_runtime_latency::mini_knob::spawn(f)); }
 
 async fn ours_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { tpc::spawn_local(f).expect("tpc slab full").await }
 fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::spawn_local(f).expect("tpc slab full")); }
@@ -349,6 +359,17 @@ fn main() {
             let r = mini::Runtime::new(mini::Config::step(step, core));
             let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
+            h
+        }
+        #[cfg(feature = "mini-knob")]
+        ("mini-knob", _) => {
+            // Copy of mini with each mechanism as its own switch (ARL_KNOBS, docs/mini-runtime.md).
+            use async_runtime_latency::mini_knob;
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
+            let cfg = mini_knob::Config::knobs(&raw).unwrap_or_else(|e| { eprintln!("mini-knob refused: {e}"); std::process::exit(2) });
+            let r = mini_knob::Runtime::try_new(cfg).unwrap_or_else(|e| { eprintln!("mini-knob refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
+            let h = r.block_on(async { workloads!(mini_knob_spawn, mini_knob_detach, mini_knob::sleep, mini_knob::TcpListener, mini_knob::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
+            tuned_meta = Some(serde_json::json!({ "mini_knobs": serde_json::from_str::<serde_json::Value>(&raw).unwrap(), "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
         ("glommio-knob" | "monoio-knob" | "compio-knob" | "uring-fixed" | "busypoll", _) => {
