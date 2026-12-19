@@ -188,6 +188,21 @@ reset; short HOSTS=2; ID=$(run_id); mkdir -p "$Q/s3-done"; touch "$Q/s3-done/hos
 run status RUN_ID="$ID"
 t "status: one of two hosts done, both still up, exit 0" eval '[ $rc = 0 ] && says "^done_hosts=1/2\$" && [ "$(grep -c " $ID\$" "$Q/live")" = 2 ]'
 
+# ---- status: a state file from an earlier launch may carry a rate below 0.357; the guard counts at least 0.357 and does not refuse ----
+# 0.05 $/h for 50 h is $2.5, but 0.357 for 50 h is $17.85: over the $15 budget, so the run is torn down
+now=$(date +%s)
+low_state() { printf 'RUN_ID=%s\nSTART=%s\nHOSTS=1\nHOURLY_USD=%s\nBUDGET_USD=15\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$1" "$2" "$3" > "$Q/st/$1.state"; }
+ID=art2-r1-7-7; low_state $ID $((now-50*3600)) 0.05
+reset; echo "i-7 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state rate of 0.05, 50 h in, trips the guard as at 0.357 and tears the run down" eval '[ $rc = 3 ] && says "budget hit" && says "^terminated $ID" && ! grep -q " $ID\$" "$Q/live"'
+low_state $ID $((now-30*3600)) 0.05
+reset; echo "i-7 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state rate of 0.05, 30 h in (10.71 at the floor, under 15), is left alone, not refused" eval '[ $rc = 0 ] && says "^done_hosts=0/1" && grep -q " $ID\$" "$Q/live"'
+low_state $ID $((now-20*3600)) 1
+reset; echo "i-7 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state rate above the floor (1 per hour, 20 h) still counts as written" eval '[ $rc = 3 ] && says "budget hit"'
+rm -f "$Q/st/$ID.state"
+
 # ---- B12: only a run-id this launcher writes reaches the filter ----
 for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'art2-cmp-1-1' 'art2-rcmp-*' 'art2-rcmp-1-1,art2-rcmp-2-2' 'art2-rcmp-1' 'r' $'art2-r2-1-1\n*'; do
   reset; run teardown RUN_ID="$r"

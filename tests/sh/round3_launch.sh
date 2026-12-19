@@ -269,6 +269,30 @@ for r in 3 4 5 cmp; do for h in 0 0.000001 0.3569; do
 done; done
 reset; launch ROUND=5; t "launch 5: the default rate still launches with the low rate on the page" eval '[ $rc = 0 ] && grep -qx "HOURLY_USD='"'0.357'"'" "$Q/st/$(run_id_of_launch).state"'
 
+# the budget sets the deadline (MAX_RUN_MIN) and the guard: rounds 3, 4 and 5 register $15 as cmp registers $20, so another value is a DEVIATION the page must name.
+# Above $50 it is refused in every round, before any aws call, and no page line unlocks it (the largest registered budget is 20; the Article 2 total cap is 300).
+for r in 3 4 5; do
+  reset; run plan ROUND=$r BUDGET_USD=18; t "plan $r: BUDGET_USD=18 is named a deviation" grep -qxF "DEVIATION from the registration, round $r: BUDGET_USD=18 (registered: 15)" "$Q/err"
+  reset; run plan ROUND=$r BUDGET_USD=15; t "plan $r: BUDGET_USD=15 given by hand is no deviation" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ]'
+  reset; launch ROUND=$r BUDGET_USD=18; t "launch $r: BUDGET_USD=18 is refused before any aws call, the page does not name it" no_host "REFUSED: docs/round3-registration.md does not name this: DEVIATION from the registration, round $r: BUDGET_USD=18 (registered: 15)"
+done
+reset; run plan ROUND=cmp BUDGET_USD=25; t "plan cmp: BUDGET_USD=25 is still named against 20" grep -qxF "DEVIATION from the registration, round cmp: BUDGET_USD=25 (registered: 20)" "$Q/err"
+reset; run plan ROUND=5 BUDGET_USD=200; t "plan 5: BUDGET_USD=200 is a deviation (and over the ceiling)" grep -qxF "DEVIATION from the registration, round 5: BUDGET_USD=200 (registered: 15)" "$Q/err"
+no_ceiling() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF "BUDGET_USD=$1 is above the ceiling of 50" "$Q/err"; }
+ceiling() {
+  for r in 1 2 3 4 5 cmp next; do for b in 51 200 999999 999999.999999; do
+    reset; run plan ROUND=$r BUDGET_USD=$b; t "plan $r: BUDGET_USD=$b is above the ceiling, refused, no aws call$1" no_ceiling $b
+    reset; launch ROUND=$r BUDGET_USD=$b; t "launch $r: BUDGET_USD=$b is above the ceiling, refused, nothing started$1" no_ceiling $b
+  done; done; }
+ceiling ""
+# no line of the page unlocks it: the page names every budget above the ceiling for every round, and the ceiling still refuses
+for r in 3 4 5 cmp; do for b in 51 200 999999 999999.999999; do echo "DEVIATION from the registration, round $r: BUDGET_USD=$b (registered: $([ $r = cmp ] && echo 20 || echo 15))" >> "$page"; done; done
+echo "DEVIATION from the registration, round 5: BUDGET_USD=18 (registered: 15)" >> "$page"; save "budget deviations named"
+ceiling " (the page names it)"
+reset; launch ROUND=5 BUDGET_USD=18; t "launch 5: BUDGET_USD=18 named by the page launches" eval '[ $rc = 0 ] && grep -qx "BUDGET_USD='"'18'"'" "$Q/st/$(run_id_of_launch).state"'
+reset; launch ROUND=5; t "launch 5: the default budget still launches" eval '[ $rc = 0 ] && grep -qx "BUDGET_USD='"'15'"'" "$Q/st/$(run_id_of_launch).state"'
+reset; launch ROUND=cmp; t "launch cmp: the default budget (20) still launches" eval '[ $rc = 0 ] && grep -qx "BUDGET_USD='"'20'"'" "$Q/st/$(run_id_of_launch).state"'
+
 # ---- a collected run is not offered to git ----
 for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 round5/art2-r5-1-1 comparison/art2-rcmp-1-1; do
   t "gitignore: results/$f/" git check-ignore -q --no-index "results/$f/host-0/phase1.tgz"
