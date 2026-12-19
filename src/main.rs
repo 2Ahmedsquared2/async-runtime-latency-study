@@ -126,7 +126,7 @@ fn main() {
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed", _)
             if w2_knob_present() => {
-            eprintln!("timer, spinner_us and driven are not {} settings", rt);
+            eprintln!("timer, spinner_us and driven are not {rt} settings");
             std::process::exit(2);
         }
         ("tokio-mt" | "tokio-ct", "fanout64") => {
