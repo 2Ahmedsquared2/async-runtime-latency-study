@@ -250,10 +250,8 @@ fn main() {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
             let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, "uring-fixed" => async_runtime_latency::adapters::uring_fixed, _ => async_runtime_latency::adapters::busypoll };
-            // Warmup stays inside the adapter. The sample is the whole call.
-            let cpu = async_runtime_latency::proc_cpu_us();
+            // Each adapter charges cpu_ms around its measured loop, after warmup and before teardown.
             let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
-            async_runtime_latency::charge_measured_cpu(cpu);
             let mut meta = serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() });
             if let Some(p) = async_runtime_latency::adapters::take_uring_probe() { meta["uring_probe"] = p; }
             tuned_meta = Some(meta);
