@@ -344,6 +344,10 @@ impl Drop for Runtime {
         // from the `RefMut` would alias it.
         let local_ptr: *mut Local = &mut *local;
         let prev = CURRENT.with(|c| c.borrow_mut().replace(local_ptr));
+        // The owner flags must name this runtime too, or a teardown `Drop` that wakes a task of an
+        // enclosing runtime takes the owner path into this runtime's slab and the wake is lost.
+        let prev_is_owner = IS_OWNER.with(|o| o.replace(true));
+        let prev_owner_id = OWNER_ID.with(|o| o.replace(runtime_id));
         // A task whose `Drop` panics must not stop the others from being dropped or leave the
         // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
         let mut first_panic = None;
@@ -361,6 +365,8 @@ impl Drop for Runtime {
             }
         }
         CURRENT.with(|c| *c.borrow_mut() = prev);
+        IS_OWNER.with(|o| o.set(prev_is_owner));
+        OWNER_ID.with(|o| o.set(prev_owner_id));
         unregister(runtime_id);
         close_parker(&self.shared);
         // Re-raising while already unwinding would abort; the first panic is the one that counts.

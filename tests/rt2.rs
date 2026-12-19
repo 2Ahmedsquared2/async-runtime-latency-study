@@ -826,3 +826,79 @@ fn dropping_a_handle_whose_output_is_a_handle_is_safe() {
         drop(outer);
     });
 }
+
+struct SetAndWakeOnDrop(Rc<Cell<bool>>, Rc<RefCell<Option<Waker>>>);
+impl Drop for SetAndWakeOnDrop {
+    fn drop(&mut self) {
+        self.0.set(true);
+        if let Some(w) = self.1.borrow_mut().take() {
+            w.wake();
+        }
+    }
+}
+
+// An inner runtime dropped inside an outer `block_on`: a task's `Drop` during the inner teardown
+// wakes a task of the outer runtime. That wake must reach the outer runtime, not the inner slab.
+#[test]
+fn wake_of_an_outer_task_from_an_inner_runtime_teardown_is_not_lost() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let flag = Rc::new(Cell::new(false));
+            let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+            let h = rt2::spawn({
+                let (flag, slot) = (flag.clone(), slot.clone());
+                std::future::poll_fn(move |cx| {
+                    if flag.get() {
+                        Poll::Ready(())
+                    } else {
+                        *slot.borrow_mut() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+            });
+            rt2::yield_now().await;
+            assert!(slot.borrow().is_some(), "the outer task stored its waker");
+            let inner = rt();
+            inner.block_on(async {
+                let g = SetAndWakeOnDrop(flag.clone(), slot.clone());
+                rt2::spawn(async move {
+                    let _g = g;
+                    std::future::pending::<()>().await;
+                });
+                rt2::yield_now().await;
+            });
+            drop(inner);
+            assert!(flag.get(), "the inner teardown dropped the task");
+            h.await;
+        });
+    });
+}
+
+// Same wake, but sent from inside the inner `block_on`: the control case.
+#[test]
+fn wake_of_an_outer_task_from_inside_an_inner_block_on_is_not_lost() {
+    with_timeout(10, || {
+        rt().block_on(async {
+            let flag = Rc::new(Cell::new(false));
+            let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+            let h = rt2::spawn({
+                let (flag, slot) = (flag.clone(), slot.clone());
+                std::future::poll_fn(move |cx| {
+                    if flag.get() {
+                        Poll::Ready(())
+                    } else {
+                        *slot.borrow_mut() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+            });
+            rt2::yield_now().await;
+            let inner = rt();
+            inner.block_on(async {
+                drop(SetAndWakeOnDrop(flag.clone(), slot.clone()));
+            });
+            drop(inner);
+            h.await;
+        });
+    });
+}
