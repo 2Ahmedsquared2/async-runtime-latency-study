@@ -4,6 +4,7 @@
 pub mod adapters;
 pub mod analysis;
 pub mod fakex;
+pub mod floor;
 pub mod freeze;
 pub mod hl;
 pub mod mini;

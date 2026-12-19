@@ -23,7 +23,7 @@ fn every_sample_goes_through_record_ns() {
 // numbers cannot be compared with the rest. Every notifier loops over `rx`.
 #[test]
 fn every_wake_notifier_is_placed_by_spawn_notifier() {
-    for f in ["main.rs", "adapters.rs"] {
+    for f in ["main.rs", "adapters.rs", "floor.rs"] {
         let s = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let (loops, placed) = (s.matches("for () in rx").count(), s.matches("placement::spawn_notifier(").count());
         assert!(loops > 0, "{f}: no notifier found");
