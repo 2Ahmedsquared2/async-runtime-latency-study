@@ -121,6 +121,9 @@ as_registered() { local f v n runs page=docs/round3-registration.md line more=($
     FROM=(--round5-run "${!v}"); more+=($MAKER scripts/round4_trials.py configs/round3/trials configs/round4/trials configs/round5/trials)
     for f in configs/round{3,4,5}/decisions.md; do   # read only where there is one, here or in GIT_SHA
       if [ -e "$f" ] || git cat-file -e "$GIT_SHA:$f" 2>/dev/null; then more+=("$f"); fi; done
+    # configs/screening-next/finals.md is looked up first; with it, the trials files of that folder are read for the trials it names (make-comparison hashes them into decisions.md)
+    if [ -e configs/screening-next/finals.md ] || git cat-file -e "$GIT_SHA:configs/screening-next/finals.md" 2>/dev/null; then
+      more+=(configs/screening-next/finals.md configs/screening-next/*.trials); fi
   fi
   [ "$ROUND" != cmp ] || more+=("$AA")
   for f in "$TRIALS" configs/round1/screening.trials configs/round2/trials configs/round3/incompatible scripts/round3_trials.py scripts/round2_verdict.py \
