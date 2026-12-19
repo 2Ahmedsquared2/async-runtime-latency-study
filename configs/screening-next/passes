@@ -1,5 +1,7 @@
 # The passes of ROUND=next (scripts/round2_launch.sh), run one after the other on each host. One line per pass:
 #   label|trials file (a path from the repository root)|WORKLOADS|settings
 # The settings are empty, or words of TRIAL_GRACE_S=<seconds> and TUNE_ONLY=idle. Nothing else is taken.
-# Pass of glommio feedback round 4 (docs/feedback-rounds.md). The passes already run are in git history: the five of run art2-rnext-1797581222-25507, then aws-glommio-r2 and aws-aa (run art2-rnext-1797625502-51243), then aws-glommio-r3 (run art2-rnext-1797639637-9013).
-aws-glommio-r4|configs/screening-next/glommio-r4.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+# The three passes of amendment A9 (docs/round3-registration.md), one launch, back to back on each host: tokio round 3, smol round 3, monoio round 4. The passes already run are in git history: the five of run art2-rnext-1797581222-25507, then aws-glommio-r2 and aws-aa (run art2-rnext-1797625502-51243), then aws-glommio-r3 (run art2-rnext-1797639637-9013), then aws-glommio-r4.
+aws-tokio-r3|configs/screening-next/tokio-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-smol-r3|configs/screening-next/smol-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-monoio-r4|configs/screening-next/monoio-r4.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
