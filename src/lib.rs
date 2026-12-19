@@ -74,9 +74,20 @@ pub fn append_record_fields(record: &serde_json::Value, fields: &[(&str, serde_j
     s
 }
 
-/// `ARL_TIMERSLACK_NS` as a non-negative integer number of nanoseconds.
+/// `ARL_TIMERSLACK_NS` as nanoseconds, from 1 through `i32::MAX`.
+///
+/// Zero is refused: `PR_SET_TIMERSLACK` with 0 resets the thread to its default slack.
+/// Values above `i32::MAX` are refused: glibc's `prctl` returns an `int`, so the
+/// read-back could not report them.
 pub fn parse_timerslack_ns(raw: &str) -> Result<u64, String> {
-    raw.parse::<u64>().map_err(|_| format!("ARL_TIMERSLACK_NS: not an integer: {raw}"))
+    let ns = raw.parse::<u64>().map_err(|_| format!("ARL_TIMERSLACK_NS: not an integer: {raw}"))?;
+    if ns == 0 {
+        return Err("ARL_TIMERSLACK_NS: 0 resets the thread to its default slack".into());
+    }
+    if ns > i32::MAX as u64 {
+        return Err(format!("ARL_TIMERSLACK_NS: {ns} exceeds i32::MAX; glibc prctl returns an int"));
+    }
+    Ok(ns)
 }
 
 /// Apply timer slack before any runtime thread is created.
