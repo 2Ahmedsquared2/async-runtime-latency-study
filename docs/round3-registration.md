@@ -525,3 +525,15 @@ and the reason next to it. Each round ends with the closing list of `docs/round2
 - 10 runs per cell and a 10% margin: an effect under about 10%, or any effect in a cell whose runs spread widely, ends as
   INCONCLUSIVE. That means "could not tell".
 - The error rate adds up: up to 0.05 per label and host, so up to 0.20 per round here, and the rounds add to each other.
+
+A9 outcome, 2026-12-19, run art2-rnext-1797649657-38177 (written after the A9 numbers were read; the rule is the one registered above):
+- tokio, round 3 to 4: the best is tokio-workers1 (score 0.994). worker_threads 1 has no neighbour and the setup was measured, so the
+  maker's rule stops tokio at round 3 and it keeps tokio-workers1. There is no tokio round 4 file and no aws-tokio-r4 pass.
+- smol, round 3 to 4: the best is smol-pin3-nodelayoff (score 0.846). pin_core names a CPU and the other setting is a switch, so there is
+  no neighbour and the setup was measured: smol stops at round 3 and keeps smol-pin3-nodelayoff. No smol round 4 file and no aws-smol-r4 pass.
+- monoio, round 4: the best is monoio-timerfd-pin3-coop (score 0.618).
+- `finetune_trials.py make-round4` reads results/round3 of a two-phase round run, not the results/screening-next layout of this run, so
+  the same scoring (`evaluate`, `neighbours`, `extras`) was run on the index.csv of the two hosts through a throwaway reader, with pass
+  aws-tokio-r3 or aws-smol-r3 as the only pass. The finals scores come from the reports without index.csv, so they are rounded to three digits.
+- The three finals are written by `write-final` into configs/screening-next/finals.md. The passes file is left as it was: the launcher
+  refuses a file with no pass, and nothing in it is to be run again.

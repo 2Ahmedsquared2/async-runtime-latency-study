@@ -1,0 +1,8 @@
+# A/A twins of the comparison: a twin is its base under another name, so a contrast of the two can only show noise.
+# Scored apart from the main file, outside its Holm family. Made by scripts/finetune_trials.py make-comparison.
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+compio-aa|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={}
+smol-base|target/release/async-runtime-latency|smol|
+smol-aa|target/release/async-runtime-latency|smol|
+# contrast: compio-aa|compio-base
+# contrast: smol-aa|smol-base

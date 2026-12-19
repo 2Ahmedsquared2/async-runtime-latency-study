@@ -50,6 +50,16 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
             "cfg" if v.is_string() => {}
             // Applied by the caller through `block_on_driven`; read by `worker_driven`. Multi-thread only.
             "worker_driven" if v.is_boolean() && s.get("flavor").and_then(Value::as_str) == Some("multi_thread") => {}
+            // W2: `driven` is the trials-line name for the same worker-driven position.
+            "driven" if v == &Value::Bool(false) => {}
+            "driven" if v == &Value::Bool(true) && s.get("flavor").and_then(Value::as_str) == Some("multi_thread") => {}
+            "driven" if v.is_boolean() => return Err("driven=true needs flavor=multi_thread".into()),
+            "driven" => return Err(format!("driven: expected a bool, got {v}")),
+            // Applied by the caller on timer1ms; Linux timerfd instead of tokio::time::sleep.
+            "timer" if v.is_string() => {}
+            // Applied by the caller together with driven=true.
+            "spinner_us" if v.is_u64() || v.as_str() == Some("forever") => {}
+            "spinner_us" => return Err(format!("unsupported value spinner_us={v}")),
             "nodelay" if v.is_boolean() => {} // applied by the echo workload (workloads::NODELAY)
             "runtimes" | "so_reuseport" => return Err(format!("{k} (one runtime per core) is not applied by this harness yet")),
             "worker_threads" => { b.worker_threads(num(v, n, k)?); }

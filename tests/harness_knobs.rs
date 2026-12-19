@@ -137,7 +137,7 @@ fn timerslack_is_read_back_on_linux() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["timerslack_ns"].as_u64(), Some(12345));
-    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms", "measured_thread_vcsw"]);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -157,7 +157,7 @@ fn timerslack_is_ignored_off_linux() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v["timerslack_ns"].is_null(), "{v}");
-    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms", "measured_thread_vcsw"]);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn record_carries_timerslack_ns_after_existing_fields() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v.get("timerslack_ns").is_some(), "{text}");
-    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms", "measured_thread_vcsw"]);
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn record_names_the_linked_allocator() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["allocator"].as_str(), Some(name));
-    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms", "measured_thread_vcsw"]);
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn record_carries_cpu_ms_for_the_measured_section() {
     let cpu = v["cpu_ms"].as_u64().unwrap_or_else(|| panic!("cpu_ms missing: {text}"));
     assert!(v["allocator"].is_string(), "{text}");
     assert!(v.get("timerslack_ns").is_some(), "{text}");
-    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms", "measured_thread_vcsw"]);
     // spawn's measured loop is busy; 50 ms of it is more than 1 ms of CPU.
     assert!(cpu >= 1, "cpu_ms {cpu} for a 50 ms spawn measure");
 }
@@ -243,5 +243,5 @@ fn busypoll_appends_timerslack_and_cpu_ms() {
         1,
         "allocator is already in the adapter meta and must not be written twice: {text}"
     );
-    assert_appended(&text, &["timerslack_ns", "cpu_ms"]);
+    assert_appended(&text, &["timerslack_ns", "cpu_ms", "measured_thread_vcsw"]);
 }

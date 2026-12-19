@@ -28,6 +28,11 @@ libc = "0.2"
 io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
 
+[dev-dependencies]
+# Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
+# and the default parser can land one ulp off on a 17-digit mean.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
