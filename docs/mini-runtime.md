@@ -58,8 +58,12 @@ n = 5 runs per cell, so CIs are wide at p99.9.
 ## `mini-knob`: each mechanism as its own switch
 
 Status: **not yet measured.** Everything above is LOCAL and was measured before these switches existed. The registration for
-the rounds that will use them, **amendment A8, is PROPOSED and awaiting Ahmed's decision. It is not approved**, and no
-measured `mini-knob` run exists. The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs. Until A8 is approved, nothing in this section is a result.
+the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and no
+measured `mini-knob` run exists yet. The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
+
+Bench of this branch (run art2-r2-1797665980-93750, 10 reps per arm, spawn band ±2%): the default build equals main within noise
+at all four loads on every workload, so `mini` and every other runtime measure as before. The feature build's `mini-knob {}` is 4-6%
+slower than main's `mini` on spawn. That is the layout effect, so a `mini-knob` setting is only ever compared with `mini-knob {}` from the same feature binary.
 
 `mini-knob` is a **copy** of `mini` (`src/mini_knob.rs`), with its design choices as settings. It is a copy because sharing `mini`'s code cost 3 to 4 percent on spawn in two AWS benches: one with the base and tuned loops split, and one with a single loop. Plain `mini` is meant to be unchanged, so the switches live in the copy and `src/mini.rs` stays the file on main.
 
