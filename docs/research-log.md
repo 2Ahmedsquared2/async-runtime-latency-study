@@ -52,10 +52,12 @@ Exploratory, like every glommio search number (A6).
   0.540 [0.534, 0.556] / 0.524 [0.518, 0.546] here: within 0.022, with overlapping CIs on both hosts. The hosts of the two runs
   are different machines, so this is a repeat on new hosts, not on the same ones.
 - **Scores** (`docs/feedback-rounds.md`, the worse host of the geometric mean of the four ratios): `pin3-spin10` 0.861,
-  `pin3-spin5` 0.861, `pin3-spin32` 0.862. The gaps between them come from cells other than wake, each within 4% of 1.
+  `pin3-spin5` 0.861, `pin3-spin32` 0.861 (worse host: 0.861, 0.861, 0.861; computed as `scripts/finetune_trials.py` does it,
+  from the unrounded ratios; the three-digit ratios in VERDICTS.md give 0.862 for spin32, which is not the score). The gaps
+  between them come from cells other than wake, each within 4% of 1.
 - **Decision for round 4 (by the rule, not new).** No neighbour scored better than `pin3-spin10` at three digits, so nothing is
-  combined. spin5 ties at 0.861 and changes as many settings; the name order puts spin10 first, a tie-break and not a measured
-  win. New values are left (7 and 18, log-halfway towards 5 and 32), so by "Round 3 to 4" glommio is not stopped: round 4 is
+  combined. spin5 and spin32 tie at 0.861 and each changes as many settings; the name order (spin10, spin32, spin5) puts
+  spin10 first, a tie-break and not a measured win. New values are left (7 and 18, log-halfway towards 5 and 32), so by "Round 3 to 4" glommio is not stopped: round 4 is
   `glommio-base`, `glommio-pin3-spin10`, `glommio-pin3-spin7`, `glommio-pin3-spin18`. Round 3 predicts it will separate
   nothing. glommio's setup for the comparison is the best score of round 4; until then the best so far is `glommio-pin3-spin10`.
 - **Correction to the entry above.** The A/A count is 27 NO PRACTICAL DIFFERENCE and 13 INCONCLUSIVE out of 40, not 32 and 8

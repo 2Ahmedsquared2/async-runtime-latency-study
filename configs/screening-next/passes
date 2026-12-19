@@ -1,5 +1,5 @@
 # The passes of ROUND=next (scripts/round2_launch.sh), run one after the other on each host. One line per pass:
 #   label|trials file (a path from the repository root)|WORKLOADS|settings
 # The settings are empty, or words of TRIAL_GRACE_S=<seconds> and TUNE_ONLY=idle. Nothing else is taken.
-# Pass of glommio feedback round 3 (docs/feedback-rounds.md). The passes already run are in git history: the five of run art2-rnext-1797581222-25507, then aws-glommio-r2 and aws-aa (run art2-rnext-1797625502-51243).
-aws-glommio-r3|configs/screening-next/glommio-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+# Pass of glommio feedback round 4 (docs/feedback-rounds.md). The passes already run are in git history: the five of run art2-rnext-1797581222-25507, then aws-glommio-r2 and aws-aa (run art2-rnext-1797625502-51243), then aws-glommio-r3 (run art2-rnext-1797639637-9013).
+aws-glommio-r4|configs/screening-next/glommio-r4.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15

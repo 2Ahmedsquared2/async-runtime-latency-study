@@ -35,6 +35,10 @@ def test_each_setup_is_contrasted_with_the_base_and_scored(tmp_path):
         if n != "glommio-base": assert f"| L | {n} | glommio-base |" in o.stdout, n
 
 
-def test_the_passes_file_runs_this_round_and_not_the_ones_already_run():
+def test_the_passes_file_no_longer_runs_round_2_or_3():
+    """Round 3 ran (art2-rnext-1797639637-9013); the passes file now holds round 4 only (tests/glommio_r4_trials_test.py)."""
     lines = [l.strip() for l in open(PASSES) if l.strip() and not l.startswith("#")]
-    assert lines == ["aws-glommio-r3|configs/screening-next/glommio-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15"]
+    labels = [l.split("|")[0] for l in lines]
+    assert "aws-glommio-r3" not in labels and "aws-glommio-r2" not in labels and "aws-aa" not in labels
+    assert not any("glommio-r3.trials" in l or "glommio-r2.trials" in l for l in lines)
+    assert os.path.exists(TF)  # the round 3 trials file stays as the record
