@@ -431,12 +431,12 @@ impl LocalQueue {
 /// and an `UnsafeCell` payload (Vyukov / crossbeam bounded queue).
 pub(crate) struct Inbox {
     mask: usize,
-    cells: Box<[Cell]>,
+    cells: Box<[QCell]>,
     head: AtomicUsize,
     tail: AtomicUsize,
 }
 
-struct Cell {
+struct QCell {
     seq: AtomicUsize,
     value: UnsafeCell<u64>,
 }
@@ -457,7 +457,7 @@ impl Inbox {
         assert!(capacity.is_power_of_two() && capacity >= 2);
         let mut cells = Vec::with_capacity(capacity);
         for i in 0..capacity {
-            cells.push(Cell { seq: AtomicUsize::new(i), value: UnsafeCell::new(0) });
+            cells.push(QCell { seq: AtomicUsize::new(i), value: UnsafeCell::new(0) });
         }
         Inbox {
             mask: capacity - 1,
@@ -487,9 +487,9 @@ impl Inbox {
                     cell.seq.store(pos.wrapping_add(1), Ordering::Release);
                     return;
                 }
-            } else if diff < 0 {
-                std::hint::spin_loop();
             } else {
+                // diff < 0: the ring is full, so wait for the owner to drain a slot.
+                // diff > 0: another producer took this position, so reload the tail.
                 std::hint::spin_loop();
             }
         }

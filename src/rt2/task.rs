@@ -78,6 +78,7 @@ impl Slot {
 ///
 /// Each slot is boxed so a growth of the `Vec` does not move a slot that is
 /// being polled. The `Vec` itself is the free-list directory of those boxes.
+#[allow(clippy::vec_box, reason = "each slot must keep its address while the Vec grows (see above)")]
 pub(crate) struct Slab {
     slots: Vec<Box<Slot>>,
     free: Vec<u32>,
@@ -389,6 +390,9 @@ pub struct JoinHandle<T> {
     taken: bool,
     _t: PhantomData<T>,
 }
+
+// The output lives in the slab slot, never inside the handle, so moving the handle moves no `T`.
+impl<T> Unpin for JoinHandle<T> {}
 
 impl<T> Future for JoinHandle<T> {
     type Output = T;
