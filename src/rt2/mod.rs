@@ -3,6 +3,8 @@
 //! Public surface used by `tests/rt2.rs`. The body lands in later commits:
 //! slab, queue, wakers, inbox, spawn/join, then `block_on`.
 
+#![allow(dead_code)]
+
 mod task;
 
 use std::future::Future;
