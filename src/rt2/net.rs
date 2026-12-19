@@ -312,7 +312,12 @@ impl TcpListener {
             Ok((s, a)) => Poll::Ready(TcpStream::from_std(s).map(|s| (s, a))),
             Err(e) if would_block(&e) => {
                 wait_io(self.inner.as_raw_fd(), false, cx);
-                Poll::Pending
+                // Recheck: an ET edge can arrive between WouldBlock and storing the waker.
+                match self.inner.accept() {
+                    Ok((s, a)) => Poll::Ready(TcpStream::from_std(s).map(|s| (s, a))),
+                    Err(e) if would_block(&e) => Poll::Pending,
+                    Err(e) => Poll::Ready(Err(e)),
+                }
             }
             Err(e) => Poll::Ready(Err(e)),
         })
@@ -364,7 +369,12 @@ impl TcpStream {
                 Ok(k) => n += k,
                 Err(e) if would_block(&e) => {
                     wait_io(self.inner.as_raw_fd(), false, cx);
-                    return Poll::Pending;
+                    match self.inner.read(&mut b[n..]) {
+                        Ok(0) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                        Ok(k) => n += k,
+                        Err(e) if would_block(&e) => return Poll::Pending,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -383,7 +393,12 @@ impl TcpStream {
                 Ok(k) => n += k,
                 Err(e) if would_block(&e) => {
                     wait_io(self.inner.as_raw_fd(), true, cx);
-                    return Poll::Pending;
+                    match self.inner.write(&b[n..]) {
+                        Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                        Ok(k) => n += k,
+                        Err(e) if would_block(&e) => return Poll::Pending,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -413,7 +428,17 @@ impl Future for Connect {
                     Poll::Ready(Ok(TcpStream { inner }))
                 } else {
                     wait_io(fd, true, cx);
-                    Poll::Pending
+                    if self.stream.as_ref().expect("connect stream").peer_addr().is_ok() {
+                        match so_error(fd) {
+                            Ok(()) => {
+                                let inner = self.stream.take().expect("connect stream");
+                                Poll::Ready(Ok(TcpStream { inner }))
+                            }
+                            Err(e) => Poll::Ready(Err(e)),
+                        }
+                    } else {
+                        Poll::Pending
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
