@@ -203,6 +203,38 @@ reset; echo "i-7 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
 t "status: a state rate above the floor (1 per hour, 20 h) still counts as written" eval '[ $rc = 3 ] && says "budget hit"'
 rm -f "$Q/st/$ID.state"
 
+# ---- status: a state file edited by hand or written before the ceiling. The rate must be a number and the budget is clamped to 50; neither refuses, so the teardown still runs ----
+# 999999 clamps to 50: 0.357 * 150 h = 53.55 is over it. Without the clamp the cap stays 999999 and nothing trips.
+st() { printf 'RUN_ID=%s\nSTART=%s\nHOSTS=1\n%sBUDGET_USD=%s\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$1" "$2" "$3" > "$Q/st/$ID.state"; }
+tripped() { [ $rc = 3 ] && says "budget hit" && says "^terminated $ID" && ! grep -q " $ID\$" "$Q/live"; }
+once() { [ "$(grep -c "^terminated $ID" "$Q/out")" = 1 ] && [ "$(grep -c "terminate-instances" "$Q/aws.log")" = 1 ]; }
+ID=art2-r1-8-8
+st $((now-150*3600)) "HOURLY_USD=0.357
+" 999999
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state budget of 999999, 150 h in, is clamped to 50 and tears the run down once" eval 'tripped && once'
+st $((now-50*3600)) "HOURLY_USD=abc
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state rate of abc is counted as 0.357, 50 h in, and tears the run down once" eval 'tripped && once'
+st $((now-50*3600)) "" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state with no rate line is counted as 0.357, 50 h in, and tears the run down once" eval 'tripped && once'
+# the ordinary states are unchanged
+st $((now-30*3600)) "HOURLY_USD=0.357
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: an ordinary state under its budget is left alone" eval '[ $rc = 0 ] && says "^done_hosts=0/1" && grep -q " $ID\$" "$Q/live"'
+st $((now-50*3600)) "HOURLY_USD=0.357
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: an ordinary state over its budget tears down" eval 'tripped'
+st $((now-30*3600)) "HOURLY_USD=0.357
+" 50
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a budget of exactly 50 is not clamped further (30 h = 10.71, left alone)" eval '[ $rc = 0 ] && grep -q " $ID\$" "$Q/live"'
+rm -f "$Q/st/$ID.state"
+
 # ---- B12: only a run-id this launcher writes reaches the filter ----
 for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'art2-cmp-1-1' 'art2-rcmp-*' 'art2-rcmp-1-1,art2-rcmp-2-2' 'art2-rcmp-1' 'r' $'art2-r2-1-1\n*'; do
   reset; run teardown RUN_ID="$r"

@@ -298,7 +298,10 @@ case "$VERB" in
     done_n=0; for ((i=0; i<HOSTS; i++)); do aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 && done_n=$((done_n+1)); done
     echo "done_hosts=$done_n/$HOSTS"
     # a state file of an earlier launch may carry a rate below the registered 0.357: count at least that, and never refuse, because a refusal would also stop the teardown below
-    awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || HOURLY_USD=0.357
+    # The rate must look like a number (awk would compare 'abc' as text) and may be missing; the budget is clamped to the launcher's ceiling of 50.
+    num='^[0-9]{1,6}([.][0-9]{1,6})?$'
+    [[ ${HOURLY_USD:-} =~ $num ]] && awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || HOURLY_USD=0.357
+    [[ ${BUDGET_USD:-} =~ $num ]] && awk -v b="$BUDGET_USD" 'BEGIN{exit !(b<=50)}' || BUDGET_USD=50
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
     load_state; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
