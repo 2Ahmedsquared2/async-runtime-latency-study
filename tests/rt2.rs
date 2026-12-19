@@ -15,6 +15,7 @@ use std::time::Duration;
 
 /// A hang must fail the test rather than stall the suite.
 fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let secs = if cfg!(miri) { secs * 60 } else { secs };
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -116,7 +117,7 @@ fn wake_from_another_thread_is_not_lost() {
                     }
                 }
             });
-            for _ in 0..100_000 {
+            for _ in 0..(if cfg!(miri) { 50 } else { 100_000 }) {
                 WaitRemote { slot: slot.clone(), tx: tx.clone(), armed: false }.await;
             }
             drop(tx);
@@ -167,7 +168,7 @@ fn million_spawn_await_pairs_do_not_grow_the_slab_past_the_high_water_mark() {
             }
             let high = rt2::slab_capacity();
             assert!(high >= 1, "slab must have grown to hold a live task");
-            for _ in 0..1_000_000 {
+            for _ in 0..(if cfg!(miri) { 2_000 } else { 1_000_000 }) {
                 rt2::spawn(async {}).await;
             }
             assert_eq!(rt2::slab_capacity(), high, "slab must not grow past the first high-water mark");
@@ -338,7 +339,7 @@ fn join_handle_is_not_send() {
 
 /// A remote wake sent a little after the owner goes idle must reach a parked owner.
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore)] // eventfd/epoll
 fn remote_wake_reaches_a_parked_owner() {
     with_timeout(60, || {
         park_rt().block_on(async {
@@ -373,7 +374,7 @@ fn remote_wake_reaches_a_parked_owner() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(miri, ignore)] // eventfd/epoll
 fn remote_wake_storm_under_park() {
     with_timeout(60, || {
         park_rt().block_on(async {
@@ -440,7 +441,7 @@ fn stale_waker_woken_from_another_thread_does_nothing() {
 #[test]
 fn remote_wake_racing_runtime_drop_is_safe() {
     with_timeout(60, || {
-        for _ in 0..300 {
+        for _ in 0..(if cfg!(miri) { 3 } else { 300 }) {
             let r = rt();
             let w = r.block_on(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())));
             let go = Arc::new(AtomicBool::new(false));
@@ -452,7 +453,7 @@ fn remote_wake_racing_runtime_drop_is_safe() {
                         while !go.load(Ordering::Acquire) {
                             std::hint::spin_loop();
                         }
-                        for _ in 0..200 {
+                        for _ in 0..(if cfg!(miri) { 20 } else { 200 }) {
                             w.wake_by_ref();
                         }
                     })
@@ -503,8 +504,75 @@ fn full_inbox_does_not_block_wakers_and_loses_no_wake() {
     });
 }
 
+/// An output whose `Drop` panics. It counts every drop.
+struct PanicOnDrop(Arc<AtomicUsize>);
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("rt2 test: output drop panics");
+    }
+}
+
+/// A `Drop` that panics must leave the slot empty, so the same value is never dropped a second
+/// time when the runtime later drops its remaining tasks.
+#[test]
+fn panicking_output_drop_is_not_dropped_twice() {
+    let n = Arc::new(AtomicUsize::new(0));
+    with_timeout(10, {
+        let n = n.clone();
+        move || {
+            let r = rt();
+            r.block_on(async {
+                let h = rt2::spawn({
+                    let n = n.clone();
+                    async move { PanicOnDrop(n) }
+                });
+                rt2::yield_now().await; // the task has finished; its output sits in the slot
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(h)));
+                assert!(res.is_err(), "the output's Drop panic must propagate");
+            });
+            drop(r);
+        }
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 1, "a value whose Drop panicked is not dropped again");
+}
+
+/// Same for a future that is dropped unfinished by `Runtime::drop`: the panic must not leave a
+/// live-looking slot, and the other tasks must still be dropped.
+#[test]
+fn panicking_future_drop_in_runtime_drop_still_drops_the_rest() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let other = Arc::new(AtomicUsize::new(0));
+    with_timeout(10, {
+        let (n, other) = (n.clone(), other.clone());
+        move || {
+            let r = rt();
+            r.block_on(async {
+                for _ in 0..4 {
+                    let o = other.clone();
+                    rt2::spawn(async move {
+                        let _g = DropCount(o);
+                        std::future::pending::<()>().await;
+                    });
+                }
+                let n = n.clone();
+                rt2::spawn(async move {
+                    let _p = PanicOnDrop(n);
+                    std::future::pending::<()>().await;
+                });
+                rt2::yield_now().await;
+            });
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(r)));
+            assert!(res.is_err(), "the Drop panic must reach the caller of Runtime::drop");
+        }
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    assert_eq!(other.load(Ordering::SeqCst), 4, "the other tasks are still dropped once each");
+}
+
 /// A `pin_core` outside the CPU set is refused as an `Err`, not an abort in `core_affinity`.
 #[test]
+#[cfg_attr(miri, ignore)] // sched_getaffinity / pinning
 fn pin_core_out_of_range_is_an_error() {
     let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096) });
     assert!(r.is_err(), "pin_core 4096 must be refused");
@@ -512,6 +580,7 @@ fn pin_core_out_of_range_is_an_error() {
 
 /// The harness arm exits 2 for it and writes no record.
 #[test]
+#[cfg_attr(miri, ignore)] // spawns the binary (posix_spawn)
 fn harness_exits_2_for_an_out_of_range_pin_core() {
     let out = std::env::temp_dir().join(format!("rt2-pin-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&out);

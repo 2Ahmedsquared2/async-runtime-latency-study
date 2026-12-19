@@ -339,12 +339,24 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
         let prev = CURRENT.with(|c| c.borrow_mut().replace(&mut *local));
+        // A task whose `Drop` panics must not stop the others from being dropped or leave the
+        // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
+        let mut first_panic = None;
         for index in local.slab.live_indices() {
-            drop_slot(&mut local.slab, index);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop_slot(&mut local.slab, index)));
+            if let Err(p) = r {
+                first_panic.get_or_insert(p);
+            }
         }
         CURRENT.with(|c| *c.borrow_mut() = prev);
         unregister(local.runtime_id);
         close_parker(&self.shared);
+        // Re-raising while already unwinding would abort; the first panic is the one that counts.
+        if let Some(p) = first_panic {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
+        }
     }
 }
 
