@@ -3,7 +3,7 @@ use async_runtime_latency::mini::{self, Config};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-/// Default build leaves `mini-knob` out, so the runtime name is refused.
+/// Default build leaves `mini-knob` out, so the name is an unknown runtime.
 #[cfg(not(feature = "mini-knob"))]
 #[test]
 fn default_binary_refuses_mini_knob() {
@@ -14,11 +14,10 @@ fn default_binary_refuses_mini_knob() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
-    assert!(
-        err.contains("mini-knob needs a build with --features mini-knob"),
-        "stderr: {err}"
-    );
+    // No refusal arm of its own: an extra arm in main() would change the default binary's
+    // layout, so mini-knob takes the existing unknown-runtime path.
+    assert!(!o.status.success(), "stderr: {err}");
+    assert!(err.contains("unknown runtime mini-knob"), "stderr: {err}");
     assert!(!out.exists(), "refused run must not write {}", out.display());
 }
 

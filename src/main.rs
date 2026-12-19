@@ -267,11 +267,6 @@ fn main() {
             tuned_meta = Some(serde_json::json!({ "mini_knobs": serde_json::from_str::<serde_json::Value>(&raw).unwrap(), "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
         }
-        #[cfg(not(feature = "mini-knob"))]
-        ("mini-knob", _) => {
-            eprintln!("mini-knob needs a build with --features mini-knob");
-            std::process::exit(2);
-        }
         ("glommio-knob" | "monoio-knob" | "compio-knob" | "uring-fixed" | "busypoll", _) => {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
