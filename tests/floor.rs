@@ -78,7 +78,10 @@ fn floor_wake_keeps_the_harness_event_listener_notify() {
     let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/floor.rs")).unwrap();
     assert!(s.contains("event_listener::Event"), "floor wake must keep the harness notify");
     assert!(s.contains(".listen()"), "waiter must register a listener before the notify");
-    assert!(s.contains("Waker::noop()"), "waiter must spin-poll with Waker::noop");
+    // The waiter learns of the wake through a flag waker, as a runtime task does, and must not spin-poll the
+    // listener: that takes the listener's lock on every poll and fights notify(1) for it.
+    assert!(s.contains("impl std::task::Wake for FlagWake"), "waiter must wait through a flag waker");
+    assert!(!s.contains("Waker::noop()"), "waiter must not spin-poll the listener with Waker::noop");
     assert!(s.contains(".notify(1)"), "notifier must call notify(1) inside the timed window");
 }
 
