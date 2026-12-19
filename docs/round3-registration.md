@@ -489,16 +489,30 @@ cmp2, the only place where A10 makes a claim. Ahmed's direction: "push every run
 - **Said before the data**: echo64 is expected to give no large factor; P2, P6, H3 may give none at p99; A10 candidates were chosen
   after four rounds of data.
 
-## Amendment A11: tokio lever P6, `flavor: current_thread`, decided by the root manager on 2026-12-19, written before any currentthread number exists
+## Amendment A11: tokio lever P7, `flavor: current_thread`, decided by the root manager on 2026-12-19, written after round 1 measured the same configuration
 Decided by the root manager on Ahmed's standing order (decide inside the cap, log it, tell him after), dated 2026-12-19, and recorded before
-any trial of it has run. Raise it with Ahmed at the next chance.
+any trial of it has run in A10. Raise it with Ahmed at the next chance.
 
-- **The lever.** tokio gets one more A10 lever, P6: `flavor: current_thread`, with no other key. It is a trial of A10 Round A on the tokio cmp final,
-  `tokio-final-currentthread` in `configs/screening-next/tokio-a10a.trials`, contrasted with the base and with `tokio-final`.
-- **Why.** The Fable audit of 2026-12-19 (`knowledge/fable-10x-per-runtime-2026-12-19.md` in the workspace repo) found that tokio's measured future runs
-  in `block_on` on a thread that is not a worker of the multi-thread runtime, so spawn and echo measure a two-thread hop. `worker_threads: 1` therefore
-  never reached the measured path. A current-thread runtime runs the future and its tasks on one thread, which is the one-thread placement the other
+- **Provenance, stated plainly.** This lever was not chosen blind. Round 1 already measured the same configuration as `tokio-ct`
+  (`configs/round1/screening.trials:2`, `ARL_KNOBS={"flavor":"current_thread"}`, byte for byte the A10 trial) against `tokio-base`. Its verdicts are in
+  `results/reports/art2-r1-1797225983-64029/VERDICTS.md:248-251` and `:551-554`: BETTER on both hosts for spawn (0.058 and 0.057), echo64
+  (0.134 and 0.132) and timer1ms (0.798 and 0.812); wake INCONCLUSIVE (1.23 and 1.11). The A10 number for it is therefore a second look at a
+  result that is already known, not a number written before any data.
+- **A9 left it out on purpose.** A9 S2 lists `flavor current_thread` under "Left out" (`docs/round3-registration.md:423`): a class change is not
+  one more setting on the same runtime, and A2 handles it separately. A11 reverses that for A10 Round A only and does not hide the reversal.
+- **Why it comes back.** Round 1 measured it against the default multi-thread base. It was never measured against the cmp final, which is
+  `worker_threads 1`, and the Fable audit of 2026-12-19 (`knowledge/fable-10x-per-runtime-2026-12-19.md` in the workspace repo) found that tokio's
+  measured future runs in `block_on` on a thread that is not a worker of the multi-thread runtime, so spawn and echo measure a two-thread hop and
+  `worker_threads: 1` never reached the measured path. A current-thread runtime runs the future and its tasks on one thread, the placement the other
   runtimes already have. P4 (`driven`) is the other route to the same placement and stays.
+- **The lever.** P7 (the id P6 is mimalloc in the plan and stays so): `flavor: current_thread`, with no other key. It is the trial
+  `tokio-final-currentthread` in `configs/screening-next/tokio-a10a.trials`, contrasted with `tokio-base` and with `tokio-final`.
+- **How the registered rules apply.**
+  - Two-group rule (`:181-185`): tokio `current_thread` is in the one-thread group, while `tokio-base` is multi-thread and `tokio-final`
+    follows its own `flavor` (multi-thread). `tokio-final-currentthread|tokio-base` and `|tokio-final` are therefore cross-group pairs: printed with
+    their ratio and the note that the two differ in design, not only in speed, and not ranked.
+  - A2, class change (`:266-268`): P7 enters an A10 final only together with the A2 sweep, `event_interval` (default 61) at 21 and 125 and
+    `global_queue_interval` (default 31) at 6 and 63, run from the `current_thread` defaults. Without that sweep it is not a candidate for the final.
 - **What stays.** The closed list of A10 is otherwise unchanged. No other lever is added by this amendment. The status of the number is exploratory,
   like every A10 number.
 
