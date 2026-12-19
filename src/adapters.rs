@@ -328,8 +328,7 @@ fn set_nodelay_fd<S: std::os::fd::AsRawFd>(s: &S, nd: bool) -> Result<(), String
 /// Recorded as `uring_probe` in run metadata.
 /// Linux 6.1 fdinfo does not print setup flags; scripts/uring_trace logs the exact flags word instead.
 /// `flags` lists setup flags that were actually on the ring: SQPOLL from fdinfo, and any flags
-/// recorded from the kernel params (or from a successful setup of a requested flag the crate
-/// cannot read back).
+/// recorded from the kernel params. Requested knobs that cannot be read back go under `requested`.
 pub fn uring_probe() -> Value {
     let mut rings = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
@@ -343,32 +342,33 @@ pub fn uring_probe() -> Value {
         }
     }
     let sqpoll = rings.iter().any(|r| r["sq_thread"].as_i64().unwrap_or(-1) > 0);
-    let mut flags: Vec<String> = REQUESTED_FLAGS.lock().unwrap().clone();
-    if sqpoll && !flags.iter().any(|f| f == "sqpoll") { flags.push("sqpoll".into()); }
-    serde_json::json!({ "rings": rings, "flags": flags, "sqpoll": sqpoll })
+    let requested: Vec<String> = REQUESTED_FLAGS.lock().unwrap().clone();
+    let flags: Vec<String> = if sqpoll { vec!["sqpoll".into()] } else { Vec::new() };
+    serde_json::json!({ "rings": rings, "flags": flags, "requested": requested, "sqpoll": sqpoll })
 }
 static URING_PROBE: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 static REQUESTED_FLAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn set_requested_uring_flags(k: &Knobs) {
     let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
-    let mut flags = Vec::new();
-    if num(k, "sqpoll_idle_ms").is_some() { flags.push("sqpoll".into()); }
-    if num(k, "sq_thread_cpu").is_some() { flags.push("sq_thread_cpu".into()); }
-    if flag("coop_taskrun") { flags.push("coop_taskrun".into()); }
-    if flag("defer_taskrun") { flags.push("defer_taskrun".into()); flags.push("single_issuer".into()); }
-    else if flag("single_issuer") { flags.push("single_issuer".into()); }
-    *REQUESTED_FLAGS.lock().unwrap() = flags;
+    let mut requested = Vec::new();
+    if num(k, "sqpoll_idle_ms").is_some() { requested.push("sqpoll".into()); }
+    if num(k, "sq_thread_cpu").is_some() { requested.push("sq_thread_cpu".into()); }
+    if flag("coop_taskrun") { requested.push("coop_taskrun".into()); }
+    if flag("defer_taskrun") { requested.push("defer_taskrun".into()); requested.push("single_issuer".into()); }
+    else if flag("single_issuer") { requested.push("single_issuer".into()); }
+    *REQUESTED_FLAGS.lock().unwrap() = requested;
 }
 
 fn record_uring_probe() { *URING_PROBE.lock().unwrap() = Some(uring_probe()); }
 
-/// Probe for a uring-fixed run: flags from the kernel params where the crate exposes them,
-/// plus requested flags the kernel accepted at setup.
-pub fn record_uring_probe_run(flags: &[&str], sqpoll: bool, enters_per_rt: Option<f64>) {
-    *REQUESTED_FLAGS.lock().unwrap() = flags.iter().copied().map(str::to_owned).collect();
+/// Probe for a uring-fixed run: `flags` from the kernel params the crate exposes,
+/// `requested` for knobs that were asked for but cannot be read back.
+pub fn record_uring_probe_run(flags: &[&str], requested: &[&str], sqpoll: bool, enters_per_rt: Option<f64>) {
+    *REQUESTED_FLAGS.lock().unwrap() = requested.iter().copied().map(str::to_owned).collect();
     let mut p = uring_probe();
     p["flags"] = serde_json::json!(flags);
+    p["requested"] = serde_json::json!(requested);
     p["sqpoll"] = serde_json::json!(sqpoll);
     if let Some(e) = enters_per_rt { p["enters_per_rt"] = serde_json::json!(e); }
     *URING_PROBE.lock().unwrap() = Some(p);
