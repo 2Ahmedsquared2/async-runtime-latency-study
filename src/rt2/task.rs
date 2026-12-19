@@ -118,15 +118,13 @@ impl Slab {
     pub(crate) fn free_slot(&mut self, index: u32) {
         let slot = self.get_mut(index);
         debug_assert_eq!(slot.state, ST_EMPTY);
+        // `drop_body_f` and `take_output` already cleared the join waker,
+        // vtable, heap and boxed flags when the state went to EMPTY.
+        debug_assert!(slot.join_waker.is_none() && slot.vtable.is_none() && slot.heap.is_null());
+        debug_assert!(!slot.boxed_future && !slot.boxed_output);
         slot.generation = slot.generation.wrapping_add(1) & GEN_MASK;
         slot.queued = false;
         slot.detached = false;
-        slot.join_waker = None;
-        slot.vtable = None;
-        slot.heap = ptr::null_mut();
-        slot.boxed_future = false;
-        slot.boxed_output = false;
-        slot.next = NIL;
         self.free.push(index);
     }
 
@@ -484,14 +482,12 @@ pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
         let index = local.slab.alloc();
         let generation = {
             let slot = local.slab.get_mut(index);
+            // A free slot already has no join waker, no heap body, no boxed
+            // flags, `detached` and `queued` false (`Slot::empty`, `free_slot`).
+            debug_assert!(slot.join_waker.is_none() && slot.heap.is_null() && !slot.detached && !slot.queued);
             slot.state = ST_FUTURE;
-            slot.detached = false;
-            slot.queued = false;
-            slot.join_waker = None;
             slot.vtable = Some(vtable::<F>());
             if fits_inline::<F>() {
-                slot.boxed_future = false;
-                slot.heap = ptr::null_mut();
                 // SAFETY: inline storage is aligned and large enough for `F`.
                 unsafe { ptr::write(slot.storage.0.as_mut_ptr().cast::<F>(), fut) };
             } else {
