@@ -115,7 +115,7 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 }
 
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us"])?;
+    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us"])?;
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let nd = nodelay(k);
@@ -128,17 +128,26 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
         "uring" => {
             let mut urb = io_uring::IoUring::builder();
             if num(k, "sqpoll_idle_ms").is_some() && flag("defer_taskrun") { return Err("defer_taskrun cannot be combined with sqpoll_idle_ms".into()); }
+            // The kernel refuses COOP_TASKRUN with SQPOLL on every version: a bad setting, not NOT RUN.
+            if num(k, "sqpoll_idle_ms").is_some() && flag("coop_taskrun") { return Err("coop_taskrun cannot be combined with sqpoll_idle_ms".into()); }
+            if k.contains_key("sq_thread_cpu") && num(k, "sqpoll_idle_ms").is_none() {
+                return Err("sq_thread_cpu needs sqpoll_idle_ms".into());
+            }
             if let Some(i) = num(k, "sqpoll_idle_ms") { urb.setup_sqpoll(u32::try_from(i).map_err(|_| format!("sqpoll_idle_ms {i} exceeds u32"))?); }
+            // monoio 0.2.4 has no sq_thread_cpu method; RuntimeBuilder::uring_builder takes the
+            // io_uring::Builder, and io-uring 0.6.4 exposes setup_sqpoll_cpu.
+            if let Some(cpu) = num(k, "sq_thread_cpu") { urb.setup_sqpoll_cpu(u32::try_from(cpu).map_err(|_| format!("sq_thread_cpu {cpu} exceeds u32"))?); }
             if flag("coop_taskrun") { urb.setup_coop_taskrun(); }
             if flag("defer_taskrun") { urb.setup_single_issuer(); urb.setup_defer_taskrun(); }
             if flag("single_issuer") { urb.setup_single_issuer(); }
             if let Some(c) = num(k, "cq_entries") { urb.setup_cqsize(u32::try_from(c).map_err(|_| format!("cq_entries {c} exceeds u32"))?); }
+            set_requested_uring_flags(k);
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
             b.enable_timer().build().map_err(not_run)?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
         }
         "legacy" => {
-            for x in ["entries", "sqpoll_idle_ms", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
+            for x in ["entries", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
             monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
         }
         d => Err(format!("unknown monoio driver {d}")),
@@ -268,6 +277,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     if let Some(e) = num(k, "event_interval") { b.event_interval(e as usize); }
     let mut p = compio::driver::ProactorBuilder::new();
     if let Some(i) = num(k, "sqpoll_idle_ms") { if u32::try_from(i).is_err() { return Err(format!("sqpoll_idle_ms {i} exceeds u32")); } p.sqpoll_idle(Duration::from_millis(i)); }
+    set_requested_uring_flags(k);
     if let Some(e) = num(k, "entries") { p.capacity(u32::try_from(e).map_err(|_| format!("entries {e} exceeds u32"))?); }
     if let Some(t) = num(k, "thread_pool_limit") { p.thread_pool_limit(t as usize); }
     b.with_proactor(p);
@@ -319,6 +329,8 @@ fn set_nodelay_fd<S: std::os::fd::AsRawFd>(s: &S, nd: bool) -> Result<(), String
 /// the io_uring fds this process holds, each fd's `SqThread` pid from /proc fdinfo (-1 = no SQPOLL).
 /// Recorded as `uring_probe` in run metadata.
 /// Linux 6.1 fdinfo does not print setup flags; scripts/uring_trace logs the exact flags word instead.
+/// `flags` lists setup flags that were actually on the ring: SQPOLL from fdinfo, and any flags
+/// recorded from the kernel params. Requested knobs that cannot be read back go under `requested`.
 pub fn uring_probe() -> Value {
     let mut rings = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
@@ -331,9 +343,38 @@ pub fn uring_probe() -> Value {
             }
         }
     }
-    serde_json::json!({ "rings": rings })
+    let sqpoll = rings.iter().any(|r| r["sq_thread"].as_i64().unwrap_or(-1) > 0);
+    let requested: Vec<String> = REQUESTED_FLAGS.lock().unwrap().clone();
+    let flags: Vec<String> = if sqpoll { vec!["sqpoll".into()] } else { Vec::new() };
+    serde_json::json!({ "rings": rings, "flags": flags, "requested": requested, "sqpoll": sqpoll })
 }
 static URING_PROBE: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+static REQUESTED_FLAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn set_requested_uring_flags(k: &Knobs) {
+    let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
+    let mut requested = Vec::new();
+    if num(k, "sqpoll_idle_ms").is_some() { requested.push("sqpoll".into()); }
+    if num(k, "sq_thread_cpu").is_some() { requested.push("sq_thread_cpu".into()); }
+    if flag("coop_taskrun") { requested.push("coop_taskrun".into()); }
+    if flag("defer_taskrun") { requested.push("defer_taskrun".into()); requested.push("single_issuer".into()); }
+    else if flag("single_issuer") { requested.push("single_issuer".into()); }
+    *REQUESTED_FLAGS.lock().unwrap() = requested;
+}
+
 fn record_uring_probe() { *URING_PROBE.lock().unwrap() = Some(uring_probe()); }
-/// The probe taken by the last monoio/compio uring run, if any.
+
+/// Probe for a uring-fixed run: `flags` from the kernel params the crate exposes,
+/// `requested` for knobs that were asked for but cannot be read back.
+pub fn record_uring_probe_run(flags: &[&str], requested: &[&str], sqpoll: bool, enters_per_rt: Option<f64>) {
+    *REQUESTED_FLAGS.lock().unwrap() = requested.iter().copied().map(str::to_owned).collect();
+    let mut p = uring_probe();
+    p["flags"] = serde_json::json!(flags);
+    p["requested"] = serde_json::json!(requested);
+    p["sqpoll"] = serde_json::json!(sqpoll);
+    if let Some(e) = enters_per_rt { p["enters_per_rt"] = serde_json::json!(e); }
+    *URING_PROBE.lock().unwrap() = Some(p);
+}
+
+/// The probe taken by the last monoio/compio/uring-fixed run, if any.
 pub fn take_uring_probe() -> Option<Value> { URING_PROBE.lock().unwrap().take() }

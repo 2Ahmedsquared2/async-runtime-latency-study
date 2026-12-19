@@ -71,7 +71,7 @@ The copy is behind the cargo feature `mini-knob`, off by default. Three later AW
 
 Mini rounds compare `mini-knob` settings against `mini-knob` `{}` inside one binary built with `--features mini-knob`, so layout is the same on both arms.
 
-Run it as `ARL_KNOBS='<json>' <binary> mini-knob <workload> <warmup_s> <measure_s> <out.json>`, after `cargo build --release --features mini-knob`.
+Run it as `ARL_KNOBS='<json>' <binary> mini-knob <workload> <warmup_s> <measure_s> <out.json>`, after `cargo build --release --features mini-knob --target-dir target/mini-knob`, with `target/mini-knob/release/async-runtime-latency` as the binary. The separate target dir keeps the default binary in `target/release` untouched.
 The base is `ARL_KNOBS={}`: the step 1 design (park in `epoll_wait` with a whole-millisecond timeout, I/O polled after every batch, one `Waker`
 allocated per poll, unpinned). `MINI_STEP` and the `mini` runtime are unchanged. A key or value that is not in the table is refused with
 exit 2, so a trial can never run with a switch that did nothing. A kernel that refuses a switch exits 3 with `NOT RUN`; that trial has no score.
@@ -89,8 +89,20 @@ Timer slack is **not** a `mini-knob` switch. Use W1's `ARL_TIMERSLACK_NS` (parse
 | `pin_core`: `3` | Pin the runtime thread to that core (core 0 is refused). | Step 2 above; `pin_core 3` in `docs/round3-registration.md`. The A8 draft cites a smol wake gain from pinning and none for compio or monoio; those numbers are in the design note, not checked here. |
 | `cached_wakers`: `true` | One `Waker` per task slot instead of one per poll. | Step 4 above: noise level locally (point 3). |
 | `never_park`: `true` | Busy-poll with a zero timeout, never park (step 3). | Step 3 above. It burns a core at 100% when idle, so A8 keeps it out of the main final and reports it as its own labelled run. Refused together with `timer` or `spin_us`, which would have nothing to act on. |
+| `local_queue`: `true` | Owner-thread wakes push to an unlocked local queue; other threads still use the mutex and eventfd. | See "Fast queue switches". |
+| `reuse_batch`: `true` | Keep one batch `Vec` and `clear()` it each loop. | See "Fast queue switches". |
+| `skip_idle_poll`: `true` | Skip `epoll_wait(0)` while the ready queue is non-empty, at most `io_every` batches in a row. Refused together with `event_interval`, which never reaches the skip. | See "Fast queue switches". |
+| `io_every`: `1`..=`65536` | Bound on skipped busy batches. Default 61. Accepted only with `skip_idle_poll`. | tokio's `event_interval`. |
 
-Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one switch into another): `spin_us` 1,000,000 (a huge spin is `never_park`), `event_interval` 65,536 (a huge one never polls I/O while the queue is busy), `pin_core` 1023 (`CPU_SETSIZE` minus 1, the highest core `core_affinity` accepts). Timer slack uses W1's cap on `ARL_TIMERSLACK_NS` (1 through `i32::MAX`).
+Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one switch into another): `spin_us` 1,000,000 (a huge spin is `never_park`), `event_interval` 65,536 (a huge one never polls I/O while the queue is busy), `io_every` 65,536 (same idea), `pin_core` 1023 (`CPU_SETSIZE` minus 1, the highest core `core_affinity` accepts). Timer slack uses W1's cap on `ARL_TIMERSLACK_NS` (1 through `i32::MAX`).
+
+## Fast queue switches
+
+`{}` stays today's path: a `Mutex<VecDeque<usize>>` ready queue, a fresh batch `Vec` each loop, and `epoll_wait(0)` after every batch. Each switch below is off unless it is set.
+
+- `local_queue`: `true` — a wake on the runtime thread (`std::thread::current().id()` equals `Shared.owner`) pushes to an `UnsafeCell<VecDeque<usize>>` with no lock. A wake from another thread still takes the mutex and writes the eventfd. The run loop drains the local queue first, then the locked one. Only the owner thread touches the local queue. The idea is tokio's LIFO slot and local run queue, and glommio's single-thread executor queue.
+- `reuse_batch`: `true` — the runtime keeps one batch `Vec` and `clear()`s it each loop, instead of allocating a new one.
+- `skip_idle_poll`: `true` — while the ready queue is non-empty, skip the non-blocking `epoll_wait(0)`, but at most `io_every` batches in a row so I/O is never starved. `io_every` defaults to 61, the same idea as tokio's `event_interval`. `io_every` without `skip_idle_poll`, or outside `1..=65536`, is refused with exit 2. `skip_idle_poll` together with `event_interval` is refused with exit 2 (`skip_idle_poll cannot act when event_interval is set`), because the interval path never reaches the skip.
 
 Limits: one thread, no work stealing, no fairness, no timer cancellation, and it was written after the four workloads
 (spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in the claude-cto repo
