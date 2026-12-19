@@ -8,7 +8,7 @@ Usage: finetune_trials.py make-round4 --round3-run D --round3-trials F --out FIL
 D is a run folder after `collect` (hosts_launched, host-<i>/, unpacked/). --round1-trials and --round2-trials default to configs/.
 The decisions file is always written (scores, the best setup, why a runtime stops); a trials file only when something is left to try.
 Neither is ever overwritten. Exit 2 and no file: a run that is not complete, a trials file that does not fit its rules."""
-import argparse, collections, glob, hashlib, json, math, os, re, sys
+import argparse, collections, csv, glob, hashlib, json, math, os, re, sys
 import round2_verdict as v
 import round3_trials as r3
 import round4_trials as r4
@@ -296,7 +296,7 @@ def make_comparison(a):
     made = ["Made by scripts/finetune_trials.py make-comparison. The rules are those of docs/feedback-rounds.md.", *sha]; fin = [f"{s}: {why[s]}" for s in why]
     out = "\n".join([f"# {l}" for l in ["Comparison trials: name|binary|runtime|ENV=VAL;ENV2=VAL2", *made, *fin]] + body + [f"# contrast: {x}" for x in want]) + "\n"
     aa = r4.aa_text(r3.bases(r3.parse(out, "the file made"), "the file made"))
-    check_comparison(out, "the file made", known, aa)
+    check_comparison(out, "the file made", known, aa, cfg)
     with open(a.decisions, "x") as fh: fh.write("\n".join(["# Decisions: finetune_trials.py make-comparison", "", *(f"- {l}" for l in made + fin), ""]) + "\n")
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "x") as fh: fh.write(out)
@@ -304,7 +304,31 @@ def make_comparison(a):
     print("\n".join([*fin, f"{a.out}: {len(r4.active(out))} trials, {len(want)} contrasts", f"{aa_file}: {len(r4.active(aa))} trials, {len(r4.AA)} contrasts, scored outside the Holm family"]))
 
 
-def check_comparison(text, where, known, aa=None): r4.check("comparison", text, where, known, aa)
+def candidate_files(cfg):
+    """Rounds 3 to 5 and every configs/screening-next/*.trials file, the candidate trials the launcher pins once finals.md is there."""
+    files = [os.path.join(cfg, f"round{n}", "trials") for n in (3, 4, 5)]
+    files += sorted(glob.glob(os.path.join(cfg, "screening-next", "*.trials")))
+    return [f for f in files if os.path.isfile(f)]
+
+
+def with_tested(known, cfg):
+    """The trials of rounds 1 and 2 plus the candidate files. A name that already means the same line is one trial; a name that means another line is kept under a second name, so its value still counts as tested."""
+    out, n = dict(known), 0
+    for f in candidate_files(cfg):
+        for name, t in r3.parse(r3.read(f), f).items():
+            have = out.get(name)
+            if have is not None and have.raw == t.raw: continue
+            if have is None: out[name] = t; continue
+            n += 1; key = f"cand-{n}-{name}"
+            while key in out: n += 1; key = f"cand-{n}-{name}"
+            if key.endswith("-base"): key = key[:-len("-base")] + "-value"
+            out[key] = t._replace(name=key)
+    return out
+
+
+def check_comparison(text, where, known, aa=None, configs=None):
+    cfg = configs or os.path.join(r3.ROOT, "configs")
+    r4.check("comparison", text, where, with_tested(known, cfg), aa)
 
 
 # --- finals.md: one "stops and keeps" line per runtime, written from the scored last round of that runtime (docs/feedback-rounds.md: "the best score of the last round") ---
@@ -313,34 +337,99 @@ FINALS_HEAD = ["# The final setup of each runtime, looked up first by finetune_t
                "# finetune_trials.py write-final from the scored last round of that runtime (report and trials file named by their sha256); never typed by hand.",
                "# A runtime without a line here falls back to the decisions files of rounds 3 to 5."]
 URING_LINE = "- uring: raw io_uring is the untuned floor (A7, Ahmed 2026-12-18), so uring stops and keeps its defaults"
-CELL = re.compile(r"\|\s*([^|\s]+)\s*\|\s*([^|\s]+)\s*\|\s*([^|\s]+)\s*\|\s*([a-z0-9]+)\s*\|[^|]*\|\s*([^|]*?)\s*\|[^|]*\|[^|]*\|\s*([A-Z ]+?)\s*\|\s*$")
+CELL = re.compile(r"\|\s*([^|\s]+)\s*\|\s*([^|\s]+)\s*\|\s*([^|\s]+)\s*\|\s*([a-z0-9]+)\s*\|[^|]*\|\s*([^|]*?)\s*\|[^|]*\|[^|]*\|\s*([^|]+?)\s*\|\s*$")
 
 
-def report_cells(text):
-    """{host: {(trial, base, workload): (ratio or None, verdict)}} of a VERDICTS.md with one section "## host-<i>" per host."""
-    out, host = {}, None
+def cell_ratio(cell, where):
+    """The p99 ratio of one cell, or None when the cell is not a number (n/a, -). A number that is not finite and above 0 is refused, including 0.000 and 1.2.3."""
+    part = cell.split()[0] if cell.split() else ""
+    if part in ("", "-", "n/a"): return None
+    try: x = float(part)
+    except ValueError: die(f"{where}: a ratio that is not finite and above 0: {part}")
+    if not (math.isfinite(x) and x > 0): die(f"{where}: a ratio that is not finite and above 0: {part}")
+    return x
+
+
+def report_cells(text, where, runtime):
+    """{host: {(trial, base, workload): (ratio or None, verdict)}} of one pass whose label names the runtime. A verdict may hold a comma. Two such passes are refused."""
+    out, host, labels = {}, None, set()
     for l in text.splitlines():
         if l.startswith("## "): host = l[3:].strip(); out[host] = {}; continue
         m = CELL.match(l) if host else None
-        if m and m[2] != "knob": out[host][m[2], m[3], m[4]] = (float(m[5].split()[0]) if m[5][:1].isdigit() else None, m[6])
+        if not m or m[2] == "knob" or runtime not in m[1].split("-"): continue
+        labels.add(m[1]); out[host][m[2], m[3], m[4]] = (cell_ratio(m[5], where), m[6].strip())
+    if len(labels) > 1: die(f"{where}: {runtime}'s rows come from two passes ({', '.join(sorted(labels))})")
     return out
 
 
+def score_of(rows): return round(max(math.exp(sum(map(math.log, r)) / len(r)) for r in rows), 3)
+
+
+def rows_from_cells(cells, trial, base, wl, where):
+    """One row of ratios per host. A planned cell that is missing, or whose ratio is not a number, is refused."""
+    rows = []
+    for h, tab in cells.items():
+        row = []
+        for w in wl:
+            cell = tab.get((trial, base, w))
+            if cell is None or cell[0] is None: die(f"{where}: {trial} {w} on {h} is missing or not numeric")
+            row.append(cell[0])
+        rows.append(row)
+    return rows
+
+
+def load_index(path, runtime, where):
+    """(hosts, {(host, trial, workload): [p99]}) of one pass of the runtime in an index.csv beside the report, or dies."""
+    buckets, labels = collections.defaultdict(list), set()
+    with open(path, newline="") as fh:
+        rdr = csv.DictReader(fh); need = {"host", "label", "trial", "workload", "p99_ns"}
+        if not rdr.fieldnames or not need <= set(rdr.fieldnames): die(f"{where}: index.csv needs the columns {', '.join(sorted(need))}")
+        for r in rdr:
+            if runtime not in (r.get("label") or "").split("-"): continue
+            labels.add(r["label"])
+            try: x = float(r["p99_ns"])
+            except (TypeError, ValueError): die(f"{where}: index.csv p99_ns is not finite and above 0: {r.get('p99_ns')}")
+            if not (math.isfinite(x) and x > 0): die(f"{where}: index.csv p99_ns is not finite and above 0: {r['p99_ns']}")
+            buckets[r["host"], r["trial"], r["workload"]].append(x)
+    if len(labels) > 1: die(f"{where}: {runtime}'s rows come from two passes ({', '.join(sorted(labels))})")
+    hosts = sorted({h for h, _, _ in buckets})
+    if len(hosts) < 2: die(f"{where}: index.csv needs at least two hosts; it has {hosts}")
+    return hosts, buckets
+
+
+def rows_from_index(loaded, trial, base, wl, where):
+    """Ratios from the raw p99s, v._eff per host and workload, the same ratio the rounds score."""
+    hosts, buckets = loaded; rows = []
+    for h in hosts:
+        row = []
+        for w in wl:
+            a, b = buckets.get((h, trial, w)), buckets.get((h, base, w))
+            if not a or not b: die(f"{where}: {trial} {w} on {h} is missing or not numeric")
+            x = v._eff(a, b)
+            if not (math.isfinite(x) and x > 0): die(f"{where}: a ratio that is not finite and above 0: {x}")
+            row.append(x)
+        rows.append(row)
+    return rows
+
+
 def scored(rt, text, trials, where):
-    """[Result] of the setups of a runtime in one report, each against the defaults, ranked as in the rounds: score (worst host of the geometric mean of the p99 ratios), fewer settings, name."""
-    cells = report_cells(text); base = next((b for b in r3.bases(trials, where).values() if r4.short(b) == rt), None)
+    """(base, ranked results, rounded) of the setups of a runtime. The score is the worst host of the geometric mean of the p99 ratios.
+    index.csv beside the report supplies the unrounded ratios; without it the three-digit ratios are used and rounded is true. A planned cell that is missing or not numeric is refused, and so is a report in which no setup can be scored."""
+    cells = report_cells(text, where, rt); base = next((b for b in r3.bases(trials, where).values() if r4.short(b) == rt), None)
     if base is None: die(f"{where}: the trials file has no {rt}-base")
-    wl = r4.planned(base.rt); rt = base.rt
+    wl, runtime = r4.planned(base.rt), base.rt
     if len(cells) < 2: die(f"{where}: the report needs a section for each of at least two hosts; it has {sorted(cells)}")
+    index = os.path.join(os.path.dirname(os.path.abspath(where)), "index.csv")
+    raw = load_index(index, rt, where) if os.path.isfile(index) else None
     out = []
     for t in trials.values():
-        if t.rt != rt or t is base: continue
-        rows = [[h[t.name, base.name, w][0] if (t.name, base.name, w) in h else None for w in wl] for h in cells.values()]
-        score = None if any(x is None for r in rows for x in r) else round(max(math.exp(sum(map(math.log, r)) / len(r)) for r in rows), 3)
+        if t.rt != runtime or t is base: continue
+        rows = rows_from_cells(cells, t.name, base.name, wl, where)
+        if raw is not None: rows = rows_from_index(raw, t.name, base.name, wl, where)
         worse = [w for w in wl if all(h.get((t.name, base.name, w), (0, ""))[1] == "WORSE" for h in cells.values())]
-        out.append(Result(t.name, rt, score, worse, len(r3.changes(t, base))))
+        out.append(Result(t.name, runtime, score_of(rows), worse, len(r3.changes(t, base))))
     if not out: die(f"{where}: the trials file has no setup of {rt} besides its defaults")
-    return base, ranked({r.name: r for r in out}, rt, base.name)
+    return base, ranked({r.name: r for r in out}, runtime, base.name), raw is None
 
 
 def sha(f):
@@ -354,9 +443,10 @@ def write_final(a):
         if rt not in r4.RUNTIMES: die(f"{rt}: not a runtime of the comparison ({', '.join((*r4.RUNTIMES, r4.RAW))})")
         if not (a.report and a.trials and a.run_id): die("--report, --trials and --run-id are needed")
         if not re.fullmatch(r"art2-(r[1-5]|rcmp|rnext)-[0-9]+-[0-9]+", a.run_id): die(f"{a.run_id}: not a run id (art2-rnext-<n>-<n>)")
-        trials = r3.parse(r3.read(a.trials), a.trials); base, rank = scored(rt, r3.read(a.report), trials, a.report); top = rank[0]
+        trials = r3.parse(r3.read(a.trials), a.trials); base, rank, rounded = scored(rt, r3.read(a.report), trials, a.report); top = rank[0]
         what = "its defaults" if top.name == base.name else top.name
         why = "the defaults are best" if top.name == base.name else f"score {top.score:.3f}, the worst host of the geometric mean of the p99 ratios to {base.name}"
+        if rounded: why += "; ratios: rounded"
         line = f"- {rt}: {what}: {why}; run {a.run_id}; report sha256 {sha(a.report)}; trials sha256 {sha(a.trials)}; so {rt} stops and keeps {what}"
     old = r3.read(a.finals).splitlines() if os.path.exists(a.finals) else []
     keep = [l for l in old if l and not l.startswith("#") and not re.match(rf"- {rt}:", l)]
