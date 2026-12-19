@@ -6,7 +6,7 @@ These optional `ARL_KNOBS` fields sit beside the existing adapter keys. Unknown 
 
 On `tokio-knob` and `smol`, and only for the `timer1ms` workload, the sleep is a Linux `CLOCK_MONOTONIC` timerfd armed with `TFD_TIMER_ABSTIME` at the intended deadline. The runtime waits until the fd is readable (`tokio::io::unix::AsyncFd` on tokio, `async_io::Async` on smol), then reads the 8-byte expiry count. Lateness is still `timer_late_ns` from that deadline, the same as the builtin timer path. The arming syscall sits before the deadline, so it is outside the measured lateness. The record carries `timer_source: "timerfd"` and `timerfd_reads`, which equals the sample count.
 
-Any other `timer` value, or `timer` on another workload or runtime, is refused. On a non-Linux host the knob is refused with `NOT RUN` and exit 3.
+Any other `timer` value, or `timer` on another workload or runtime, is refused. On tokio-knob, `timer` without `flavor` is refused and the message names the missing `flavor`. On a non-Linux host the knob is refused with `NOT RUN` and exit 3.
 
 Reference: tokio-hrtime (timerfd instead of the runtime timer wheel). monoio-knob already had the same timerfd sleep.
 
@@ -22,8 +22,18 @@ On tokio, `spinner_us` also needs `worker_threads=1`. With more than one worker,
 
 On monoio-knob, `spinner_us` on `timer1ms` or `timer100us` is refused unless `timer=timerfd`. The builtin timer wheel is processed only after a park, so a yielding spinner starves it. `spinner_us` on monoio `wake` is refused for the same reason: monoio 0.2 takes a wake sent from another thread only inside park, so a spinner holds the wake until the spin window ends (with `"forever"`, the trial hangs). For monoio the never-park lever is therefore not available on wake; that is a result about monoio's design, not a missing trial.
 
+On glommio-knob, `spinner_us` on `wake` is refused for the same reason: glommio takes a wake sent from another thread only when it parks or preempts, so a spinner holds the wake until the spin window ends.
+
+`spinner_us="forever"` is refused on monoio-knob and glommio-knob. Those runtimes handle timers and cross-thread wakes only in park or preemption, so a never-ending spinner starves the measurement (monoio hangs; glommio is starved until its preemption at about 100 ms).
+
+On tokio-knob, `timer` or `driven` without `flavor` is refused and the message names the missing `flavor`. The runtime builder otherwise reports `unknown flavor None`.
+
 Reference: glommio `spin_before_park`.
+
+### What the diagnostic showed
+
+One diagnostic run (`art2-r2-1797660779-96856`) on one c7i.2xlarge, 0.2 s warmup and 0.5 s measure. This is not a registered result. On timer1ms, `spinner_us=1000` against no spinner, at one core of CPU: smol p99 194.7 to 1.5 us, glommio 197.9 to 4.9, monoio-timerfd 191.5 to 5.3, compio 185.9 to 7.4. tokio driven wake with `forever`: p99 4.4 to 1.3 us. smol wake gets worse with a spinner (4.5 to about 35 us). On the same run, `spinner_us=50` on timer1ms left voluntary context switches about equal to the sample count, while `spinner_us=1000` dropped them to 0 or 1 for smol, glommio and monoio-timerfd. compio kept a high switch count because its driver still waits until the next timer.
 
 ## `driven` = `true`
 
-On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker through `block_on_driven`, the same position as the older `worker_driven` key. The output record carries `"position": "worker"` or `"position": "block_on"` so the two positions are never mixed.
+On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker through `block_on_driven`, the same position as the older `worker_driven` key. The output record carries `"position": "worker"` or `"position": "block_on"` so the two positions are never mixed. `driven` without `flavor` is refused; the message names the missing `flavor`.
