@@ -21,14 +21,19 @@ pub fn supported(wl: &str) -> bool {
     matches!(wl, "spawn" | "wake" | "timer1ms" | "echo64")
 }
 
-/// Pin to `FLOOR_CORE` (default 1). Core 0 is refused, matching `ours`.
+/// Pin to `FLOOR_CORE` (default 1 when unset). Core 0 is refused, matching `ours`.
+/// A non-numeric or non-UTF-8 value exits 2.
 pub fn pin_from_env() {
     let core = match std::env::var("FLOOR_CORE") {
         Ok(v) => v.parse::<usize>().unwrap_or_else(|_| {
             eprintln!("FLOOR_CORE must be a core index");
             std::process::exit(2);
         }),
-        Err(_) => 1,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("FLOOR_CORE must be a core index");
+            std::process::exit(2);
+        }
     };
     if core == 0 {
         eprintln!("runtime floor: FLOOR_CORE=0 refused (IRQ core); use the PIN core");

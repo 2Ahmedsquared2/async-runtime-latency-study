@@ -139,6 +139,32 @@ fn floor_wake_reports_one_notifier_thread() {
     assert_eq!(n, 1, "{e}");
 }
 
+#[test]
+fn floor_core_non_numeric_is_refused() {
+    let out = out_path("core-nan");
+    let o = Command::new(bin())
+        .args(["floor", "spawn", "0", "0.05", out.to_str().unwrap()])
+        .env("FLOOR_CORE", "nope")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn floor_core_non_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+    let out = out_path("core-utf8");
+    let o = Command::new(bin())
+        .args(["floor", "spawn", "0", "0.05", out.to_str().unwrap()])
+        .env("FLOOR_CORE", std::ffi::OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn floor_core_zero_is_refused() {
