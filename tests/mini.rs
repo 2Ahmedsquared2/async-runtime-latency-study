@@ -333,3 +333,110 @@ fn knob_never_park_never_blocks() {
     assert_eq!(r.stats().blocking_waits, 0);
     assert!(r.config().busy_poll);
 }
+
+// ---- fast queue switches: local_queue, reuse_batch, skip_idle_poll (docs/mini-runtime.md) ----
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_empty_keeps_fast_queue_switches_off() {
+    let c = async_runtime_latency::mini_knob::Config::knobs("{}").unwrap();
+    assert_eq!((c.pin, c.busy_poll, c.cached_wakers), (None, false, false));
+    assert_eq!(c.tuning, Default::default());
+    assert!(!c.local_queue);
+    assert!(!c.reuse_batch);
+    assert!(!c.skip_idle_poll);
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_switches_are_accepted() {
+    let l = async_runtime_latency::mini_knob::Config::knobs(r#"{"local_queue":true}"#).unwrap();
+    assert!(l.local_queue);
+    assert!(!l.reuse_batch && !l.skip_idle_poll);
+    let r = async_runtime_latency::mini_knob::Config::knobs(r#"{"reuse_batch":true}"#).unwrap();
+    assert!(r.reuse_batch);
+    let s = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true}"#).unwrap();
+    assert!(s.skip_idle_poll);
+    assert_eq!(s.io_every, 61, "io_every defaults to 61 with skip_idle_poll");
+    let n = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"io_every":1}"#).unwrap();
+    assert_eq!(n.io_every, 1);
+    let m = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"io_every":65536}"#).unwrap();
+    assert_eq!(m.io_every, 65536);
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_unknown_values_are_refused() {
+    for bad in [
+        r#"{"local_queue":"yes"}"#, r#"{"local_queue":1}"#,
+        r#"{"reuse_batch":"yes"}"#, r#"{"reuse_batch":1}"#,
+        r#"{"skip_idle_poll":"yes"}"#, r#"{"skip_idle_poll":1}"#,
+        r#"{"io_every":61}"#,
+        r#"{"skip_idle_poll":false,"io_every":61}"#,
+        r#"{"skip_idle_poll":true,"io_every":0}"#,
+        r#"{"skip_idle_poll":true,"io_every":65537}"#,
+        r#"{"skip_idle_poll":true,"io_every":"61"}"#,
+        r#"{"skip_idle_poll":true,"io_every":1.5}"#,
+    ] {
+        assert!(async_runtime_latency::mini_knob::Config::knobs(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[cfg(feature = "mini-knob")]
+fn spawn_await_n(n: usize) {
+    for _ in 0..n { let _ = async_runtime_latency::mini_knob::spawn(async { 1u32 }).await; }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_spawn_heavy_completes() {
+    for raw in [
+        r#"{"local_queue":true}"#,
+        r#"{"reuse_batch":true}"#,
+        r#"{"skip_idle_poll":true}"#,
+        r#"{"local_queue":true,"reuse_batch":true,"skip_idle_poll":true}"#,
+    ] {
+        with_timeout(20, move || knob(raw).block_on(async { spawn_await_n(10_000) }));
+    }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_local_queue_cross_thread_wake_completes() {
+    with_timeout(10, || knob(r#"{"local_queue":true}"#).block_on(async {
+        let ev = std::sync::Arc::new(event_listener::Event::new());
+        let l = ev.listen();
+        let e2 = ev.clone();
+        let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(5)); e2.notify(1); });
+        l.await;
+        th.join().unwrap();
+    }));
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_echo_progresses_while_tasks_keep_spawning() {
+    with_timeout(20, || knob(r#"{"skip_idle_poll":true}"#).block_on(async {
+        let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+        let s2 = stop.clone();
+        async_runtime_latency::mini_knob::spawn(async move {
+            while !s2.get() { let _ = async_runtime_latency::mini_knob::spawn(async { 1u32 }).await; }
+        });
+        let l = async_runtime_latency::mini_knob::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        async_runtime_latency::mini_knob::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let mut c = async_runtime_latency::mini_knob::TcpStream::connect(a).await.unwrap();
+        c.set_nodelay(true).unwrap();
+        let mut b = [7u8; 64];
+        c.write_all(&b).await.unwrap();
+        b = [0u8; 64];
+        c.read_exact(&mut b).await.unwrap();
+        assert!(b.iter().all(|&x| x == 7));
+        stop.set(true);
+    }));
+}
