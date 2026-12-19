@@ -1,0 +1,14 @@
+# A10 Round A (docs/round3-registration.md, amendment A10): each applicable lever alone on the runtime's cmp final. One lever per trial against
+# the cmp final; every trial is contrasted with the base, and the -aa twin of the base gives the floor max(r, 1/r, hi, 1/lo) per cell.
+# Exploratory, like every A10 number. Every spinner trial is read together with its cpu_ms. Written by hand from the rule: no maker verb exists for A10.
+# name|binary|runtime|ENV=VAL;ENV2=VAL2
+# monoio pass 2, timer1ms only: spinner_us 1000 (50 did nothing on any runtime in the diagnostic run). monoio-knob accepts a spinner on timer1ms only and up to the 1000 us interval; "forever" is refused.
+# A win here is timer-only and is refused on the other workloads, which is a cost and is said as one. Run with the pass aws-monoio-a10a-spin.
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-aa|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+monoio-final-spin1000|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"spinner_us":1000}
+# contrast: monoio-aa|monoio-base
+# contrast: monoio-final|monoio-base
+# contrast: monoio-final-spin1000|monoio-base
+# contrast: monoio-final-spin1000|monoio-final

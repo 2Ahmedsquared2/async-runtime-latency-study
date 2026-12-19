@@ -49,4 +49,4 @@ def test_the_passes_file_does_not_rerun_glommio_rounds_2_to_4():
     """glommio rounds 2, 3 and 4 ran or are running; the passes file now belongs to amendment A9 (tests/a9_trials_test.py) and must not hold them again."""
     labels = [l.split("|")[0] for l in open(PASSES) if l.strip() and not l.startswith("#")]
     for old in ("aws-glommio-r2", "aws-glommio-r3", "aws-glommio-r4", "aws-aa"): assert old not in labels, old
-    assert not any("glommio" in x for x in labels), labels
+    assert not any(x.startswith("aws-glommio-r") for x in labels), labels   # A10 Round A has its own glommio passes (aws-glommio-a10a*)

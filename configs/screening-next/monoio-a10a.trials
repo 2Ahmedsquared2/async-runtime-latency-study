@@ -1,0 +1,17 @@
+# A10 Round A (docs/round3-registration.md, amendment A10): each applicable lever alone on the runtime's cmp final. One lever per trial against
+# the cmp final; every trial is contrasted with the base, and the -aa twin of the base gives the floor max(r, 1/r, hi, 1/lo) per cell.
+# Exploratory, like every A10 number. Every spinner trial is read together with its cpu_ms. Written by hand from the rule: no maker verb exists for A10.
+# name|binary|runtime|ENV=VAL;ENV2=VAL2
+# monoio pass 1, all four workloads: slack 1 ns and the mimalloc binary. The spinner is refused off timer1ms here, so it is in monoio-a10a-spin.trials.
+# The final already has timer=timerfd. Run with the pass aws-monoio-a10a.
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-aa|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={}
+monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+monoio-final-slack1|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true};ARL_TIMERSLACK_NS=1
+monoio-final-mimalloc|target/release-mimalloc/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+# contrast: monoio-aa|monoio-base
+# contrast: monoio-final|monoio-base
+# contrast: monoio-final-slack1|monoio-base
+# contrast: monoio-final-mimalloc|monoio-base
+# contrast: monoio-final-slack1|monoio-final
+# contrast: monoio-final-mimalloc|monoio-final

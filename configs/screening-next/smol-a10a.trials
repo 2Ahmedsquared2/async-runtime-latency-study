@@ -1,0 +1,30 @@
+# A10 Round A (docs/round3-registration.md, amendment A10): each applicable lever alone on the runtime's cmp final. One lever per trial against
+# the cmp final; every trial is contrasted with the base, and the -aa twin of the base gives the floor max(r, 1/r, hi, 1/lo) per cell.
+# Exploratory, like every A10 number. Every spinner trial is read together with its cpu_ms. Written by hand from the rule: no maker verb exists for A10.
+# name|binary|runtime|ENV=VAL;ENV2=VAL2
+# smol, all four workloads. smol's final is env only (ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0). A lever needs ARL_KNOBS, which sends the run down the knob arm
+# of src/main.rs; that arm still calls smol_env(), so the pin and nodelay of the final are kept (checked in the source). smol-final-knobpath is the final with
+# ARL_KNOBS={} (no lever): it shows what the knob arm alone does, so a knob-arm lever is read against it as well as against the final. Slack and mimalloc stay on the plain arm: each is smol-final plus one change.
+# P1 (timer=timerfd) is timer1ms only, so it is in smol-a10a-timer.trials. Run with the pass aws-smol-a10a.
+smol-base|target/release/async-runtime-latency|smol|
+smol-aa|target/release/async-runtime-latency|smol|
+smol-final|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
+smol-final-knobpath|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={}
+smol-final-slack1|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_TIMERSLACK_NS=1
+smol-final-spin1000|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={"spinner_us":1000}
+smol-final-spinforever|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={"spinner_us":"forever"}
+smol-final-mimalloc|target/release-mimalloc/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
+# contrast: smol-aa|smol-base
+# contrast: smol-final|smol-base
+# contrast: smol-final-knobpath|smol-base
+# contrast: smol-final-slack1|smol-base
+# contrast: smol-final-spin1000|smol-base
+# contrast: smol-final-spinforever|smol-base
+# contrast: smol-final-mimalloc|smol-base
+# contrast: smol-final-slack1|smol-final
+# contrast: smol-final-spin1000|smol-final
+# contrast: smol-final-spinforever|smol-final
+# contrast: smol-final-mimalloc|smol-final
+# contrast: smol-final-spin1000|smol-final-knobpath
+# contrast: smol-final-spinforever|smol-final-knobpath
+# contrast: smol-final-knobpath|smol-final

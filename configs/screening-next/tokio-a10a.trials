@@ -1,0 +1,39 @@
+# A10 Round A (docs/round3-registration.md, amendment A10): each applicable lever alone on the runtime's cmp final. One lever per trial against
+# the cmp final; every trial is contrasted with the base, and the -aa twin of the base gives the floor max(r, 1/r, hi, 1/lo) per cell.
+# Exploratory, like every A10 number. Every spinner trial is read together with its cpu_ms. Written by hand from the rule: no maker verb exists for A10.
+# name|binary|runtime|ENV=VAL;ENV2=VAL2
+# tokio, all four workloads. P2 slack 1 ns, P4 driven (the measuring future runs on the one worker), P3 spinner after driven (it needs driven=true
+# and worker_threads=1, so the label says driven), P5 event_interval 255 and 1024 and global_queue_interval 127 on the driven position, P6 the mimalloc binary.
+# P1 (timer=timerfd) is refused off timer1ms, so it is in tokio-a10a-timer.trials. Run with the pass aws-tokio-a10a of configs/screening-next/passes.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-final|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-final-slack1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1};ARL_TIMERSLACK_NS=1
+tokio-final-driven|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true}
+tokio-final-driven-spin1000|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":1000}
+tokio-final-driven-spinforever|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever"}
+tokio-final-driven-ev255|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"event_interval":255}
+tokio-final-driven-ev1024|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"event_interval":1024}
+tokio-final-driven-gq127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"global_queue_interval":127}
+tokio-final-mimalloc|target/release-mimalloc/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-final-currentthread|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread"}
+# contrast: tokio-aa|tokio-base
+# contrast: tokio-final|tokio-base
+# contrast: tokio-final-slack1|tokio-base
+# contrast: tokio-final-driven|tokio-base
+# contrast: tokio-final-driven-spin1000|tokio-base
+# contrast: tokio-final-driven-spinforever|tokio-base
+# contrast: tokio-final-driven-ev255|tokio-base
+# contrast: tokio-final-driven-ev1024|tokio-base
+# contrast: tokio-final-driven-gq127|tokio-base
+# contrast: tokio-final-mimalloc|tokio-base
+# contrast: tokio-final-slack1|tokio-final
+# contrast: tokio-final-driven|tokio-final
+# contrast: tokio-final-driven-spin1000|tokio-final
+# contrast: tokio-final-driven-spinforever|tokio-final
+# contrast: tokio-final-driven-ev255|tokio-final
+# contrast: tokio-final-driven-ev1024|tokio-final
+# contrast: tokio-final-driven-gq127|tokio-final
+# contrast: tokio-final-mimalloc|tokio-final
+# contrast: tokio-final-currentthread|tokio-base
+# contrast: tokio-final-currentthread|tokio-final

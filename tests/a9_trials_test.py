@@ -116,11 +116,11 @@ def test_the_chosen_settings_are_the_three_lowest_round_1_scores():
     assert top["monoio"] == [(1.027, "monoio-cq4096"), (1.031, "monoio-coop"), (1.034, "monoio-entries4096")]
 
 
-def test_the_passes_file_holds_exactly_the_three_a9_passes():
+def test_the_passes_file_no_longer_holds_the_a9_passes():
+    """The three A9 passes ran; the passes file now belongs to A10 Round A (tests/a10_round_a_test.py) and the A9 trials files stay as the record."""
     lines = [l.strip() for l in open(PASSES) if l.strip() and not l.startswith("#")]
-    w = "spawn wake timer1ms echo64|TRIAL_GRACE_S=15"
-    assert lines == [f"aws-tokio-r3|configs/screening-next/tokio-r3.trials|{w}", f"aws-smol-r3|configs/screening-next/smol-r3.trials|{w}",
-                     f"aws-monoio-r4|configs/screening-next/monoio-r4.trials|{w}"]
+    assert not any(re.match(r"aws-(tokio-r3|smol-r3|monoio-r4)\|", l) for l in lines)
+    assert all(os.path.exists(os.path.join(NEXT, n + ".trials")) for n in FILES)
 
 
 def round_trials():
