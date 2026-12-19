@@ -241,40 +241,71 @@ fn self_waking_finisher(done: Rc<Cell<bool>>, bw: BWaker) -> impl Future<Output 
     })
 }
 
+/// How often the self-wake tests repeat their pattern: a slot that is never given back shows up
+/// as a growing slab.
+fn self_wake_rounds() -> usize {
+    if cfg!(miri) {
+        40
+    } else {
+        1_000
+    }
+}
+
 #[test]
 fn self_wake_then_complete_detached_does_not_cut_the_run_queue() {
-    with_timeout(10, || {
+    with_timeout(60, || {
         rt().block_on(async {
-            let (hb, done, bw) = spawn_waiting_b().await;
-            drop(rt2::spawn(self_waking_finisher(done, bw)));
-            hb.await; // B is queued behind the finished task and must still run
+            let mut high = 0;
+            for round in 0..self_wake_rounds() {
+                let (hb, done, bw) = spawn_waiting_b().await;
+                drop(rt2::spawn(self_waking_finisher(done, bw)));
+                hb.await; // B is queued behind the finished task and must still run
+                if round == 8 {
+                    high = rt2::slab_capacity();
+                }
+            }
+            assert_eq!(rt2::slab_capacity(), high, "a finished self-waking task kept its slot");
         });
     });
 }
 
 #[test]
 fn self_wake_then_complete_then_output_taken_does_not_cut_the_run_queue() {
-    with_timeout(10, || {
+    with_timeout(60, || {
         rt().block_on(async {
-            let (hb, done, bw) = spawn_waiting_b().await;
-            let ha = rt2::spawn(self_waking_finisher(done, bw));
-            // X runs after A in the queue and takes A's output while A's stale entry is queued.
-            let hx = rt2::spawn(ha);
-            assert_eq!(hx.await, 42);
-            hb.await;
+            let mut high = 0;
+            for round in 0..self_wake_rounds() {
+                let (hb, done, bw) = spawn_waiting_b().await;
+                let ha = rt2::spawn(self_waking_finisher(done, bw));
+                // X runs after A in the queue and takes A's output while A's stale entry is queued.
+                let hx = rt2::spawn(ha);
+                assert_eq!(hx.await, 42);
+                hb.await;
+                if round == 8 {
+                    high = rt2::slab_capacity();
+                }
+            }
+            assert_eq!(rt2::slab_capacity(), high, "a finished self-waking task kept its slot");
         });
     });
 }
 
 #[test]
 fn self_wake_then_complete_then_handle_dropped_does_not_cut_the_run_queue() {
-    with_timeout(10, || {
+    with_timeout(60, || {
         rt().block_on(async {
-            let (hb, done, bw) = spawn_waiting_b().await;
-            let ha = rt2::spawn(self_waking_finisher(done, bw));
-            let hx = rt2::spawn(async move { drop(ha) });
-            hx.await;
-            hb.await;
+            let mut high = 0;
+            for round in 0..self_wake_rounds() {
+                let (hb, done, bw) = spawn_waiting_b().await;
+                let ha = rt2::spawn(self_waking_finisher(done, bw));
+                let hx = rt2::spawn(async move { drop(ha) });
+                hx.await;
+                hb.await;
+                if round == 8 {
+                    high = rt2::slab_capacity();
+                }
+            }
+            assert_eq!(rt2::slab_capacity(), high, "a finished self-waking task kept its slot");
         });
     });
 }
@@ -339,6 +370,8 @@ fn nested_block_on_restores_the_outer_runtime() {
         outer.block_on(async {
             let inner = rt();
             inner.block_on(async { rt2::spawn(async {}).await });
+            // `inner` is gone: if `CURRENT` still pointed at it, the spawn below would use freed memory.
+            drop(inner);
             // Back on the outer runtime: spawn must land here, not in `inner`.
             assert_eq!(rt2::spawn(async { 5u32 }).await, 5);
         });
@@ -610,4 +643,146 @@ fn harness_exits_2_for_an_out_of_range_pin_core() {
         .unwrap();
     assert_eq!(o.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert!(!out.exists(), "no record may be written");
+}
+
+/// A task whose future holds another task's handle, dropped by `Runtime::drop`. The handle's
+/// `Drop` re-enters the runtime while the outer task is being dropped.
+#[test]
+fn runtime_drop_of_a_task_holding_a_handle() {
+    let n = Arc::new(AtomicUsize::new(0));
+    with_timeout(30, {
+        let n = n.clone();
+        move || {
+            let r = rt();
+            r.block_on(async {
+                let inner = rt2::spawn({
+                    let n = n.clone();
+                    async move {
+                        let _g = DropCount(n);
+                        std::future::pending::<()>().await;
+                    }
+                });
+                rt2::spawn(async move {
+                    let _h = inner;
+                    std::future::pending::<()>().await;
+                });
+                rt2::yield_now().await;
+            });
+            drop(r);
+        }
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 1, "the inner task is dropped exactly once");
+}
+
+/// A detached task whose output is a handle: dropping the output runs the handle's `Drop` inside
+/// the slot teardown.
+#[test]
+fn detached_task_whose_output_is_a_handle() {
+    let n = Arc::new(AtomicUsize::new(0));
+    with_timeout(30, {
+        let n = n.clone();
+        move || {
+            rt().block_on(async {
+                let done = rt2::spawn({
+                    let n = n.clone();
+                    async move { DropCount(n) }
+                });
+                rt2::yield_now().await;
+                drop(rt2::spawn(async move { done }));
+                rt2::yield_now().await;
+                rt2::yield_now().await;
+                assert_eq!(n.load(Ordering::SeqCst), 1, "the inner output is dropped with the outer one");
+            });
+        }
+    });
+}
+
+/// A task whose `Drop` spawns another task, dropped by `Runtime::drop`: the new task is dropped
+/// too (its captured guard is counted), not leaked.
+#[test]
+fn drop_that_spawns_during_runtime_drop_is_dropped_too() {
+    struct SpawnOnDrop(Arc<AtomicUsize>);
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            let guard = DropCount(self.0.clone());
+            drop(rt2::spawn(async move {
+                let _g = guard;
+                std::future::pending::<()>().await;
+            }));
+        }
+    }
+    let n = Arc::new(AtomicUsize::new(0));
+    with_timeout(30, {
+        let n = n.clone();
+        move || {
+            let r = rt();
+            r.block_on(async {
+                let n = n.clone();
+                rt2::spawn(async move {
+                    let _s = SpawnOnDrop(n);
+                    std::future::pending::<()>().await;
+                });
+                rt2::yield_now().await;
+            });
+            drop(r);
+        }
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 1, "the task spawned by a Drop during Runtime::drop is dropped");
+}
+
+/// A waker whose last reference, when dropped, spawns a task: it re-enters the runtime.
+struct SpawnOnWakerDrop(Arc<AtomicUsize>);
+impl std::task::Wake for SpawnOnWakerDrop {
+    fn wake(self: Arc<Self>) {}
+}
+impl Drop for SpawnOnWakerDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        drop(rt2::spawn(async {}));
+    }
+}
+
+/// `JoinHandle::poll` replaces the stored join waker, and `JoinHandle::drop` drops it; both drop
+/// foreign code that here re-enters the runtime.
+#[test]
+fn foreign_join_waker_drop_that_reenters_the_runtime() {
+    with_timeout(30, || {
+        rt().block_on(async {
+            let n = Arc::new(AtomicUsize::new(0));
+            let mut h = rt2::spawn(std::future::pending::<()>());
+            rt2::yield_now().await;
+            let w1 = Waker::from(Arc::new(SpawnOnWakerDrop(n.clone())));
+            let w2 = Waker::from(Arc::new(SpawnOnWakerDrop(n.clone())));
+            assert!(Pin::new(&mut h).poll(&mut Context::from_waker(&w1)).is_pending());
+            drop(w1); // the handle's stored clone is now the last reference
+            assert_eq!(n.load(Ordering::SeqCst), 0);
+            assert!(Pin::new(&mut h).poll(&mut Context::from_waker(&w2)).is_pending());
+            assert_eq!(n.load(Ordering::SeqCst), 1, "the replaced waker was dropped");
+            drop(w2);
+            drop(h); // drops the stored clone of w2: the last reference
+            assert_eq!(n.load(Ordering::SeqCst), 2);
+        });
+    });
+}
+
+/// `Runtime::drop` drops a task that is still awaited through a foreign waker.
+#[test]
+fn foreign_join_waker_drop_during_runtime_drop() {
+    let n = Arc::new(AtomicUsize::new(0));
+    with_timeout(30, {
+        let n = n.clone();
+        move || {
+            let r = rt();
+            r.block_on(async {
+                let mut h = rt2::spawn(std::future::pending::<()>());
+                rt2::yield_now().await;
+                let w = Waker::from(Arc::new(SpawnOnWakerDrop(n.clone())));
+                assert!(Pin::new(&mut h).poll(&mut Context::from_waker(&w)).is_pending());
+                drop(w);
+                std::mem::forget(h); // the slot keeps the only reference to the waker
+            });
+            drop(r);
+        }
+    });
+    assert_eq!(n.load(Ordering::SeqCst), 1);
 }
