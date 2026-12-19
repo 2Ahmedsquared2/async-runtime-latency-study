@@ -57,11 +57,16 @@ fn each_workload_returns_samples_and_writes_runtime_floor() {
                 assert_eq!(v["early_wakeups"].as_u64(), Some(0), "timer1ms spin cannot be early: {v}");
                 assert!(p50 < 1_000_000, "timer1ms p50 {p50} ns is not lateness: {v}");
             }
-            "spawn" => assert!(p50 < 10_000, "spawn p50 {p50} ns: {v}"),
+            "spawn" => {
+                assert!(p50 < 10_000, "spawn p50 {p50} ns: {v}");
+                // record_ns clamps every sample to at least 1, so a spawn that timed nothing shows exactly 1.
+                assert!(p50 > 1, "spawn p50 {p50} ns: two clock reads are never free: {v}");
+            }
             "wake" => assert!(p50 < 1_000_000, "wake p50 {p50} ns: {v}"),
             "echo64" => {
                 assert!(p50 < 1_000_000, "echo64 p50 {p50} ns: {v}");
-                assert!(p50 > 0, "echo64 p50 must be > 0: {v}");
+                // Four loopback socket calls are never under 0.5 us; a clock taken after the round trip gives ~40 ns.
+                assert!(p50 > 500, "echo64 p50 {p50} ns is not a round trip: {v}");
             }
             _ => {}
         }

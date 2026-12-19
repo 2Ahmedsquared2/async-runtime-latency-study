@@ -27,7 +27,15 @@ class FloorControl(unittest.TestCase):
             rows = analyze.load([data])
             s = analyze.summarise(rows, 30)
             analyze.write(s, out, 30)
-            analyze.figures(s, out)
+            seen, orig = [], analyze.colors
+            analyze.colors = lambda rts: (seen.append(list(rts)), orig(rts))[1]
+            try:
+                analyze.figures(s, out)
+            finally:
+                analyze.colors = orig
+            self.assertTrue(seen, "figures did not pick colours for its runtimes")
+            for rts in seen:
+                self.assertNotIn("floor", rts, "floor got a runtime colour, so it is drawn as a runtime")
             md = open(os.path.join(out, "summary.md")).read()
             runtime_rows = [ln for ln in md.splitlines()
                             if ln.startswith("| ") and not ln.startswith("| runtime") and not ln.startswith("|---")]

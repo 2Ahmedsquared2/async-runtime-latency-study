@@ -108,6 +108,17 @@ fn timer_sample(d: Duration) -> u64 {
     timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS)
 }
 
+/// A waker that only sets a flag, so the waiter spins on the flag and not on the listener.
+struct FlagWake(AtomicU64);
+impl std::task::Wake for FlagWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(1, Release);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(1, Release);
+    }
+}
+
 fn wake(warm: Duration, meas: Duration) -> Histogram<u64> {
     let ev = Arc::new(event_listener::Event::new());
     let stamp = Arc::new(AtomicU64::new(0));
@@ -120,13 +131,21 @@ fn wake(warm: Duration, meas: Duration) -> Histogram<u64> {
             ev2.notify(1);
         }
     });
+    // Wait the way a runtime task does: register once, learn of the wake through the waker, then poll once more.
+    // Spin-polling the listener would take its list lock on every poll and fight `notify` for it, which no
+    // runtime cell does, so the floor would not be a lower bound.
+    let flag = Arc::new(FlagWake(AtomicU64::new(0)));
+    let waker = Waker::from(flag.clone());
     let h = measure(warm, meas, || {
+        flag.0.store(0, Release);
         let mut l = std::pin::pin!(ev.listen());
+        let mut cx = Context::from_waker(&waker);
+        assert!(l.as_mut().poll(&mut cx).is_pending(), "floor wake: the listener was ready before any notify");
         tx.send(()).unwrap();
-        let mut cx = Context::from_waker(Waker::noop());
-        while l.as_mut().poll(&mut cx).is_pending() {
+        while flag.0.load(Acquire) == 0 {
             spin_loop();
         }
+        assert!(l.as_mut().poll(&mut cx).is_ready(), "floor wake: woken but the listener is not ready");
         ns_u64(base.elapsed()).saturating_sub(stamp.load(Acquire))
     });
     drop(tx);

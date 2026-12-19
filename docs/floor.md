@@ -18,7 +18,7 @@ A runtime spawn cell cannot go below this pair. The difference is the runtime's 
 
 ### wake
 
-A second thread writes a timestamp into an atomic, then calls `event_listener::Event::notify(1)`. The measured thread spin-polls a pinned `listen()` with `Waker::noop()` and reads the stamp. This is the same cross-thread wake shape as the `wake` workload (notifier stamps, then notifies; waiter observes the listener), with no runtime and no park in between. The harness notify stays inside the timed window, as it does for every runtime wake cell.
+A second thread writes a timestamp into an atomic, then calls `event_listener::Event::notify(1)`. The measured thread polls a pinned `listen()` once with a waker that only sets a flag, spins on that flag, polls once more (it must be ready) and reads the stamp. That is how a runtime task waits: register, learn of the wake through the waker, poll again. Spin-polling the listener instead would take its list lock on every poll and fight `notify` for it, which no runtime cell does, so the floor would not be a lower bound (on macOS that version read 16-50x higher). This is the same cross-thread wake shape as the `wake` workload (notifier stamps, then notifies; waiter observes the listener), with no runtime and no park in between. The harness notify stays inside the timed window, as it does for every runtime wake cell.
 
 The notifier is placed with `placement::spawn_notifier`, the same rule as every other wake arm: it does not inherit the measured thread's pin.
 
