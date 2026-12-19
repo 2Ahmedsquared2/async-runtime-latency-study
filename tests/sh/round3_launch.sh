@@ -91,8 +91,8 @@ for c in 3:r3:10:3840 4:r4:10:3840 5:r5:10:3840; do
 done
 
 # ---- a number that differs is named, and the plan goes on ----
-reset; run plan ROUND=3 INSTANCE_TYPE=c7i.large HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
-for d in 'INSTANCE_TYPE=c7i.large (registered: c7i.2xlarge)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
+reset; run plan ROUND=3 HOURLY_USD=1 RUNS=4 PHASES=1 HOSTS=1 MEASURE_S_timer1ms=240 WORKLOADS=spawn MEASURE_S=3 WARMUP_S=2 SEED=9
+for d in 'HOURLY_USD=1 (registered: 0.357)' 'RUNS=4 (registered: 10)' 'PHASES=1 (registered: 2)' 'HOSTS=1 (registered: 2)' 'MEASURE_S_timer1ms=240 (registered: 30)' 'WORKLOADS=spawn (registered: spawn wake timer1ms echo64)' \
   'MEASURE_S=3 (registered: 10)' 'WARMUP_S=2 (registered: 1)' 'SEED=9 (registered: 1)'; do
   t "deviation: $d" grep -qxF "DEVIATION from the registration, round 3: $d" "$Q/err"
 done
@@ -122,6 +122,20 @@ page=$R/docs/round3-registration.md
 no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF -- "$1" "$Q/err"; }
 save() { g add .; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD); }
 reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
+# the hourly rate sets the deadline (MAX_RUN_MIN) and the budget guard: a lower one than $0.357 runs for days, so it is a registered number too
+for r in 3 4 5 cmp; do for h in 0.05 0.1 1; do
+  reset; run plan ROUND=$r HOURLY_USD=$h
+  t "plan $r: HOURLY_USD=$h is named a deviation" grep -qxF "DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)" "$Q/err"
+  reset; launch ROUND=$r HOURLY_USD=$h; t "launch $r: HOURLY_USD=$h is refused before any aws call" no_host "REFUSED: docs/round3-registration.md does not name this: DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)"
+done; reset; run plan ROUND=$r HOURLY_USD=0.357; t "plan $r: HOURLY_USD=0.357 given by hand is no deviation" eval '[ $rc = 0 ] && [ "$(deviations)" = 0 ]'; done
+# another instance type is refused in every round, with or without a rate, before any aws call: the registration page cannot unlock it
+no_type() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -q "INSTANCE_TYPE=c7i.8xlarge is not the registered c7i.2xlarge" "$Q/err"; }
+for r in 3 4 5 cmp; do
+  reset; run plan ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "plan $r: another instance type without HOURLY_USD is refused" no_type
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge; t "launch $r: another instance type without HOURLY_USD is refused, nothing started" no_type
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=0.357; t "launch $r: another instance type with the rate is refused, nothing started" no_type
+done
+reset; launch ROUND=cmp; t "launch cmp: the default rate still launches, 3 hosts, at the registered rate" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 3 ] && grep -qx "HOURLY_USD='"'0.357'"'" "$Q/st/$(run_id_of_launch).state"'
 echo "DEVIATION from the registration, round 3: SEED=40 (registered: 1)" >> "$page"; echo "DEVIATION from the registration, round 5: HOSTS=3 (registered: 2)" >> "$page"; save "another round"
 reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: a line of another round does not count" no_host "DEVIATION from the registration, round 5: SEED=40 (registered: 1)"
 for l in "Not so: DEVIATION from the registration, round 5: SEED=40 (registered: 1)" "DEVIATION from the registration, round 5: SEED=40 (registered: 1) was refused"; do
@@ -212,7 +226,8 @@ for r in art2-r6-1-1 art2-r55-1-1 art2-cmp art2-cmp-1 art2-cmp-1-1 art2-rcmp art
 done
 
 # ---- collect, then one command for the report. The two Python scripts are stand-ins that write down how they were called ----
-for s in analysis verdict; do printf 'import os, sys\nopen(os.environ["Q"] + "/%s", "w").write("\\n".join(sys.argv[1:] + [""]))\n' $s > "$R/scripts/round2_$s.py"; done
+printf 'import os, sys\nopen(os.environ["Q"] + "/analysis", "w").write("\\n".join(sys.argv[1:] + [""]))\n' > "$R/scripts/round2_analysis.py"
+printf 'import os, sys\nopen(os.environ["Q"] + "/verdict", "a").write(" ".join(sys.argv[1:]) + "\\n")\n' > "$R/scripts/round2_verdict.py"   # one line per call
 args() { tr '\n' ' ' < "$Q/$1" 2>/dev/null || true; }
 for c in 3:r3:round3:10 4:r4:round4:10 5:r5:round5:10 cmp:rcmp:comparison:30; do
   IFS=: read -r r id dir reps <<< "$c"; ID=art2-$id-7-7; out=results/$dir/$ID; pack=$Q/pack-$r
@@ -222,7 +237,8 @@ for c in 3:r3:round3:10 4:r4:round4:10 5:r5:round5:10 cmp:rcmp:comparison:30; do
   run collect RUN_ID=$ID; t "collect $r: into $out" eval '[ $rc = 0 ] && [ -s "$R/$out/host-1/phase2.tgz" ] && [ "$(cat "$R/$out/hosts_launched")" = 2 ]'
   rc=0; bash "$R/scripts/round2_all.sh" $out > "$Q/out" 2> "$Q/err" || rc=$?
   i=""; for h in 0 1; do for p in 1 2; do i="$i$out/unpacked/host-$h/phase$p/results/$dir/index.csv "; done; done
-  t "report $r: the verdicts get its trials file and both labels" eval '[ $rc = 0 ] && [ "$(args verdict)" = "$i--labels aws-unpinned aws-pinned --trials $(file_of $r) --out $out/report " ]'
+  aa=""; [ $r != cmp ] || aa="$i--labels aws-unpinned aws-pinned --trials $(dirname "$(file_of cmp)")/aa.trials --out $out/report-aa "   # A7: the A/A contrasts are scored apart, in their own folder
+  t "report $r: the verdicts get its trials file and both labels" eval '[ $rc = 0 ] && [ "$(args verdict)" = "$i--labels aws-unpinned aws-pinned --trials $(file_of $r) --out $out/report $aa" ]'
   t "report $r: the percentiles get its trials file and $reps runs" eval '[ $rc = 0 ] && [ "$(args analysis)" = "$i--reps $reps --trials $(file_of $r) --out $out/report " ]'
 done
 rm -f "$Q/verdict"; mkdir -p "$R/mixed/host-0" "$R/mixed/host-1" "$R/odd/host-0" "$Q/pack-odd/results/round9"; echo x > "$Q/pack-odd/results/round9/index.csv"
@@ -231,6 +247,13 @@ for c in 'mixed:more than one round' 'odd:round9'; do
   rc=0; bash "$R/scripts/round2_all.sh" ${c%%:*} > "$Q/out" 2> "$Q/err" || rc=$?
   t "report: stops, ${c#*:}" eval '[ $rc = 1 ] && grep -q "${c#*:}" "$Q/err" && [ ! -e "$Q/verdict" ]'
 done
+
+# a page that names only the type deviation unlocks no rate: the type stays refused, with HOURLY_USD=0.05 or 0.357
+for r in 3 4 5 cmp; do echo "DEVIATION from the registration, round $r: INSTANCE_TYPE=c7i.8xlarge (registered: c7i.2xlarge)" >> "$page"; done; save "type deviation named"
+for r in 3 4 5 cmp; do for h in 0.05 0.357; do
+  reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=$h; t "launch $r: a named type deviation with HOURLY_USD=$h is still refused, nothing started" no_type
+done; done
+reset; launch ROUND=5; t "launch 5: the default type still launches with the type deviation on the page" eval '[ $rc = 0 ]'
 
 # ---- a collected run is not offered to git ----
 for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 round5/art2-r5-1-1 comparison/art2-rcmp-1-1; do

@@ -48,7 +48,7 @@ if grep -q '1\.83' scripts/round2_launch.sh scripts/round2_user_data.sh; then ec
 # budget summed across hosts: 2 hosts x $1/h x 8h = $16 >= $15 trips; 1 host does not
 scripts/round2_budget_guard.sh 0 1 15 28800 1 >/dev/null
 if scripts/round2_budget_guard.sh 0 1 15 28800 2 >/dev/null 2>&1; then echo "guard ignores host count"; exit 1; fi
-HOSTS=4 HOURLY_USD=1 BUDGET_USD=40 scripts/round2_launch.sh plan | grep -s 'max_hours=9 ' >/dev/null   # 40/(1*4)*0.9
+HOSTS=4 BUDGET_USD=40 scripts/round2_launch.sh plan | grep -s 'max_hours=25 ' >/dev/null   # 40/(0.357*4)*0.9 h = 1512 min
 # detached launcher: subcommands exist, default/plan is a dry run, unknown verb fails
 for v in plan launch status collect teardown; do grep -Eq "^  ([a-z]+[|])*$v[|)]" scripts/round2_launch.sh || { echo "missing verb $v"; exit 1; }; done
 scripts/round2_launch.sh | grep -s "DRY RUN" >/dev/null
@@ -104,9 +104,9 @@ grep -q '^PLAN run_id=art2-r2-' <<<"$out" && grep -q 'Key=round,Value=2}' <<<"$o
 grep -q 'trials_file=configs/round2/trials trials=14 workloads="spawn wake timer1ms echo64" reps=10 phases=2 est_s_per_host=66200 est_cost_usd=6.56 ' <<<"$out" || fail "round-2 estimate: $out"
 grep -q 'WORKLOADS:-spawn wake timer1ms echo64}' scripts/knob_sweep.sh && grep -q 'WARMUP_S:-1}' scripts/knob_sweep.sh || fail "plan and knob_sweep.sh defaults differ"
 # round 1: 78 trials x (2+3 + 2+20) x 4 reps x 1 phase = 8424 s; 2 hosts x 2.34 h x $1
-out=$(ROUND=1 PHASES=1 RUNS=4 HOSTS=2 HOURLY_USD=1 WARMUP_S=2 MEASURE_S=3 MEASURE_S_timer1ms=20 WORKLOADS="spawn timer1ms" $L plan)
+out=$(ROUND=1 PHASES=1 RUNS=4 HOSTS=2 WARMUP_S=2 MEASURE_S=3 MEASURE_S_timer1ms=20 WORKLOADS="spawn timer1ms" $L plan)
 grep -q '^PLAN run_id=art2-r1-' <<<"$out" && grep -q 'Key=round,Value=1}' <<<"$out" || fail "round-1 id or tag: $out"
-grep -q 'trials_file=configs/round1/screening.trials trials=78 workloads="spawn timer1ms" reps=4 phases=1 est_s_per_host=8424 est_cost_usd=4.68 ' <<<"$out" || fail "round-1 estimate: $out"
+grep -q 'trials_file=configs/round1/screening.trials trials=78 workloads="spawn timer1ms" reps=4 phases=1 est_s_per_host=8424 est_cost_usd=1.67' <<<"$out" || fail "round-1 estimate: $out"
 # an estimate longer than the on-box deadline is cut off: say so
 grep -q 'WARNING.*deadline' <<<"$(ROUND=1 MAX_RUN_MIN=10 $L plan 2>&1)" || fail "no warning when the estimate exceeds the deadline"
 # strict values: these end up in a root shell on the host
@@ -114,9 +114,9 @@ for bad in ROUND=6 ROUND=0 ROUND=33 'ROUND=1;id' PHASES=0 PHASES=3 'MEASURE_S=1;
   'SEED=1 2' RUNS=x "WORKLOADS=spawn';id;'" 'WORKLOADS=spawn$IFS' 'WORKLOADS= ' $'WORKLOADS=spawn\nid' MAX_RUN_MIN=9 MAX_RUN_MIN=1h MAX_RUN_MIN=999999; do
   [ "$(rc_of env "$bad" $L plan)" = 64 ] || fail "accepted $bad"
 done
-[ "$(rc_of env HOURLY_USD=1 BUDGET_USD=10 MAX_RUN_MIN=541 $L plan)" = 64 ] || fail "MAX_RUN_MIN above the budget's 540 accepted"
-grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 MAX_RUN_MIN=540 $L plan)" || fail "MAX_RUN_MIN=540 refused"
-grep -q 'max_run_min=540$' <<<"$(HOURLY_USD=1 BUDGET_USD=10 $L plan)" || fail "default deadline is not the budget's"
+[ "$(rc_of env BUDGET_USD=1 MAX_RUN_MIN=152 $L plan)" = 64 ] || fail "MAX_RUN_MIN above the budget's 151 accepted"   # 1*54/0.357 = 151
+grep -q 'max_run_min=151$' <<<"$(BUDGET_USD=1 MAX_RUN_MIN=151 $L plan)" || fail "MAX_RUN_MIN=151 refused"
+grep -q 'max_run_min=151$' <<<"$(BUDGET_USD=1 $L plan)" || fail "default deadline is not the budget's"
 # a launch against a mock aws, from a copy of the repo cut to three trials
 q=$(mktemp -d); mkdir -p $q/repo $q/bin $q/st $q/host/{opt,etc/systemd/system,var/lib,usr/local/bin,root/.cargo,tmp,s3}; cp -R scripts configs $q/repo/
 grep -E '^(tokio-base|tokio-mimalloc|smol-base)[|]' configs/round1/screening.trials > $q/repo/configs/round1/screening.trials

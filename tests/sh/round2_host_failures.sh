@@ -278,6 +278,7 @@ cp -R configs "$q/col/"; line3='target/release/async-runtime-latency|tokio-knob|
 for c in 3:round3 4:round4 5:round5 cmp:comparison; do
   r=${c%%:*}; dir=${c#*:}; tf=configs/$dir/trials; UD=$q/ud.$dir; sed "s/ ROUND=1 / ROUND=$r /" "$q/ud.local" > "$UD"
   for w in repo col; do mkdir -p "$q/$w/configs/$dir"; printf '%s\n' "# contrast: tokio-$dir|tokio-base" "tokio-base|$line3" "tokio-$dir|$line3" > "$q/$w/$tf"; done
+  [ $r != cmp ] || cp "$q/col/$tf" "$q/col/configs/$dir/aa.trials"   # A7: the A/A file; a stand-in with the same two trials, so the host's rows fit it
   sysfs; host PHASES=2; part1=$(tar tzf "$q/host/s3/phase1.tgz" 2>/dev/null || true); boot2
   done_is 0 && grep -qx "results/$dir/index.csv" <<< "$part1" && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "round $r: two boots: $(why)"
   [ "$(tar xzOf "$q/host/s3/phase2.tgz" "results/$dir/index.csv" 2>/dev/null | grep -cE "^$dir,aws-(un)?pinned,tokio-(base|$dir),")" = 4 ] || fail "round $r: rows of both phases and both of its trials"
@@ -286,6 +287,9 @@ for c in 3:round3 4:round4 5:round5 cmp:comparison; do
   env Q="$q" PATH="$q/bin:$PATH" RUN_ID=art2-x STATE_DIR=.round2 bash "$q/col/scripts/round2_launch.sh" collect > "$q/col/log" 2>&1 &&
     bash "$q/col/scripts/round2_all.sh" "results/$dir/art2-x" >> "$q/col/log" 2>&1 || fail "round $r: collect and report: $(tail -3 "$q/col/log")"
   for l in aws-unpinned aws-pinned; do grep -q "^| $l | tokio-$dir | tokio-base | spawn | 1/1 " "$q/col/results/$dir/art2-x/report/VERDICTS.md" 2>/dev/null || fail "round $r: $l is not in the report"; done
+  # A7: only the comparison has the A/A scoring, in report-aa beside report
+  if [ $r = cmp ]; then grep -q "^| aws-pinned | tokio-$dir | tokio-base | spawn | 1/1 " "$q/col/results/$dir/art2-x/report-aa/VERDICTS.md" 2>/dev/null || fail "round cmp: no A/A verdicts in report-aa"
+  else [ ! -e "$q/col/results/$dir/art2-x/report-aa" ] || fail "round $r: has a report-aa"; fi
 done
 # A ROUND the host does not know, or none at all: nothing is measured, the log says why, and the host goes down with DONE.
 for r in 7 '' 'cmp2'; do

@@ -8,10 +8,10 @@
 #   teardown        terminate every instance tagged with RUN_ID
 # Each host is one block: it runs the full randomized trial matrix and uploads under host-<i>.
 # Env: AWS_REGION (launch, and teardown with no state file; a run keeps the region in its state file, and that one wins),
-#      INSTANCE_PROFILE, RESULTS_BUCKET (best in AWS_REGION, see below), INSTANCE_TYPE (c7i.2xlarge), HOURLY_USD (PLACEHOLDER 0.357, for c7i.2xlarge only: set it with any other type),
+#      INSTANCE_PROFILE, RESULTS_BUCKET (best in AWS_REGION, see below), INSTANCE_TYPE (c7i.2xlarge; no other type is launched, in any round), HOURLY_USD (PLACEHOLDER 0.357),
 #      BUDGET_USD (15, total across hosts), HOSTS (1), RUNS (10), RUST_VERSION (1.88.0), STATE_DIR (.round2), RUN_ID (status/collect/teardown)
 #      ROUND (2; 1 = configs/round1/screening.trials, 3, 4 and 5 = configs/round<N>/trials, cmp = configs/comparison/trials),
-#      rounds 3, 4 and 5 have registered numbers instead of the defaults here (registered, below), and a trials file that
+#      rounds 3, 4, 5 and cmp have registered numbers instead of the defaults here (registered, below; HOURLY_USD is one: 0.357), and a trials file that
 #      scripts/round3_trials.py (round 3), scripts/finetune_trials.py (4, 5, cmp) must pass; with cmp, host i gets SEED+i, so each host has its own order
 #      ROUND1_REPORT, ROUND2_REPORT (launch of round 3 only): the committed VERDICTS.md of each round, as a path in the repository. The trials file and
 #      configs/round3/decisions.md must be what scripts/round3_trials.py make writes from them
@@ -43,7 +43,8 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   n=10; [ "$ROUND" != cmp ] || n=30
   h=2; [ "$ROUND" != cmp ] || { h=3; registered BUDGET_USD 20; }   # cmp: 3 hosts (the A/A twins), $20 for the ~14.5 h forecast
   registered RUNS $n; registered PHASES 2; registered HOSTS $h; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
-  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge ;;
+  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge
+  registered HOURLY_USD 0.357 ;;   # a hand-typed rate is a DEVIATION line; another type is refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
 # next: the passes of configs/screening-next/passes, two hosts and the 30 s timer unless said otherwise
 if [ "${ROUND:-}" = next ]; then HOSTS=${HOSTS:-2}; MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-30}; fi
@@ -219,7 +220,8 @@ case "$VERB" in
   plan|launch)
     ROUND=${ROUND:-2}
     # next has one phase and no reboot: its passes run one after the other, so there is no second, pinned phase
-    if [ "$ROUND" = next ]; then PHASES=${PHASES:-1}; [ "$PHASES" = 1 ] || { echo "REFUSED: ROUND=next has one phase; PHASES=$PHASES is not allowed" >&2; exit 1; }; fi
+    if [ "$ROUND" = next ]; then PHASES=${PHASES:-1}; [ "$PHASES" = 1 ] || { echo "REFUSED: ROUND=next has one phase; PHASES=$PHASES is not allowed" >&2; exit 1; }
+    fi
     PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
@@ -227,12 +229,19 @@ case "$VERB" in
       case $v in MEASURE_S*) check $v "$POS" ;; WORKLOADS) check $v '[a-z0-9 ]*[a-z0-9][a-z0-9 ]*' ;; *) check $v "(0|$POS)" ;; esac
       [ "$ROUND:$v" = cmp:SEED ] || PASS="$PASS $v='${!v}'"   # cmp: one seed per host, below
     done
+    # one type, one rate: another type has no registered rate, so no registration line can unlock it (rounds 1, 2 and next are refused below)
+    case $ROUND in [3-5]|cmp) [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered c7i.2xlarge" >&2; exit 1; } ;; esac
     printf %s "$DEVIATIONS" >&2
     if [ -z "${HOURLY_USD:-}" ]; then
       [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "set HOURLY_USD: the default rate is for c7i.2xlarge, not $INSTANCE_TYPE" >&2; exit 64; }
       HOURLY_USD=0.357
     fi
     for v in BUDGET_USD HOURLY_USD; do check $v '[0-9]{1,6}([.][0-9]{1,6})?'; done   # awk reads "15 usd" as 15, and both go into the state file
+    # the type and the rate set the cost, the deadline and the budget guard. Rounds 3, 4, 5 and cmp register both (a deviation needs the registration page);
+    # rounds 1, 2 and next have no such page, so any other type or rate is refused, before any aws call
+    case $ROUND in [3-5]|cmp) ;; *)
+      [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered c7i.2xlarge" >&2; exit 1; }
+      [ "$HOURLY_USD" = 0.357 ] || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is not the registered 0.357" >&2; exit 1; } ;; esac
     CAP_MIN=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b*54/(r*h)}')   # 60 min/h less 10% headroom, all hosts
     MAX_HOURS=$((CAP_MIN/60)); MAX_RUN_MIN=${MAX_RUN_MIN:-$CAP_MIN}
     if [ "$MAX_RUN_MIN" != "$CAP_MIN" ]; then
