@@ -10,6 +10,7 @@ mod task;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use task::{Slab, NIL};
 
 pub use task::{spawn, JoinHandle};
 
@@ -56,6 +57,59 @@ impl Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
+pub(crate) struct LocalQueue {
+    head: u32,
+    tail: u32,
+}
+
+impl LocalQueue {
+    pub(crate) fn new() -> Self {
+        LocalQueue { head: NIL, tail: NIL }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head == NIL
+    }
+
+    /// Push `index` unless it is already queued. Owner thread only: plain writes.
+    pub(crate) fn push(&mut self, slab: &mut Slab, index: u32) {
+        {
+            let slot = slab.get_mut(index);
+            if slot.queued {
+                return;
+            }
+            slot.queued = true;
+            slot.next = NIL;
+        }
+        if self.tail == NIL {
+            self.head = index;
+            self.tail = index;
+        } else {
+            slab.get_mut(self.tail).next = index;
+            self.tail = index;
+        }
+    }
+
+    /// Pop the oldest index and clear its queued flag *before* the caller polls,
+    /// so a wake that races with the poll can re-queue the slot.
+    pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
+        if self.head == NIL {
+            return None;
+        }
+        let index = self.head;
+        let next = slab.get(index).next;
+        self.head = next;
+        if next == NIL {
+            self.tail = NIL;
+        }
+        let slot = slab.get_mut(index);
+        slot.queued = false;
+        slot.next = NIL;
+        Some(index)
     }
 }
 
