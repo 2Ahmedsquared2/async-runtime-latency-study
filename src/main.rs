@@ -106,6 +106,12 @@ async fn ours_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { tpc::
 fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::spawn_local(f).expect("tpc slab full")); }
 
 fn main() {
+    // Before any runtime thread, so every thread inherits the slack.
+    let timerslack_ns = match std::env::var("ARL_TIMERSLACK_NS") {
+        Ok(v) => async_runtime_latency::apply_timerslack(Some(&v)),
+        Err(std::env::VarError::NotPresent) => async_runtime_latency::apply_timerslack(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("ARL_TIMERSLACK_NS: not an integer".into()),
+    }.unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     async_runtime_latency::placement::remember_start_cpus();
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
@@ -258,15 +264,18 @@ fn main() {
     if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     use std::io::Write as _;
-    std::fs::File::create(&a[5]).unwrap().write_all(serde_json::to_string(&o).unwrap().as_bytes()).unwrap();
+    let text = async_runtime_latency::append_record_fields(&o, &[
+        ("timerslack_ns", match timerslack_ns { Some(n) => serde_json::Value::from(n), None => serde_json::Value::Null }),
+    ]);
+    std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
 
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 9] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
-        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"];
+    const KNOWN: [&str; 10] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
         if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }

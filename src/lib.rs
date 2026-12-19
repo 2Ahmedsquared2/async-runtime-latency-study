@@ -54,3 +54,76 @@ pub fn summarize_uneven(runtime: &str, workload: &str, u: &workloads::Uneven) ->
     UnevenOut { measured: summarize(runtime, workload, &u.measured), censored_count: u.censored.len(),
         censored_min_lower_bound_ns: if e { 0 } else { u.censored.min() }, censored_max_lower_bound_ns: if e { 0 } else { u.censored.max() } }
 }
+
+/// Serialize `record` and append `fields` that are not already keys, in the given order.
+/// Keys already in `record` stay where `serde_json` put them.
+pub fn append_record_fields(record: &serde_json::Value, fields: &[(&str, serde_json::Value)]) -> String {
+    let mut s = serde_json::to_string(record).unwrap();
+    if !s.ends_with('}') { return s; }
+    s.pop();
+    let mut bare = s.ends_with('{');
+    for (k, v) in fields {
+        if record.get(*k).is_some() { continue; }
+        if !bare { s.push(','); }
+        bare = false;
+        s.push_str(&serde_json::to_string(k).unwrap());
+        s.push(':');
+        s.push_str(&serde_json::to_string(v).unwrap());
+    }
+    s.push('}');
+    s
+}
+
+/// `ARL_TIMERSLACK_NS` as a non-negative integer number of nanoseconds.
+pub fn parse_timerslack_ns(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>().map_err(|_| format!("ARL_TIMERSLACK_NS: not an integer: {raw}"))
+}
+
+/// Apply timer slack before any runtime thread is created.
+///
+/// `None` means the variable is unset: Linux reports the current slack and does not
+/// change it. A set value calls `prctl(PR_SET_TIMERSLACK)`; the returned value is what
+/// `PR_GET_TIMERSLACK` reads back. Other systems leave the process alone, print a
+/// warning, and return `None`.
+pub fn apply_timerslack(raw: Option<&str>) -> Result<Option<u64>, String> {
+    match raw {
+        None => current_timerslack(),
+        Some(raw) => set_timerslack(parse_timerslack_ns(raw)?),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_timerslack() -> Result<Option<u64>, String> { Ok(Some(read_timerslack()?)) }
+
+#[cfg(not(target_os = "linux"))]
+fn current_timerslack() -> Result<Option<u64>, String> { Ok(None) }
+
+#[cfg(target_os = "linux")]
+fn set_timerslack(ns: u64) -> Result<Option<u64>, String> {
+    let slack = libc::c_ulong::try_from(ns).map_err(|_| format!("ARL_TIMERSLACK_NS: {ns} does not fit in an unsigned long"))?;
+    // SAFETY: PR_SET_TIMERSLACK stores `slack` nanoseconds on the calling thread.
+    // The remaining arguments are unused and are not pointers.
+    let rc = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, slack, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+    if rc != 0 {
+        return Err(format!("ARL_TIMERSLACK_NS: prctl(PR_SET_TIMERSLACK) failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(Some(read_timerslack()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_timerslack(_ns: u64) -> Result<Option<u64>, String> {
+    eprintln!("warning: ARL_TIMERSLACK_NS is ignored on this system; timer slack is Linux-only");
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn read_timerslack() -> Result<u64, String> {
+    // SAFETY: PR_GET_TIMERSLACK returns the calling thread's current slack as a
+    // non-negative int. The remaining arguments are unused and are not pointers.
+    let rc = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+    if rc < 0 {
+        Err(format!("ARL_TIMERSLACK_NS: prctl(PR_GET_TIMERSLACK) failed: {}", std::io::Error::last_os_error()))
+    } else {
+        Ok(u64::try_from(rc).unwrap_or(0))
+    }
+}
