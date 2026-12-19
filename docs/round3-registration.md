@@ -324,6 +324,18 @@ the root manager that is pending Ahmed.
   10 runs, spawn wake timer1ms echo64). Round 1's `glommio-spin100` and `glommio-spin1000` never spun: glommio drops the spin unless
   the executor is bound to a CPU, and round 1 pinned the process from outside with `taskset` (`docs/research-log.md`). So 100 and
   1000 count as tested by name only; they are not measured spin values.
+- **Round 4 trials**, `configs/screening-next/glommio-r4.trials`, registered 2026-12-18 after round 3's results (run
+  `art2-rnext-1797639637-9013`) were read and before round 4 was launched. Round 3's scores, the worse host of the geometric mean of
+  the four p99 ratios: `glommio-pin3-spin10` 0.861 (0.861 on host 0, 0.849 on host 1), `glommio-pin3-spin5` 0.861 (0.861, 0.858),
+  `glommio-pin3-spin32` 0.862 (0.862, 0.846). Neither neighbour has a better score than the middle setup at three digits, so by
+  "Round 3 to 4" nothing is combined and `glommio-pin3-spin10` stays the middle (spin5 ties it at 0.861 and both change two settings;
+  the name order puts spin10 first). The same step is taken again with the closer neighbours of 10: log-halfway of 5 and 10 is 7.07,
+  rounded to 7; of 10 and 32 it is 17.9, rounded to 18. Four trials: `glommio-base`, `glommio-pin3-spin10` (measured a third time),
+  `glommio-pin3-spin7` and `glommio-pin3-spin18`, `pin_core` 3 throughout, each against `glommio-base`, Holm over the 12 tests per
+  host. One pass (`aws-glommio-r4`, `TRIAL_GRACE_S=15`, 10 runs, spawn wake timer1ms echo64). Said before the run: in round 3 the
+  three spin values were 0.540, 0.543, 0.542 on host 0 and 0.524, 0.527, 0.523 on host 1 for wake, a spread far inside the A/A
+  floor, so round 4 is expected to separate nothing; it is run because the rule has new values left. Its best score is glommio's
+  final setup for the comparison ("The end").
 The article prints this amendment next to every glommio number of the search.
 
 ## Amendment A7: noise floor, a third host, ties, and no fall back to defaults in the comparison. Approved by Ahmed 2026-12-18 (~21:30Z, three hosts)

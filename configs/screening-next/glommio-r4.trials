@@ -1,0 +1,13 @@
+# glommio round 4 (docs/feedback-rounds.md, "Round 3 to 4"): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 3 (run art2-rnext-1797639637-9013) scores, worst host of the geometric mean of the four p99 ratios: pin3-spin10 0.861, pin3-spin5 0.861,
+# pin3-spin32 0.862. Neither neighbour has a better score than pin3-spin10 at three digits, so nothing is combined and pin3-spin10 stays the middle.
+# Spin values tested so far: 5, 10, 32, and 100 and 1000 by name only. Closer neighbours of 10: log-halfway of 5 and 10 (7.07, rounded: 7) and of
+# 10 and 32 (17.9, rounded: 18). pin_core names a CPU and stays 3. glommio-pin3-spin10 is measured again for a same-run reference.
+# Exploratory like all glommio search numbers (A6). Run with the pass aws-glommio-r4 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-pin3-spin10|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":10}
+glommio-pin3-spin7|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-pin3-spin18|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":18}
+# contrast: glommio-pin3-spin10|glommio-base
+# contrast: glommio-pin3-spin7|glommio-base
+# contrast: glommio-pin3-spin18|glommio-base
