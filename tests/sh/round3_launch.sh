@@ -237,8 +237,8 @@ for c in 3:r3:round3:10 4:r4:round4:10 5:r5:round5:10 cmp:rcmp:comparison:30; do
   run collect RUN_ID=$ID; t "collect $r: into $out" eval '[ $rc = 0 ] && [ -s "$R/$out/host-1/phase2.tgz" ] && [ "$(cat "$R/$out/hosts_launched")" = 2 ]'
   rc=0; bash "$R/scripts/round2_all.sh" $out > "$Q/out" 2> "$Q/err" || rc=$?
   i=""; for h in 0 1; do for p in 1 2; do i="$i$out/unpacked/host-$h/phase$p/results/$dir/index.csv "; done; done
-  aa=""; [ $r != cmp ] || aa="$i--labels aws-unpinned aws-pinned --trials $(dirname "$(file_of cmp)")/aa.trials --out $out/report-aa "   # A7: the A/A contrasts are scored apart, in their own folder
-  t "report $r: the verdicts get its trials file and both labels" eval '[ $rc = 0 ] && [ "$(args verdict)" = "$i--labels aws-unpinned aws-pinned --trials $(file_of $r) --out $out/report $aa" ]'
+  aa=""; a7=""; [ $r != cmp ] || { a7="--a7 "; aa="$i--labels aws-unpinned aws-pinned --a7 --trials $(dirname "$(file_of cmp)")/aa.trials --out $out/report-aa "; }   # A7: the A/A contrasts are scored apart, in their own folder; only the comparison gets the floor, tie and host columns (--a7)
+  t "report $r: the verdicts get its trials file and both labels" eval '[ $rc = 0 ] && [ "$(args verdict)" = "$i--labels aws-unpinned aws-pinned $a7--trials $(file_of $r) --out $out/report $aa" ]'
   t "report $r: the percentiles get its trials file and $reps runs" eval '[ $rc = 0 ] && [ "$(args analysis)" = "$i--reps $reps --trials $(file_of $r) --out $out/report " ]'
 done
 rm -f "$Q/verdict"; mkdir -p "$R/mixed/host-0" "$R/mixed/host-1" "$R/odd/host-0" "$Q/pack-odd/results/round9"; echo x > "$Q/pack-odd/results/round9/index.csv"

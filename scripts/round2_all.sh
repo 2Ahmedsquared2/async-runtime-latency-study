@@ -38,9 +38,10 @@ if [ ${#tgz[@]} -gt 0 ]; then
   if [ -n "$t" ]; then
     t=(--trials "$t" --out "$d/report")
     python3 scripts/round2_analysis.py "${f[@]}" --reps "${RUNS:-$reps}" "${t[@]}"
-    python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" "${t[@]}"
+    a7=(); [ "$r" != comparison ] || a7=(--a7)   # A7: only the comparison's tables get the floor, tie and host columns; the other rounds' reports stay as they were
+    python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" ${a7[@]+"${a7[@]}"} "${t[@]}"
     # A7: the comparison's A/A contrasts are scored by their own run, so they never join the Holm family of the main trials
-    [ "$r" != comparison ] || python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --trials configs/comparison/aa.trials --out "$d/report-aa"
+    [ "$r" != comparison ] || python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --a7 --trials configs/comparison/aa.trials --out "$d/report-aa"
     exit
   fi
 elif [ ${#silent[@]} -gt 0 ]; then say_silent; exit 1
