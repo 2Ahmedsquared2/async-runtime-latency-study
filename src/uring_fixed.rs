@@ -83,7 +83,7 @@ impl Pair {
         if side == 0 { self.client.as_raw_fd() } else { self.server.as_raw_fd() }
     }
 
-    fn build_op(&self, write: bool, side: usize, off: usize, len: u32, link: bool) -> Result<squeue::Entry, String> {
+    fn build_op(&mut self, write: bool, side: usize, off: usize, len: u32, link: bool) -> Result<squeue::Entry, String> {
         let p = self.bufs[side][off..].as_mut_ptr();
         let idx = u16::try_from(side).map_err(|_| format!("buffer index {side} exceeds u16"))?;
         let e = if self.registered_files {
@@ -189,7 +189,9 @@ impl Pair {
         let mut got = vec![None; want.len()];
         let mut n = 0;
         while n < want.len() {
-            if let Some(c) = self.ring.completion().next() {
+            // Take the entry out first, so the completion-queue borrow ends before leak_bufs.
+            let next = self.ring.completion().next();
+            if let Some(c) = next {
                 let ud = c.user_data();
                 let Some(i) = want.iter().position(|&w| w == ud) else {
                     self.leak_bufs();
