@@ -67,6 +67,15 @@ Not written yet: the scripts and launcher modes for rounds 3 and 4. They follow 
   without this the search could end on something worse than it already had.
 - A runtime stops when no new value is left and its middle setup has been measured.
 
+**Finals file (added 2026-12-19, plan step 4):** `configs/screening-next/finals.md` is looked up first by `make-comparison`, one "stops and keeps"
+line per runtime, each written by `finetune_trials.py write-final --runtime R --report VERDICTS.md --trials F --run-id ID` from the scored last round
+(the best score of that round, ranked as above; the line names the run and the sha256 of the report and the trials file). The line for raw io_uring
+is fixed text that cites A7 (the untuned floor). The named trial is found in the trials of rounds 3 to 5 or in a `configs/screening-next/*.trials`
+file. A runtime with no line there falls back to the decisions files as before. Re-running `write-final` replaces only that runtime's line, so a
+runtime that gets another round is updated alone. The launcher refuses the file and the trials files beside it unless they are the ones of the commit.
+
+**Deviation (two sources disagree):** a finals line is not checked against the decisions files, so the two sources can name different setups without an A6 or A9 line and the finals line wins.
+
 **Comparison:** `ROUND=cmp` measures each runtime's defaults and its final setup again, on new hosts. `finetune_trials.py
 make-comparison --round5-run <folder>` writes the trials file. A runtime that round 5 ran takes the best setup there, or its
 defaults when those were best. Any other runtime takes the trial that its newest decisions file says it "stops and keeps". If a

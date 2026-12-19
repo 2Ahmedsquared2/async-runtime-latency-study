@@ -153,6 +153,11 @@ for r in 4 5; do for f in scripts/finetune_trials.py scripts/round4_trials.py sc
 # cmp reads the trials and the decisions of rounds 3 to 5 (the trials that name the final setups); each is the one of GIT_SHA
 for f in scripts/finetune_trials.py scripts/round4_trials.py configs/round3/trials configs/round4/trials configs/round5/trials configs/round3/decisions.md configs/round4/decisions.md configs/round5/decisions.md $(dec_of cmp); do
   cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=cmp; t "launch cmp: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
+# cmp also reads configs/screening-next/finals.md (looked up first) and the trials files beside it, once the finals file exists; each is the one of GIT_SHA
+mkdir -p "$R/configs/screening-next"; echo "- tokio: made up, so tokio stops and keeps its defaults" > "$R/configs/screening-next/finals.md"; echo "tokio-base|$B|tokio-knob|A=1" > "$R/configs/screening-next/x.trials"; save finals
+reset; launch ROUND=cmp; t "launch cmp: takes a committed finals file and trials file beside it" eval '[ $rc = 0 ]'
+for f in configs/screening-next/finals.md configs/screening-next/x.trials; do
+  cp "$R/$f" "$Q/keep"; echo "# changed" >> "$R/$f"; reset; launch ROUND=cmp; t "launch cmp: refuses a changed $f" no_host "REFUSED: $f is not the one in $SHA; commit and push it"; cp "$Q/keep" "$R/$f"; done
 cp "$R/$(file_of 4)" "$Q/keep"; echo "# changed" >> "$R/$(file_of 4)"; reset; launch ROUND=5; t "launch 5: refuses a changed trials file of round 4" no_host "REFUSED: $(file_of 4) is not the one in $SHA"; cp "$Q/keep" "$R/$(file_of 4)"
 for r in 4 5; do cp "$R/scripts/round2_user_data.sh" "$Q/keep"; echo "# changed" >> "$R/scripts/round2_user_data.sh"; reset; launch ROUND=$r
   t "launch $r: refuses a changed script for the host" no_host "REFUSED: scripts/round2_user_data.sh is not the one in $SHA"; cp "$Q/keep" "$R/scripts/round2_user_data.sh"; done
