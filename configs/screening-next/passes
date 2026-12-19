@@ -2,15 +2,15 @@
 #   label|trials file (a path from the repository root)|WORKLOADS|settings
 # Passes of earlier amendments are in git history: A9 (aws-tokio-r3, aws-smol-r3, aws-monoio-r4), glommio rounds 2 to 4 and the A/A pass.
 # Amendment A10 Round A (docs/round3-registration.md): each applicable lever alone on the cmp final of every runtime, two launches, one commit each.
-# Launch 1 (this commit): tokio and smol, with the trials files as fixed after the round 1 review. Launch 2 (the next commit): compio, monoio and glommio.
+# Launch 1 ran from commit beb9bd2a5772f7eb3e0773ca8ddfb2ab2d9b3f84 (the passes of that commit are the four lines below, `# launch 1 (<sha>)`): tokio and smol. Launch 2 (this commit): compio, monoio and glommio.
 # The timer=timerfd and spinner trials are refused off timer1ms (monoio and glommio: spinner on timer1ms only), so they have their own pass on timer1ms alone;
 # a refused cell is only FAILED in knob_sweep.sh but costs a run.
-# launch 2: aws-compio-a10a|configs/screening-next/compio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-# launch 2: aws-monoio-a10a|configs/screening-next/monoio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-# launch 2: aws-monoio-a10a-spin|configs/screening-next/monoio-a10a-spin.trials|timer1ms|TRIAL_GRACE_S=15
-# launch 2: aws-glommio-a10a|configs/screening-next/glommio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-# launch 2: aws-glommio-a10a-spin|configs/screening-next/glommio-a10a-spin.trials|timer1ms|TRIAL_GRACE_S=15
-aws-tokio-a10a|configs/screening-next/tokio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-aws-tokio-a10a-timer|configs/screening-next/tokio-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
-aws-smol-a10a|configs/screening-next/smol-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-aws-smol-a10a-timer|configs/screening-next/smol-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
+aws-compio-a10a|configs/screening-next/compio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-monoio-a10a|configs/screening-next/monoio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-monoio-a10a-spin|configs/screening-next/monoio-a10a-spin.trials|timer1ms|TRIAL_GRACE_S=15
+aws-glommio-a10a|configs/screening-next/glommio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-glommio-a10a-spin|configs/screening-next/glommio-a10a-spin.trials|timer1ms|TRIAL_GRACE_S=15
+# launch 1 (beb9bd2a5772f7eb3e0773ca8ddfb2ab2d9b3f84): aws-tokio-a10a|configs/screening-next/tokio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+# launch 1 (beb9bd2a5772f7eb3e0773ca8ddfb2ab2d9b3f84): aws-tokio-a10a-timer|configs/screening-next/tokio-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
+# launch 1 (beb9bd2a5772f7eb3e0773ca8ddfb2ab2d9b3f84): aws-smol-a10a|configs/screening-next/smol-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+# launch 1 (beb9bd2a5772f7eb3e0773ca8ddfb2ab2d9b3f84): aws-smol-a10a-timer|configs/screening-next/smol-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
