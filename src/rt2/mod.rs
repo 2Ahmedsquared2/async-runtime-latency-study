@@ -1,6 +1,7 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
 mod task;
+mod timer;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
@@ -9,9 +10,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
 pub use task::{spawn, JoinHandle};
+pub use timer::sleep;
 
 const MAX_RUNTIMES: usize = 256;
 const INBOX_CAP: usize = 65_536;
@@ -22,15 +25,30 @@ pub enum Idle {
     /// Spin on the ready flag; never enter the kernel while idle.
     #[default]
     NeverPark,
-    /// Park on eventfd + `epoll_wait` (Linux).
+    /// Park on eventfd + timerfd + `epoll_wait` (Linux).
     Park,
+    /// Park until `deadline - prewake_us`, then spin.
+    Prewake,
 }
 
+/// Default pre-wake guard: 300 µs, above a typical idle-state exit.
+pub const DEFAULT_PREWAKE_US: u64 = 300;
+/// Inclusive bounds for the `prewake_us` knob.
+pub const PREWAKE_US_MIN: u64 = 1;
+pub const PREWAKE_US_MAX: u64 = 100_000;
+
 /// Runtime settings. Defaults match the harness arm with no `ARL_KNOBS`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub idle: Idle,
     pub pin_core: Option<usize>,
+    pub prewake_us: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US }
+    }
 }
 
 /// Owner-only executor state. Not `Sync`: only the runtime thread touches it.
@@ -39,6 +57,9 @@ pub(crate) struct Local {
     pub queue: LocalQueue,
     pub runtime_id: u8,
     pub poll_main: bool,
+    pub timers: timer::TimerSlab,
+    pub idle: Idle,
+    pub prewake: Duration,
 }
 
 thread_local! {
@@ -81,6 +102,8 @@ struct Shared {
     efd: i32,
     #[cfg(target_os = "linux")]
     epfd: i32,
+    #[cfg(target_os = "linux")]
+    tfd: i32,
     #[cfg(not(target_os = "linux"))]
     owner_thread: std::thread::Thread,
 }
@@ -123,6 +146,7 @@ pub struct Runtime {
     cfg: Config,
     local: RefCell<Local>,
     shared: Arc<Shared>,
+    parks: Cell<u64>,
 }
 
 impl Runtime {
@@ -138,10 +162,10 @@ impl Runtime {
             );
         }
         #[cfg(target_os = "linux")]
-        let (efd, epfd) = if cfg.idle == Idle::Park {
+        let (efd, epfd, tfd) = if idle_parks(cfg.idle) {
             open_parker()
         } else {
-            (-1, -1)
+            (-1, -1, -1)
         };
         let shared = Arc::new(Shared {
             inbox: Inbox::new(INBOX_CAP),
@@ -152,10 +176,14 @@ impl Runtime {
             efd,
             #[cfg(target_os = "linux")]
             epfd,
+            #[cfg(target_os = "linux")]
+            tfd,
             #[cfg(not(target_os = "linux"))]
             owner_thread: std::thread::current(),
         });
         let runtime_id = register(Arc::as_ptr(&shared));
+        let idle = cfg.idle;
+        let prewake = Duration::from_micros(cfg.prewake_us);
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -163,13 +191,22 @@ impl Runtime {
                 queue: LocalQueue::new(),
                 runtime_id,
                 poll_main: false,
+                timers: timer::TimerSlab::new(),
+                idle,
+                prewake,
             }),
             shared,
+            parks: Cell::new(0),
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Times this runtime entered a kernel park (`epoll_wait` or `thread::park`).
+    pub fn parks(&self) -> u64 {
+        self.parks.get()
     }
 
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {
@@ -194,6 +231,7 @@ impl Runtime {
         let main_waker = waker_for(runtime_id, 0, MAIN);
         loop {
             self.drain_inbox();
+            self.fire_timers();
             loop {
                 let next = with_local(|l| l.queue.pop(&mut l.slab));
                 let Some(index) = next else { break };
@@ -214,6 +252,12 @@ impl Runtime {
                 }
             }
             self.drain_inbox();
+            self.fire_timers();
+            loop {
+                let next = with_local(|l| l.queue.pop(&mut l.slab));
+                let Some(index) = next else { break };
+                poll_slot(index, runtime_id);
+            }
             let idle = with_local(|l| l.queue.is_empty() && !l.poll_main);
             if idle {
                 if self.shared.ready.take() {
@@ -225,12 +269,22 @@ impl Runtime {
                             if !self.shared.inbox.is_empty() {
                                 break;
                             }
+                            if timer_due() {
+                                break;
+                            }
                             std::hint::spin_loop();
                         }
                     }
-                    Idle::Park => self.park(),
+                    Idle::Park | Idle::Prewake => self.park(),
                 }
             }
+        }
+    }
+
+    fn fire_timers(&self) {
+        let wakers = with_local(|l| l.timers.take_due(Instant::now()));
+        for w in wakers {
+            w.wake();
         }
     }
 
@@ -258,12 +312,21 @@ impl Runtime {
         self.shared.parked.store(true, Ordering::SeqCst);
         let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
             && !self.shared.ready.load()
-            && self.shared.inbox.is_empty();
+            && self.shared.inbox.is_empty()
+            && !timer_due();
         if idle {
-            park_wait(&self.shared);
+            let park_until = park_deadline();
+            match park_until {
+                ParkPlan::Spin => spin_until_timer_or_ready(&self.shared),
+                ParkPlan::Wait(deadline) => {
+                    park_wait(&self.shared, deadline);
+                    self.parks.set(self.parks.get().saturating_add(1));
+                }
+            }
         }
         self.shared.parked.store(false, Ordering::SeqCst);
         drain_eventfd(&self.shared);
+        drain_timerfd(&self.shared);
     }
 }
 
@@ -286,25 +349,79 @@ impl Default for Runtime {
     }
 }
 
+fn idle_parks(idle: Idle) -> bool {
+    matches!(idle, Idle::Park | Idle::Prewake)
+}
+
+fn timer_due() -> bool {
+    with_local(|l| l.timers.next_deadline().is_some_and(|d| Instant::now() >= d))
+}
+
+enum ParkPlan {
+    Spin,
+    Wait(Option<Instant>),
+}
+
+fn park_deadline() -> ParkPlan {
+    let (idle, prewake, next) = with_local(|l| (l.idle, l.prewake, l.timers.next_deadline()));
+    match (idle, next) {
+        (_, None) => ParkPlan::Wait(None),
+        (Idle::Park, Some(d)) => ParkPlan::Wait(Some(d)),
+        (Idle::Prewake, Some(d)) => {
+            let now = Instant::now();
+            if d.saturating_duration_since(now) > prewake {
+                ParkPlan::Wait(Some(d.checked_sub(prewake).unwrap_or(now)))
+            } else {
+                ParkPlan::Spin
+            }
+        }
+        (Idle::NeverPark, Some(_)) => ParkPlan::Spin,
+    }
+}
+
+fn spin_until_timer_or_ready(shared: &Shared) {
+    while with_local(|l| l.queue.is_empty() && !l.poll_main) && !shared.ready.load() {
+        if !shared.inbox.is_empty() {
+            break;
+        }
+        if timer_due() {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn open_parker() -> (i32, i32) {
+fn open_parker() -> (i32, i32, i32) {
     // SAFETY: plain syscalls creating fds owned by this runtime and closed in Drop.
     let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     // SAFETY: as above.
     let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    assert!(efd >= 0 && epfd >= 0, "rt2: eventfd/epoll_create1 failed");
-    let mut ev = libc::epoll_event { events: u32::try_from(libc::EPOLLIN).expect("EPOLLIN fits in u32"), u64: 0 };
-    // SAFETY: `epfd` and `efd` are live descriptors we just created; `ev` is a live epoll_event.
-    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, efd, &mut ev) };
-    assert_eq!(rc, 0, "rt2: epoll_ctl ADD eventfd failed");
-    (efd, epfd)
+    // SAFETY: CLOCK_MONOTONIC timerfd, nonblocking, closed in Drop.
+    let tfd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+    assert!(efd >= 0 && epfd >= 0 && tfd >= 0, "rt2: eventfd/epoll_create1/timerfd_create failed");
+    add_epoll(epfd, efd);
+    add_epoll(epfd, tfd);
+    (efd, epfd, tfd)
 }
 
 #[cfg(target_os = "linux")]
-fn park_wait(shared: &Shared) {
-    let mut ev = libc::epoll_event { events: 0, u64: 0 };
-    // SAFETY: `epfd` is the runtime's epoll fd; `ev` is a live buffer of one event; timeout -1 waits.
-    let n = unsafe { libc::epoll_wait(shared.epfd, &mut ev, 1, -1) };
+fn add_epoll(epfd: i32, fd: i32) {
+    let mut ev = libc::epoll_event {
+        events: u32::try_from(libc::EPOLLIN).expect("EPOLLIN fits in u32"),
+        u64: u64::try_from(fd).expect("fd fits in u64"),
+    };
+    // SAFETY: `epfd` and `fd` are live descriptors owned by this runtime; `ev` is a live epoll_event.
+    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
+    assert_eq!(rc, 0, "rt2: epoll_ctl ADD failed");
+}
+
+#[cfg(target_os = "linux")]
+fn park_wait(shared: &Shared, deadline: Option<Instant>) {
+    arm_timerfd(shared, deadline);
+    let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 8];
+    // SAFETY: `epfd` is the runtime's epoll fd; `evs` is a live buffer; timeout -1 waits until a registered fd is ready.
+    let n = unsafe { libc::epoll_wait(shared.epfd, evs.as_mut_ptr(), 8, -1) };
     if n < 0 {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::EINTR) {
@@ -314,8 +431,16 @@ fn park_wait(shared: &Shared) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn park_wait(_shared: &Shared) {
-    std::thread::park();
+fn park_wait(_shared: &Shared, deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => {
+            let wait = d.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                std::thread::park_timeout(wait);
+            }
+        }
+        None => std::thread::park(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -336,6 +461,70 @@ fn drain_eventfd(shared: &Shared) {
 
 #[cfg(not(target_os = "linux"))]
 fn drain_eventfd(_shared: &Shared) {}
+
+#[cfg(target_os = "linux")]
+fn drain_timerfd(shared: &Shared) {
+    if shared.tfd < 0 {
+        return;
+    }
+    let mut buf = 0u64;
+    // SAFETY: reading 8 bytes from our timerfd into a live `u64`.
+    let r = unsafe { libc::read(shared.tfd, ptr::from_mut(&mut buf).cast(), 8) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            panic!("rt2: timerfd read: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drain_timerfd(_shared: &Shared) {}
+
+#[cfg(target_os = "linux")]
+fn arm_timerfd(shared: &Shared, deadline: Option<Instant>) {
+    if shared.tfd < 0 {
+        return;
+    }
+    let its = match deadline {
+        Some(d) => libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: instant_to_monotonic(d),
+        },
+        None => libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+        },
+    };
+    // SAFETY: `tfd` is our timerfd; `its` is a live itimerspec; ABSTIME uses CLOCK_MONOTONIC.
+    let rc = unsafe { libc::timerfd_settime(shared.tfd, libc::TFD_TIMER_ABSTIME, &its, ptr::null_mut()) };
+    assert_eq!(rc, 0, "rt2: timerfd_settime: {}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+fn instant_to_monotonic(deadline: Instant) -> libc::timespec {
+    let mut now_ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes a timespec for CLOCK_MONOTONIC.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) };
+    assert_eq!(rc, 0, "rt2: clock_gettime: {}", std::io::Error::last_os_error());
+    let now = Instant::now();
+    let wait = deadline.saturating_duration_since(now);
+    add_duration(now_ts, wait)
+}
+
+#[cfg(target_os = "linux")]
+fn add_duration(ts: libc::timespec, d: Duration) -> libc::timespec {
+    let mut nsec = i128::from(ts.tv_nsec) + i128::from(d.subsec_nanos());
+    let mut sec = i128::from(ts.tv_sec) + i128::from(d.as_secs());
+    if nsec >= 1_000_000_000 {
+        sec += nsec / 1_000_000_000;
+        nsec %= 1_000_000_000;
+    }
+    libc::timespec {
+        tv_sec: libc::time_t::try_from(sec).expect("tv_sec"),
+        tv_nsec: libc::c_long::try_from(nsec).expect("tv_nsec"),
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn notify_parker(shared: &Shared) {
@@ -366,6 +555,7 @@ fn close_parker(shared: &Shared) {
         unsafe {
             libc::close(shared.epfd);
             libc::close(shared.efd);
+            libc::close(shared.tfd);
         }
     }
 }
@@ -573,7 +763,7 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
     let Some(shared) = lookup(runtime_id) else { return };
     shared.inbox.push(pack_inbox(generation, index));
     shared.ready.set();
-    if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
+    if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {
         notify_parker(shared);
     }
 }
@@ -614,15 +804,26 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 cfg.idle = match val.as_str() {
                     Some("never_park") => Idle::NeverPark,
                     Some("park") => Idle::Park,
-                    _ => return Err("idle must be \"never_park\" or \"park\"".into()),
+                    Some("prewake") => Idle::Prewake,
+                    _ => return Err("idle must be \"never_park\", \"park\", or \"prewake\"".into()),
                 };
             }
             "pin_core" => {
                 let n = val.as_u64().ok_or_else(|| "pin_core must be a non-negative integer".to_string())?;
                 cfg.pin_core = Some(usize::try_from(n).map_err(|_| "pin_core does not fit in usize".to_string())?);
             }
+            "prewake_us" => {
+                let n = val.as_u64().ok_or_else(|| "prewake_us must be an integer".to_string())?;
+                if !(PREWAKE_US_MIN..=PREWAKE_US_MAX).contains(&n) {
+                    return Err(format!("prewake_us must be in {PREWAKE_US_MIN}..={PREWAKE_US_MAX}"));
+                }
+                cfg.prewake_us = n;
+            }
             other => return Err(format!("unsupported setting {other}")),
         }
+    }
+    if k.contains_key("prewake_us") && cfg.idle != Idle::Prewake {
+        return Err("prewake_us is only valid when idle is \"prewake\"".into());
     }
     Ok(cfg)
 }

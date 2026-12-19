@@ -19,7 +19,7 @@ fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'st
 }
 
 fn rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None, prewake_us: 300 })
 }
 
 #[test]
