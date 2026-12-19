@@ -6,13 +6,18 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_async-runtime-latency")
 }
 
-fn trial(env: &[(&str, &str)]) -> (std::process::Output, String) {
+fn run(
+    runtime: &str,
+    warmup_s: &str,
+    measure_s: &str,
+    env: &[(&str, &str)],
+) -> (std::process::Output, String) {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = std::env::temp_dir().join(format!("w1-knobs-{}-{n}.json", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let mut c = Command::new(bin());
-    c.args(["tokio-ct", "spawn", "0.02", "0.05", out.to_str().unwrap()]);
+    c.args([runtime, "spawn", warmup_s, measure_s, out.to_str().unwrap()]);
     for (k, v) in env {
         c.env(k, v);
     }
@@ -20,6 +25,10 @@ fn trial(env: &[(&str, &str)]) -> (std::process::Output, String) {
     let text = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
     (o, text)
+}
+
+fn trial(env: &[(&str, &str)]) -> (std::process::Output, String) {
+    run("tokio-ct", "0.02", "0.05", env)
 }
 
 /// `text` is the existing object plus `new_keys` appended, in that order.
@@ -55,11 +64,47 @@ fn timerslack_refuses_a_non_integer() {
             "{bad}: {err}"
         );
     }
-    assert_eq!(async_runtime_latency::parse_timerslack_ns("0").unwrap(), 0);
     assert_eq!(
         async_runtime_latency::parse_timerslack_ns("50000").unwrap(),
         50_000
     );
+}
+
+#[test]
+fn timerslack_refuses_zero() {
+    let err = "ARL_TIMERSLACK_NS: 0 resets the thread to its default slack";
+    assert_eq!(async_runtime_latency::parse_timerslack_ns("0").unwrap_err(), err);
+    // "00" is the integer 0, so it resets slack the same way.
+    assert_eq!(async_runtime_latency::parse_timerslack_ns("00").unwrap_err(), err);
+    let (o, text) = trial(&[("ARL_TIMERSLACK_NS", "0")]);
+    assert!(!o.status.success());
+    assert_ne!(o.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains(err), "{stderr}");
+    assert!(text.is_empty(), "a refused run must not write a record");
+}
+
+#[test]
+fn timerslack_refuses_values_above_i32_max() {
+    assert_eq!(
+        async_runtime_latency::parse_timerslack_ns(&i32::MAX.to_string()).unwrap(),
+        i32::MAX as u64
+    );
+    let over = (i32::MAX as u64) + 1;
+    let over_s = over.to_string();
+    let err = format!("ARL_TIMERSLACK_NS: {over} exceeds i32::MAX; glibc prctl returns an int");
+    assert_eq!(
+        async_runtime_latency::parse_timerslack_ns(&over_s).unwrap_err(),
+        err
+    );
+    let huge = async_runtime_latency::parse_timerslack_ns(&u64::MAX.to_string()).unwrap_err();
+    assert!(huge.contains("exceeds i32::MAX"), "{huge}");
+    let (o, text) = trial(&[("ARL_TIMERSLACK_NS", &over_s)]);
+    assert!(!o.status.success());
+    assert_ne!(o.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains(&err), "{stderr}");
+    assert!(text.is_empty(), "a refused run must not write a record");
 }
 
 #[test]
@@ -169,4 +214,34 @@ fn record_carries_cpu_ms_for_the_measured_section() {
     assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
     // spawn's measured loop is busy; 50 ms of it is more than 1 ms of CPU.
     assert!(cpu >= 1, "cpu_ms {cpu} for a 50 ms spawn measure");
+}
+
+#[test]
+fn cpu_ms_excludes_warmup_on_busy_paths() {
+    // 0.5 s warmup and 0.05 s measure. A busy loop that also counts warmup is about 550 ms.
+    for rt in ["busypoll", "tokio-ct"] {
+        let (o, text) = run(rt, "0.5", "0.05", &[]);
+        assert!(o.status.success(), "{rt}: {}", String::from_utf8_lossy(&o.stderr));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let cpu = v["cpu_ms"].as_u64().unwrap_or_else(|| panic!("{rt}: cpu_ms missing: {text}"));
+        assert!(cpu >= 1, "{rt}: cpu_ms {cpu} was not set for a 50 ms measure");
+        assert!(cpu < 300, "{rt}: cpu_ms {cpu} includes the 500 ms warmup");
+    }
+}
+
+#[test]
+fn busypoll_appends_timerslack_and_cpu_ms() {
+    let (o, text) = run("busypoll", "0.02", "0.05", &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["allocator"].as_str(),
+        Some(async_runtime_latency::tuned_rt::linked_allocator())
+    );
+    assert_eq!(
+        text.matches("\"allocator\"").count(),
+        1,
+        "allocator is already in the adapter meta and must not be written twice: {text}"
+    );
+    assert_appended(&text, &["timerslack_ns", "cpu_ms"]);
 }
