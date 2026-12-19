@@ -45,6 +45,8 @@ def test_each_setup_is_contrasted_with_the_base_and_scored(tmp_path):
         if n != "glommio-base": assert f"| L | {n} | glommio-base |" in o.stdout, n
 
 
-def test_the_passes_file_runs_only_round_4():
-    lines = [l.strip() for l in open(PASSES) if l.strip() and not l.startswith("#")]
-    assert lines == ["aws-glommio-r4|configs/screening-next/glommio-r4.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15"]
+def test_the_passes_file_does_not_rerun_glommio_rounds_2_to_4():
+    """glommio rounds 2, 3 and 4 ran or are running; the passes file now belongs to amendment A9 (tests/a9_trials_test.py) and must not hold them again."""
+    labels = [l.split("|")[0] for l in open(PASSES) if l.strip() and not l.startswith("#")]
+    for old in ("aws-glommio-r2", "aws-glommio-r3", "aws-glommio-r4", "aws-aa"): assert old not in labels, old
+    assert not any("glommio" in x for x in labels), labels

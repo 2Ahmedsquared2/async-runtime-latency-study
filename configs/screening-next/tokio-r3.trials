@@ -1,0 +1,15 @@
+# tokio round 3 under A9 (docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# The registered rule gives tokio no trial: its best is its defaults (configs/round4/decisions.md), so there is no number to take
+# neighbours of. A9 rule S2: round-1 settings not yet combined with the best, the three with the lowest round-1 score
+# (results/reports/art2-r1-1797225983-64029/VERDICTS.md, aws-unpinned): worker_threads 1 0.981, thread_keep_alive_ms 100 0.998,
+# global_queue_interval 127 1.000. tokio-aa is the base again (S1), the same-run noise reference. current_thread stays out.
+# Exploratory like all A9 numbers. Run with the pass aws-tokio-r3 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-workers1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-keepalive100|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","thread_keep_alive_ms":100}
+tokio-gqi127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
+# contrast: tokio-aa|tokio-base
+# contrast: tokio-workers1|tokio-base
+# contrast: tokio-keepalive100|tokio-base
+# contrast: tokio-gqi127|tokio-base
