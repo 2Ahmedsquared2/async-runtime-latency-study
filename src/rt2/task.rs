@@ -497,6 +497,11 @@ impl<T> Future for JoinHandle<T> {
         // `Err`: a misuse, raised as a panic only after the borrow of `Local` has ended, so a panic
         // hook that enters the runtime cannot alias it. `Ok(None)`: still running, store the waker.
         let ready: Result<Option<T>, &'static str> = crate::rt2::with_local(|local| {
+            // Checked first: once the output is taken the slot may hold another task whose 24-bit
+            // generation has come round to this handle's, and reading it would read the wrong type.
+            if this.taken {
+                return Err("rt2: JoinHandle polled after it returned Ready");
+            }
             if local.uid != this.runtime_uid {
                 return Err("rt2: JoinHandle polled on a different runtime than the one that spawned it");
             }

@@ -902,3 +902,46 @@ fn wake_of_an_outer_task_from_inside_an_inner_block_on_is_not_lost() {
         });
     });
 }
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+}
+
+// A handle polled again after `Ready` is refused by the handle itself, not by the slot's
+// generation, which a later task can bring back.
+#[test]
+fn a_handle_polled_again_after_ready_panics() {
+    rt().block_on(async {
+        let mut h = rt2::spawn(async { 1u8 });
+        assert_eq!((&mut h).await, 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut h).poll(&mut cx);
+        }))
+        .expect_err("polling after Ready must panic");
+        assert!(panic_text(&*p).contains("after it returned Ready"), "{}", panic_text(&*p));
+    });
+}
+
+// The same misuse once the slot's 24-bit generation has wrapped back to the handle's value, with a
+// task of another output type in that slot: reading it would be a type confusion (a crash before).
+#[test]
+#[cfg_attr(miri, ignore)] // 2^24 spawns
+fn a_handle_polled_after_ready_once_the_generation_wraps_does_not_read_another_task() {
+    rt().block_on(async {
+        let mut h: rt2::JoinHandle<String> = rt2::spawn(async { String::from("first") });
+        assert_eq!((&mut h).await, "first");
+        for _ in 0..((1u32 << 24) - 1) {
+            rt2::spawn(async { 0u8 }).await;
+        }
+        assert_eq!(rt2::slab_capacity(), 1, "the same slot was reused every time");
+        let _other = rt2::spawn(async { [0x4141_4141_4141_usize, 8usize, 8usize] });
+        rt2::yield_now().await;
+        let mut cx = Context::from_waker(Waker::noop());
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut h).poll(&mut cx);
+        }))
+        .expect_err("a stale handle must panic, not read the other task");
+        assert!(panic_text(&*p).contains("after it returned Ready"), "{}", panic_text(&*p));
+    });
+}
