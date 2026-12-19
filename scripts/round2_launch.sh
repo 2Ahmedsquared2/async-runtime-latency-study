@@ -80,7 +80,22 @@ env_file() { local LC_ALL=C f=${AWS_ENV_FILE:-.env.aws} line k v n=0 seen=" " sk
   done < "$f"; }
 env_file
 check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tries with no wait between them
-load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }; ROUND=2; PHASES=2; source "$f"; use_region; }   # older state files have none of the three; the region is then the environment's
+# The state file is read as data, never run: only the keys the launcher writes, one KEY=VALUE per line, blanks trimmed and one pair of quotes taken off.
+# Any other line (a command, a comment) is skipped and the last line of a key wins. A RUN_ID line must be the run asked for.
+# START, HOSTS, HOURLY_USD, BUDGET_USD and RESULTS_BUCKET are cleared first, so a line the file lacks stays empty (whatever the environment or the defaults said) and status counts it against the run. Older state files have no ROUND, PHASES or region: the region is then the environment's.
+load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }
+  local LC_ALL=C _l _k _v; ROUND=2; PHASES=2
+  for _k in START HOSTS HOURLY_USD BUDGET_USD RESULTS_BUCKET; do printf -v "$_k" ''; done   # always: the defaults above (HOSTS=1, BUDGET_USD=15) are for plan and launch, not for a run already started
+  while IFS= read -r _l || [ -n "$_l" ]; do
+    _l=${_l%$'\r'}; _l=${_l#"${_l%%[![:space:]]*}"}; _k=${_l%%=*}; _v=${_l#*=}; [ "$_k" != "$_l" ] || continue
+    _v=${_v#"${_v%%[![:space:]]*}"}; _v=${_v%"${_v##*[![:space:]]}"}
+    if [[ $_v =~ ^\"(.*)\"$ || $_v =~ ^\'(.*)\'$ ]]; then _v=${BASH_REMATCH[1]}; _v=${_v#"${_v%%[![:space:]]*}"}; _v=${_v%"${_v##*[![:space:]]}"}; fi
+    case $_k in
+      RUN_ID) [ "$_v" = "$RUN_ID" ] || { echo "REFUSED: $f names the run '$_v', not $RUN_ID" >&2; exit 64; } ;;
+      START|HOSTS|HOURLY_USD|BUDGET_USD|RESULTS_BUCKET|AWS_REGION|ROUND|PHASES) printf -v "$_k" '%s' "$_v" ;;
+    esac
+  done < "$f"
+  use_region; }
 # EC2 filter values take * and ?: let through only a run-id written below.
 check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext)-[0-9]+-[0-9]+'; }   # rnext and rcmp, not next and cmp: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
@@ -296,15 +311,21 @@ case "$VERB" in
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
     load_state; check_run_id
+    # Nothing here may refuse: a refusal would also stop the teardown below. A value that is not what it should be counts toward the teardown, never toward leaving the run up.
+    # The rate must look like a number (awk would compare 'abc' as text) and is at least the registered 0.357; the budget is at most the launcher's ceiling of 50, and 0 if it is no number.
+    num='^[0-9]{1,6}([.][0-9]{1,6})?$'; now_s=$(date +%s); unreadable=0
+    [[ $HOURLY_USD =~ $num ]] && awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || HOURLY_USD=0.357
+    if [[ $BUDGET_USD =~ $num ]]; then awk -v b="$BUDGET_USD" 'BEGIN{exit !(b<=50)}' || BUDGET_USD=50; else BUDGET_USD=0; fi
+    [[ $START =~ ^[0-9]{1,12}$ ]] && [ "$((10#$START))" -le "$now_s" ] || unreadable=1
+    [[ $HOSTS =~ ^[1-9][0-9]{0,5}$ ]] || { unreadable=1; HOSTS=0; }   # also keeps the loop below from reading HOSTS as arithmetic
     aws ec2 describe-instances --filters "Name=tag:run-id,Values=$RUN_ID" \
       --query 'Reservations[].Instances[].[Tags[?Key==`host-index`]|[0].Value,State.Name]' --output text
     done_n=0; for ((i=0; i<HOSTS; i++)); do aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 && done_n=$((done_n+1)); done
     echo "done_hosts=$done_n/$HOSTS"
-    # a state file of an earlier launch may carry a rate below the registered 0.357: count at least that, and never refuse, because a refusal would also stop the teardown below
-    awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || HOURLY_USD=0.357
-    scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$(date +%s)" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
+    [ $unreadable = 0 ] || { echo "state: START or HOSTS is not usable: counted as over budget"; echo "budget hit: tearing down"; teardown; exit 3; }
+    scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$now_s" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
-    load_state; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
+    load_state; check HOSTS '[1-9][0-9]{0,5}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
     echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"
     for ((i=0; i<HOSTS; i++)); do

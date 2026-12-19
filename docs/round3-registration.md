@@ -385,6 +385,7 @@ every claim allowed with A7 was allowed without it.
 - **Registered numbers for `ROUND=cmp`: `HOSTS` 3 and `BUDGET_USD` 20.** These are the registered values of this round, written as
   numbers here, not a deviation from it, so the "Deviation line" point above no longer applies to them; it still applies to
   any other value that differs from what this page registers.
+- **Registered budget for rounds 3, 4 and 5: `BUDGET_USD` 15; the launcher also refuses any budget above 50 in every round, and no deviation line lifts that ceiling.**
 - **How the A/A contrasts are scored (a decision the root manager made on Ahmed's behalf on 2026-12-18, under his standing order).**
   The two A/A contrasts (`compio-aa` against `compio-base`, `smol-aa` against `smol-base`) are in a second trials-format file,
   `configs/comparison/aa.trials`, which holds the two bases, the two twins and the 2 contrasts. It is scored by its own run of
@@ -402,6 +403,36 @@ every claim allowed with A7 was allowed without it.
   A6. Next to it, one exploratory pass of known ring flags (SQPOLL, DEFER_TASKRUN, COOP_TASKRUN, ring size, registered buffers) runs
   alongside the comparison. It is labelled exploratory and is never ranked, never in a Holm family and never in a claim. Its trials
   file comes in a later PR.
+
+## Amendment A10: a second, tuned comparison (cmp2), decided by Ahmed on 2026-12-19, written before any cmp result was read
+Written before any A10 run exists and before any result of cmp was opened. Everything under A10 is exploratory, with one exception:
+cmp2, the only place where A10 makes a claim. Ahmed's direction: "push every runtime to be as fast as possible", and the aim is that
+"someone needs to read this and be like, holy shit".
+
+- **Who and when.** Decided by Ahmed on 2026-12-19: no runtime stops early; each is pushed for large factors with the levers listed
+  in the plan (`projects/article-2/plan-big-factors-2026-12-19.md`, section 2, in the workspace repo, not this one). This includes compio (stopped by the rule after round 4) and raw io_uring.
+- **Defaults decided on Ahmed's behalf on 2026-12-19**, to be raised with him at the next chance:
+  - The $300 cap is not binding. Ahmed said "The budget is not an issue". Per-run guards stay.
+  - No patching of third-party runtimes: only their own settings, flags and public interfaces are changed.
+  - The network echo workload is left for its own later amendment.
+  - The article waits for cmp2.
+- **What stays.** cmp is unchanged: its trials, finals, hosts, tests and claims. `uring-base` stays the untuned reference in cmp (A7).
+  A4 and A7's "never ranked, never in a claim" stay for cmp and are lifted only inside cmp2, where a tuned raw ring and monoio
+  defer_taskrun may be finals.
+- **The lever list is closed**: the table of section 2 of the plan, by id. A lever not on it needs a new amendment before it runs.
+- **Rounds per runtime** (`ROUND=next`, 2 hosts, 10 runs, every file holds the base, the runtime's cmp final and an `-aa` twin of the base):
+  A. each applicable lever alone on the cmp final; B. the levers that beat the twin's floor together, and each left out once;
+  C. halfway neighbours of every numeric value (spin length, interval); D. the candidate final with its twin, plus arm H screening of that final.
+- **Stopping, registered now**: a runtime stops when every lever listed for it has run and a round gives no trial that beats the best
+  by more than that round's same-run twin floor (`max(r, 1/r, hi, 1/lo)`, as A7). Not before round D.
+- **Status of every number**: exploratory. Only cmp2 makes an A10 claim. cmp2 is registered in its own section before launch: trials =
+  per runtime the cmp final and the A10 final, two twins, `uring-base` and `uring-tuned`; 3 new hosts, 30 runs, same test, Holm family
+  and A7 floor and tie rules as cmp; cross-group pairs never ranked.
+- **Arm H** is never in a P or R ratio. Its claim is "the same final, tuned host against default host", measured as a crossover:
+  4 hosts, half start tuned, half start default.
+- **Costs printed with every win**: CPU use of the trial (spinners, SQ thread), the workloads it makes worse, and for arm H the echo64 price.
+- **Said before the data**: echo64 is expected to give no large factor; P2, P6, H3 may give none at p99; A10 candidates were chosen
+  after four rounds of data.
 
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:

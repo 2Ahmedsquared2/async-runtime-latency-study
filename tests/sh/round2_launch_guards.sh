@@ -203,6 +203,114 @@ reset; echo "i-7 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
 t "status: a state rate above the floor (1 per hour, 20 h) still counts as written" eval '[ $rc = 3 ] && says "budget hit"'
 rm -f "$Q/st/$ID.state"
 
+# ---- status: a state file edited by hand or written before the ceiling. The rate must be a number and the budget is clamped to 50; neither refuses, so the teardown still runs ----
+# 999999 clamps to 50: 0.357 * 150 h = 53.55 is over it. Without the clamp the cap stays 999999 and nothing trips.
+st() { printf 'RUN_ID=%s\nSTART=%s\nHOSTS=1\n%sBUDGET_USD=%s\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$1" "$2" "$3" > "$Q/st/$ID.state"; }
+tripped() { [ $rc = 3 ] && says "budget hit" && says "^terminated $ID" && ! grep -q " $ID\$" "$Q/live"; }
+once() { [ "$(grep -c "^terminated $ID" "$Q/out")" = 1 ] && [ "$(grep -c "terminate-instances" "$Q/aws.log")" = 1 ]; }
+ID=art2-r1-8-8
+st $((now-150*3600)) "HOURLY_USD=0.357
+" 999999
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state budget of 999999, 150 h in, is clamped to 50 and tears the run down once" eval 'tripped && once'
+st $((now-50*3600)) "HOURLY_USD=abc
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state rate of abc is counted as 0.357, 50 h in, and tears the run down once" eval 'tripped && once'
+st $((now-50*3600)) "" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a state with no rate line is counted as 0.357, 50 h in, and tears the run down once" eval 'tripped && once'
+# the ordinary states are unchanged
+st $((now-30*3600)) "HOURLY_USD=0.357
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: an ordinary state under its budget is left alone" eval '[ $rc = 0 ] && says "^done_hosts=0/1" && grep -q " $ID\$" "$Q/live"'
+st $((now-50*3600)) "HOURLY_USD=0.357
+" 15
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: an ordinary state over its budget tears down" eval 'tripped'
+st $((now-30*3600)) "HOURLY_USD=0.357
+" 50
+reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r
+t "status: a budget of exactly 50 is not clamped further (30 h = 10.71, left alone)" eval '[ $rc = 0 ] && grep -q " $ID\$" "$Q/live"'
+rm -f "$Q/st/$ID.state"
+
+# ---- status and collect read the state file as data: a value is never run, only its own key is read, and a value that does not read as it should counts toward the teardown ----
+# sf: the state text, with START as a whole line (or none), then HOSTS, the rate and the budget as typed (quotes and blanks included), then more lines.
+sf() { printf 'RUN_ID=%s\n%sHOSTS=%s\nHOURLY_USD=%s\nBUDGET_USD=%s\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n%s' "$ID" "$1" "$2" "$3" "$4" "$5" > "$Q/st/$ID.state"; }
+go() { reset; echo "i-8 $ID" >> "$Q/live"; run status RUN_ID=$ID AWS_REGION=r; }
+H=3600; ID=art2-r1-9-9
+sf "START=$((now-45*H))
+" 1 0.357 "' 15'" ""; go
+t "state: a budget of ' 15' (blank inside the quotes) at 45 h is read as 15 and tears down once, as on main" eval 'tripped && once'
+sf "START=$((now-20*H))
+" 1 "'1.0 '" 15 ""; go
+t "state: a rate of '1.0 ' at 20 h with budget 15 is read as 1.0 and tears down once, as on main" eval 'tripped && once'
+sf "START=$((now-50*H))
+" 1 '$(touch '"$Q"'/X)' 15 ""; go
+t "state: HOURLY_USD=\$(touch X) runs nothing, counts 0.357 and tears down once" eval '[ ! -e "$Q/X" ] && tripped && once'
+sf "START=$((now-50*H))
+" 1 0.357 15 "BUDGET_USD=\`touch $Q/X\`
+touch $Q/X
+HOURLY_USD=0.357 touch $Q/X
+"; go
+t "state: a backtick value, a bare command and a prefixed command run nothing, and the run is torn down once" eval '[ ! -e "$Q/X" ] && tripped && once'
+sf "START=$((now-50*H))
+" 'a[$(touch '"$Q"'/X)]' 0.357 15 ""; go
+t "state: a HOSTS value that is arithmetic with a command runs nothing and tears down once" eval '[ ! -e "$Q/X" ] && tripped && once'
+sf "START=$((now-50*H))
+" 1 0.357 15 "false
+"; go
+t "state: a line 'false' does not stop status, the run is torn down once" eval 'tripped && once'
+sf "START=$((now-50*H))
+" 1 0.357 15 "exit 0
+"; go
+t "state: a line 'exit 0' does not end status early, the run is torn down once" eval 'tripped && once'
+sf "START=$((now-50*H))
+" 1 0.357 15 "teardown() { echo fake; }
+PATH=/nonexistent
+"; go
+t "state: a function and a PATH line change nothing, the real teardown runs once" eval 'tripped && once'
+sf "START=$((now-50*H))
+" 1 0.357 15 "RUN_ID=art2-r2-1700000000-11
+"; go
+t "state: a RUN_ID line for another run is refused (rc 64), and nothing is terminated, neither run" eval '[ $rc = 64 ] && ! grep -q terminate-instances "$Q/aws.log" && grep -q " $ID\$" "$Q/live" && grep -q " art2-r2-1700000000-11\$" "$Q/live"'
+sf "" 1 0.357 15 ""; go
+t "state: no START line trips the guard and tears down once" eval 'tripped && once'
+sf "START=abc
+" 1 0.357 15 ""; go
+t "state: a START that is not a number tears down once" eval 'tripped && once'
+sf "START=$((now+30*H))
+" 1 0.357 15 ""; go
+t "state: a START in the future tears down once" eval 'tripped && once'
+for h in 0 0.5 -1 ''; do
+  sf "START=$((now-5*H))
+" "$h" 0.357 15 ""; go
+  t "state: HOSTS='$h' is not a positive integer and tears down once" eval 'tripped && once'
+done
+sf "START=$((now-5*H))
+" 1 0.357 'abc' ""; go
+t "state: a budget that is not a number counts as 0 and tears down once" eval 'tripped && once'
+sf "START=$((now-45*H))
+" 1 0.357 50 "BUDGET_USD=15
+"; go
+t "state: a repeated key is read as its last line (budget 15 at 45 h trips; 50 would not)" eval 'tripped && once'
+# A line that is missing is not a key with a default: status runs with HOSTS=1 and BUDGET_USD=15 set by the launcher's own defaults, and must not count them.
+printf 'RUN_ID=%s\nSTART=%s\nHOURLY_USD=0.357\nBUDGET_USD=20\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$((now-20*H))" > "$Q/st/$ID.state"
+reset; for i in 8 9 10; do echo "i-$i $ID" >> "$Q/live"; done; run status RUN_ID=$ID AWS_REGION=r
+t "state: no HOSTS line, 3 live hosts at 20 h (21.42 against a cap of 20), trips the guard and terminates each host once" eval 'tripped && [ "$(grep -c "^terminated $ID" "$Q/out")" = 1 ] && [ "$(grep -c "terminate-instances" "$Q/aws.log")" = 3 ] && ! grep -q "^done_hosts=0/1" "$Q/out"'
+printf 'RUN_ID=%s\nSTART=%s\nHOSTS=1\nHOURLY_USD=0.357\nRESULTS_BUCKET=b\nROUND=1\nPHASES=1\n' "$ID" "$((now-5*H))" > "$Q/st/$ID.state"
+go
+t "state: no BUDGET_USD line counts as a budget of 0 and tears down once" eval 'tripped && once'
+sf "START=$((now-30*H))
+" 1 "'0.357'" "'15'" "# a comment
+
+  RESULTS_BUCKET=b
+"; go
+t "state: the quoted values the launcher writes, with a comment and a blank line, behave as on main (30 h, left alone)" eval '[ $rc = 0 ] && says "^done_hosts=0/1" && grep -q " $ID\$" "$Q/live"'
+# collect on a real state file is covered by round2_host_failures.sh (its state files go through this same load_state)
+rm -f "$Q/st/$ID.state"
+
 # ---- B12: only a run-id this launcher writes reaches the filter ----
 for r in '*' 'art2-r2-*' 'art2-r2-170000000?-11' 'art2-r2-1-1,art2-r2-1700000000-11' 'art2-r5-1-1' 'art2-cmp-1-1' 'art2-rcmp-*' 'art2-rcmp-1-1,art2-rcmp-2-2' 'art2-rcmp-1' 'r' $'art2-r2-1-1\n*'; do
   reset; run teardown RUN_ID="$r"
