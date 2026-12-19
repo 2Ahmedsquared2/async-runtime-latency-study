@@ -82,7 +82,7 @@ pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogra
 }
 async fn with_spinner_glommio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
     let spin = crate::w2::activate_spinner(us);
-    if let Some(s) = spin.clone() { glommio::spawn_local(async move { s.run(|| futures_lite::future::yield_now()).await; }).detach(); }
+    if let Some(s) = spin.clone() { glommio::spawn_local(async move { s.run(futures_lite::future::yield_now).await; }).detach(); }
     let h = body.await;
     crate::w2::deactivate_spinner();
     h

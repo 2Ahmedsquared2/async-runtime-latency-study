@@ -352,7 +352,7 @@ struct TokioSpinner;
 impl TokioSpinner {
     fn start(us: u64) -> Self {
         if let Some(s) = async_runtime_latency::w2::activate_spinner(us) {
-            tokio::spawn(async move { s.run(|| tokio::task::yield_now()).await; });
+            tokio::spawn(async move { s.run(tokio::task::yield_now).await; });
         }
         TokioSpinner
     }
@@ -363,7 +363,7 @@ struct SmolSpinner;
 impl SmolSpinner {
     fn start(us: u64) -> Self {
         if let Some(s) = async_runtime_latency::w2::activate_spinner(us) {
-            smol::spawn(async move { s.run(|| futures_lite::future::yield_now()).await; }).detach();
+            smol::spawn(async move { s.run(futures_lite::future::yield_now).await; }).detach();
         }
         SmolSpinner
     }
