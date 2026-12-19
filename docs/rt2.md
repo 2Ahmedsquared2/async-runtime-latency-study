@@ -44,7 +44,7 @@ Dropping the runtime drops every unfinished future or unread output exactly once
 
 The ready queue is an intrusive FIFO of slot indices. The `next` link lives in the slot. Push and pop are plain writes on the owner thread: no lock, no allocation, no atomic. A `queued` flag stops a double enqueue. The flag is cleared *before* the poll, so a wake that lands during the poll can re-queue the slot (the same lost-wakeup rule as `src/tpc.rs`).
 
-Tokio's current-thread scheduler keeps a LIFO slot for the task that was just woken, plus a local FIFO. `rt2` uses only the FIFO. The spawn workload is one child and one joiner; a LIFO slot is a later knob if spawn lands above the plan's 45 ns floor. The child always goes through the run queue: `spawn` does not poll it, and `JoinHandle` does not poll it either.
+Tokio's current-thread scheduler keeps a LIFO slot for the task that was just woken, plus a local FIFO. `rt2` uses only the FIFO. The spawn workload is one child and one joiner; a LIFO slot is a later knob if spawn lands above the plan's 45 ns floor. `spawn` does not poll the child; it queues it as the `fresh` tail of the run queue (still in FIFO place: any later push moves it into the list first). When the spawner awaits the handle and the child is still that fresh tail, `JoinHandle::poll` claims it and polls it in place, so a spawn plus await never leaves the caller's poll. Nesting of such inline children is capped at 64; deeper ones go through the queue.
 
 ## Wakers
 
@@ -94,7 +94,7 @@ Pinning (`pin_core`) uses `core_affinity`, already a dependency. A failed pin re
 
 ## What this step does not do
 
-There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring, and no TSC deadline. `fanout64` and `uneven` stay refused.
+There is no work stealing, no `Send` bound on spawned futures, no LIFO slot beyond the fresh tail described above, no io_uring, and no TSC deadline. `fanout64` and `uneven` stay refused.
 
 ## References
 
