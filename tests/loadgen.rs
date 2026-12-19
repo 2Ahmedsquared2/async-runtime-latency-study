@@ -1,0 +1,180 @@
+//! Open-loop load generator: fixed schedule, latency from the intended send time, lag check.
+use async_runtime_latency::loadgen::{intended_offset_ns, lag_ok, run_step, Config};
+use async_runtime_latency::workloads::hist;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+const MS: u64 = 1_000_000;
+
+/// Echo server on plain threads, one per connection. It stops reading for `len` starting `at` after
+/// it came up (a server that freezes), then carries on.
+fn echo_server(msg_len: usize, stall: Option<(Duration, Duration)>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let up = Instant::now();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                loop {
+                    if let Some((at, len)) = stall {
+                        let t = up.elapsed();
+                        if t >= at && t < at + len { std::thread::sleep(at + len - t); }
+                    }
+                    if s.read_exact(&mut buf).is_err() || s.write_all(&buf).is_err() { break; }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn cfg(rate: u64, measure_ms: u64) -> Config {
+    let mut c = Config::new(rate, Duration::from_millis(100), Duration::from_millis(measure_ms));
+    c.conns = 4;
+    c
+}
+
+#[test]
+fn schedule_is_fixed_and_independent_of_when_sends_happen() {
+    // 1000 ops/s: exactly 1 ms apart from the first intended time, however late any send was.
+    for i in 0..5000u64 { assert_eq!(intended_offset_ns(i, 1000, None), i * MS); }
+    // A rate that does not divide 1e9 does not drift: the i-th time is floor(i * 1e9 / rate).
+    assert_eq!(intended_offset_ns(3_000_000, 3, None), 1_000_000_000_000_000);
+    assert_eq!(intended_offset_ns(2, 3, None), 666_666_666);
+    // No catch-up burst: no two consecutive intended times are closer than the period (less rounding).
+    for i in 0..10_000u64 { assert!(intended_offset_ns(i + 1, 7919, None) - intended_offset_ns(i, 7919, None) >= 126_278); }
+}
+
+#[test]
+fn burst_mode_releases_each_window_at_its_start() {
+    let w = Some(Duration::from_millis(10));
+    // 1000 ops/s, 10 ms windows: ops 0..9 at 0, ops 10..19 at 10 ms.
+    for i in 0..10 { assert_eq!(intended_offset_ns(i, 1000, w), 0); }
+    for i in 10..20 { assert_eq!(intended_offset_ns(i, 1000, w), 10 * MS); }
+    assert_eq!(intended_offset_ns(25, 1000, w), 20 * MS);
+}
+
+#[test]
+fn lag_check_rule() {
+    let mut h = hist();
+    for _ in 0..1000 { h.record(5_000).unwrap(); }
+    assert!(lag_ok(&h, 50_000));
+    for _ in 0..30 { h.record(2 * MS).unwrap(); } // about 3% of samples 2 ms late: p99 is over the limit
+    assert!(!lag_ok(&h, 50_000));
+    assert!(!lag_ok(&hist(), 50_000), "a step with no samples is not valid");
+}
+
+#[test]
+fn null_server_achieves_the_offered_rate_and_is_valid() {
+    let addr = echo_server(64, None);
+    let mut c = cfg(5000, 1000);
+    c.msg_len = 64;
+    let r = run_step(addr, &c).unwrap();
+    assert_eq!(r.sent, r.received, "nothing lost");
+    assert_eq!(r.corrected.len(), 5000);
+    assert!((r.achieved_rate - 5000.0).abs() / 5000.0 < 0.005, "achieved {}", r.achieved_rate);
+    assert!(!r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
+    assert!(r.corrected.value_at_quantile(0.99) < 5 * MS);
+}
+
+#[test]
+fn server_stall_shows_in_corrected_p99_and_a_closed_loop_client_misses_it() {
+    let stall = Some((Duration::from_millis(500), Duration::from_millis(100)));
+    let mut c = cfg(2000, 1000);
+    c.msg_len = 16;
+    let r = run_step(echo_server(16, stall), &c).unwrap();
+    let p99 = r.corrected.value_at_quantile(0.99);
+    assert!(p99 >= 70 * MS && p99 <= 160 * MS, "corrected p99 {} ms", p99 / MS);
+
+    // The same stall seen by a closed-loop client (one request at a time): one slow sample, p99 stays low.
+    let mut s = TcpStream::connect(echo_server(16, stall)).unwrap();
+    s.set_nodelay(true).unwrap();
+    let (mut h, start, mut b) = (hist(), Instant::now(), [0u8; 16]);
+    while start.elapsed() < Duration::from_millis(1200) {
+        let t = Instant::now();
+        s.write_all(&b).unwrap();
+        s.read_exact(&mut b).unwrap();
+        h.record(t.elapsed().as_nanos() as u64 + 1).unwrap();
+    }
+    assert!(h.max() >= 70 * MS, "the stall did reach the closed-loop client");
+    assert!(h.value_at_quantile(0.99) < 5 * MS, "closed loop hides it: p99 {} ms", h.value_at_quantile(0.99) / MS);
+}
+
+#[test]
+fn blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag() {
+    // 64 KiB messages at 500/s fill the socket buffers while the server is frozen for 600 ms, so the
+    // sender blocks in write. Corrected counts from the schedule; uncorrected from the actual send.
+    let stall = Some((Duration::from_millis(300), Duration::from_millis(600)));
+    let mut c = cfg(500, 1500);
+    c.conns = 1;
+    c.msg_len = 65536;
+    let r = run_step(echo_server(65536, stall), &c).unwrap();
+    // Requests written into the socket buffers before it filled wait out the stall in both histograms (the
+    // top 10%); those that were blocked count only in corrected. Measured: p80 corrected ~300 ms, uncorrected ~4 ms.
+    let (cp, up) = (r.corrected.value_at_quantile(0.8), r.uncorrected.value_at_quantile(0.8));
+    assert!(cp >= 200 * MS, "corrected p80 {} ms", cp / MS);
+    assert!(up * 4 < cp, "uncorrected p80 {} ms vs corrected {} ms", up / MS, cp / MS);
+    assert!(!r.gen_invalid, "time blocked on a full socket is not generator lag");
+}
+
+#[test]
+fn starved_generator_is_invalid() {
+    // 3 million ops/s cannot be sent by one thread: it falls behind its own schedule.
+    let mut c = cfg(3_000_000, 100);
+    c.msg_len = 16;
+    c.warmup = Duration::from_millis(10);
+    c.drain = Duration::from_secs(20);
+    let r = run_step(echo_server(16, None), &c).unwrap();
+    assert!(r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
+}
+
+fn unbase64(s: &str) -> Vec<u8> {
+    let val = |c: u8| match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62, b'/' => 63, _ => panic!("bad base64") };
+    let mut out = Vec::new();
+    for q in s.as_bytes().chunks(4) {
+        let pad = q.iter().filter(|&&c| c == b'=').count();
+        let n = q.iter().take(4 - pad).fold(0u32, |a, &c| a << 6 | val(c) as u32) << (6 * pad);
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    out
+}
+
+#[test]
+fn record_carries_v2_histograms_and_the_achieved_rate() {
+    let mut c = cfg(2000, 500);
+    c.msg_len = 16;
+    let r = run_step(echo_server(16, None), &c).unwrap();
+    let rec = r.record("test", "echo16r");
+    assert_eq!(rec.achieved_rate, r.achieved_rate);
+    assert_eq!(rec.offered_rate, 2000.0);
+    assert_eq!(rec.gen_invalid, r.gen_invalid);
+    for (out, h) in [(&rec.corrected, &r.corrected), (&rec.uncorrected, &r.uncorrected), (&rec.lag, &r.lag)] {
+        let back: hdrhistogram::Histogram<u64> =
+            hdrhistogram::serialization::Deserializer::new().deserialize(&mut &unbase64(&out.hist_base64_v2)[..]).unwrap();
+        assert_eq!(back.len(), h.len());
+        assert_eq!(back.value_at_quantile(0.99), h.value_at_quantile(0.99));
+        assert_eq!(out.count, h.len());
+    }
+}
+
+#[test]
+fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
+    // 10 requests per window share one intended time; the later ones are not "late", only queued behind
+    // their own window. Lag is judged where the window starts.
+    let mut c = cfg(1000, 500);
+    c.msg_len = 16;
+    c.burst_window = Some(Duration::from_millis(10));
+    // Only 50 lag samples exist, so p99 is the single worst one and one preemption of the test thread on a
+    // loaded CI host fails the default 50 us limit. 3 ms keeps what the test is about: window-mates judged as
+    // late would sit near 1 ms to 10 ms behind their window start and are also ruled out by the sample count.
+    c.lag_p99_limit_ns = 3 * MS;
+    let r = run_step(echo_server(16, None), &c).unwrap();
+    assert_eq!(r.sent, r.received);
+    assert!(!r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
+    assert_eq!(r.lag.len(), 50, "one lag sample per measured window");
+}
