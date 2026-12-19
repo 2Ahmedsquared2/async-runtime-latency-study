@@ -313,6 +313,17 @@ the root manager that is pending Ahmed.
   registered here.
 - Rounds 3 and 4 of glommio follow `docs/feedback-rounds.md` (the best round 2 setup by its score rule, then the halfway neighbours of
   its numbers, then the combination), with trials written by hand by that rule and registered here before their run.
+- **Round 3 trials**, `configs/screening-next/glommio-r3.trials`, registered 2026-12-18 after round 2's results were read and before
+  round 3 was launched. The best round 2 setup by the score rule is `glommio-pin3-spin10` (score 0.868: the geometric mean of the p99
+  ratios over the four workloads is 0.857 on host 0 and 0.868 on host 1, and the worse host counts; wake alone is 0.532 and 0.546).
+  Four trials: `glommio-base` (the defaults, no knob set) and three with `pin_core` 3: `glommio-pin3-spin10` (run again, so it is compared with
+  base in the same run), `glommio-pin3-spin5` and `glommio-pin3-spin32`. The two neighbours come from the halfway rule applied to
+  `spin_before_park_us`. The values tried so far are 10, 100 and 1000, and 10 is the lowest, so the neighbour below is half of it: 5.
+  The neighbour above is halfway between 10 and 100 on a log scale: 31.6, rounded up to 32. Three contrasts, each trial against
+  `glommio-base`, over the four workloads, with Holm over the 12 tests on each host. One pass (`aws-glommio-r3`, `TRIAL_GRACE_S=15`,
+  10 runs, spawn wake timer1ms echo64). Round 1's `glommio-spin100` and `glommio-spin1000` never spun: glommio drops the spin unless
+  the executor is bound to a CPU, and round 1 pinned the process from outside with `taskset` (`docs/research-log.md`). So 100 and
+  1000 count as tested by name only; they are not measured spin values.
 The article prints this amendment next to every glommio number of the search.
 
 ## Amendment A7: noise floor, a third host, ties, and no fall back to defaults in the comparison. Approved by Ahmed 2026-12-18 (~21:30Z, three hosts)

@@ -167,10 +167,11 @@ def round_name(trials, pairs=False):
 def opt(a, k, d): return a[a.index(k) + 1] if k in a else d
 
 def main(a):
-    if a and a[-1] in {"--trials", "--workloads", "--out", "--labels"}: sys.exit(f"error: {a[-1]} needs a value")
+    if a and a[-1] in {"--trials", "--workloads", "--out", "--labels", "--only-labels"}: sys.exit(f"error: {a[-1]} needs a value")
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
-    VAL = {"--trials", "--workloads", "--out", "--labels"}; FLAG = {"--allow-mixed-commits"}
+    only = opt(a, "--only-labels", None); only = set(only.split()) if only else None   # ROUND=next: one pass's label, its own trials file
+    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits"}
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
@@ -182,6 +183,7 @@ def main(a):
         miss = [c for c in ("label", "trial", "workload", "rep", "p99_ns", "commit") if c not in (rd.fieldnames or [])]
         if miss: sys.exit(f"error: {f}: missing column(s) {', '.join(miss)}")
         for r in rd:
+            if only is not None and r["label"] not in only: continue
             ln = rd.line_num
             try: x = float(r["p99_ns"])
             except (TypeError, ValueError): x = float("nan")

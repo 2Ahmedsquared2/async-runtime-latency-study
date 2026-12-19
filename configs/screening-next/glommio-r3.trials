@@ -1,0 +1,13 @@
+# glommio round 3 (docs/feedback-rounds.md, "Round 2 to 3"): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 2's best setup is glommio-pin3-spin10 (score 0.868). Its numeric setting spin_before_park_us was 10; already tested by name: 10, 100, 1000.
+# One value below (half of the edge value: 5) and one above (log-halfway of 10 and 100, rounded up: 32). pin_core names a CPU and stays 3.
+# glommio-pin3-spin10 is measured again so that every round-3 ratio has a same-run reference. Exploratory like all glommio search numbers (A6).
+# glommio ignores spin_before_park unless the executor is pinned (glommio 0.9.0 src/executor/mod.rs:1155), so spin alone is not tried.
+# Run with the pass aws-glommio-r3 of configs/screening-next/passes: spawn wake timer1ms echo64, TRIAL_GRACE_S=15, one pass.
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
+glommio-pin3-spin10|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":10}
+glommio-pin3-spin5|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":5}
+glommio-pin3-spin32|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":32}
+# contrast: glommio-pin3-spin10|glommio-base
+# contrast: glommio-pin3-spin5|glommio-base
+# contrast: glommio-pin3-spin32|glommio-base
