@@ -44,7 +44,9 @@ On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker thr
 
 These `ARL_KNOBS` fields apply to `uring-fixed`. Unknown keys and unknown values are refused (exit 2, no record). A kernel refusal of setup, `register_buffers`, or `register_files` is `NOT RUN` with exit 3, the same as the existing uring-fixed path. `uring-fixed` still needs `registered: true|false`.
 
-The run record carries `uring_probe.flags`, the setup flags that were on the ring, and `uring_probe.sqpoll`. Flags that io-uring 0.6.4 `Parameters` exposes (`sqpoll`, `single_issuer`) come from the params the kernel returned. `coop_taskrun`, `defer_taskrun` and `sq_thread_cpu` are listed after a successful setup that requested them: that crate version does not expose those bits, and the kernel returns `EINVAL` for a flag it does not accept. `enters_per_rt` is the number of `io_uring_enter` calls in the measured section divided by the measured round-trip count.
+The run record carries `uring_probe.flags`, the setup flags that were on the ring, and `uring_probe.sqpoll`. Flags that io-uring 0.6.4 `Parameters` exposes (`sqpoll`, `single_issuer`) come from the params the kernel returned. `coop_taskrun`, `defer_taskrun`, `sq_thread_cpu`, `registered_files` and `linked` are listed under `uring_probe.requested`: that crate version does not expose those bits. `enters_per_rt` is the number of `io_uring_enter` calls in the measured section divided by the measured round-trip count.
+
+W3 adds `uring_probe` and `enters_per_rt` to uring-fixed records, and `requested` to monoio and compio probes. The default path makes the same kernel calls as main, but the record is not text-identical, so cmp base records must not be compared as text with W3 records.
 
 ## `coop_taskrun` = `true`
 
