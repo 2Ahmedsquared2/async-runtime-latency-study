@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt
 METRICS = ("p50", "p99", "p999", "max")
 PALETTE = {"tokio-mt": "#1b9e77", "tokio-ct": "#d95f02", "smol": "#7570b3",
            "monoio": "#e7298a", "compio": "#66a61e", "glommio": "#e6ab02"}
+CONTROLS = {"floor"}  # never ranked; shown only as a labelled reference
 
 MIN_P999 = 100000  # as round1_percentiles.py and round2_analysis.py
 SAME = {"_label": "label", "_host": "host", "version": "version", "commit": "commit", "host": "machine", "measure_s": "measure window (s)"}
@@ -106,7 +107,8 @@ def colors(rts):
 
 def figures(s, out):
     cells = list(s.values()); ph = any(c["placeholder"] for c in cells)
-    wls = sorted({c["workload"] for c in cells}); rts = sorted({c["runtime"] for c in cells}); col = colors(rts)
+    wls = sorted({c["workload"] for c in cells})
+    rts = sorted({c["runtime"] for c in cells if c["runtime"] not in CONTROLS}); col = colors(rts)
     # p99 median + CI per cell, grouped by workload (log scale); one distinct colour per runtime config
     fig, ax = plt.subplots(figsize=(max(8, 2.2 * len(wls)), 5)); w = .8 / max(1, len(rts))
     for i, rt in enumerate(rts):
@@ -117,6 +119,13 @@ def figures(s, out):
             m = c["p99"]; xs.append(j + i * w); ys.append(m["median"] / 1e3)
             el.append((m["median"] - (m["lo"] or m["median"])) / 1e3); eh.append(((m["hi"] or m["median"]) - m["median"]) / 1e3)
         ax.bar(xs, ys, w, yerr=[el, eh], capsize=2, label=rt, color=col[rt])
+    floor_labelled = False
+    for j, wl in enumerate(wls):
+        fc = s.get(("floor", wl))
+        if not fc or "p99" not in fc: continue
+        y = fc["p99"]["median"] / 1e3
+        ax.hlines(y, j - .05, j + .8, colors="k", linestyles="dashed", label=None if floor_labelled else "floor (control)")
+        floor_labelled = True
     ax.set_xticks([j + w * (len(rts) - 1) / 2 for j in range(len(wls))], wls)
     ax.set_yscale("log"); ax.set_ylabel("p99 latency (us), median of runs, 95% CI")
     ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1))
@@ -130,6 +139,9 @@ def figures(s, out):
             c = s.get((rt, wl))
             if not c: continue
             ax.plot(range(len(METRICS)), [c[m]["median"] / 1e3 if m in c else None for m in METRICS], "o-", label=rt, color=col[rt])
+        fc = s.get(("floor", wl))
+        if fc:
+            ax.plot(range(len(METRICS)), [fc[m]["median"] / 1e3 if m in fc else None for m in METRICS], "k--", label="floor (control)")
         ax.set_xticks(range(len(METRICS)), [{"p50":"p50","p99":"p99","p999":"p99.9","max":"max"}.get(m, m) for m in METRICS]); ax.set_yscale("log")
         ax.set_title(wl, fontsize=10); ax.set_ylabel("latency (us)"); stamp(ax, ph, 14)
     for k in range(len(wls), nr * nc): axs[k // nc][k % nc].axis("off")
@@ -137,30 +149,37 @@ def figures(s, out):
     fig.legend(h, l, fontsize=8, loc="center left", bbox_to_anchor=(1.0, .5))
     fig.tight_layout(); fig.savefig(os.path.join(out, "percentile_ladder.png"), dpi=150, bbox_inches="tight"); plt.close(fig)
     # run-to-run spread of p99: one panel per workload, one row per runtime config, each dot = one run
-    fig, axs = plt.subplots(1, len(wls), figsize=(3.4 * len(wls), .32 * len(rts) + 1.5), squeeze=False, sharey=True)
+    fig, axs = plt.subplots(1, len(wls), figsize=(3.4 * len(wls), .32 * max(1, len(rts)) + 1.5), squeeze=False, sharey=True)
     for ax, wl in zip(axs[0], wls):
         for i, rt in enumerate(rts):
             v = [x / 1e3 for x in s.get((rt, wl), {}).get("p99", {}).get("runs", [])]
             ax.scatter(v, [i] * len(v), s=12, color=col[rt], alpha=.7)
+        fc = s.get(("floor", wl))
+        if fc and "p99" in fc:
+            ax.axhline(fc["p99"]["median"] / 1e3, color="k", ls="--", lw=.8, label="floor (control)")
+            ax.legend(fontsize=7, loc="upper right")
         ax.set_xscale("log"); ax.xaxis.set_major_locator(matplotlib.ticker.LogLocator(subs=(1, 2, 5))); ax.xaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%g")); ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter()); ax.set_title(wl, fontsize=10); ax.set_xlabel("p99 per run (us)"); stamp(ax, ph, 12)
-    axs[0][0].set_yticks(range(len(rts)), rts, fontsize=8); axs[0][0].invert_yaxis()
+    if rts: axs[0][0].set_yticks(range(len(rts)), rts, fontsize=8); axs[0][0].invert_yaxis()
     fig.tight_layout(); fig.savefig(os.path.join(out, "run_spread.png"), dpi=150); plt.close(fig)
 
 def write(s, out, final_reps, source=""):
     cells = list(s.values())
     json.dump({"final_reps": final_reps, "cells": cells}, open(os.path.join(out, "summary.json"), "w"), indent=1)
     L = [f"# Article 2 summary\n", f"Cells with fewer than {final_reps} runs are **PLACEHOLDER** (pipeline check, not a result).{source}\n",
-         "| runtime | workload | runs | status | p50 us [CI] | p99 us [CI] | p99.9 us [CI] |", "|---|---|---|---|---|---|---|"]
+         "| runtime | workload | runs | status | p50 us [CI] | p99 us [CI] | p99.9 us [CI] | floor p99 us (control) |", "|---|---|---|---|---|---|---|---|"]
     for c in cells:
+        if c["runtime"] in CONTROLS: continue
         f = lambda m: f"{us(c[m]['median'])} [{us(c[m]['lo'])}, {us(c[m]['hi'])}]" if m in c else "n/a (count<100000)" if c.get(f"{m}_low_samples") else "n/a"
-        L.append(f"| {c['runtime']} | {c['workload']} | {c['n']} | {'PLACEHOLDER' if c['placeholder'] else 'final'} | {f('p50')} | {f('p99')} | {f('p999')} |")
+        fc = s.get(("floor", c["workload"]))
+        floor = us(fc["p99"]["median"]) if fc and "p99" in fc else "n/a"
+        L.append(f"| {c['runtime']} | {c['workload']} | {c['n']} | {'PLACEHOLDER' if c['placeholder'] else 'final'} | {f('p50')} | {f('p99')} | {f('p999')} | {floor} |")
     open(os.path.join(out, "summary.md"), "w").write("\n".join(L) + "\n")
 
 def knob_deltas(s):
     """Round-1 screening: each <rt>-<knob> trial vs <rt>-base on the same workload, % change of median p99."""
     out = []
     for (t, wl), c in s.items():
-        if "-" not in t or t.endswith("-base") or "p99" not in c: continue
+        if t in CONTROLS or "-" not in t or t.endswith("-base") or "p99" not in c: continue
         b = s.get((t.split("-")[0] + "-base", wl))
         if not b or "p99" not in b: continue
         bm, km = b["p99"]["median"], c["p99"]["median"]
@@ -177,6 +196,7 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
     import round2_verdict as v
     one_population(rows); g = {}
     for r in rows:
+        if r["runtime"] in CONTROLS: continue
         if "p99" in r and r["p99"] > 0: g.setdefault((r["runtime"], r["workload"]), []).append(float(r["p99"]))
     fam = {}
     for (t, wl), a in g.items():
