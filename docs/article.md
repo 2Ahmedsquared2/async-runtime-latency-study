@@ -346,6 +346,14 @@ Conflicts between sources:
 3. **Round 4 for every runtime.** A9 quotes Ahmed as "each goes to round 4" (reg:410), and progress:184 records "his order: every
    runtime to round 4". The A9 outcome stops tokio and smol at round 3 under the maker's rule (reg:529-533). A10 then says no runtime
    stops early (reg:467), which reopens them under cmp2.
+Ahmed settled conflicts 1 to 3 in chat on 2026-12-19:
+1. Raw io_uring as the untuned floor was the root manager's decision, not his. He left it to the root manager, who keeps it.
+   `configs/screening-next/finals.md`:8 still says "Ahmed": that file is hashed into the comparison run's inputs, so it is left as
+   committed and corrected here and in the registration.
+2. A8 is approved by Ahmed ("Yeah, sure, I approve").
+3. Tokio and smol get a fourth round if it can make them faster. The root manager runs it as A10 Round A: the cmp final plus
+   each W2 lever, the levers none of the first three rounds had.
+
 4. **How many benches showed the layout effect.** This draft names one run (`art2-r2-1797656648-3452`). `docs/mini-runtime.md` on
    `a2-mini-knob-v2` speaks of two benches at 3 to 4% and three later ones at about 3%, without run ids.
 
