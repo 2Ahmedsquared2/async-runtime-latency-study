@@ -122,8 +122,8 @@ page=$R/docs/round3-registration.md
 no_host() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF -- "$1" "$Q/err"; }
 save() { g add .; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; SHA=$(g rev-parse HEAD); }
 reset; launch ROUND=5 SEED=40 HOSTS=3; t "launch: refuses a deviation that the registration does not name" no_host "REFUSED: docs/round3-registration.md does not name this"
-# the hourly rate sets the deadline (MAX_RUN_MIN) and the budget guard: a lower one than $0.357 runs for days, so it is a registered number too
-for r in 3 4 5 cmp; do for h in 0.05 0.1 1; do
+# the hourly rate sets the deadline (MAX_RUN_MIN) and the budget guard: a higher one than $0.357 is a registered number too (a lower one is refused, see the end)
+for r in 3 4 5 cmp; do for h in 0.5 1; do
   reset; run plan ROUND=$r HOURLY_USD=$h
   t "plan $r: HOURLY_USD=$h is named a deviation" grep -qxF "DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)" "$Q/err"
   reset; launch ROUND=$r HOURLY_USD=$h; t "launch $r: HOURLY_USD=$h is refused before any aws call" no_host "REFUSED: docs/round3-registration.md does not name this: DEVIATION from the registration, round $r: HOURLY_USD=$h (registered: 0.357)"
@@ -254,6 +254,20 @@ for r in 3 4 5 cmp; do for h in 0.05 0.357; do
   reset; launch ROUND=$r INSTANCE_TYPE=c7i.8xlarge HOURLY_USD=$h; t "launch $r: a named type deviation with HOURLY_USD=$h is still refused, nothing started" no_type
 done; done
 reset; launch ROUND=5; t "launch 5: the default type still launches with the type deviation on the page" eval '[ $rc = 0 ]'
+
+# a rate deviation may only go up: a lower rate stretches the deadline and the budget guard (0.000001: the guard never trips), so no page can name it.
+# The page names 0.05 for round 5 and cmp, and 0.5 (a rise) for both; the low rate is refused before any aws call, the rise launches.
+for r in 5 cmp; do echo "DEVIATION from the registration, round $r: HOURLY_USD=0.05 (registered: 0.357)" >> "$page"; echo "DEVIATION from the registration, round $r: HOURLY_USD=0.5 (registered: 0.357)" >> "$page"; done; save "rate deviations named"
+no_low() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ -z "$(ls "$Q" "$Q/st" | grep -E "^ud-|[.]state\$")" ] && grep -qF "HOURLY_USD=$1 is below the registered 0.357" "$Q/err"; }
+for r in 5 cmp; do
+  reset; launch ROUND=$r HOURLY_USD=0.05; t "launch $r: HOURLY_USD=0.05 named by the page is refused, nothing started" no_low 0.05
+  reset; launch ROUND=$r HOURLY_USD=0.5; t "launch $r: HOURLY_USD=0.5 named by the page is still a deviation that launches" eval '[ $rc = 0 ] && grep -qx "HOURLY_USD='"'0.5'"'" "$Q/st/$(run_id_of_launch).state"'
+done
+for r in 3 4 5 cmp; do for h in 0 0.000001 0.3569; do
+  reset; run plan ROUND=$r HOURLY_USD=$h; t "plan $r: HOURLY_USD=$h is refused" no_low $h
+  reset; launch ROUND=$r HOURLY_USD=$h; t "launch $r: HOURLY_USD=$h is refused, nothing started" no_low $h
+done; done
+reset; launch ROUND=5; t "launch 5: the default rate still launches with the low rate on the page" eval '[ $rc = 0 ] && grep -qx "HOURLY_USD='"'0.357'"'" "$Q/st/$(run_id_of_launch).state"'
 
 # ---- a collected run is not offered to git ----
 for f in round1/art2-r1-1-1 round2/art2-r2-1-1 round3/art2-r3-1-1 round4/art2-r4-1-1 round5/art2-r5-1-1 comparison/art2-rcmp-1-1; do
