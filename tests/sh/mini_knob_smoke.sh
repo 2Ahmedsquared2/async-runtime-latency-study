@@ -2,13 +2,17 @@
 # mini-knob smoke: the base ("{}") and every single switch must run every workload and say so in the
 # output JSON. A switch that is accepted but not recorded would measure the base under another name,
 # so a missing record fails as hard as a non-zero exit. Linux only for the switches (epoll, timerfd,
-# epoll_pwait2); on the gate host this runs after `cargo build --release`.
+# epoll_pwait2). The default release binary leaves mini-knob out, so with no binary argument this
+# script builds with `--features mini-knob`.
 # Timer slack is W1's ARL_TIMERSLACK_NS, not a mini-knob switch.
 #
 # usage: tests/sh/mini_knob_smoke.sh [binary]      (or BIN=...; default target/release/async-runtime-latency)
 #   WARMUP_S (0.1), MEASURE_S (0.2), WORKLOADS ("spawn wake timer1ms echo64"), PIN_CORE (3; 1 on a host with fewer than 4 CPUs)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [ -z "${1:-}" ] && [ -z "${BIN:-}" ]; then
+  cargo build --release --locked --features mini-knob
+fi
 bin="${1:-${BIN:-target/release/async-runtime-latency}}"
 [ -f "$bin" ] && [ -x "$bin" ] || { echo "mini_knob_smoke: no executable binary at $bin" >&2; exit 2; }
 warm="${WARMUP_S:-0.1}"; meas="${MEASURE_S:-0.2}"

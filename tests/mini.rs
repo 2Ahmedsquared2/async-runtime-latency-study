@@ -3,6 +3,25 @@ use async_runtime_latency::mini::{self, Config};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+/// Default build leaves `mini-knob` out, so the runtime name is refused.
+#[cfg(not(feature = "mini-knob"))]
+#[test]
+fn default_binary_refuses_mini_knob() {
+    let out = std::env::temp_dir().join(format!("mini-knob-refused-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args(["mini-knob", "spawn", "0.02", "0.05", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(
+        err.contains("mini-knob needs a build with --features mini-knob"),
+        "stderr: {err}"
+    );
+    assert!(!out.exists(), "refused run must not write {}", out.display());
+}
+
 fn rt(step: u8) -> mini::Runtime { mini::Runtime::new(Config::step(step, 1)) }
 
 #[test]
@@ -139,18 +158,22 @@ fn mini_rs_matches_main() {
 }
 
 // ---- mini-knob: each mechanism as its own switch (ARL_KNOBS, docs/mini-runtime.md) ----
+// These cases need `--features mini-knob`; the default build does not compile the copy.
 
+#[cfg(feature = "mini-knob")]
 fn knob(raw: &str) -> async_runtime_latency::mini_knob::Runtime {
     async_runtime_latency::mini_knob::Runtime::try_new(async_runtime_latency::mini_knob::Config::knobs(raw).unwrap()).unwrap()
 }
 
 /// Sleep 100 us on a runtime and return how long it took, best of `n`.
+#[cfg(feature = "mini-knob")]
 fn best_100us_sleep(r: &async_runtime_latency::mini_knob::Runtime, n: usize) -> Duration {
     r.block_on(async { let mut best = Duration::MAX;
         for _ in 0..n { let t = Instant::now(); async_runtime_latency::mini_knob::sleep(Duration::from_micros(100)).await; best = best.min(t.elapsed()); }
         best })
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_empty_is_the_base() {
     let c = async_runtime_latency::mini_knob::Config::knobs("{}").unwrap();
@@ -158,6 +181,7 @@ fn knob_empty_is_the_base() {
     assert_eq!(c.tuning, Default::default());
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_unknown_key_or_value_is_refused() {
     assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"driver":"uring"}"#).is_err());
@@ -165,12 +189,14 @@ fn knob_unknown_key_or_value_is_refused() {
     assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"timer_slack_ns":1}"#).is_err());
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_base_rounds_a_100us_sleep_up_to_the_millisecond() {
     let late = best_100us_sleep(&knob("{}"), 5);
     assert!(late >= Duration::from_micros(900), "base parks with a whole-millisecond timeout, got {late:?}");
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_pwait2_and_timerfd_wake_a_100us_sleep_in_under_a_millisecond() {
     for t in ["pwait2", "timerfd"] {
@@ -181,6 +207,7 @@ fn knob_pwait2_and_timerfd_wake_a_100us_sleep_in_under_a_millisecond() {
     }
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_timerfd_and_pwait2_keep_timers_in_deadline_order() {
     for t in ["pwait2", "timerfd"] {
@@ -194,6 +221,7 @@ fn knob_timerfd_and_pwait2_keep_timers_in_deadline_order() {
     }
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_pin_core_pins_the_thread() {
     let r = knob(r#"{"pin_core":1}"#);
@@ -202,11 +230,13 @@ fn knob_pin_core_pins_the_thread() {
 }
 
 /// One task that yields `n` times: the run queue never empties until it ends.
+#[cfg(feature = "mini-knob")]
 async fn yield_n(n: u32) {
     let mut left = n;
     std::future::poll_fn(|cx| { if left == 0 { return std::task::Poll::Ready(()); } left -= 1; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_event_interval_polls_io_once_per_n_task_polls() {
     let run = |raw: &str| { let r = knob(raw); r.block_on(async { async_runtime_latency::mini_knob::spawn(yield_n(1000)).await }); r.stats() };
@@ -215,6 +245,7 @@ fn knob_event_interval_polls_io_once_per_n_task_polls() {
     assert!(ei.io_polls <= ei.polls / 61 + 3, "event_interval 61: {ei:?}");
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_event_interval_acts_under_never_park() {
     // never_park only removes the blocking wait; the interval still decides how often I/O is polled.
@@ -224,6 +255,7 @@ fn knob_event_interval_acts_under_never_park() {
     assert!(s.io_polls <= s.polls / 61 + 3, "{s:?}");
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn probe_failure_maps_missing_syscall_errnos_to_not_run() {
     for errno in [libc::ENOSYS, libc::EPERM, libc::EINVAL] {
@@ -236,6 +268,7 @@ fn probe_failure_maps_missing_syscall_errnos_to_not_run() {
     }
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_event_interval_still_serves_io_while_the_queue_never_empties() {
     with_timeout(20, || knob(r#"{"event_interval":61}"#).block_on(async {
@@ -252,6 +285,7 @@ fn knob_event_interval_still_serves_io_while_the_queue_never_empties() {
     }));
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_spin_catches_a_wake_inside_the_window_without_parking() {
     let r = knob(r#"{"spin_us":200000}"#);
@@ -266,6 +300,7 @@ fn knob_spin_catches_a_wake_inside_the_window_without_parking() {
     assert_eq!(r.stats().blocking_waits, 0, "the wake came inside the spin window");
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_spin_parks_once_the_window_has_passed() {
     let r = knob(r#"{"spin_us":1000}"#);
@@ -280,6 +315,7 @@ fn knob_spin_parks_once_the_window_has_passed() {
     assert!(r.stats().blocking_waits > 0, "40 ms is far past a 1 ms window");
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_cached_wakers_allocates_one_waker_per_slot() {
     let r = knob(r#"{"cached_wakers":true}"#);
@@ -290,6 +326,7 @@ fn knob_cached_wakers_allocates_one_waker_per_slot() {
     assert!(r.stats().waker_allocs >= r.stats().polls);
 }
 
+#[cfg(feature = "mini-knob")]
 #[test]
 fn knob_never_park_never_blocks() {
     let r = knob(r#"{"never_park":true}"#);
