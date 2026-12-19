@@ -34,7 +34,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
-INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}; case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp) ;; *) BUDGET_USD=${BUDGET_USD:-15} ;; esac   # plan and launch of cmp take 20 from `registered` below
+INSTANCE_TYPE=${INSTANCE_TYPE:-c7i.2xlarge}   # another type is refused in every round, rounds 3, 4, 5 and cmp at the "one type, one rate" check in plan and launch below
+case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp) ;; *) BUDGET_USD=${BUDGET_USD:-15} ;; esac   # plan and launch of cmp take 20 from `registered` below
 # A number of the registration: used when NAME is not set, and named (after the checks below) when NAME is set to something else.
 # A launch stops at such a line unless the registration page names it (as_registered).
 DEVIATIONS=""
@@ -44,7 +45,7 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   h=2; [ "$ROUND" != cmp ] || { h=3; registered BUDGET_USD 20; }   # cmp: 3 hosts (the A/A twins), $20 for the ~14.5 h forecast
   registered RUNS $n; registered PHASES 2; registered HOSTS $h; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge
-  registered HOURLY_USD 0.357 ;;   # a hand-typed rate is a DEVIATION line; another type is refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
+  registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
 # next: the passes of configs/screening-next/passes, two hosts and the 30 s timer unless said otherwise
 if [ "${ROUND:-}" = next ]; then HOSTS=${HOSTS:-2}; MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-30}; fi
@@ -237,8 +238,10 @@ case "$VERB" in
       HOURLY_USD=0.357
     fi
     for v in BUDGET_USD HOURLY_USD; do check $v '[0-9]{1,6}([.][0-9]{1,6})?'; done   # awk reads "15 usd" as 15, and both go into the state file
-    # the type and the rate set the cost, the deadline and the budget guard. Rounds 3, 4, 5 and cmp register both (a deviation needs the registration page);
-    # rounds 1, 2 and next have no such page, so any other type or rate is refused, before any aws call
+    # a lower rate than the registered one stretches the deadline (MAX_RUN_MIN) and the budget guard: at 0.000001 the guard never trips. A rate deviation may only go up, in every round, whatever the page says
+    awk -v r="$HOURLY_USD" 'BEGIN{exit !(r>=0.357)}' || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is below the registered 0.357; a lower rate would stretch the deadline and the budget guard" >&2; exit 1; }
+    # the type and the rate set the cost, the deadline and the budget guard. Rounds 3, 4, 5 and cmp refuse another type above and register the rate
+    # (a rate deviation needs the registration page); rounds 1, 2 and next have no such page, so any other type or rate is refused, before any aws call
     case $ROUND in [3-5]|cmp) ;; *)
       [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered c7i.2xlarge" >&2; exit 1; }
       [ "$HOURLY_USD" = 0.357 ] || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is not the registered 0.357" >&2; exit 1; } ;; esac

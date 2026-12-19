@@ -155,6 +155,10 @@ t "B5 another instance type with its rate is refused (one registered type and ra
 for a in "HOURLY_USD=0.05" "ROUND=1 HOURLY_USD=0.05" "ROUND=2 INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357" "ROUND=1 INSTANCE_TYPE=c7i.48xlarge HOURLY_USD=0.357"; do
   reset; run plan $a; t "plan $a: refused, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && says REFUSED && ! says "^PLAN"'
 done
+# a rate below 0.357 stretches the deadline and the budget guard: refused in every round with a plain message, before any aws call (0 was an awk divide by zero, exit 2)
+for r in "" ROUND=1 ROUND=2; do for h in 0 0.000001 0.3569; do
+  reset; run plan $r HOURLY_USD=$h; t "plan $r HOURLY_USD=$h: below the registered rate, refused, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && says "HOURLY_USD=$h is below the registered 0.357" && ! says "^PLAN"'
+done; done
 reset; run plan HOURLY_USD=0.357; t "plan: the registered rate by hand is planned" eval '[ $rc = 0 ] && says "rate=.0.357/h"'
 reset; echo "i-5 art2-r1-5-5" >> "$Q/live"; run teardown AWS_REGION=r RUN_ID=art2-r1-5-5 INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=0
 t "B5 teardown never depends on the rate" eval '[ $rc = 0 ] && only_other_live'
