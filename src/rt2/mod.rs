@@ -1,5 +1,6 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
+mod net;
 mod task;
 mod timer;
 
@@ -13,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
+pub use net::{TcpListener, TcpStream};
 pub use task::{spawn, JoinHandle};
 pub use timer::sleep;
 
@@ -60,6 +62,8 @@ pub(crate) struct Local {
     pub timers: timer::TimerSlab,
     pub idle: Idle,
     pub prewake: Duration,
+    pub io: net::Io,
+    pub epfd: i32,
 }
 
 thread_local! {
@@ -167,6 +171,8 @@ impl Runtime {
         } else {
             (-1, -1, -1)
         };
+        #[cfg(not(target_os = "linux"))]
+        let epfd = -1;
         let shared = Arc::new(Shared {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
@@ -194,6 +200,8 @@ impl Runtime {
                 timers: timer::TimerSlab::new(),
                 idle,
                 prewake,
+                io: net::Io::new(),
+                epfd,
             }),
             shared,
             parks: Cell::new(0),
@@ -232,6 +240,9 @@ impl Runtime {
         loop {
             self.drain_inbox();
             self.fire_timers();
+            if self.cfg.idle == Idle::NeverPark || !cfg!(target_os = "linux") {
+                net::retry_waiters();
+            }
             loop {
                 let next = with_local(|l| l.queue.pop(&mut l.slab));
                 let Some(index) = next else { break };
@@ -253,6 +264,9 @@ impl Runtime {
             }
             self.drain_inbox();
             self.fire_timers();
+            if self.cfg.idle == Idle::NeverPark || !cfg!(target_os = "linux") {
+                net::retry_waiters();
+            }
             loop {
                 let next = with_local(|l| l.queue.pop(&mut l.slab));
                 let Some(index) = next else { break };
@@ -263,6 +277,9 @@ impl Runtime {
                 if self.shared.ready.take() {
                     continue;
                 }
+                if (self.cfg.idle == Idle::NeverPark || !cfg!(target_os = "linux")) && net::has_waiters() {
+                    continue;
+                }
                 match self.cfg.idle {
                     Idle::NeverPark => {
                         while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
@@ -270,6 +287,9 @@ impl Runtime {
                                 break;
                             }
                             if timer_due() {
+                                break;
+                            }
+                            if net::has_waiters() {
                                 break;
                             }
                             std::hint::spin_loop();
@@ -349,7 +369,7 @@ impl Default for Runtime {
     }
 }
 
-fn idle_parks(idle: Idle) -> bool {
+pub(crate) fn idle_parks(idle: Idle) -> bool {
     matches!(idle, Idle::Park | Idle::Prewake)
 }
 
@@ -419,14 +439,25 @@ fn add_epoll(epfd: i32, fd: i32) {
 #[cfg(target_os = "linux")]
 fn park_wait(shared: &Shared, deadline: Option<Instant>) {
     arm_timerfd(shared, deadline);
-    let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 8];
+    let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
     // SAFETY: `epfd` is the runtime's epoll fd; `evs` is a live buffer; timeout -1 waits until a registered fd is ready.
-    let n = unsafe { libc::epoll_wait(shared.epfd, evs.as_mut_ptr(), 8, -1) };
+    let n = unsafe { libc::epoll_wait(shared.epfd, evs.as_mut_ptr(), 64, -1) };
     if n < 0 {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::EINTR) {
             panic!("rt2: epoll_wait: {e}");
         }
+        return;
+    }
+    let n = usize::try_from(n).expect("epoll_wait count");
+    let efd = u64::try_from(shared.efd).expect("eventfd");
+    let tfd = u64::try_from(shared.tfd).expect("timerfd");
+    for ev in evs.iter().take(n) {
+        if ev.u64 == efd || ev.u64 == tfd {
+            continue;
+        }
+        let fd = i32::try_from(ev.u64).expect("socket fd");
+        net::on_ready(fd, ev.events);
     }
 }
 
