@@ -1,7 +1,10 @@
 # The passes of ROUND=next (scripts/round2_launch.sh), run one after the other on each host. One line per pass:
 #   label|trials file (a path from the repository root)|WORKLOADS|settings
-# The settings are empty, or words of TRIAL_GRACE_S=<seconds> and TUNE_ONLY=idle. Nothing else is taken.
-# The three passes of amendment A9 (docs/round3-registration.md), one launch, back to back on each host: tokio round 3, smol round 3, monoio round 4. The passes already run are in git history: the five of run art2-rnext-1797581222-25507, then aws-glommio-r2 and aws-aa (run art2-rnext-1797625502-51243), then aws-glommio-r3 (run art2-rnext-1797639637-9013), then aws-glommio-r4.
-aws-tokio-r3|configs/screening-next/tokio-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-aws-smol-r3|configs/screening-next/smol-r3.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
-aws-monoio-r4|configs/screening-next/monoio-r4.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+# Passes of earlier amendments are in git history: A9 (aws-tokio-r3, aws-smol-r3, aws-monoio-r4), glommio rounds 2 to 4 and the A/A pass.
+# Amendment A10 Round A (docs/round3-registration.md): each applicable lever alone on the cmp final of every runtime, two launches, one commit each.
+# Launch 1 (this commit): tokio and smol. Launch 2 (the next commit): compio, monoio and glommio. The timer=timerfd and spinner trials are refused off
+# timer1ms (monoio and glommio: spinner on timer1ms only), so they have their own pass on timer1ms alone; a refused cell is only FAILED in knob_sweep.sh but costs a run.
+aws-tokio-a10a|configs/screening-next/tokio-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-tokio-a10a-timer|configs/screening-next/tokio-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
+aws-smol-a10a|configs/screening-next/smol-a10a.trials|spawn wake timer1ms echo64|TRIAL_GRACE_S=15
+aws-smol-a10a-timer|configs/screening-next/smol-a10a-timer.trials|timer1ms|TRIAL_GRACE_S=15
