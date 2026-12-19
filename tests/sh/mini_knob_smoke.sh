@@ -6,14 +6,16 @@
 # script builds with `--features mini-knob`.
 # Timer slack is W1's ARL_TIMERSLACK_NS, not a mini-knob switch.
 #
-# usage: tests/sh/mini_knob_smoke.sh [binary]      (or BIN=...; default target/release/async-runtime-latency)
+# usage: tests/sh/mini_knob_smoke.sh [binary]      (or BIN=...; default target/mini-knob/release/async-runtime-latency)
 #   WARMUP_S (0.1), MEASURE_S (0.2), WORKLOADS ("spawn wake timer1ms echo64"), PIN_CORE (3; 1 on a host with fewer than 4 CPUs)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [ -z "${1:-}" ] && [ -z "${BIN:-}" ]; then
-  cargo build --release --locked --features mini-knob
+  # Own target dir: building the feature binary into target/release would replace the default binary
+  # that the other shell checks and any local bench use.
+  cargo build --release --locked --features mini-knob --target-dir target/mini-knob
 fi
-bin="${1:-${BIN:-target/release/async-runtime-latency}}"
+bin="${1:-${BIN:-target/mini-knob/release/async-runtime-latency}}"
 [ -f "$bin" ] && [ -x "$bin" ] || { echo "mini_knob_smoke: no executable binary at $bin" >&2; exit 2; }
 warm="${WARMUP_S:-0.1}"; meas="${MEASURE_S:-0.2}"
 workloads="${WORKLOADS:-spawn wake timer1ms echo64}"

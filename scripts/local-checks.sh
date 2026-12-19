@@ -40,6 +40,10 @@ results_before="$(results_state)"
 step cargo clippy --release --all-targets --locked -- -D warnings
 step cargo build --release --locked
 step cargo test --release --locked
+# mini-knob is behind a feature (layout, docs/mini-runtime.md); lint and test it in its own target dir
+# so the default binary in target/release stays the one every other check and bench uses.
+step cargo clippy --release --all-targets --locked --features mini-knob --target-dir target/mini-knob -- -D warnings
+step cargo test --release --locked --features mini-knob --target-dir target/mini-knob
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -48,7 +52,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=8
+EXPECTED=10
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
