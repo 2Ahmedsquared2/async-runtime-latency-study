@@ -338,18 +338,30 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
-        let prev = CURRENT.with(|c| c.borrow_mut().replace(&mut *local));
+        let runtime_id = local.runtime_id;
+        // From here until `CURRENT` is restored, `Local` is reached only through this raw
+        // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
+        // from the `RefMut` would alias it.
+        let local_ptr: *mut Local = &mut *local;
+        let prev = CURRENT.with(|c| c.borrow_mut().replace(local_ptr));
         // A task whose `Drop` panics must not stop the others from being dropped or leave the
         // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
         let mut first_panic = None;
-        for index in local.slab.live_indices() {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop_slot(&mut local.slab, index)));
-            if let Err(p) = r {
-                first_panic.get_or_insert(p);
+        // A `Drop` may spawn a task, so repeat until nothing is live.
+        loop {
+            let live = with_local(|l| l.slab.live_indices());
+            if live.is_empty() {
+                break;
+            }
+            for index in live {
+                let r = std::panic::catch_unwind(|| drop_slot(index));
+                if let Err(p) = r {
+                    first_panic.get_or_insert(p);
+                }
             }
         }
         CURRENT.with(|c| *c.borrow_mut() = prev);
-        unregister(local.runtime_id);
+        unregister(runtime_id);
         close_parker(&self.shared);
         // Re-raising while already unwinding would abort; the first panic is the one that counts.
         if let Some(p) = first_panic {

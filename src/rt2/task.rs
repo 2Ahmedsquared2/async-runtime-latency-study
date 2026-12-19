@@ -150,7 +150,9 @@ impl Slab {
         slot.queued = false;
         slot.detached = false;
         slot.pending_free = false;
-        slot.join_waker = None;
+        // Every path that empties a slot has already taken the join waker out and dropped it
+        // where no borrow is live, so assigning here would never drop user code.
+        debug_assert!(slot.join_waker.is_none());
         slot.vtable = None;
         slot.heap = ptr::null_mut();
         slot.boxed_future = false;
@@ -318,7 +320,10 @@ unsafe fn drop_body_f<F: Future + 'static>(cell: *mut Cell) {
         (*cell).slot.boxed_future = false;
         (*cell).slot.boxed_output = false;
         (*cell).slot.vtable = None;
-        (*cell).slot.join_waker = None;
+        // The waker of a task awaiting this one is user code: drop it last, after the body, with
+        // no runtime borrow live (this function is called with none).
+        let join_waker = (*cell).slot.join_waker.take();
+        let _join_waker = join_waker;
         match state {
             ST_FUTURE => {
                 let _free = DeallocOnUnwind::<F> { heap, armed: boxed_future, _t: PhantomData };
@@ -347,7 +352,7 @@ unsafe fn take_output_f<T: 'static>(cell: *mut Cell, dst: *mut ()) {
         (*cell).slot.boxed_output = false;
         (*cell).slot.state = ST_EMPTY;
         (*cell).slot.vtable = None;
-        (*cell).slot.join_waker = None;
+        debug_assert!((*cell).slot.join_waker.is_none());
     }
 }
 
@@ -381,7 +386,7 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
             (slot.detached, slot.join_waker.take())
         });
         if detached {
-            crate::rt2::with_local(|local| drop_slot(&mut local.slab, index));
+            drop_slot(index);
         } else if let Some(w) = join_waker {
             w.wake();
         }
@@ -393,25 +398,30 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
 
 /// Drop a live task exactly once: future or unread output.
 ///
-/// If the value's `Drop` panics, the slot is still given back (the body is already detached from
-/// it) and the panic continues.
-pub(crate) fn drop_slot(slab: &mut Slab, index: u32) {
-    let cell = slab.ptr_mut(index);
-    let state = slab.get(index).state;
-    if state == ST_EMPTY {
-        return;
-    }
-    let vtable = slab.get(index).vtable.expect("live task has a vtable");
-    struct Release<'a>(&'a mut Slab, u32);
-    impl Drop for Release<'_> {
+/// No borrow of the slab or `Local` is live while the value's `Drop` runs: that code may spawn,
+/// wake or drop a `JoinHandle`, which re-enters the runtime. The slot is given back by a guard
+/// that re-enters afterwards, so it also happens when the `Drop` panics (the body is already
+/// detached from the slot by then) and the panic continues.
+pub(crate) fn drop_slot(index: u32) {
+    let live = crate::rt2::with_local(|local| {
+        let slot = local.slab.get(index);
+        if slot.state == ST_EMPTY {
+            return None;
+        }
+        let vtable = slot.vtable.expect("live task has a vtable");
+        Some((local.slab.ptr_mut(index), vtable))
+    });
+    let Some((cell, vtable)) = live else { return };
+    struct Release(u32);
+    impl Drop for Release {
         fn drop(&mut self) {
-            self.0.release(self.1);
+            crate::rt2::with_local(|local| local.slab.release(self.0));
         }
     }
-    let rel = Release(slab, index);
-    // SAFETY: drop_body drops the future or the output according to state; `cell` is this slot's cell.
+    let _release = Release(index);
+    // SAFETY: drop_body drops the future or the output according to state; `cell` is this slot's
+    // cell, which the slab never frees or moves while the runtime lives.
     unsafe { (vtable.drop_body)(cell) };
-    drop(rel);
 }
 
 /// Reserved index for the `block_on` future, which does not live in the slab.
@@ -484,7 +494,8 @@ impl<T> Future for JoinHandle<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
-        crate::rt2::with_local(|local| {
+        // `None`: the task is still running, store the waker below.
+        let ready = crate::rt2::with_local(|local| {
             assert!(
                 local.uid == this.runtime_uid,
                 "rt2: JoinHandle polled on a different runtime than the one that spawned it"
@@ -502,14 +513,22 @@ impl<T> Future for JoinHandle<T> {
                 local.slab.release(this.index);
                 this.taken = true;
                 // SAFETY: take_output wrote a live `T` into `out`.
-                Poll::Ready(unsafe { out.assume_init() })
+                Some(unsafe { out.assume_init() })
             } else if slot.state == ST_FUTURE {
-                slot.join_waker = Some(cx.waker().clone());
-                Poll::Pending
+                None
             } else {
                 panic!("rt2: JoinHandle polled an empty slot");
             }
-        })
+        });
+        if let Some(out) = ready {
+            return Poll::Ready(out);
+        }
+        // A foreign waker's clone and drop are user code: run them with no borrow live. The slot
+        // stays a running task in between (only the owner polls, and it is in this poll).
+        let waker = cx.waker().clone();
+        let old = crate::rt2::with_local(|local| local.slab.get_mut(this.index).join_waker.replace(waker));
+        drop(old);
+        Poll::Pending
     }
 }
 
@@ -518,29 +537,36 @@ impl<T> Drop for JoinHandle<T> {
         if self.taken {
             return;
         }
-        crate::rt2::with_local_if_present(|local| {
+        enum Action {
+            DropOutput,
+            DropWaker(Option<Waker>),
+        }
+        let action = crate::rt2::with_local_if_present(|local| {
             if local.uid != self.runtime_uid {
-                return;
+                return None;
             }
-            if usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
-                return;
-            }
+            usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity())?;
             let slot = local.slab.get_mut(self.index);
             if slot.generation != self.generation {
-                return;
+                return None;
             }
             if slot.state == ST_OUTPUT {
-                task_drop_and_free(local, self.index);
+                Some(Action::DropOutput)
             } else if slot.state == ST_FUTURE {
                 slot.detached = true;
-                slot.join_waker = None;
+                Some(Action::DropWaker(slot.join_waker.take()))
+            } else {
+                None
             }
-        });
+        })
+        .flatten();
+        // The output's `Drop` and the waker's `Drop` are user code: no borrow is live here.
+        match action {
+            Some(Action::DropOutput) => drop_slot(self.index),
+            Some(Action::DropWaker(w)) => drop(w),
+            None => {}
+        }
     }
-}
-
-fn task_drop_and_free(local: &mut crate::rt2::Local, index: u32) {
-    drop_slot(&mut local.slab, index);
 }
 
 /// Spawn `fut` onto the current runtime. The child goes through the run queue.
@@ -554,7 +580,7 @@ pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
             slot.state = ST_FUTURE;
             slot.detached = false;
             slot.queued = false;
-            slot.join_waker = None;
+            debug_assert!(slot.join_waker.is_none());
             slot.vtable = Some(vtable::<F>());
             if fits_inline::<F>() {
                 slot.boxed_future = false;
