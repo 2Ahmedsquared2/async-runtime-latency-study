@@ -494,3 +494,28 @@ fn knob_local_queue_polls_owner_spawn_before_completed_remote_wake() {
     assert_eq!(order(r#"{"local_queue":true}"#), vec!["A-owner", "B-remote"]);
 }
 
+/// Same 1000 spawn+await as the I/O counts: MAIN plus 1000 tasks is 2001 polls.
+/// A reused batch that is not cleared re-polls stale ids and the count rises.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_reuse_batch_polls_exactly_once_per_task_over_1000_spawns() {
+    let polls = |raw: &'static str| with_timeout(10, move || {
+        let r = knob(raw);
+        r.block_on(spawn_await_n(1000));
+        r.stats().polls
+    });
+    assert_eq!(polls(r#"{"reuse_batch":true}"#), 2001);
+    assert_eq!(polls(r#"{"local_queue":true,"reuse_batch":true}"#), 2001);
+}
+
+/// Timing cannot tell a reused batch from a fresh `Vec`; the run loop must take the kept one.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_reuse_batch_path_takes_the_kept_vec() {
+    let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mini_knob.rs")).unwrap();
+    assert!(
+        s.contains("if c.cfg.reuse_batch { std::mem::take(&mut *c.batch.borrow_mut()) }"),
+        "reuse_batch must take the kept batch Vec"
+    );
+    assert!(s.contains("b.clear()"), "the reused batch must be cleared before refill");
+}
