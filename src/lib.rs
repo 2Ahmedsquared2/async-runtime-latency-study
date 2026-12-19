@@ -9,6 +9,8 @@ pub mod hl;
 pub mod mini;
 pub mod placement;
 pub mod replay;
+#[cfg(feature = "rt2")]
+pub mod rt2;
 pub mod tpc;
 pub mod tuned_config;
 pub mod tuned_rt;
