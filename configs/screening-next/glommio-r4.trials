@@ -1,6 +1,6 @@
 # glommio round 4 (docs/feedback-rounds.md, "Round 3 to 4"): name|binary|runtime|ENV=VAL;ENV2=VAL2
-# Round 3 (run art2-rnext-1797639637-9013) scores, worst host of the geometric mean of the four p99 ratios: pin3-spin10 0.861, pin3-spin5 0.861,
-# pin3-spin32 0.862. Neither neighbour has a better score than pin3-spin10 at three digits, so nothing is combined and pin3-spin10 stays the middle.
+# Round 3 (run art2-rnext-1797639637-9013) scores, worst host of the geometric mean of the four p99 ratios (unrounded, as finetune_trials.py): pin3-spin10 0.861,
+# pin3-spin5 0.861, pin3-spin32 0.861, a three-way tie. No neighbour is better than pin3-spin10, so nothing is combined; pin3-spin10 stays the middle by name order.
 # Spin values tested so far: 5, 10, 32, and 100 and 1000 by name only. Closer neighbours of 10: log-halfway of 5 and 10 (7.07, rounded: 7) and of
 # 10 and 32 (17.9, rounded: 18). pin_core names a CPU and stays 3. glommio-pin3-spin10 is measured again for a same-run reference.
 # Exploratory like all glommio search numbers (A6). Run with the pass aws-glommio-r4 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
