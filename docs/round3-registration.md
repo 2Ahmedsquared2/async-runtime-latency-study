@@ -306,7 +306,7 @@ the root manager that is pending Ahmed.
   `ROUND=next`, which has one phase, so each glommio round is one pass on two hosts (the label `aws-glommio-r2`, `TRIAL_GRACE_S=15`, 10
   runs, spawn wake timer1ms echo64). glommio pins itself through `pin_core`, so the host pass split is not reproduced. Each round is a
   separate run, and its verdicts compare each trial with `glommio-base` of the same run and host.
-- **Raw io_uring, a decision of the root manager of 2026-12-18; Ahmed confirmed the defaults reference at ~22:15Z (see A7).** Raw io_uring gets no
+- **Raw io_uring, a decision of the root manager of 2026-12-18 (see A7). Correction 2026-12-19: the ~22:15Z note below recorded it as Ahmed's; Ahmed said it was the root manager's call and left it to it, and the root manager keeps it.** Raw io_uring gets no
   feedback rounds: it stops and keeps its defaults as a reference floor, so A5 is not carried out for it. The line in
   `configs/round2/decisions.md` is a record kept by hand: no script reads that file. How the finals of glommio and of raw io_uring reach
   `make-comparison` is decided in a later PR, after glommio's rounds. If Ahmed decides otherwise, the line is removed and the rounds are
@@ -399,7 +399,7 @@ every claim allowed with A7 was allowed without it.
   everything must be recorded in the final round, because the study becomes an arXiv paper and a Twitter article. The article
   names every attempt. The rules that put a runtime at its defaults because a result was WORSE or nothing was BETTER are not about
   failure and stay.
-- **Raw io_uring stays at untuned defaults as the reference floor (Ahmed, 2026-12-18 ~22:15Z).** This settles the pending point in
+- **Raw io_uring stays at untuned defaults as the reference floor (root manager, 2026-12-18; recorded here as Ahmed's until the 2026-12-19 correction above).** This settles the pending point in
   A6. Next to it, one exploratory pass of known ring flags (SQPOLL, DEFER_TASKRUN, COOP_TASKRUN, ring size, registered buffers) runs
   alongside the comparison. It is labelled exploratory and is never ranked, never in a Holm family and never in a claim. Its trials
   file comes in a later PR.
