@@ -320,7 +320,7 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
 
 /// Drop a live task exactly once: future or unread output.
 pub(crate) fn drop_slot(slab: &mut Slab, index: u32) {
-    let slot_ptr = slab.get_mut(index) as *mut Slot;
+    let slot_ptr = ptr::from_mut(slab.get_mut(index));
     // SAFETY: owner-exclusive; vtable matches the stored body.
     let state = unsafe { (*slot_ptr).state };
     if state == ST_EMPTY {
@@ -402,7 +402,7 @@ impl<T> Future for JoinHandle<T> {
             if slot.state == ST_OUTPUT {
                 let mut out = MaybeUninit::<T>::uninit();
                 let vtable = slot.vtable.expect("completed task has a vtable");
-                let slot_ptr = slot as *mut Slot;
+                let slot_ptr = ptr::from_mut(slot);
                 // SAFETY: the slot holds `T` in ST_OUTPUT; `out` is a valid write for `T`.
                 unsafe { (vtable.take_output)(slot_ptr, out.as_mut_ptr().cast()) };
                 local.slab.free_slot(this.index);
