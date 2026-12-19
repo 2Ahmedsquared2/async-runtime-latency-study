@@ -29,7 +29,7 @@ class F(Cmp):
     def __init__(self, tmp, capsys, stops=("uring",), **kw):
         super().__init__(tmp, capsys, stops=stops, **kw)
         shutil.copytree(os.path.join(ROOT, "configs", "screening-next"), self.cfg / "screening-next")
-        self.finals = self.cfg / "screening-next" / "finals.md"
+        self.finals = self.cfg / "screening-next" / "finals.md"; self.finals.unlink(missing_ok=True)      # every test writes its own lines
     def glommio(self, **sc):
         write(self.d, "glommio", report(self.d, sc or {"glommio-pin3-spin10": .86, "glommio-pin3-spin7": .9, "glommio-pin3-spin18": .88}), self.finals)
 
