@@ -228,7 +228,8 @@ fn io_seen_in_one_batch(interval: u32, tasks: u32) -> (Vec<(u32, u64)>, u64) {
         for h in hs { h.await; }
         // SAFETY: same pointer, still inside `block_on`.
         let after = unsafe { &*p }.stats().io_polls;
-        (seen.borrow().clone(), after)
+        let polled = seen.borrow().clone();
+        (polled, after)
     })
 }
 
