@@ -30,3 +30,4 @@ fn run(name: &str) {
 #[test] fn mini_provenance() { run("mini_provenance.sh"); }
 #[test] fn round2_launch_guards() { run("round2_launch_guards.sh"); }
 #[test] fn no_addresses() { run("no_addresses.sh"); }
+#[test] fn agents_md_sections() { run("agents_md_sections.sh"); }
