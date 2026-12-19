@@ -377,9 +377,37 @@ fn knob_fast_queue_unknown_values_are_refused() {
         r#"{"skip_idle_poll":true,"io_every":65537}"#,
         r#"{"skip_idle_poll":true,"io_every":"61"}"#,
         r#"{"skip_idle_poll":true,"io_every":1.5}"#,
+        r#"{"event_interval":61,"skip_idle_poll":true}"#,
     ] {
         assert!(async_runtime_latency::mini_knob::Config::knobs(bad).is_err(), "{bad} must be refused");
     }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_with_event_interval_is_refused() {
+    let e = async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61,"skip_idle_poll":true}"#).unwrap_err();
+    assert_eq!(e, "skip_idle_poll cannot act when event_interval is set");
+    let e = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"event_interval":61}"#).unwrap_err();
+    assert_eq!(e, "skip_idle_poll cannot act when event_interval is set");
+    assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61}"#).is_ok());
+    assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61,"skip_idle_poll":false}"#).is_ok());
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_binary_refuses_skip_idle_poll_with_event_interval() {
+    let out = std::env::temp_dir().join(format!("mini-knob-skip-ei-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .env("ARL_KNOBS", r#"{"event_interval":61,"skip_idle_poll":true}"#)
+        .args(["mini-knob", "spawn", "0.02", "0.05", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(err.contains("skip_idle_poll cannot act when event_interval is set"), "stderr: {err}");
+    assert!(!out.exists(), "refused run must not write {}", out.display());
 }
 
 #[cfg(feature = "mini-knob")]

@@ -580,7 +580,8 @@ mod tests {
             r#"{"spin_us":-5}"#, r#"{"spin_us":1.5}"#, r#"{"pin_core":0}"#, r#"{"cached_wakers":"yes"}"#, r#"{"never_park":1}"#,
             r#"{"event_interval":4294967296}"#, "[]", "not json",
             r#"{"local_queue":"yes"}"#, r#"{"reuse_batch":1}"#, r#"{"skip_idle_poll":"on"}"#,
-            r#"{"io_every":61}"#, r#"{"skip_idle_poll":true,"io_every":0}"#, r#"{"skip_idle_poll":true,"io_every":65537}"#] {
+            r#"{"io_every":61}"#, r#"{"skip_idle_poll":true,"io_every":0}"#, r#"{"skip_idle_poll":true,"io_every":65537}"#,
+            r#"{"event_interval":61,"skip_idle_poll":true}"#] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
     }
