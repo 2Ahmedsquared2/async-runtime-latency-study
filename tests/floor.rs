@@ -1,0 +1,94 @@
+//! Floor control: lowest cost the harness can see for each workload.
+//! `floor` is not a runtime. These tests check that each named workload
+//! records samples, that echo bytes survive the loopback pair, and that an
+//! unknown workload is refused without a record.
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_async-runtime-latency")
+}
+
+fn out_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "floor-{tag}-{}-{}.json",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::SeqCst)
+    ))
+}
+
+fn run_floor(wl: &str) -> (std::process::Output, std::path::PathBuf) {
+    let out = out_path(wl);
+    let o = Command::new(bin())
+        .args(["floor", wl, "0.02", "0.05", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    (o, out)
+}
+
+fn record_of(out: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_workload_returns_samples_and_writes_runtime_floor() {
+    for wl in ["spawn", "wake", "timer1ms", "echo64"] {
+        let (o, path) = run_floor(wl);
+        assert!(
+            o.status.success(),
+            "floor/{wl}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(path.exists(), "floor/{wl} wrote no record");
+        let v = record_of(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(v["runtime"], "floor", "{wl}: {v}");
+        assert_eq!(v["workload"], wl, "{wl}: {v}");
+        assert!(
+            v["count"].as_u64().unwrap() > 0,
+            "floor/{wl} recorded nothing: {v}"
+        );
+    }
+}
+
+#[test]
+fn echo_bytes_round_trip_unchanged() {
+    let mut payload = [0u8; 64];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = u8::try_from(i).unwrap().wrapping_mul(3).wrapping_add(7);
+    }
+    let got = async_runtime_latency::floor::echo64_roundtrip(&payload).unwrap();
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn unknown_workload_is_refused_with_nonzero_exit_and_no_record() {
+    let out = out_path("unknown");
+    let o = Command::new(bin())
+        .args(["floor", "no-such-workload", "0.02", "0.05", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_ne!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success());
+    assert!(
+        !out.exists(),
+        "unknown workload must not write a record: {}",
+        out.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn floor_core_zero_is_refused() {
+    let out = out_path("core0");
+    let o = Command::new(bin())
+        .args(["floor", "spawn", "0", "0.05", out.to_str().unwrap()])
+        .env("FLOOR_CORE", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out.exists());
+}
