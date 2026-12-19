@@ -13,6 +13,7 @@ pub mod tpc;
 pub mod tuned_config;
 pub mod tuned_rt;
 pub mod uring_fixed;
+pub mod w2;
 pub mod workloads;
 
 use hdrhistogram::Histogram;

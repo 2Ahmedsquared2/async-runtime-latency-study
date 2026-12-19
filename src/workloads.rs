@@ -113,6 +113,7 @@ pub async fn fanout_tokio(n: usize, dur: Duration) -> Histogram<u64> {
         for handle in handles {
             let _ = handle.await;
         }
+        crate::w2::mark_wake();
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     crate::charge_measured_cpu(cpu);
@@ -164,6 +165,7 @@ pub async fn uneven_tokio(dur: Duration) -> Uneven {
         }
         tokio::time::sleep_until(due.into()).await;
         let _ = tokio::spawn(async {}).await;
+        crate::w2::mark_wake();
         record_ns(&mut h, due.elapsed().as_nanos() as u64);
         k += 1;
     }
@@ -189,6 +191,7 @@ pub async fn fanout_smol(n: usize, dur: Duration) -> Histogram<u64> {
         for handle in handles {
             handle.await;
         }
+        crate::w2::mark_wake();
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     crate::charge_measured_cpu(cpu);
@@ -240,6 +243,7 @@ pub async fn uneven_smol(dur: Duration) -> Uneven {
             smol::Timer::at(due).await;
         }
         smol::spawn(async {}).await;
+        crate::w2::mark_wake();
         record_ns(&mut h, due.elapsed().as_nanos() as u64);
         k += 1;
     }
@@ -274,6 +278,7 @@ pub async fn echo_tokio(size: usize, warm: Duration, meas: Duration) -> Histogra
     while Instant::now() < end {
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
+        crate::w2::mark_wake();
     }
     let mut h = hist();
     let cpu = crate::proc_cpu_us();
@@ -282,6 +287,7 @@ pub async fn echo_tokio(size: usize, warm: Duration, meas: Duration) -> Histogra
         let t = Instant::now();
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
+        crate::w2::mark_wake();
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     crate::charge_measured_cpu(cpu);
@@ -314,6 +320,7 @@ pub async fn echo_smol(size: usize, warm: Duration, meas: Duration) -> Histogram
         c.write_all(&b).await.unwrap();
         c.read_exact(&mut b).await.unwrap();
         if quickack { smol_quickack(&c); }
+        crate::w2::mark_wake();
     }
     let mut h = hist();
     let cpu = crate::proc_cpu_us();
@@ -324,6 +331,7 @@ pub async fn echo_smol(size: usize, warm: Duration, meas: Duration) -> Histogram
         c.read_exact(&mut b).await.unwrap();
         // TCP_QUICKACK is not sticky on Linux, so re-arm it after each read.
         if quickack { smol_quickack(&c); }
+        crate::w2::mark_wake();
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
     crate::charge_measured_cpu(cpu);

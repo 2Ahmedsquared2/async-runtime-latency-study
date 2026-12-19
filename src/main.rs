@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -16,12 +16,12 @@ static NOTIFIER_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram<u64>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     let end = Instant::now() + warm;
-    while Instant::now() < end { op().await; }
+    while Instant::now() < end { op().await; async_runtime_latency::w2::mark_wake(); }
     wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut h = wl_lib::hist();
     let cpu = async_runtime_latency::proc_cpu_us();
     let end = Instant::now() + meas;
-    while Instant::now() < end { let ns = op().await; wl_lib::record_ns(&mut h, ns); }
+    while Instant::now() < end { let ns = op().await; async_runtime_latency::w2::mark_wake(); wl_lib::record_ns(&mut h, ns); }
     async_runtime_latency::charge_measured_cpu(cpu);
     h
 }
@@ -124,6 +124,11 @@ fn main() {
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     if rt == "smol" { smol_env(); }
     let h = match (rt, wl) {
+        ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed", _)
+            if w2_knob_present() => {
+            eprintln!("timer, spinner_us and driven are not {} settings", rt);
+            std::process::exit(2);
+        }
         ("tokio-mt" | "tokio-ct", "fanout64") => {
             let mut builder = if rt == "tokio-mt" {
                 tokio::runtime::Builder::new_multi_thread()
@@ -154,15 +159,15 @@ fn main() {
                 wl_lib::echo_tokio(size, w, m).await
             })
         }
-        ("smol", "echo64" | "echo4k") => {
+        ("smol", "echo64" | "echo4k") if std::env::var_os("ARL_KNOBS").is_none() => {
             let size = if wl == "echo64" { 64 } else { 4096 };
             smol::block_on(wl_lib::echo_smol(size, w, m))
         }
-        ("smol", "fanout64") => smol::block_on(async {
+        ("smol", "fanout64") if std::env::var_os("ARL_KNOBS").is_none() => smol::block_on(async {
             let _ = wl_lib::fanout_smol(64, w).await;
             wl_lib::fanout_smol(64, m).await
         }),
-        ("smol", "uneven") => { let u = smol::block_on(async {
+        ("smol", "uneven") if std::env::var_os("ARL_KNOBS").is_none() => { let u = smol::block_on(async {
             let _ = wl_lib::uneven_smol(w).await;
             wl_lib::uneven_smol(m).await
         }); cens = Some(u.censored); u.measured }
@@ -204,24 +209,57 @@ fn main() {
             let c = async_runtime_latency::tuned_config::TunedConfig { runtime: "tokio".into(), use_case: "knob".into(), tier: "knob".into(),
                 allocator: async_runtime_latency::tuned_rt::linked_allocator().into(), settings: settings.clone(), rationale: "knob sweep".into() };
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
+            let timerfd = async_runtime_latency::w2::parse_timer(&settings, rt, wl).unwrap_or_else(|e| knob_exit(&e));
+            let spinner_us = async_runtime_latency::w2::parse_spinner_us(&settings).unwrap_or_else(|e| knob_exit(&e));
+            let driven = tokio_driven(&settings).unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::refuse_tokio_spinner_without_driven(spinner_us, driven).unwrap_or_else(|e| knob_exit(&e));
+            let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| knob_exit(&e));
             if let Some(nd) = settings.get("nodelay").and_then(serde_json::Value::as_bool) { wl_lib::NODELAY.store(nd, std::sync::atomic::Ordering::Relaxed); }
-            tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
-            let driven = async_runtime_latency::tuned_rt::worker_driven(&settings).unwrap_or_else(|e| { eprintln!("knob refused: {e}"); std::process::exit(2) });
+            tuned_meta = Some(serde_json::json!({ "knobs": settings, "allocator": async_runtime_latency::tuned_rt::linked_allocator(),
+                "position": async_runtime_latency::w2::position_name(driven) }));
             // Owned copies: a worker-driven body is spawned, so it cannot borrow from `a`.
             let (rt_s, wl_s) = (rt.to_string(), wl.to_string());
             let h = match wl {
-                "fanout64" => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await }),
-                "uneven" => { let u = async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await }); cens = Some(u.censored); u.measured }
+                "fanout64" => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move {
+                    let _g = TokioSpinner::start(spinner_us);
+                    let _ = wl_lib::fanout_tokio(64, w).await; wl_lib::fanout_tokio(64, m).await
+                }),
+                "uneven" => { let u = async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move {
+                    let _g = TokioSpinner::start(spinner_us);
+                    let _ = wl_lib::uneven_tokio(w).await; wl_lib::uneven_tokio(m).await
+                }); cens = Some(u.censored); u.measured }
                 "echo64" | "echo4k" => { let size = if wl == "echo64" { 64 } else { 4096 };
-                    async_runtime_latency::tuned_rt::block_on_driven(&r, driven, wl_lib::echo_tokio(size, w, m)) }
-                _ => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move { let (rt, wl) = (rt_s.as_str(), wl_s.as_str());
-                    workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, SendCell<_>) }),
+                    async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move {
+                        let _g = TokioSpinner::start(spinner_us);
+                        wl_lib::echo_tokio(size, w, m).await
+                    }) }
+                _ => async_runtime_latency::tuned_rt::block_on_driven(&r, driven, async move {
+                    let _g = TokioSpinner::start(spinner_us);
+                    if timerfd { tokio_timer1ms(w, m).await } else {
+                        let (rt, wl) = (rt_s.as_str(), wl_s.as_str());
+                        workloads!(tokio_spawn, tokio_detach, tokio::time::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, SendCell<_>)
+                    }
+                }),
             };
             if driven {
                 if let Some(t) = async_runtime_latency::tuned_rt::last_driven_thread() { tuned_meta.as_mut().unwrap()["measure_thread"] = t.into(); }
             }
             h
+        }
+        ("smol" | "smol-knob", _) if rt == "smol-knob" || std::env::var_os("ARL_KNOBS").is_some() => {
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
+            let k: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
+            smol_knobs_ok(&k).unwrap_or_else(|e| knob_exit(&e));
+            let timerfd = async_runtime_latency::w2::parse_timer(&k, "smol", wl).unwrap_or_else(|e| knob_exit(&e));
+            let spinner_us = async_runtime_latency::w2::parse_spinner_us(&k).unwrap_or_else(|e| knob_exit(&e));
+            tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            smol_env();
+            smol::block_on(async {
+                let spin = SmolSpinner::start(spinner_us);
+                let h = if timerfd { smol_timer1ms(w, m).await } else { smol_workloads(wl, w, m).await };
+                spin.stop();
+                h
+            })
         }
         ("smol", _) => smol::block_on(async { workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) }),
         ("ours", _) => {
@@ -275,6 +313,119 @@ fn main() {
     std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
+
+fn knob_exit(e: &str) -> ! {
+    eprintln!("knob refused: {e}");
+    std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 });
+}
+
+fn w2_knob_present() -> bool {
+    let Ok(raw) = std::env::var("ARL_KNOBS") else { return false; };
+    let Ok(k) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else { return false; };
+    k.contains_key("timer") || k.contains_key("spinner_us") || k.contains_key("driven")
+}
+
+fn tokio_driven(settings: &serde_json::Map<String, serde_json::Value>) -> Result<bool, String> {
+    let worker = async_runtime_latency::tuned_rt::worker_driven(settings)?;
+    match async_runtime_latency::w2::parse_driven(settings)? {
+        None => Ok(worker),
+        Some(d) => {
+            if settings.contains_key("worker_driven") && worker != d {
+                return Err("driven and worker_driven disagree".into());
+            }
+            if d && settings.get("flavor").and_then(serde_json::Value::as_str) != Some("multi_thread") {
+                return Err("driven=true needs flavor=multi_thread".into());
+            }
+            Ok(d)
+        }
+    }
+}
+
+fn smol_knobs_ok(k: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    for key in k.keys() {
+        if key != "timer" && key != "spinner_us" { return Err(format!("unsupported setting {key}")); }
+    }
+    Ok(())
+}
+
+struct TokioSpinner;
+impl TokioSpinner {
+    fn start(us: u64) -> Self {
+        if let Some(s) = async_runtime_latency::w2::activate_spinner(us) {
+            tokio::spawn(async move { s.run(|| tokio::task::yield_now()).await; });
+        }
+        TokioSpinner
+    }
+}
+impl Drop for TokioSpinner { fn drop(&mut self) { async_runtime_latency::w2::deactivate_spinner(); } }
+
+struct SmolSpinner;
+impl SmolSpinner {
+    fn start(us: u64) -> Self {
+        if let Some(s) = async_runtime_latency::w2::activate_spinner(us) {
+            smol::spawn(async move { s.run(|| futures_lite::future::yield_now()).await; }).detach();
+        }
+        SmolSpinner
+    }
+    fn stop(self) { async_runtime_latency::w2::deactivate_spinner(); }
+}
+
+async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = async_runtime_latency::w2::timerfd_open().unwrap_or_else(|e| knob_exit(&e));
+        // SAFETY: `raw` is an open timerfd that stays open for the lifetime of `fd`.
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(raw) }.unwrap_or_else(|e| knob_exit(&format!("timerfd AsyncFd: {e}")));
+        let d = Duration::from_millis(1);
+        measure(w, m, || async {
+            let t = Instant::now();
+            async_runtime_latency::w2::tokio_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS)
+        }).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (w, m);
+        knob_exit("NOT RUN: timer=timerfd is Linux-only");
+    }
+}
+
+async fn smol_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = async_runtime_latency::w2::timerfd_open().unwrap_or_else(|e| knob_exit(&e));
+        let fd = smol::Async::new(raw).unwrap_or_else(|e| knob_exit(&format!("timerfd Async: {e}")));
+        let d = Duration::from_millis(1);
+        measure(w, m, || async {
+            let t = Instant::now();
+            async_runtime_latency::w2::smol_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS)
+        }).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (w, m);
+        knob_exit("NOT RUN: timer=timerfd is Linux-only");
+    }
+}
+
+async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    match wl {
+        "echo64" | "echo4k" => {
+            let size = if wl == "echo64" { 64 } else { 4096 };
+            wl_lib::echo_smol(size, w, m).await
+        }
+        "fanout64" => {
+            let _ = wl_lib::fanout_smol(64, w).await;
+            wl_lib::fanout_smol(64, m).await
+        }
+        "uneven" => {
+            let _ = wl_lib::uneven_smol(w).await;
+            wl_lib::uneven_smol(m).await.measured
+        }
+        _ => workloads!(smol_spawn, smol_detach, smol::Timer::after, smol::net::TcpListener, smol::net::TcpStream, "smol", wl, w, m, std::cell::RefCell<_>),
+    }
+}
 
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
