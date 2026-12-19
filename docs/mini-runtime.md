@@ -71,7 +71,7 @@ The copy is behind the cargo feature `mini-knob`, off by default. Three later AW
 
 Mini rounds compare `mini-knob` settings against `mini-knob` `{}` inside one binary built with `--features mini-knob`, so layout is the same on both arms.
 
-Run it as `ARL_KNOBS='<json>' <binary> mini-knob <workload> <warmup_s> <measure_s> <out.json>`, after `cargo build --release --features mini-knob`.
+Run it as `ARL_KNOBS='<json>' <binary> mini-knob <workload> <warmup_s> <measure_s> <out.json>`, after `cargo build --release --features mini-knob --target-dir target/mini-knob`, with `target/mini-knob/release/async-runtime-latency` as the binary. The separate target dir keeps the default binary in `target/release` untouched.
 The base is `ARL_KNOBS={}`: the step 1 design (park in `epoll_wait` with a whole-millisecond timeout, I/O polled after every batch, one `Waker`
 allocated per poll, unpinned). `MINI_STEP` and the `mini` runtime are unchanged. A key or value that is not in the table is refused with
 exit 2, so a trial can never run with a switch that did nothing. A kernel that refuses a switch exits 3 with `NOT RUN`; that trial has no score.
