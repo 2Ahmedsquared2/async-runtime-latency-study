@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod fakex;
 pub mod freeze;
 pub mod hl;
+pub mod loadgen;
 pub mod mini;
 #[cfg(feature = "mini-knob")]
 pub mod mini_knob;
