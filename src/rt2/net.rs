@@ -84,7 +84,8 @@ impl Io {
 
 #[cfg(target_os = "linux")]
 fn ev_bits(flags: i32) -> u32 {
-    u32::try_from(flags).expect("epoll flags fit in u32")
+    // libc gives epoll flags as i32, and EPOLLET is bit 31, so it is negative: reinterpret the bits, do not convert.
+    flags.cast_unsigned()
 }
 
 #[cfg(target_os = "linux")]
