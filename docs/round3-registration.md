@@ -314,8 +314,9 @@ the root manager that is pending Ahmed.
 - Rounds 3 and 4 of glommio follow `docs/feedback-rounds.md` (the best round 2 setup by its score rule, then the halfway neighbours of
   its numbers, then the combination), with trials written by hand by that rule and registered here before their run.
 - **Round 3 trials**, `configs/screening-next/glommio-r3.trials`, registered 2026-12-18 after round 2's results were read and before
-  round 3 was launched. The best round 2 setup by the score rule is `glommio-pin3-spin10` (score 0.868: wake p99 ratio 0.857 on host 0
-  and 0.868 on host 1). Four trials, each with `pin_core` 3: `glommio-base`, `glommio-pin3-spin10` (run again, so it is compared with
+  round 3 was launched. The best round 2 setup by the score rule is `glommio-pin3-spin10` (score 0.868: the geometric mean of the p99
+  ratios over the four workloads is 0.857 on host 0 and 0.868 on host 1, and the worse host counts; wake alone is 0.532 and 0.546).
+  Four trials: `glommio-base` (the defaults, no knob set) and three with `pin_core` 3: `glommio-pin3-spin10` (run again, so it is compared with
   base in the same run), `glommio-pin3-spin5` and `glommio-pin3-spin32`. The two neighbours come from the halfway rule applied to
   `spin_before_park_us`. The values tried so far are 10, 100 and 1000, and 10 is the lowest, so the neighbour below is half of it: 5.
   The neighbour above is halfway between 10 and 100 on a log scale: 31.6, rounded up to 32. Three contrasts, each trial against
