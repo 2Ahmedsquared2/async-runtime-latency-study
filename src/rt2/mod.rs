@@ -1,20 +1,20 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
-//!
-//! Public surface used by `tests/rt2.rs`. The body lands in later commits:
-//! slab, queue, wakers, inbox, spawn/join, then `block_on`.
-
-#![allow(dead_code)]
 
 mod task;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use task::{Slab, NIL};
+use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
 pub use task::{spawn, JoinHandle};
+
+const MAX_RUNTIMES: usize = 256;
+const INBOX_CAP: usize = 65_536;
 
 /// Idle policy for [`Runtime::block_on`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,34 +38,91 @@ pub(crate) struct Local {
     pub slab: Slab,
     pub queue: LocalQueue,
     pub runtime_id: u8,
+    pub poll_main: bool,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<*mut Local>> = const { RefCell::new(None) };
     static IS_OWNER: Cell<bool> = const { Cell::new(false) };
+    static OWNER_ID: Cell<u8> = const { Cell::new(0) };
 }
 
+pub(crate) fn local_ptr() -> *mut Local {
+    CURRENT.with(|c| c.borrow().expect("rt2: not inside Runtime::block_on"))
+}
+
+pub(crate) fn local_ptr_if_present() -> Option<*mut Local> {
+    CURRENT.with(|c| *c.borrow())
+}
+
+/// Run `f` with exclusive access to `Local`. Callers must not poll a future
+/// or wake a task while the borrow is live: those paths re-enter this function.
 pub(crate) fn with_local<R>(f: impl FnOnce(&mut Local) -> R) -> R {
-    CURRENT.with(|c| {
-        let ptr = c.borrow().expect("rt2: not inside Runtime::block_on");
-        // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
-        // until `block_on` returns. The owner is the only mutator of `Local`.
-        f(unsafe { &mut *ptr })
-    })
+    let ptr = local_ptr();
+    // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
+    // until the `Runtime` is dropped. The owner is the only mutator of `Local`.
+    // The borrow ends before `f` returns, so a later re-entry is a fresh borrow.
+    f(unsafe { &mut *ptr })
 }
 
 pub(crate) fn with_local_if_present<R>(f: impl FnOnce(&mut Local) -> R) -> Option<R> {
-    CURRENT.with(|c| {
-        let ptr = (*c.borrow())?;
-        // SAFETY: same as `with_local`; the pointer is live while TLS is set.
-        Some(f(unsafe { &mut *ptr }))
-    })
+    let ptr = local_ptr_if_present()?;
+    // SAFETY: same as `with_local`; the pointer is live while TLS is set.
+    Some(f(unsafe { &mut *ptr }))
+}
+
+/// Shared state reachable from a waker on any thread.
+struct Shared {
+    inbox: Inbox,
+    ready: ReadyFlag,
+    parked: AtomicBool,
+    idle: Idle,
+    #[cfg(target_os = "linux")]
+    efd: i32,
+    #[cfg(target_os = "linux")]
+    epfd: i32,
+    #[cfg(not(target_os = "linux"))]
+    owner_thread: std::thread::Thread,
+}
+
+static REGISTRY: [AtomicPtr<Shared>; MAX_RUNTIMES] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_RUNTIMES];
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn register(shared: *const Shared) -> u8 {
+    for _ in 0..MAX_RUNTIMES {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) % MAX_RUNTIMES;
+        if id == 0 {
+            continue;
+        }
+        let slot = &REGISTRY[id];
+        if slot.compare_exchange(ptr::null_mut(), shared.cast_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return u8::try_from(id).expect("runtime id");
+        }
+    }
+    panic!("rt2: too many concurrent runtimes");
+}
+
+fn unregister(id: u8) {
+    REGISTRY[usize::from(id)].store(ptr::null_mut(), Ordering::Release);
+}
+
+fn lookup(id: u8) -> Option<&'static Shared> {
+    let p = REGISTRY[usize::from(id)].load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: the pointer was stored by `register` from an `Arc<Shared>` that
+        // lives until `unregister`. A wake after drop sees null or a still-live
+        // runtime; `unregister` happens in `Drop` after the owner has stopped.
+        Some(unsafe { &*p })
+    }
 }
 
 /// One executor, owned by the thread that calls [`Runtime::block_on`].
 pub struct Runtime {
     cfg: Config,
     local: RefCell<Local>,
+    shared: Arc<Shared>,
 }
 
 impl Runtime {
@@ -80,9 +137,34 @@ impl Runtime {
                 "rt2: pinning to core {core} failed; refusing to run"
             );
         }
+        #[cfg(target_os = "linux")]
+        let (efd, epfd) = if cfg.idle == Idle::Park {
+            open_parker()
+        } else {
+            (-1, -1)
+        };
+        let shared = Arc::new(Shared {
+            inbox: Inbox::new(INBOX_CAP),
+            ready: ReadyFlag::new(),
+            parked: AtomicBool::new(false),
+            idle: cfg.idle,
+            #[cfg(target_os = "linux")]
+            efd,
+            #[cfg(target_os = "linux")]
+            epfd,
+            #[cfg(not(target_os = "linux"))]
+            owner_thread: std::thread::current(),
+        });
+        let runtime_id = register(Arc::as_ptr(&shared));
         Runtime {
             cfg,
-            local: RefCell::new(Local { slab: Slab::new(), queue: LocalQueue::new(), runtime_id: 0 }),
+            local: RefCell::new(Local {
+                slab: Slab::new(),
+                queue: LocalQueue::new(),
+                runtime_id,
+                poll_main: false,
+            }),
+            shared,
         }
     }
 
@@ -90,8 +172,111 @@ impl Runtime {
         &self.cfg
     }
 
-    pub fn block_on<F: Future>(&self, _f: F) -> F::Output {
-        panic!("rt2: block_on is not implemented yet");
+    pub fn block_on<F: Future>(&self, f: F) -> F::Output {
+        let mut guard = self.local.borrow_mut();
+        let local_ptr: *mut Local = &mut *guard;
+        CURRENT.with(|c| *c.borrow_mut() = Some(local_ptr));
+        let runtime_id = with_local(|l| l.runtime_id);
+        IS_OWNER.with(|o| o.set(true));
+        OWNER_ID.with(|o| o.set(runtime_id));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IS_OWNER.with(|o| o.set(false));
+            }
+        }
+        let _reset = Reset;
+        // `guard` stays live so `Local` is not borrowed through the `RefCell`
+        // again; the loop talks to `Local` only through the TLS pointer.
+        let _guard = &guard;
+        with_local(|l| l.poll_main = true);
+        let mut f = std::pin::pin!(f);
+        let main_waker = waker_for(runtime_id, 0, MAIN);
+        loop {
+            self.drain_inbox();
+            loop {
+                let next = with_local(|l| l.queue.pop(&mut l.slab));
+                let Some(index) = next else { break };
+                poll_slot(index, runtime_id);
+            }
+            let poll_main = with_local(|l| {
+                if l.poll_main {
+                    l.poll_main = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if poll_main {
+                let mut cx = Context::from_waker(&main_waker);
+                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+            self.drain_inbox();
+            let idle = with_local(|l| l.queue.is_empty() && !l.poll_main);
+            if idle {
+                if self.shared.ready.take() {
+                    continue;
+                }
+                match self.cfg.idle {
+                    Idle::NeverPark => {
+                        while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
+                            if !self.shared.inbox.is_empty() {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Idle::Park => self.park(),
+                }
+            }
+        }
+    }
+
+    fn drain_inbox(&self) {
+        while let Some(v) = self.shared.inbox.pop() {
+            let (generation, index) = unpack_inbox(v);
+            with_local(|local| {
+                if index == MAIN {
+                    local.poll_main = true;
+                    return;
+                }
+                if usize::try_from(index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
+                    return;
+                }
+                let slot = local.slab.get(index);
+                if slot.generation != generation || slot.state != task::ST_FUTURE {
+                    return;
+                }
+                local.queue.push(&mut local.slab, index);
+            });
+        }
+    }
+
+    fn park(&self) {
+        self.shared.parked.store(true, Ordering::SeqCst);
+        let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
+            && !self.shared.ready.load()
+            && self.shared.inbox.is_empty();
+        if idle {
+            park_wait(&self.shared);
+        }
+        self.shared.parked.store(false, Ordering::SeqCst);
+        drain_eventfd(&self.shared);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let mut local = self.local.borrow_mut();
+        CURRENT.with(|c| *c.borrow_mut() = Some(&mut *local));
+        for index in local.slab.live_indices() {
+            drop_slot(&mut local.slab, index);
+        }
+        CURRENT.with(|c| *c.borrow_mut() = None);
+        unregister(local.runtime_id);
+        close_parker(&self.shared);
     }
 }
 
@@ -100,6 +285,93 @@ impl Default for Runtime {
         Self::new()
     }
 }
+
+#[cfg(target_os = "linux")]
+fn open_parker() -> (i32, i32) {
+    // SAFETY: plain syscalls creating fds owned by this runtime and closed in Drop.
+    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    // SAFETY: as above.
+    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    assert!(efd >= 0 && epfd >= 0, "rt2: eventfd/epoll_create1 failed");
+    let mut ev = libc::epoll_event { events: u32::try_from(libc::EPOLLIN).expect("EPOLLIN fits in u32"), u64: 0 };
+    // SAFETY: `epfd` and `efd` are live descriptors we just created; `ev` is a live epoll_event.
+    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, efd, &mut ev) };
+    assert_eq!(rc, 0, "rt2: epoll_ctl ADD eventfd failed");
+    (efd, epfd)
+}
+
+#[cfg(target_os = "linux")]
+fn park_wait(shared: &Shared) {
+    let mut ev = libc::epoll_event { events: 0, u64: 0 };
+    // SAFETY: `epfd` is the runtime's epoll fd; `ev` is a live buffer of one event; timeout -1 waits.
+    let n = unsafe { libc::epoll_wait(shared.epfd, &mut ev, 1, -1) };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINTR) {
+            panic!("rt2: epoll_wait: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn park_wait(_shared: &Shared) {
+    std::thread::park();
+}
+
+#[cfg(target_os = "linux")]
+fn drain_eventfd(shared: &Shared) {
+    if shared.efd < 0 {
+        return;
+    }
+    let mut buf = 0u64;
+    // SAFETY: reading 8 bytes from our eventfd into a live `u64`.
+    let r = unsafe { libc::read(shared.efd, ptr::from_mut(&mut buf).cast(), 8) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            panic!("rt2: eventfd read: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drain_eventfd(_shared: &Shared) {}
+
+#[cfg(target_os = "linux")]
+fn notify_parker(shared: &Shared) {
+    if shared.efd < 0 {
+        return;
+    }
+    let one = 1u64;
+    // SAFETY: writing 8 bytes from a live `u64` into our eventfd.
+    let r = unsafe { libc::write(shared.efd, ptr::from_ref(&one).cast(), 8) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            eprintln!("rt2: eventfd write: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_parker(shared: &Shared) {
+    shared.owner_thread.unpark();
+}
+
+#[cfg(target_os = "linux")]
+fn close_parker(shared: &Shared) {
+    if shared.epfd >= 0 {
+        // SAFETY: closing fds this runtime created.
+        unsafe {
+            libc::close(shared.epfd);
+            libc::close(shared.efd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn close_parker(_shared: &Shared) {}
 
 /// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
 pub(crate) struct LocalQueue {
@@ -204,7 +476,11 @@ impl Inbox {
             let seq_i = isize::try_from(seq).expect("queue seq");
             let diff = seq_i.wrapping_sub(pos_i);
             if diff == 0 {
-                if self.tail.compare_exchange_weak(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                if self
+                    .tail
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
                     // SAFETY: we exclusively own this cell after the successful CAS;
                     // the consumer will not read it until we publish seq = pos+1.
                     unsafe { *cell.value.get() = value };
@@ -271,9 +547,36 @@ impl ReadyFlag {
     }
 }
 
-/// Schedule a wake of `(runtime, generation, index)`. Owner path and inbox
-/// path are filled in with `block_on`; until then a wake is a no-op.
-pub(crate) fn schedule_wake(_runtime_id: u8, _generation: u32, _index: u32) {}
+/// Schedule a wake of `(runtime, generation, index)`.
+///
+/// On the owner thread this pushes to the local queue with no atomics.
+/// From any other thread it goes to the lock-free inbox and sets `ready`.
+pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
+    let owner = IS_OWNER.with(Cell::get) && OWNER_ID.with(Cell::get) == runtime_id;
+    if owner {
+        with_local_if_present(|local| {
+            if index == MAIN {
+                local.poll_main = true;
+                return;
+            }
+            if usize::try_from(index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
+                return;
+            }
+            let slot = local.slab.get(index);
+            if slot.generation != generation || slot.state != task::ST_FUTURE {
+                return;
+            }
+            local.queue.push(&mut local.slab, index);
+        });
+        return;
+    }
+    let Some(shared) = lookup(runtime_id) else { return };
+    shared.inbox.push(pack_inbox(generation, index));
+    shared.ready.set();
+    if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
+        notify_parker(shared);
+    }
+}
 
 /// High-water slot count of the current runtime's slab.
 pub fn slab_capacity() -> usize {

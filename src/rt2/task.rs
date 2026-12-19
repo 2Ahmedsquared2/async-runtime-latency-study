@@ -5,8 +5,6 @@
 //! fits in [`INLINE_SIZE`] bytes and [`INLINE_ALIGN`]. A larger type is boxed
 //! for that task only.
 
-#![allow(dead_code)]
-
 use std::alloc::{alloc, dealloc, Layout};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -77,8 +75,11 @@ impl Slot {
 }
 
 /// `Vec` of slots plus a free list. Capacity only grows.
+///
+/// Each slot is boxed so a growth of the `Vec` does not move a slot that is
+/// being polled. The `Vec` itself is the free-list directory of those boxes.
 pub(crate) struct Slab {
-    slots: Vec<Slot>,
+    slots: Vec<Box<Slot>>,
     free: Vec<u32>,
 }
 
@@ -99,13 +100,17 @@ impl Slab {
         &self.slots[usize::try_from(index).expect("slot index")]
     }
 
+    pub(crate) fn ptr_mut(&mut self, index: u32) -> *mut Slot {
+        &mut *self.slots[usize::try_from(index).expect("slot index")]
+    }
+
     /// Take a free slot, growing the `Vec` by doubling when none remain.
     pub(crate) fn alloc(&mut self) -> u32 {
         if let Some(i) = self.free.pop() {
             return i;
         }
         let i = self.slots.len();
-        self.slots.push(Slot::empty());
+        self.slots.push(Box::new(Slot::empty()));
         u32::try_from(i).expect("slab index fits in u32")
     }
 
@@ -277,28 +282,34 @@ unsafe fn take_output_f<T: 'static>(slot: *mut Slot, dst: *mut ()) {
 }
 
 /// Poll a live slot. Returns true if the future completed on this poll.
-pub(crate) fn poll_slot(slab: &mut Slab, index: u32, runtime_id: u8) -> bool {
-    let (generation, state) = {
-        let slot = slab.get(index);
-        (slot.generation, slot.state)
-    };
+///
+/// Does not hold a `Local` borrow across the future poll: the future may
+/// `spawn` or wake, which re-enters the runtime.
+pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
+    let (generation, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
+        let generation = local.slab.get(index).generation;
+        let state = local.slab.get(index).state;
+        let vtable = local.slab.get(index).vtable;
+        (generation, state, vtable, local.slab.ptr_mut(index))
+    });
     if state != ST_FUTURE {
         return false;
     }
     let waker = waker_for(runtime_id, generation, index);
-    let slot_ptr = slab.get_mut(index) as *mut Slot;
-    // SAFETY: `slot_ptr` is the live slot; vtable was stored by `spawn` for this `F`.
-    let vtable = unsafe { (*slot_ptr).vtable.expect("live task has a vtable") };
-    // SAFETY: vtable.poll is the monomorphised poll for the future stored in this slot.
+    let vtable = vtable.expect("live task has a vtable");
+    // SAFETY: `slot_ptr` stays valid: the slab never shrinks and this slot is
+    // live for the duration of the poll. The future may re-enter the runtime,
+    // but it cannot free this slot while it is being polled. `vtable.poll` is
+    // the monomorphised poll for the future stored in this slot.
     let done = unsafe { (vtable.poll)(slot_ptr, &waker) };
     if done.is_ready() {
-        // SAFETY: slot still live after poll; join_waker / detached are owner-only.
-        let detached = unsafe { (*slot_ptr).detached };
+        let (detached, join_waker) = crate::rt2::with_local(|local| {
+            let slot = local.slab.get_mut(index);
+            (slot.detached, slot.join_waker.take())
+        });
         if detached {
-            // SAFETY: handle was dropped; drop the output and free the slot.
-            unsafe { (vtable.drop_body)(slot_ptr) };
-            slab.free_slot(index);
-        } else if let Some(w) = unsafe { (*slot_ptr).join_waker.take() } {
+            crate::rt2::with_local(|local| drop_slot(&mut local.slab, index));
+        } else if let Some(w) = join_waker {
             w.wake();
         }
         true
@@ -375,7 +386,6 @@ pub(crate) fn waker_for(runtime_id: u8, generation: u32, index: u32) -> Waker {
 pub struct JoinHandle<T> {
     index: u32,
     generation: u32,
-    runtime_id: u8,
     taken: bool,
     _t: PhantomData<T>,
 }
@@ -440,7 +450,6 @@ fn task_drop_and_free(local: &mut crate::rt2::Local, index: u32) {
 pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
     crate::rt2::with_local(|local| {
         let index = local.slab.alloc();
-        let runtime_id = local.runtime_id;
         let generation = {
             let slot = local.slab.get_mut(index);
             slot.state = ST_FUTURE;
@@ -464,6 +473,6 @@ pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
             slot.generation
         };
         local.queue.push(&mut local.slab, index);
-        JoinHandle { index, generation, runtime_id, taken: false, _t: PhantomData }
+        JoinHandle { index, generation, taken: false, _t: PhantomData }
     })
 }
