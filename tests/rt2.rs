@@ -160,6 +160,25 @@ fn unfinished_tasks_are_dropped_once() {
 }
 
 #[test]
+fn detached_tasks_that_complete_give_their_slot_back() {
+    with_timeout(60, || {
+        rt().block_on(async {
+            // The handle is dropped before the task first runs, so it completes detached.
+            for _ in 0..64 {
+                drop(rt2::spawn(async {}));
+                rt2::yield_now().await;
+            }
+            let high = rt2::slab_capacity();
+            for _ in 0..(if cfg!(miri) { 2_000 } else { 200_000 }) {
+                drop(rt2::spawn(async {}));
+                rt2::yield_now().await;
+            }
+            assert_eq!(rt2::slab_capacity(), high, "a detached task that completed kept its slot");
+        });
+    });
+}
+
+#[test]
 fn million_spawn_await_pairs_do_not_grow_the_slab_past_the_high_water_mark() {
     with_timeout(60, || {
         rt().block_on(async {
