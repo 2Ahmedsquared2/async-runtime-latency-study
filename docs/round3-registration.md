@@ -424,8 +424,10 @@ candidates come from:
   docs/feedback-rounds.md. The cap of three is a cost choice.
 - S3. Settings named in the prior-art survey that an adapter takes and round 1 did not test. None qualifies: the tokio intervals
   were tested in round 1, and timer slack, kernel busy polling, NAPI, C-states and isolcpus are no setting of an adapter.
-- S4. Round 4 of tokio and smol follows "Round 3 to 4" of docs/feedback-rounds.md unchanged, on the round-3 run; a default whose
-  value is known from source counts as a tested value. The file is written by script from the scored round-3 run.
+- S4. Round 4 of tokio and smol follows "Round 3 to 4" of docs/feedback-rounds.md unchanged, on the round-3 run. The round-4
+  neighbours are exactly what `finetune_trials.neighbours` computes over the tested values of all trials files of the rounds
+  (`configs/round1` through `configs/round5`, and `configs/screening-next`); a default that no trials file names does not count as
+  tested. The file is written by script from the scored round-3 run.
 - monoio gets one round, its round 4: S1, S2, and timer timerfd alone beside timerfd with pin_core 3.
 
 Rounds: tokio round 3 and 4, smol round 3 and 4, monoio round 4. Each is one ROUND=next pass on 2 hosts, 10 runs, spawn wake
@@ -446,11 +448,15 @@ Checked when the files were built, still before any A9 run:
   100 times shorter. global_queue_interval has no fixed default on the multi-thread scheduler: unset, the worker tunes it between 2 and
   127 from the task poll time (runtime/scheduler/multi_thread/stats.rs), so 127 is the tuner's top end, and 31 is the default of the
   current-thread scheduler only. worker_threads unset is std::thread::available_parallelism(), 8 on the registered c7i.2xlarge (the
-  instance's published vCPU count, not read on a host). For the S4 neighbours of tokio gqi 127, the default is therefore no tested
-  value and the edge rule applies on both sides.
+  instance's published vCPU count, not read on a host). Round 1 tested global_queue_interval 1 (`configs/round1/screening.trials`,
+  tokio-gqi1), so the lower side of gqi 127 is not an edge: below is halfway to that tested 1, which is 11; above is the edge,
+  double, 254.
+- The round-4 neighbours `finetune_trials.neighbours` computes from those tested values: tokio `global_queue_interval` 127 gives 11
+  and 254; tokio `thread_keep_alive_ms` 100 gives 50 and 200; smol `ARL_SMOL_RCVBUF` 16384 and `ARL_SMOL_SNDBUF` 16384 each give
+  8192 and 32768; tokio `worker_threads` 1 gives none.
 - smol's RCVBUF and SNDBUF defaults are the kernel's: not read from a host, and Linux documents tcp_rmem at 131072 and tcp_wmem at
   16384 as defaults, which would make SNDBUF=16384 the default size with autotuning switched off. Not verified on the hosts; the round
-  stays as registered, and the round-4 file uses the edge rule (half or double) on both sides.
+  stays as registered. No trials file names another value, so the neighbours of 16384 are half and double, 8192 and 32768.
 
 ## Amendment A10: a second, tuned comparison (cmp2), decided by Ahmed on 2026-12-19, written before any cmp result was read
 Written before any A10 run exists and before any result of cmp was opened. Everything under A10 is exploratory, with one exception:

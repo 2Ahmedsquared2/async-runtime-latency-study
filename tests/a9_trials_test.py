@@ -4,6 +4,7 @@ import json, math, os, re, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from round2_verdict_test import SCRIPT, cli, rows, write, v
 import round3_trials as r3
+import finetune_trials as ft
 
 ROOT = os.path.join(os.path.dirname(SCRIPT), "..")
 NEXT = os.path.join(ROOT, "configs", "screening-next")
@@ -122,9 +123,50 @@ def test_the_passes_file_holds_exactly_the_three_a9_passes():
                      f"aws-monoio-r4|configs/screening-next/monoio-r4.trials|{w}"]
 
 
+def round_trials():
+    """Trials files of the rounds. The local knob-sweep pilot is not a round, and the round-4 maker does not read it."""
+    out = []
+    for dirpath, dirnames, names in os.walk(os.path.join(ROOT, "configs")):
+        dirnames[:] = [d for d in dirnames if d != "knob-sweep"]
+        for n in names:
+            if n == "trials" or n.endswith(".trials"):
+                out.append(os.path.join(dirpath, n))
+    return sorted(out)
+
+
+def values_named(rt):
+    return ft.tested_values([r3.parse(r3.read(f), f) for f in round_trials()], rt)
+
+
+def neighbours(rt, key, value):
+    kind = "env" if key.isupper() else "knob"
+    return [x for k, x in ft.neighbours(rt, {(kind, key): str(value)}, values_named(rt)) if k == (kind, key)]
+
+
+def test_tokio_global_queue_interval_127_has_neighbours_11_and_254():
+    assert values_named("tokio-knob")["knob", "global_queue_interval"] == {1, 127}
+    assert neighbours("tokio-knob", "global_queue_interval", 127) == [11, 254]
+
+
+def test_tokio_thread_keep_alive_ms_100_has_neighbours_50_and_200():
+    assert neighbours("tokio-knob", "thread_keep_alive_ms", 100) == [50, 200]
+
+
+def test_smol_rcvbuf_16384_has_neighbours_8192_and_32768():
+    assert neighbours("smol", "ARL_SMOL_RCVBUF", 16384) == [8192, 32768]
+
+
+def test_smol_sndbuf_16384_has_neighbours_8192_and_32768():
+    assert neighbours("smol", "ARL_SMOL_SNDBUF", 16384) == [8192, 32768]
+
+
+def test_tokio_worker_threads_1_has_no_neighbours():
+    assert neighbours("tokio-knob", "worker_threads", 1) == []
+
+
 def test_the_registration_holds_a9_after_a7_and_before_commands():
     t = open(os.path.join(ROOT, "docs", "round3-registration.md")).read()
     a = t.index("## Amendment A9:")
-    assert t.index("## Amendment A7:") < a < t.index("## Commands")
-    body = t[a:t.index("## Commands")]
+    assert t.index("## Amendment A7:") < a < t.index("## Amendment A10:") < t.index("## Commands")
+    body = t[a:t.index("## Amendment A10:")]
     assert "tokio, smol and monoio do not stop early" in body and "exploratory" in body.lower() and "deviation" in body
