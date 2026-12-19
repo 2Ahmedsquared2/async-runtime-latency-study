@@ -171,7 +171,7 @@ def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     only = opt(a, "--only-labels", None); only = set(only.split()) if only else None   # ROUND=next: one pass's label, its own trials file
-    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits"}
+    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits", "--a7"}
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
@@ -203,9 +203,10 @@ def main(a):
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
+    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost)) if "--a7" in a else {}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
-        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs)
+        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *ext.values())
         if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
         elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
         if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
@@ -214,25 +215,96 @@ def main(a):
         t =(f"# {name} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\n{EXPLICIT.capitalize() + '.' + chr(10) if pairs else ''}The error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
-        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs)[2:]) + "\n"
+        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h))[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
 
-def report(runs, labels, act, nr, wls, pairs=False):
-    """The lines of one family set: the whole input, or one host of it."""
-    fam = {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
+def family(runs, labels, act, wls): return {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
+
+# --- Amendment A7 (docs/round3-registration.md): the noise floor, ties and host agreement. Only with --a7; without it nothing here runs. ---
+A7_TWIN = {"one": "compio", "two": "smol"}                      # the A/A twin of each group: first in the alphabet (A7, "A/A twins")
+A7_ONE = {"compio", "glommio", "monoio", "uring"}               # runtimes that run the measured task on one thread (registration, groups point)
+A7_HEAD = ("A7 columns (docs/round3-registration.md, amendment A7): floor = max(r, 1/r, hi, 1/lo) of the same-run A/A twin of the group; "
+           "beyond = the pair's gap max(r, 1/r) is above it; tie = within it (printed even when the verdict says BETTER or WORSE); "
+           "hosts = the reading over all hosts (ranked only when BETTER or WORSE and beyond the floor on every host).")
+
+def a7_groups(lines):
+    """{trial name: 'one' | 'two'}. A tokio trial follows its flavor; smol is always in the second group."""
+    out = {}
+    for l in map(str.strip, lines):
+        if not l or l.startswith("#"): continue
+        f = l.split("|"); rt = f[0].partition("-")[0]
+        out[f[0]] = "one" if rt in A7_ONE or (rt == "tokio" and "current_thread" in "|".join(f[3:])) else "two"
+    return out
+
+def a7_floors(runs, labels, wls):
+    """{(label, group, workload): (floor or None, twin failed)} from the twins in this host's own runs; scored as report-aa scores them."""
+    fam = {(lb, f"{s}-aa", f"{s}-base", w): (runs.get((lb, f"{s}-aa", w), []), runs.get((lb, f"{s}-base", w), [])) for lb in labels for s in A7_TWIN.values() for w in wls}
+    out = {}
+    for r in verdicts(fam):
+        lb, kn, _, w = r["key"]; g = "one" if kn.startswith(A7_TWIN["one"]) else "two"
+        x = r["ratio"]; out[lb, g, w] = (None if x is None else max(x, 1 / x, r["ci"][1], 1 / r["ci"][0]), r["verdict"] in ("BETTER", "WORSE"))
+    return out
+
+def a7_cells(r, grp, floors):
+    """(floor, beyond, tie) cells of one result of one host."""
+    lb, kn, bs, w = r["key"]
+    for t in (kn, bs):
+        if t not in grp: sys.exit(f"error: --a7: {t} is in no group of the trials file")
+    if kn.endswith("-aa") and bs == kn[:-3] + "-base":
+        fl, bad = floors[lb, grp[kn], w]
+        return ("-" if fl is None else f"{fl:.3f}"), "-", ("no floor" if fl is None else "A/A failed" if bad else "A/A stable")
+    fs = [floors[lb, g, w] for g in sorted({grp[kn], grp[bs]})]
+    if any(f is None for f, _ in fs): return "-", "-", "no rank"
+    fl = max(f for f, _ in fs)
+    if any(bad for _, bad in fs): return f"{fl:.3f}", "-", "no rank"
+    if r["ratio"] is None: return f"{fl:.3f}", "-", "-"
+    out = max(r["ratio"], 1 / r["ratio"]) > fl
+    return f"{fl:.3f}", "yes" if out else "no", "-" if out else "tie"
+
+def a7_hosts(parts, whole):
+    """The reading of one pair over all hosts. parts: [(verdict, tie cell)] per host; whole: False when a host of the run is missing."""
+    if not whole: return "incomplete run"
+    if any(t == "no rank" for _, t in parts): return "no rank"
+    kind = [("tie" if t == "tie" or v == "NO PRACTICAL DIFFERENCE" else v if v in ("BETTER", "WORSE") else "-") for v, t in parts]; n = len(kind)
+    if kind.count("tie") == n: return "tie"
+    for v in ("BETTER", "WORSE"):
+        if kind.count(v) == n: return f"ranked {v}"
+    if any(2 <= kind.count(v) < n for v in ("BETTER", "WORSE")): return "hosts disagree"
+    return "not separated"
+
+def a7_prepare(by_host, labels, act, wls, grp, whole):
+    """{host: {"res": verdicts, "cells": {key: (floor, beyond, tie)}, "hosts": {key: reading over all hosts}}}, each host scored once."""
+    out = {}
+    for h, runs in by_host.items():
+        res = verdicts(family(runs, labels, act, wls)); fl = a7_floors(runs, labels, wls)
+        out[h] = {"res": res, "cells": {r["key"]: a7_cells(r, grp, fl) for r in res}, "hosts": {}}
+    for h in out:
+        for k in out[h]["cells"]:
+            if k[1].endswith("-aa") and k[2] == k[1][:-3] + "-base":
+                bad = [x for x in out if out[x]["cells"][k][2] == "A/A failed"]
+                out[h]["hosts"][k] = f"A/A failed on {len(bad)} of {len(out)} host(s)" if bad else "A/A stable"
+            else: out[h]["hosts"][k] = a7_hosts([(next(r["verdict"] for r in out[x]["res"] if r["key"] == k), out[x]["cells"][k][2]) for x in out], whole)
+    return out
+
+def report(runs, labels, act, nr, wls, pairs=False, a7=None):
+    """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None."""
+    fam = family(runs, labels, act, wls)
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
-         "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |", "|---|---|---|---|---|---|---|---|---|"]
-    for r in verdicts(fam):
+         "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |" + (" floor | beyond | tie | hosts |" if a7 else ""),
+         "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if a7 else "")]
+    if a7: L[4:4] = [A7_HEAD, ""]
+    more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
+    for r in (a7["res"] if a7 else verdicts(fam)):
         lb, kn, bs, w = r["key"]
         if r["ratio"] is None or r["p_holm"] is None:
-            L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |"); continue
-        L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |")
+            L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |" + more(r["key"])); continue
+        L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |" + more(r["key"]))
     for lb in labels:
         for kn, bs in nr:
-            for w in wls: L.append(f"| {lb} | {kn} | {bs} | {w} | 0/0 | - | - | - | NOT RUN |")
+            for w in wls: L.append(f"| {lb} | {kn} | {bs} | {w} | 0/0 | - | - | - | NOT RUN |" + (" - | - | - | - |" if a7 else ""))
     if not runs: L += ["", "No measured rows: every cell is a PLACEHOLDER until measured."]
     return L
 
