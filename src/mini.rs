@@ -75,6 +75,20 @@ impl Shared {
         }
     }
 }
+impl Shared {
+    /// The run queue moved out (FIFO), one lock, for the tuned loop. The base loop keeps its own
+    /// `drain(..).collect()`: a collect shared by both loops is one out-of-line function and cost the
+    /// base loop about 5% on spawn.
+    fn take_batch(&self) -> Vec<usize> {
+        let mut q = self.ready.lock().unwrap();
+        let (a, b) = q.as_slices();
+        let mut v = Vec::with_capacity(a.len() + b.len());
+        v.extend_from_slice(a);
+        v.extend_from_slice(b);
+        q.clear();
+        v
+    }
+}
 struct TaskWaker { id: usize, sh: Arc<Shared> }
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) { self.sh.push(self.id) }
@@ -148,6 +162,9 @@ impl Runtime {
         CUR.with(|c| *c.borrow_mut() = None);
         out
     }
+    // waker, fire_timers, park_timeout_ms and poll_io_base are inline(always): both loops call them, and a helper
+    // with two callers is left out of line, which the base loop did not pay in step 1.
+    #[inline(always)]
     fn waker(&self, id: usize) -> Waker {
         let c = &self.core;
         if c.cfg.cached_wakers { if let Some(w) = c.wakers.borrow().get(&id) { return w.clone(); } }
@@ -196,16 +213,19 @@ impl Runtime {
         let mut f = std::pin::pin!(f);
         c.sh.push(MAIN);
         let tn = c.cfg.tuning;
+        // Opaque on purpose: if the compiler sees `F::poll` called from both loops it keeps it out of line
+        // in the base loop too, which cost spawn about 5% (PR 105 bench). The base loop calls it directly.
+        let poll_main = std::hint::black_box(<F as Future>::poll as fn(Pin<&mut F>, &mut Context<'_>) -> Poll<F::Output>);
         let mut since_io = 0u32; // task polls since the last I/O poll, for event_interval
         loop {
             // Drain a snapshot of the run queue (FIFO), one lock per batch.
-            let batch: Vec<usize> = c.sh.ready.lock().unwrap().drain(..).collect();
+            let batch = c.sh.take_batch();
             for id in batch {
                 let w = self.waker(id);
                 let mut cx = Context::from_waker(&w);
                 let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
                 if id == MAIN {
-                    if let Poll::Ready(v) = f.as_mut().poll(&mut cx) { return v; }
+                    if let Poll::Ready(v) = poll_main(f.as_mut(), &mut cx) { return v; }
                 } else {
                     let t = c.tasks.borrow_mut().get_mut(id).and_then(Option::take);
                     if let Some(mut t) = t {
@@ -236,6 +256,7 @@ impl Runtime {
             if Instant::now() >= end { return false; }
         }
     }
+    #[inline(always)]
     fn fire_timers(&self) {
         let c = &self.core; let now = Instant::now();
         loop {
@@ -243,6 +264,7 @@ impl Runtime {
             match top { Some((d, s)) if d <= now => { c.timers.borrow_mut().pop(); if let Some(w) = c.twakers.borrow_mut().remove(&s) { w.wake() } } _ => break }
         }
     }
+    #[inline(always)]
     fn park_timeout_ms(&self) -> i32 {
         match self.core.timers.borrow().peek() {
             None => -1,
@@ -264,6 +286,7 @@ impl Runtime {
         must("timerfd_settime", r as i64, 0);
     }
     /// The `epoll_wait` of step 1: a millisecond timeout, no switch code.
+    #[inline(always)]
     fn poll_io_base(&self, timeout: i32) {
         let c = &self.core;
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
