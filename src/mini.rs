@@ -75,20 +75,6 @@ impl Shared {
         }
     }
 }
-impl Shared {
-    /// The run queue moved out (FIFO), one lock, for the tuned loop. The base loop keeps its own
-    /// `drain(..).collect()`: a collect shared by both loops is one out-of-line function and cost the
-    /// base loop about 5% on spawn.
-    fn take_batch(&self) -> Vec<usize> {
-        let mut q = self.ready.lock().unwrap();
-        let (a, b) = q.as_slices();
-        let mut v = Vec::with_capacity(a.len() + b.len());
-        v.extend_from_slice(a);
-        v.extend_from_slice(b);
-        q.clear();
-        v
-    }
-}
 struct TaskWaker { id: usize, sh: Arc<Shared> }
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) { self.sh.push(self.id) }
@@ -151,7 +137,7 @@ impl Runtime {
     }
     pub fn config(&self) -> &Config { &self.core.cfg }
     pub fn stats(&self) -> Stats { let c = self.core.stats.get(); Stats { blocking_waits: c.blocking_waits, polls: c.polls, waker_allocs: c.waker_allocs, io_polls: self.core.io_polls.get() } }
-    /// True when the base loop runs this runtime: no timer, timer_slack, event_interval or spin switch.
+    /// True when this runtime takes the step-1 I/O path: no timer, timer_slack, event_interval or spin switch.
     pub fn base_loop(&self) -> bool { self.core.cfg.tuning == Tuning::default() }
     /// The timer slack the kernel reports for the runtime thread after `timer_slack_ns` was set; `None` if it was not.
     pub fn timer_slack_ns(&self) -> Option<u64> { self.slack_ns }
@@ -162,8 +148,6 @@ impl Runtime {
         CUR.with(|c| *c.borrow_mut() = None);
         out
     }
-    // waker, fire_timers, park_timeout_ms and poll_io_base are inline(always): both loops call them, and a helper
-    // with two callers is left out of line, which the base loop did not pay in step 1.
     #[inline(always)]
     fn waker(&self, id: usize) -> Waker {
         let c = &self.core;
@@ -174,76 +158,63 @@ impl Runtime {
         if c.cfg.cached_wakers { c.wakers.borrow_mut().insert(id, w.clone()); }
         w
     }
+    /// One loop and one `F::poll`. `event_interval` cuts ready tasks into chunks of that many polls
+    /// (a chunk the batch does not finish carries into the next batch) and polls I/O between chunks.
+    /// With the switch off the only chunk is the whole batch, so the per-poll path is step 1's.
     fn run<F: Future>(&self, f: F) -> F::Output {
-        if self.base_loop() { self.run_base(f) } else { self.run_tuned(f) }
-    }
-    /// The loop of step 1, as it was before the switches: no switch code on the per-poll path. It
-    /// serves every setting that acts outside the loop (pin_core, cached_wakers, never_park).
-    fn run_base<F: Future>(&self, f: F) -> F::Output {
-        let c = &self.core;
-        let mut f = std::pin::pin!(f);
-        c.sh.push(MAIN);
-        let mut io_polls = 0u64; // a local, added to the Core's on the way out
-        loop {
-            // Drain a snapshot of the run queue (FIFO), one lock per batch.
-            let batch: Vec<usize> = c.sh.ready.lock().unwrap().drain(..).collect();
-            for id in batch {
-                let w = self.waker(id);
-                let mut cx = Context::from_waker(&w);
-                let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
-                if id == MAIN {
-                    if let Poll::Ready(v) = f.as_mut().poll(&mut cx) { c.io_polls.set(c.io_polls.get() + io_polls); return v; }
-                    continue;
-                }
-                let t = c.tasks.borrow_mut().get_mut(id).and_then(Option::take);
-                if let Some(mut t) = t {
-                    if t.as_mut().poll(&mut cx).is_pending() { c.tasks.borrow_mut()[id] = Some(t); } else { c.free.borrow_mut().push(id); }
-                }
-            }
-            self.fire_timers();
-            let idle = c.sh.ready.lock().unwrap().is_empty();
-            let timeout = if !idle || c.cfg.busy_poll { 0 } else { self.park_timeout_ms() };
-            io_polls += 1;
-            self.poll_io_base(timeout);
-        }
-    }
-    /// The loop with a timer, event_interval or spin switch on.
-    fn run_tuned<F: Future>(&self, f: F) -> F::Output {
         let c = &self.core;
         let mut f = std::pin::pin!(f);
         c.sh.push(MAIN);
         let tn = c.cfg.tuning;
-        // Opaque on purpose: if the compiler sees `F::poll` called from both loops it keeps it out of line
-        // in the base loop too, which cost spawn about 5% (PR 105 bench). The base loop calls it directly.
-        let poll_main = std::hint::black_box(<F as Future>::poll as fn(Pin<&mut F>, &mut Context<'_>) -> Poll<F::Output>);
-        let mut since_io = 0u32; // task polls since the last I/O poll, for event_interval
+        let base = self.base_loop();
+        let interval = tn.event_interval;
+        let mut since = 0u32; // polls toward the current chunk; stays 0 when `interval` is off
+        let mut io_polls = 0u64; // base path only; `poll_io` counts on Core. Added on the way out.
         loop {
             // Drain a snapshot of the run queue (FIFO), one lock per batch.
-            let batch = c.sh.take_batch();
-            for id in batch {
-                let w = self.waker(id);
-                let mut cx = Context::from_waker(&w);
-                let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
-                if id == MAIN {
-                    if let Poll::Ready(v) = poll_main(f.as_mut(), &mut cx) { return v; }
-                } else {
+            let batch: Vec<usize> = c.sh.ready.lock().unwrap().drain(..).collect();
+            let mut start = 0;
+            while start < batch.len() {
+                let room = match interval {
+                    Some(n) => (n - since) as usize,
+                    None => batch.len() - start,
+                };
+                let end = start + room.min(batch.len() - start);
+                for &id in &batch[start..end] {
+                    let w = self.waker(id);
+                    let mut cx = Context::from_waker(&w);
+                    let mut s = c.stats.get(); s.polls += 1; c.stats.set(s);
+                    if id == MAIN {
+                        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) { c.io_polls.set(c.io_polls.get() + io_polls); return v; }
+                        continue;
+                    }
                     let t = c.tasks.borrow_mut().get_mut(id).and_then(Option::take);
                     if let Some(mut t) = t {
                         if t.as_mut().poll(&mut cx).is_pending() { c.tasks.borrow_mut()[id] = Some(t); } else { c.free.borrow_mut().push(id); }
                     }
                 }
-                since_io += 1;
-                if tn.io_due(since_io) { self.poll_io(Park::Millis(0)); since_io = 0; }
+                let took = end - start;
+                start = end;
+                if let Some(n) = interval {
+                    since += took as u32;
+                    if since >= n { self.poll_io(Park::Millis(0)); since = 0; }
+                }
             }
             self.fire_timers();
             let idle = c.sh.ready.lock().unwrap().is_empty();
-            // With an event interval, a busy queue is served I/O by the counter above, not after every
-            // batch. This holds under never_park too: that switch only removes the blocking wait.
-            if tn.event_interval.is_some() && !idle { continue; }
-            if idle && !c.cfg.busy_poll && tn.spin_us > 0 && self.spin(Duration::from_micros(tn.spin_us)) { since_io = 0; continue; }
-            let p = if !idle || c.cfg.busy_poll { Park::Millis(0) } else { mini_knobs::park(tn.timer, self.next_timer_in()) };
-            self.poll_io(p);
-            since_io = 0;
+            if base {
+                let timeout = if !idle || c.cfg.busy_poll { 0 } else { self.park_timeout_ms() };
+                io_polls += 1;
+                self.poll_io_base(timeout);
+            } else {
+                // A busy queue is served I/O between chunks, not again after the batch.
+                // This holds under never_park too: that switch only removes the blocking wait.
+                if interval.is_some() && !idle { continue; }
+                if idle && !c.cfg.busy_poll && tn.spin_us > 0 && self.spin(Duration::from_micros(tn.spin_us)) { since = 0; continue; }
+                let p = if !idle || c.cfg.busy_poll { Park::Millis(0) } else { mini_knobs::park(tn.timer, self.next_timer_in()) };
+                self.poll_io(p);
+                since = 0;
+            }
         }
     }
     /// Spin for up to `window` on the run queue, timers and a zero-timeout I/O poll; true once a task is ready.
@@ -256,6 +227,7 @@ impl Runtime {
             if Instant::now() >= end { return false; }
         }
     }
+    // `spin` calls this too. A helper with two callers was left out of line; keep it in the run loop.
     #[inline(always)]
     fn fire_timers(&self) {
         let c = &self.core; let now = Instant::now();
