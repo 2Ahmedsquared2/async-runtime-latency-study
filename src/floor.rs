@@ -5,11 +5,13 @@
 //! against the cost that remains when nothing schedules, parks, or drives I/O.
 use crate::workloads::{hist, record_ns, timer_late_ns, EARLY_WAKEUPS};
 use hdrhistogram::Histogram;
+use std::future::Future;
 use std::hint::spin_loop;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 const ECHO64: usize = 64;
@@ -102,21 +104,22 @@ fn timer_sample(d: Duration) -> u64 {
 }
 
 fn wake(warm: Duration, meas: Duration) -> Histogram<u64> {
-    let flag = Arc::new(AtomicU64::new(0));
+    let ev = Arc::new(event_listener::Event::new());
     let stamp = Arc::new(AtomicU64::new(0));
     let base = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let (f2, s2) = (flag.clone(), stamp.clone());
+    let (ev2, s2) = (ev.clone(), stamp.clone());
     let th = crate::placement::spawn_notifier(move || {
         for () in rx {
             s2.store(ns_u64(base.elapsed()), Release);
-            f2.store(1, Release);
+            ev2.notify(1);
         }
     });
     let h = measure(warm, meas, || {
-        flag.store(0, Release);
+        let mut l = std::pin::pin!(ev.listen());
         tx.send(()).unwrap();
-        while flag.load(Acquire) == 0 {
+        let mut cx = Context::from_waker(Waker::noop());
+        while l.as_mut().poll(&mut cx).is_pending() {
             spin_loop();
         }
         ns_u64(base.elapsed()).saturating_sub(stamp.load(Acquire))

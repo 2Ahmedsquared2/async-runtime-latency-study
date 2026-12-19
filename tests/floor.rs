@@ -55,6 +55,15 @@ fn each_workload_returns_samples_and_writes_runtime_floor() {
 }
 
 #[test]
+fn floor_wake_keeps_the_harness_event_listener_notify() {
+    let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/floor.rs")).unwrap();
+    assert!(s.contains("event_listener::Event"), "floor wake must keep the harness notify");
+    assert!(s.contains(".listen()"), "waiter must register a listener before the notify");
+    assert!(s.contains("Waker::noop()"), "waiter must spin-poll with Waker::noop");
+    assert!(s.contains(".notify(1)"), "notifier must call notify(1) inside the timed window");
+}
+
+#[test]
 fn echo_bytes_round_trip_unchanged() {
     let mut payload = [0u8; 64];
     for (i, b) in payload.iter_mut().enumerate() {

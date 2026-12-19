@@ -18,7 +18,7 @@ A runtime spawn cell cannot go below this pair. The difference is the runtime's 
 
 ### wake
 
-A second thread writes a timestamp into an atomic, then sets an atomic flag. The measured thread spins on the flag and reads the stamp. This is the same cross-thread wake shape as the `wake` workload (notifier stamps, waiter observes), with no runtime, no `event_listener`, and no park in between.
+A second thread writes a timestamp into an atomic, then calls `event_listener::Event::notify(1)`. The measured thread spin-polls a pinned `listen()` with `Waker::noop()` and reads the stamp. This is the same cross-thread wake shape as the `wake` workload (notifier stamps, then notifies; waiter observes the listener), with no runtime and no park in between. The harness notify stays inside the timed window, as it does for every runtime wake cell.
 
 The notifier is placed with `placement::spawn_notifier`, the same rule as every other wake arm: it does not inherit the measured thread's pin.
 
@@ -34,6 +34,6 @@ These four socket calls are the kernel TCP floor. There is no epoll, no task wak
 
 ## Why this is not a runtime
 
-A runtime multiplexes tasks, waits, and I/O. `floor` does none of that. Spawn does no work. Wake is a spinning load of a flag. The timer is a clock spin. Echo is blocking-by-spin on two sockets of one thread.
+A runtime multiplexes tasks, waits, and I/O. `floor` does none of that. Spawn does no work. Wake is a spinning poll of the harness `event_listener`. The timer is a clock spin. Echo is blocking-by-spin on two sockets of one thread.
 
 Use `floor` only as the lower bound printed next to a runtime cell. Do not put it in a ranking of runtimes, and do not treat a win against `floor` as a win against another runtime.
