@@ -75,6 +75,7 @@ pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogra
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     crate::w2::refuse_glommio_spinner_on_wake(spinner_us, wl)?;
     crate::w2::refuse_never_ending_spinner("glommio-knob", spinner_us)?;
+    crate::w2::refuse_spinner_past_interval("glommio-knob", spinner_us, wl)?;
     use glommio::{LocalExecutorBuilder, Placement};
     let place = match num(k, "pin_core") { Some(c) => Placement::Fixed(c as usize), None => Placement::Unbound };
     let mut b = LocalExecutorBuilder::new(place);
@@ -121,6 +122,7 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let tfd = match k.get("timer").and_then(Value::as_str) { None | Some("builtin") => false, Some("timerfd") => true, Some(t) => return Err(format!("unknown timer {t}")) };
     crate::w2::refuse_monoio_spinner_on_builtin_timer(spinner_us, wl, tfd)?;
     crate::w2::refuse_never_ending_spinner("monoio-knob", spinner_us)?;
+    crate::w2::refuse_spinner_past_interval("monoio-knob", spinner_us, wl)?;
     let flag = |n: &str| k.get(n).and_then(Value::as_bool).unwrap_or(false);
     match k.get("driver").and_then(Value::as_str).unwrap_or("uring") {
         "uring" => {

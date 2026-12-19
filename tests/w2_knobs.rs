@@ -266,6 +266,21 @@ fn tokio_timer_or_driven_without_flavor_is_refused() {
 }
 
 #[test]
+fn spinner_past_the_timer_interval_is_refused_on_monoio_and_glommio() {
+    for (rt, wl, k) in [
+        ("glommio-knob", "timer100us", r#"{"spinner_us":1000}"#),
+        ("glommio-knob", "timer1ms", r#"{"spinner_us":2000}"#),
+        ("monoio-knob", "timer1ms", r#"{"timer":"timerfd","spinner_us":2000}"#),
+        ("glommio-knob", "echo64", r#"{"spinner_us":50}"#),
+        ("monoio-knob", "echo64", r#"{"spinner_us":50}"#),
+        ("glommio-knob", "spawn", r#"{"spinner_us":50}"#),
+    ] {
+        let err = refuse(rt, wl, k);
+        assert!(err.contains("spinner_us") && err.contains("spin window closes"), "{rt} {wl} {k}: {err}");
+    }
+}
+
+#[test]
 fn monoio_spinner_on_builtin_timer_is_refused() {
     for wl in ["timer1ms", "timer100us"] {
         let err = refuse("monoio-knob", wl, r#"{"spinner_us":50}"#);

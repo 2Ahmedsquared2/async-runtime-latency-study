@@ -101,6 +101,26 @@ pub fn refuse_never_ending_spinner(runtime: &str, spinner_us: u64) -> Result<(),
     }
 }
 
+/// On monoio and glommio a self-waking spinner keeps the task queue full, so timers and I/O
+/// are served only when the spin window closes. A spinner is accepted there only on a timer
+/// workload and only when its window is no longer than the timer interval; past that, each
+/// sample is held until the window ends.
+pub fn refuse_spinner_past_interval(runtime: &str, spinner_us: u64, wl: &str) -> Result<(), String> {
+    if spinner_us == 0 || !(runtime == "monoio-knob" || runtime == "glommio-knob") {
+        return Ok(());
+    }
+    let interval_us = match wl {
+        "timer1ms" => 1_000,
+        "timer100us" => 100,
+        _ => return Err(format!("spinner_us on {runtime} {wl} is refused: the runtime serves I/O and timers only when the spin window closes, so a spinner delays every sample; it is accepted on timer1ms and timer100us only")),
+    };
+    if spinner_us > interval_us {
+        Err(format!("spinner_us={spinner_us} on {runtime} {wl} is refused: it is longer than the {interval_us} us timer interval, and the runtime serves the timer only when the spin window closes, so each sample would be held late"))
+    } else {
+        Ok(())
+    }
+}
+
 /// tokio-knob needs an explicit flavor when a W2 timer or driven knob is set.
 pub fn refuse_tokio_missing_flavor(k: &Map<String, Value>) -> Result<(), String> {
     if k.contains_key("flavor") {
