@@ -301,6 +301,9 @@ fn main() {
                 eprintln!("floor: unknown workload {wl}");
                 std::process::exit(2);
             }
+            if wl == "wake" {
+                NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             async_runtime_latency::floor::pin_from_env();
             async_runtime_latency::floor::run(wl, w, m).unwrap_or_else(|e| {
                 eprintln!("{e}");

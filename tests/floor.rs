@@ -105,6 +105,28 @@ fn unknown_workload_is_refused_with_nonzero_exit_and_no_record() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn floor_wake_reports_one_notifier_thread() {
+    let out = out_path("wake-threads");
+    let o = Command::new(bin())
+        .args(["floor", "wake", "0.02", "0.05", out.to_str().unwrap()])
+        .env("ARL_REPORT_THREADS", "1")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let e = String::from_utf8_lossy(&o.stderr);
+    let n: u64 = e
+        .lines()
+        .find_map(|l| l.strip_prefix("notifier_threads="))
+        .expect(&e)
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(n, 1, "{e}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn floor_core_zero_is_refused() {
     let out = out_path("core0");
     let o = Command::new(bin())
