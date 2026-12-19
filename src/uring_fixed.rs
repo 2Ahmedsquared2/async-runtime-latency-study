@@ -218,16 +218,14 @@ impl Pair {
     /// One enter (or one SQPOLL kick) submits the chain. Each hop asks for `size` bytes;
     /// a short transfer is an error, because a later linked write would send unread bytes.
     fn round_trip_linked(&mut self, size: usize) -> Result<(), String> {
-        let ids = [
-            self.push_op(true, 0, 0, size, true)?,
-            self.push_op(false, 1, 0, size, true)?,
-            self.push_op(true, 1, 0, size, true)?,
-            self.push_op(false, 0, 0, size, false)?,
-        ];
+        let chain = linked_chain();
+        let mut ids = [0u64; 4];
+        for (i, &(write, side, link)) in chain.iter().enumerate() {
+            ids[i] = self.push_op(write, side, 0, size, link)?;
+        }
         if self.sqpoll { self.sqpoll_kick()?; } else { self.enter_wait(4)?; }
         let res = self.wait_ids(&ids)?;
-        let writes = [true, false, true, false];
-        for (i, write) in writes.into_iter().enumerate() {
+        for (i, &(write, _, _)) in chain.iter().enumerate() {
             let n = self.finish_cqe(write, res[i], size)?;
             if n != size { return Err(format!("linked op {i} transferred {n} of {size} bytes")); }
         }
@@ -242,19 +240,25 @@ impl Pair {
     }
 }
 
-fn setup_flags(ring: &IoUring, coop: bool, defer: bool, sq_cpu: bool, registered_files: bool, linked: bool) -> Vec<&'static str> {
+/// `(write, side, link)` for the linked echo chain. Shared by the hot path and the unit test.
+fn linked_chain() -> [(bool, usize, bool); 4] {
+    [(true, 0, true), (false, 1, true), (true, 1, true), (false, 0, false)]
+}
+
+/// `flags` lists only what the kernel params expose (`sqpoll`, `single_issuer`).
+/// Everything else that was asked for goes under `requested`.
+fn setup_flags(ring: &IoUring, coop: bool, defer: bool, sq_cpu: bool, registered_files: bool, linked: bool) -> (Vec<&'static str>, Vec<&'static str>) {
     let p = ring.params();
     let mut flags = Vec::new();
     if p.is_setup_sqpoll() { flags.push("sqpoll"); }
     if p.is_setup_single_issuer() { flags.push("single_issuer"); }
-    // io-uring 0.6.4 Parameters exposes sqpoll and single_issuer. The kernel returns
-    // EINVAL for an unknown setup flag, so a successful setup means a requested flag stuck.
-    if coop { flags.push("coop_taskrun"); }
-    if defer { flags.push("defer_taskrun"); }
-    if sq_cpu { flags.push("sq_thread_cpu"); }
-    if registered_files { flags.push("registered_files"); }
-    if linked { flags.push("linked"); }
-    flags
+    let mut requested = Vec::new();
+    if coop { requested.push("coop_taskrun"); }
+    if defer { requested.push("defer_taskrun"); }
+    if sq_cpu { requested.push("sq_thread_cpu"); }
+    if registered_files { requested.push("registered_files"); }
+    if linked { requested.push("linked"); }
+    (flags, requested)
 }
 
 pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
@@ -331,9 +335,65 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
     crate::charge_measured_cpu(cpu);
     crate::charge_measured_vcsw(vcsw);
     let enters_per_rt = if rts == 0 { 0.0 } else { p.enters as f64 / rts as f64 };
-    let flags = setup_flags(&p.ring, coop, defer, sq_thread_cpu.is_some(), registered_files, linked);
-    crate::adapters::record_uring_probe_run(&flags, sqpoll, Some(enters_per_rt));
+    let (flags, requested) = setup_flags(&p.ring, coop, defer, sq_thread_cpu.is_some(), registered_files, linked);
+    crate::adapters::record_uring_probe_run(&flags, &requested, sqpoll, Some(enters_per_rt));
     if fixed { let _ = p.ring.submitter().unregister_buffers(); }
     if registered_files { let _ = p.ring.submitter().unregister_files(); }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// io-uring 0.6.4 `Entry` has no flags getter; its `Debug` prints the SQE flags byte.
+    #[cfg(target_os = "linux")]
+    fn sqe_flags(e: &squeue::Entry) -> u8 {
+        let dbg = format!("{e:?}");
+        dbg.split("flags: ")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no flags in {dbg}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_chain_sets_io_link_on_all_but_the_last_op() {
+        let ring = IoUring::new(8).expect("io_uring");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let mut p = Pair {
+            ring,
+            client,
+            server,
+            bufs: [vec![1u8; 64], vec![0u8; 64]],
+            fixed: false,
+            registered_files: false,
+            sqpoll: false,
+            seq: 0,
+            enters: 0,
+            count_enters: false,
+        };
+        let chain = linked_chain();
+        assert_eq!(chain.len(), 4);
+        for (i, &(write, side, link)) in chain.iter().enumerate() {
+            let e = p.build_op(write, side, 0, 64, link).expect("build_op");
+            let bits = sqe_flags(&e);
+            if i + 1 == chain.len() {
+                assert_eq!(
+                    bits & squeue::Flags::IO_LINK.bits(),
+                    0,
+                    "last op must not carry IO_LINK: {e:?}"
+                );
+            } else {
+                assert_ne!(
+                    bits & squeue::Flags::IO_LINK.bits(),
+                    0,
+                    "op {i} must carry IO_LINK: {e:?}"
+                );
+            }
+        }
+    }
 }
