@@ -494,15 +494,15 @@ impl<T> Future for JoinHandle<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
-        // `None`: the task is still running, store the waker below.
-        let ready = crate::rt2::with_local(|local| {
-            assert!(
-                local.uid == this.runtime_uid,
-                "rt2: JoinHandle polled on a different runtime than the one that spawned it"
-            );
+        // `Err`: a misuse, raised as a panic only after the borrow of `Local` has ended, so a panic
+        // hook that enters the runtime cannot alias it. `Ok(None)`: still running, store the waker.
+        let ready: Result<Option<T>, &'static str> = crate::rt2::with_local(|local| {
+            if local.uid != this.runtime_uid {
+                return Err("rt2: JoinHandle polled on a different runtime than the one that spawned it");
+            }
             let slot = local.slab.get_mut(this.index);
             if slot.generation != this.generation {
-                panic!("rt2: JoinHandle polled after its slot was reused");
+                return Err("rt2: JoinHandle polled after its slot was reused");
             }
             if slot.state == ST_OUTPUT {
                 let mut out = MaybeUninit::<T>::uninit();
@@ -513,15 +513,17 @@ impl<T> Future for JoinHandle<T> {
                 local.slab.release(this.index);
                 this.taken = true;
                 // SAFETY: take_output wrote a live `T` into `out`.
-                Some(unsafe { out.assume_init() })
+                Ok(Some(unsafe { out.assume_init() }))
             } else if slot.state == ST_FUTURE {
-                None
+                Ok(None)
             } else {
-                panic!("rt2: JoinHandle polled an empty slot");
+                Err("rt2: JoinHandle polled an empty slot")
             }
         });
-        if let Some(out) = ready {
-            return Poll::Ready(out);
+        match ready {
+            Err(msg) => panic!("{msg}"),
+            Ok(Some(out)) => return Poll::Ready(out),
+            Ok(None) => {}
         }
         // A foreign waker's clone and drop are user code: run them with no borrow live. The slot
         // stays a running task in between (only the owner polls, and it is in this poll).
