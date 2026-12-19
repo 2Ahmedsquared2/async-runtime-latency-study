@@ -47,8 +47,8 @@ cat > "$q/fake" <<S
 echo run >> "$q/runs"
 if [ -e "$q/cut" ] && [ "\$(wc -l < "$q/runs")" -ge "\$(cat "$q/cut")" ]; then kill -TERM -- "-\$(cat "$q/pid")"; sleep 5; fi
 if [ ! -e "$q/accept" ]; then case "\${ARL_KNOBS:-}" in
-  *legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*sqpoll*defer*|*defer*sqpoll*) echo refused >&2; exit 2 ;;
-  *sqpoll*coop*|*coop*sqpoll*) echo "NOT RUN" >&2; exit 3 ;; esac; fi
+  *legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*sqpoll*defer*|*defer*sqpoll*|*sqpoll*coop*|*coop*sqpoll*) echo refused >&2; exit 2 ;;
+  esac; fi
 echo '{}' > "\$5"
 S
 cat > "$q/bin/stub" <<S
@@ -72,7 +72,7 @@ host() { rm -rf "$q/h" "$q"/s3/* "$q/runs" "$q/uploads" "$q/cloned"; mkdir -p "$
 mkdir "$q/g"; printf '#!/bin/sh\necho %s\n' $sha > "$q/g/git"; chmod +x "$q/g/git"   # the small checkout is no git repository: this says its commit
 r() { PATH="$q/g:$PATH" "$q/repo/scripts/host_check.sh" read combos "$q/s3" > "$q/o" 2>&1; }   # the judge of the same small checkout
 
-host; [ $rc = 0 ] || fail "the probe ended with $rc: $(tail -5 "$q/log" "$q/h/tmp/combos.txt")"
+host; [ $rc = 0 ] || fail "the probe ended with $rc: $(tail -n 5 "$q/log" "$q/h/tmp/combos.txt" 2>&1)"
 for f in combos.txt allowed.csv refused.csv; do [ -s "$q/s3/$f" ] || fail "$f was not uploaded"; done
 [ "$(tail -1 "$q/s3/combos.txt")" = "sha=$sha exit=0" ] || fail "last line of combos.txt: $(tail -1 "$q/s3/combos.txt")"
 [ "$(grep -c '^allowed.csv$' "$q/uploads")" -ge 2 ] || fail "allowed.csv is only sent at the end, so a lost host leaves nothing"
