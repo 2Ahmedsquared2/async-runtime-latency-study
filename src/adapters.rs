@@ -128,6 +128,8 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
         "uring" => {
             let mut urb = io_uring::IoUring::builder();
             if num(k, "sqpoll_idle_ms").is_some() && flag("defer_taskrun") { return Err("defer_taskrun cannot be combined with sqpoll_idle_ms".into()); }
+            // The kernel refuses COOP_TASKRUN with SQPOLL on every version: a bad setting, not NOT RUN.
+            if num(k, "sqpoll_idle_ms").is_some() && flag("coop_taskrun") { return Err("coop_taskrun cannot be combined with sqpoll_idle_ms".into()); }
             if k.contains_key("sq_thread_cpu") && num(k, "sqpoll_idle_ms").is_none() {
                 return Err("sq_thread_cpu needs sqpoll_idle_ms".into());
             }

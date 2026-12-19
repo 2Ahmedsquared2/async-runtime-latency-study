@@ -94,3 +94,4 @@ Submits each echo round trip as one chain: client write with `IOSQE_IO_LINK`, se
 
 Reference: liburing SQE flags, `IOSQE_IO_LINK`.
 
+`coop_taskrun` and `defer_taskrun` are refused with `sqpoll_idle_ms` (exit 2): the kernel refuses both with SQPOLL on every version, so the pair is a bad setting, not a kernel limit. On a 6.1+ kernel the W3 checks treat any NOT RUN as a failure, since every W3 flag exists there.

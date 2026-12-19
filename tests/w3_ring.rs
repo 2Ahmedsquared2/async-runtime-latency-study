@@ -30,6 +30,14 @@ fn refuse(rt: &str, knobs: &str) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// Kernel release from /proc, as (major, minor); false when it cannot be read.
+fn kernel_at_least(major: u32, minor: u32) -> bool {
+    let Ok(r) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else { return false; };
+    let mut it = r.trim().split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
+    let (a, b) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+    (a, b) >= (major, minor)
+}
+
 /// Short echo64 run. `None` means the kernel refused the ring (`NOT RUN`, exit 3).
 fn record_or_not_run(rt: &str, knobs: &str) -> Option<serde_json::Value> {
     let (o, text) = run(rt, "echo64", "0.1", "0.3", knobs);
@@ -37,6 +45,10 @@ fn record_or_not_run(rt: &str, knobs: &str) -> Option<serde_json::Value> {
     if o.status.code() == Some(3) {
         assert!(err.contains("NOT RUN"), "{rt} {knobs}: {err}");
         assert!(text.is_empty(), "NOT RUN must not write a record: {text}");
+        // Every W3 flag exists from Linux 6.1 (DEFER_TASKRUN is the newest), so on such a kernel
+        // a NOT RUN is a failure, not a skip: a passing test must have run the flag.
+        assert!(!kernel_at_least(6, 1), "{rt} {knobs}: NOT RUN on a 6.1+ kernel: {err}");
+        eprintln!("NOT RUN (kernel older than 6.1): {rt} {knobs}");
         return None;
     }
     assert!(o.status.success(), "{rt} {knobs}: {err}");
@@ -98,6 +110,14 @@ fn unknown_monoio_sq_thread_cpu_value_is_refused() {
     assert!(err.contains("sq_thread_cpu") || err.contains("unsupported"), "{err}");
     let err = refuse("monoio-knob", r#"{"sqpoll_idle_ms":10,"sq_thread_cpu":true}"#);
     assert!(err.contains("sq_thread_cpu") || err.contains("unsupported"), "{err}");
+}
+
+#[test]
+fn sqpoll_with_coop_taskrun_is_bad_config_not_not_run() {
+    let err = refuse("uring-fixed", r#"{"registered":false,"sqpoll_idle_ms":2000,"coop_taskrun":true}"#);
+    assert!(err.contains("coop_taskrun") && err.contains("sqpoll") && !err.contains("NOT RUN"), "{err}");
+    let err = refuse("monoio-knob", r#"{"sqpoll_idle_ms":10,"coop_taskrun":true}"#);
+    assert!(err.contains("coop_taskrun") && err.contains("sqpoll") && !err.contains("NOT RUN"), "{err}");
 }
 
 #[test]

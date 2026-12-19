@@ -283,6 +283,11 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
     if sqpoll_idle.is_some() && defer {
         return Err("defer_taskrun cannot be combined with sqpoll_idle_ms".into());
     }
+    // The kernel refuses COOP_TASKRUN with SQPOLL on every version (io_uring.c, io_uring_create),
+    // so this is a bad setting (exit 2), not a kernel limit (NOT RUN).
+    if sqpoll_idle.is_some() && coop {
+        return Err("coop_taskrun cannot be combined with sqpoll_idle_ms".into());
+    }
     if linked && entries < 4 {
         return Err("linked needs entries of at least 4".into());
     }
