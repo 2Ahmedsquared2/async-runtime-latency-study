@@ -101,6 +101,7 @@ fn burn_ns(ns: u64) {
 
 /// Loop for `dur`: each sample spawns `n` trivial tasks, awaits all, records elapsed ns.
 pub async fn fanout_tokio(n: usize, dur: Duration) -> Histogram<u64> {
+    let cpu = crate::proc_cpu_us();
     let mut h = hist();
     let end = Instant::now() + dur;
     while Instant::now() < end {
@@ -114,12 +115,14 @@ pub async fn fanout_tokio(n: usize, dur: Duration) -> Histogram<u64> {
         }
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
+    crate::charge_measured_cpu(cpu);
     h
 }
 
 /// Two background CPU-burst tasks (heavy-tailed sizes) plus a light spawn+await
 /// probe every 100 µs; background stopped on exit.
 pub async fn uneven_tokio(dur: Duration) -> Uneven {
+    let cpu = crate::proc_cpu_us();
     let stop = Arc::new(AtomicBool::new(false));
     let s1 = stop.clone();
     let s2 = stop.clone();
@@ -168,11 +171,13 @@ pub async fn uneven_tokio(dur: Duration) -> Uneven {
     stop.store(true, Ordering::Relaxed);
     let _ = bg1.await;
     let _ = bg2.await;
+    crate::charge_measured_cpu(cpu);
     Uneven { measured: h, censored: c }
 }
 
 /// Smol equivalent of [`fanout_tokio`].
 pub async fn fanout_smol(n: usize, dur: Duration) -> Histogram<u64> {
+    let cpu = crate::proc_cpu_us();
     let mut h = hist();
     let end = Instant::now() + dur;
     while Instant::now() < end {
@@ -186,11 +191,13 @@ pub async fn fanout_smol(n: usize, dur: Duration) -> Histogram<u64> {
         }
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
+    crate::charge_measured_cpu(cpu);
     h
 }
 
 /// Smol equivalent of [`uneven_tokio`].
 pub async fn uneven_smol(dur: Duration) -> Uneven {
+    let cpu = crate::proc_cpu_us();
     let stop = Arc::new(AtomicBool::new(false));
     let s1 = stop.clone();
     let s2 = stop.clone();
@@ -240,6 +247,7 @@ pub async fn uneven_smol(dur: Duration) -> Uneven {
     stop.store(true, Ordering::Relaxed);
     bg1.await;
     bg2.await;
+    crate::charge_measured_cpu(cpu);
     Uneven { measured: h, censored: c }
 }
 
@@ -268,6 +276,7 @@ pub async fn echo_tokio(size: usize, warm: Duration, meas: Duration) -> Histogra
         c.read_exact(&mut b).await.unwrap();
     }
     let mut h = hist();
+    let cpu = crate::proc_cpu_us();
     let end = Instant::now() + meas;
     while Instant::now() < end {
         let t = Instant::now();
@@ -275,6 +284,7 @@ pub async fn echo_tokio(size: usize, warm: Duration, meas: Duration) -> Histogra
         c.read_exact(&mut b).await.unwrap();
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
+    crate::charge_measured_cpu(cpu);
     h
 }
 
@@ -306,6 +316,7 @@ pub async fn echo_smol(size: usize, warm: Duration, meas: Duration) -> Histogram
         if quickack { smol_quickack(&c); }
     }
     let mut h = hist();
+    let cpu = crate::proc_cpu_us();
     let end = Instant::now() + meas;
     while Instant::now() < end {
         let t = Instant::now();
@@ -315,5 +326,6 @@ pub async fn echo_smol(size: usize, warm: Duration, meas: Duration) -> Histogram
         if quickack { smol_quickack(&c); }
         record_ns(&mut h, t.elapsed().as_nanos() as u64);
     }
+    crate::charge_measured_cpu(cpu);
     h
 }

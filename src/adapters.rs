@@ -32,11 +32,16 @@ fn pin(k: &Knobs) -> Result<(), String> {
     Ok(())
 }
 /// Warm up for `w`, then record `body` (ns) for `m`. Inline so `.await` works in `body`.
+/// `cpu_ms` is sampled after warmup and charged when the measured loop ends, before teardown.
 macro_rules! lp { ($w:expr, $m:expr, $body:expr) => {{
     let end = Instant::now() + $w; while Instant::now() < end { let _: u64 = $body; }
     EARLY_WAKEUPS.store(0, Relaxed);
-    let mut h = hist(); let end = Instant::now() + $m;
-    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); } h }}; }
+    let mut h = hist();
+    let cpu = crate::proc_cpu_us();
+    let end = Instant::now() + $m;
+    while Instant::now() < end { let v: u64 = $body; record_ns(&mut h, v); }
+    crate::charge_measured_cpu(cpu);
+    h }}; }
 
 /// Wake: one notifier thread stamps the time, then notifies (same as main.rs, same placement).
 struct Notifier { ev: Arc<event_listener::Event>, stamp: Arc<AtomicU64>, base: Instant, tx: Option<std::sync::mpsc::Sender<()>>, th: Option<std::thread::JoinHandle<()>> }

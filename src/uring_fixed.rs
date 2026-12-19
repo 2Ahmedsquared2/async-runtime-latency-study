@@ -101,6 +101,7 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
     let mut h = hist();
     let end = Instant::now() + w;
     while Instant::now() < end { p.round_trip(size)?; }
+    let cpu = crate::proc_cpu_us();
     let end = Instant::now() + m;
     let mut seq = 0u8;
     while Instant::now() < end {
@@ -109,6 +110,7 @@ pub fn run(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u6
         if p.bufs[0][0] != seq || p.bufs[0][size - 1] != seq { return Err("echo payload mismatch".into()); }
         record_ns(&mut h, v);
     }
+    crate::charge_measured_cpu(cpu);
     if fixed { let _ = p.ring.submitter().unregister_buffers(); }
     Ok(h)
 }
