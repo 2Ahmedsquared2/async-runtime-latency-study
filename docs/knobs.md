@@ -1,4 +1,4 @@
-# Harness knobs (W2)
+# Harness knobs (W2, W3)
 
 These optional `ARL_KNOBS` fields sit beside the existing adapter keys. Unknown keys and unknown values are refused (exit 2, no record). Each accepted value is copied into the output record's `knobs` object.
 
@@ -39,3 +39,56 @@ One diagnostic run (`art2-r2-1797660779-96856`) on one c7i.2xlarge, 0.2 s warmup
 ## `driven` = `true`
 
 On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker through `block_on_driven`, the same position as the older `worker_driven` key. The output record carries `"position": "worker"` or `"position": "block_on"` so the two positions are never mixed. `driven` without `flavor` is refused; the message names the missing `flavor`.
+
+# Ring flags (W3)
+
+These `ARL_KNOBS` fields apply to `uring-fixed`. Unknown keys and unknown values are refused (exit 2, no record). A kernel refusal of setup, `register_buffers`, or `register_files` is `NOT RUN` with exit 3, the same as the existing uring-fixed path. `uring-fixed` still needs `registered: true|false`.
+
+The run record carries `uring_probe.flags`, the setup flags that were on the ring, and `uring_probe.sqpoll`. Flags that io-uring 0.6.4 `Parameters` exposes (`sqpoll`, `single_issuer`) come from the params the kernel returned. `coop_taskrun`, `defer_taskrun` and `sq_thread_cpu` are listed after a successful setup that requested them: that crate version does not expose those bits, and the kernel returns `EINVAL` for a flag it does not accept. `enters_per_rt` is the number of `io_uring_enter` calls in the measured section divided by the measured round-trip count.
+
+## `coop_taskrun` = `true`
+
+Calls `Builder::setup_coop_taskrun` (`IORING_SETUP_COOP_TASKRUN`). Completions are processed at the next kernel/user transition instead of interrupting the running task. Kernel 5.19 or later.
+
+Reference: liburing `io_uring_setup(2)`, `IORING_SETUP_COOP_TASKRUN`.
+
+## `single_issuer` = `true`
+
+Calls `Builder::setup_single_issuer` (`IORING_SETUP_SINGLE_ISSUER`). The kernel requires that submissions come from one task. Kernel 6.0 or later.
+
+Reference: liburing `io_uring_setup(2)`, `IORING_SETUP_SINGLE_ISSUER`.
+
+## `defer_taskrun` = `true`
+
+Calls `Builder::setup_single_issuer` and `Builder::setup_defer_taskrun` (`IORING_SETUP_DEFER_TASKRUN`). The kernel requires `SINGLE_ISSUER`. Work runs when the application enters with `IORING_ENTER_GETEVENTS`. Kernel 6.1 or later. Combining this with `sqpoll_idle_ms` is refused.
+
+Reference: liburing `io_uring_setup(2)`, `IORING_SETUP_DEFER_TASKRUN`. Jens Axboe's io_uring notes on deferred task run.
+
+## `sqpoll_idle_ms` = N
+
+Calls `Builder::setup_sqpoll(N)` (`IORING_SETUP_SQPOLL`) with idle time N milliseconds. A kernel thread polls the submission queue. After the idle timeout it sleeps and sets `IORING_SQ_NEED_WAKEUP`. Submission then wakes it with `io_uring_enter` only when that flag is set. Completions are read by spinning on the CQ ring; the wait path does not call `submit_and_wait`. The probe records `sqpoll: true` and a live `SqThread` pid.
+
+Unprivileged SQPOLL needs a kernel that allows it (5.13 on many stable kernels; some older kernels need `CAP_SYS_NICE`). A refusal is `NOT RUN`.
+
+Reference: liburing `io_uring_setup(2)`, `IORING_SETUP_SQPOLL`; `io_uring_enter(2)`, `IORING_ENTER_SQ_WAKEUP`. Jens Axboe's io_uring and networking notes on SQPOLL.
+
+## `sq_thread_cpu` = N
+
+Calls `Builder::setup_sqpoll_cpu(N)` (`IORING_SETUP_SQ_AFF`). Pins the SQPOLL thread to CPU N. Refused without `sqpoll_idle_ms`.
+
+On `monoio-knob`, the same knob is accepted with `sqpoll_idle_ms`. monoio 0.2.4 has no `sq_thread_cpu` method of its own; `RuntimeBuilder::uring_builder` takes an `io_uring::Builder`, and io-uring 0.6.4 exposes `setup_sqpoll_cpu`, which is the path used here.
+
+Reference: liburing `io_uring_setup(2)`, `IORING_SETUP_SQ_AFF`.
+
+## `registered_files` = `true`
+
+Registers the client and server socket fds with `IORING_REGISTER_FILES` and submits ops with the `Fixed` fd type (`IOSQE_FIXED_FILE`). The registered-buffers path is unchanged and can be combined with this knob.
+
+Reference: liburing `io_uring_register(2)`, `IORING_REGISTER_FILES`.
+
+## `linked` = `true`
+
+Submits each echo round trip as one chain: client write with `IOSQE_IO_LINK`, server read with `IO_LINK`, server write with `IO_LINK`, client read. One `io_uring_enter` (or one SQPOLL kick) submits the chain, so `enters_per_rt` stays at most 1.05 on a successful run. `entries` must be at least 4. Each hop must transfer the full payload; a short transfer is an error.
+
+Reference: liburing SQE flags, `IOSQE_IO_LINK`.
+
