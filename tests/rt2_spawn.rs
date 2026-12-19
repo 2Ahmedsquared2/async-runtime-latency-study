@@ -14,6 +14,7 @@ fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'st
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
+    let secs = if cfg!(miri) { secs * 60 } else { secs };
     rx.recv_timeout(Duration::from_secs(secs)).expect("rt2 spawn check timed out")
 }
 
@@ -132,8 +133,9 @@ fn deep_spawn_await_chains_do_not_overflow_the_stack() {
             }
         })
     }
-    let v = with_timeout(20, || rt().block_on(chain(20_000)));
-    assert_eq!(v, 20_000);
+    let depth = if cfg!(miri) { 300 } else { 20_000 };
+    let v = with_timeout(20, move || rt().block_on(chain(depth)));
+    assert_eq!(v, depth);
 }
 
 #[test]
@@ -159,4 +161,53 @@ fn big_future_and_big_output_still_round_trip_inline() {
         })
     });
     assert_eq!(v, 3);
+}
+
+/// Wakes itself once, then finishes: a self-wake during an inline run must neither be lost
+/// nor queue the task twice.
+struct SelfWakeOnce {
+    polls: Rc<Cell<u32>>,
+}
+
+impl Future for SelfWakeOnce {
+    type Output = u32;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+        let n = self.polls.get() + 1;
+        self.polls.set(n);
+        if n == 1 {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(n)
+        }
+    }
+}
+
+#[test]
+fn a_self_wake_during_an_inline_run_is_not_lost_and_polls_once_more() {
+    with_timeout(10, || {
+        let r = rt();
+        let polls = Rc::new(Cell::new(0));
+        let p = polls.clone();
+        let out = r.block_on(async move { rt2::spawn(SelfWakeOnce { polls: p }).await });
+        assert_eq!(out, 2);
+        assert_eq!(polls.get(), 2);
+    });
+}
+
+#[test]
+#[should_panic(expected = "different runtime")]
+#[allow(clippy::async_yields_async, reason = "the handle is returned unawaited on purpose")]
+fn a_foreign_handle_never_runs_its_fresh_child_inline() {
+    let ran = Rc::new(Cell::new(false));
+    let ra = rt();
+    let r2 = ran.clone();
+    // The child is still the fresh tail of `ra` when its handle leaves.
+    let h = ra.block_on(async move { rt2::spawn(async move { r2.set(true) }) });
+    let rb = rt();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rb.block_on(h)));
+    assert!(!ran.get(), "the foreign child ran inline");
+    if let Err(p) = res {
+        std::panic::resume_unwind(p);
+    }
 }

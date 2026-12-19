@@ -24,13 +24,13 @@ pub(crate) const ST_FUTURE: u8 = 1;
 pub(crate) const ST_OUTPUT: u8 = 2;
 
 #[repr(align(16))]
-pub(crate) struct Storage(pub [MaybeUninit<u8>; INLINE_SIZE]);
+pub(crate) struct Storage(#[allow(dead_code, reason = "reached only through raw pointers to the cell")] pub [MaybeUninit<u8>; INLINE_SIZE]);
 
 /// Type-erased poll / drop for one concrete future type. The output is read
 /// back by `JoinHandle<T>`, which knows `T`, so there is no vtable entry for it.
 pub(crate) struct VTable {
-    pub poll: unsafe fn(*mut Slot, &Waker) -> Poll<()>,
-    pub drop_body: unsafe fn(*mut Slot),
+    pub poll: unsafe fn(*mut Cell, &Waker) -> Poll<()>,
+    pub drop_body: unsafe fn(*mut Cell),
 }
 
 /// One slab slot. The owner thread is the only mutator of these fields.
@@ -40,11 +40,23 @@ pub(crate) struct Slot {
     pub state: u8,
     pub queued: bool,
     pub detached: bool,
+    /// The body is gone but the index is still linked in the run queue: free the slot when it is popped.
+    pub pending_free: bool,
     pub boxed_future: bool,
     pub boxed_output: bool,
     pub join_waker: Option<Waker>,
     pub vtable: Option<&'static VTable>,
     pub heap: *mut u8,
+}
+
+/// A slot's bookkeeping next to its inline body storage.
+///
+/// The two are separate types so that a `&Slot` or `&mut Slot` taken while a future is being
+/// polled (a self-wake goes through the slab) never covers the bytes of the future itself.
+/// Nothing ever makes a reference to a whole `Cell`; the body is reached through raw pointers.
+#[repr(C)]
+pub(crate) struct Cell {
+    pub slot: Slot,
     pub storage: Storage,
 }
 
@@ -56,53 +68,65 @@ impl Slot {
             state: ST_EMPTY,
             queued: false,
             detached: false,
+            pending_free: false,
             boxed_future: false,
             boxed_output: false,
             join_waker: None,
             vtable: None,
             heap: ptr::null_mut(),
-            storage: Storage([const { MaybeUninit::uninit() }; INLINE_SIZE]),
-        }
-    }
-
-    pub(crate) fn body_ptr(&mut self) -> *mut u8 {
-        if self.heap.is_null() {
-            self.storage.0.as_mut_ptr().cast()
-        } else {
-            self.heap
         }
     }
 }
 
-/// `Vec` of slots plus a free list. Capacity only grows.
+/// Where the body of `cell` lives: the heap block if it has one, else the inline storage.
 ///
-/// Each slot is boxed so a growth of the `Vec` does not move a slot that is
-/// being polled. The `Vec` itself is the free-list directory of those boxes.
-#[allow(clippy::vec_box, reason = "each slot must keep its address while the Vec grows (see above)")]
+/// # Safety
+///
+/// `cell` must point at a live `Cell`. No reference to the cell or its storage is created.
+unsafe fn body_ptr(cell: *mut Cell) -> *mut u8 {
+    // SAFETY: caller guarantees `cell` is live; only raw field projections are used.
+    let heap = unsafe { (*cell).slot.heap };
+    if heap.is_null() {
+        // SAFETY: as above.
+        unsafe { ptr::addr_of_mut!((*cell).storage).cast::<u8>() }
+    } else {
+        heap
+    }
+}
+
+/// Vec of slot cells plus a free list. Capacity only grows.
+///
+/// Each cell is its own heap allocation, held as a raw pointer (freed in `Drop`), so a growth of
+/// the `Vec` neither moves a cell that is being polled nor re-tags it the way moving a `Box` would.
 pub(crate) struct Slab {
-    slots: Vec<Box<Slot>>,
+    cells: Vec<*mut Cell>,
     free: Vec<u32>,
 }
 
 impl Slab {
     pub(crate) fn new() -> Self {
-        Slab { slots: Vec::new(), free: Vec::new() }
+        Slab { cells: Vec::new(), free: Vec::new() }
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.slots.len()
+        self.cells.len()
     }
 
     pub(crate) fn get_mut(&mut self, index: u32) -> &mut Slot {
-        &mut self.slots[usize::try_from(index).expect("slot index")]
+        let cell = self.cells[usize::try_from(index).expect("slot index")];
+        // SAFETY: `cell` is a live allocation owned by this slab. Only the bookkeeping part is
+        // borrowed, never the body storage, and the borrow is tied to `&mut self`.
+        unsafe { &mut *ptr::addr_of_mut!((*cell).slot) }
     }
 
     pub(crate) fn get(&self, index: u32) -> &Slot {
-        &self.slots[usize::try_from(index).expect("slot index")]
+        let cell = self.cells[usize::try_from(index).expect("slot index")];
+        // SAFETY: as in `get_mut`, shared.
+        unsafe { &*ptr::addr_of!((*cell).slot) }
     }
 
-    pub(crate) fn ptr_mut(&mut self, index: u32) -> *mut Slot {
-        &mut *self.slots[usize::try_from(index).expect("slot index")]
+    pub(crate) fn ptr_mut(&mut self, index: u32) -> *mut Cell {
+        self.cells[usize::try_from(index).expect("slot index")]
     }
 
     /// Take a free slot, growing the `Vec` by doubling when none remain.
@@ -110,36 +134,58 @@ impl Slab {
         if let Some(i) = self.free.pop() {
             return i;
         }
-        let i = self.slots.len();
-        self.slots.push(Box::new(Slot::empty()));
+        let i = self.cells.len();
+        let cell = Box::into_raw(Box::new(Cell {
+            slot: Slot::empty(),
+            storage: Storage([const { MaybeUninit::uninit() }; INLINE_SIZE]),
+        }));
+        self.cells.push(cell);
         u32::try_from(i).expect("slab index fits in u32")
     }
 
     pub(crate) fn free_slot(&mut self, index: u32) {
         let slot = self.get_mut(index);
         debug_assert_eq!(slot.state, ST_EMPTY);
-        // `drop_body_f` and `take_output` already cleared the join waker,
-        // vtable, heap and boxed flags when the state went to EMPTY.
+        // `drop_body_f` and `take_output` already cleared the join waker, vtable, heap and boxed
+        // flags when the state went to EMPTY, and a slot that is not linked has `next == NIL`
+        // (`pop` and the push functions set it).
         debug_assert!(slot.join_waker.is_none() && slot.vtable.is_none() && slot.heap.is_null());
-        debug_assert!(!slot.boxed_future && !slot.boxed_output);
+        debug_assert!(!slot.boxed_future && !slot.boxed_output && slot.next == NIL);
         slot.generation = slot.generation.wrapping_add(1) & GEN_MASK;
         slot.queued = false;
         slot.detached = false;
+        slot.pending_free = false;
         self.free.push(index);
     }
 
+    /// Give a slot back after its body is gone. A slot whose index is still
+    /// linked in the run queue must not be freed: `free_slot` would cut the
+    /// queue there. It is marked and freed when `pop` hands it out.
+    pub(crate) fn release(&mut self, index: u32) {
+        let slot = self.get_mut(index);
+        debug_assert_eq!(slot.state, ST_EMPTY);
+        if slot.queued {
+            slot.pending_free = true;
+        } else {
+            self.free_slot(index);
+        }
+    }
+
     pub(crate) fn live_indices(&self) -> Vec<u32> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                if s.state != ST_EMPTY {
-                    Some(u32::try_from(i).expect("slot index"))
-                } else {
-                    None
-                }
-            })
+        (0..self.cells.len())
+            .filter(|&i| self.get(u32::try_from(i).expect("slot index")).state != ST_EMPTY)
+            .map(|i| u32::try_from(i).expect("slot index"))
             .collect()
+    }
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        for &cell in &self.cells {
+            // SAFETY: each pointer came from `Box::into_raw` in `alloc` and is freed only here.
+            // Bodies are not dropped here: `Runtime::drop` has already dropped every live one.
+            drop(unsafe { Box::from_raw(cell) });
+        }
     }
 }
 
@@ -185,99 +231,123 @@ fn vtable<F: Future + 'static>() -> &'static VTable {
     &VTable { poll: poll_f::<F>, drop_body: drop_body_f::<F> }
 }
 
-unsafe fn poll_f<F: Future + 'static>(slot: *mut Slot, waker: &Waker) -> Poll<()> {
-    // SAFETY: the owner holds the slot exclusively; `slot` is a live slab entry
-    // whose body is a pinned `F` written by `spawn`.
-    let slot = unsafe { &mut *slot };
-    let fut = slot.body_ptr().cast::<F>();
+/// Frees a heap body if dropping the value in it unwinds.
+struct DeallocOnUnwind<T> {
+    heap: *mut u8,
+    armed: bool,
+    _t: PhantomData<T>,
+}
+
+impl<T> Drop for DeallocOnUnwind<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `heap` came from `alloc_body::<T>` and the value in it is gone (dropped or
+            // unwound out of its own `Drop`); nothing else refers to it.
+            unsafe { dealloc_body::<T>(self.heap) };
+        }
+    }
+}
+
+/// Poll the future in `cell`.
+///
+/// No reference to the cell or its slot lives across the call into user code: the future may wake
+/// itself or spawn, which goes through the slab. Every field is read and written through the raw
+/// pointer, and only after the poll.
+unsafe fn poll_f<F: Future + 'static>(cell: *mut Cell, waker: &Waker) -> Poll<()> {
+    // SAFETY: the owner holds the cell exclusively; `cell` is a live slab entry whose body is a
+    // pinned `F` written by `spawn`.
+    let fut = unsafe { body_ptr(cell) }.cast::<F>();
     let mut cx = Context::from_waker(waker);
-    // SAFETY: `fut` points at the live `F` in this slot; we pin it in place and
-    // poll it. The slot is not moved for the lifetime of the runtime.
+    // SAFETY: `fut` points at the live `F` in this cell; we pin it in place and poll it. The cell
+    // is never moved or freed while the runtime lives.
     let poll = unsafe { Pin::new_unchecked(&mut *fut).poll(&mut cx) };
     match poll {
         Poll::Pending => Poll::Pending,
         Poll::Ready(val) => {
-            // SAFETY: poll returned Ready, so `F` is still initialized and must
-            // be dropped before the same storage is reused for `F::Output`.
-            unsafe { ptr::drop_in_place(fut) };
-            if slot.boxed_future {
-                // SAFETY: `heap` was allocated by `alloc_body::<F>` and `F` has
-                // just been dropped in place.
-                unsafe { dealloc_body::<F>(slot.heap) };
-                slot.heap = ptr::null_mut();
-                slot.boxed_future = false;
+            // SAFETY: owner-exclusive cell, and no user code is running now.
+            let (boxed, heap) = unsafe { ((*cell).slot.boxed_future, (*cell).slot.heap) };
+            // A panic in `F::drop` must not leave the slot looking live (the future would be
+            // dropped again): mark it empty first. The output is written only after the drop.
+            // SAFETY: as above.
+            unsafe {
+                (*cell).slot.state = ST_EMPTY;
+                (*cell).slot.heap = ptr::null_mut();
+                (*cell).slot.boxed_future = false;
+            }
+            {
+                let _free = DeallocOnUnwind::<F> { heap, armed: boxed, _t: PhantomData };
+                // SAFETY: poll returned Ready, so `F` is still initialized and must be dropped
+                // before the same storage is reused for `F::Output`.
+                unsafe { ptr::drop_in_place(fut) };
             }
             if fits_inline::<F::Output>() {
-                slot.boxed_output = false;
-                slot.heap = ptr::null_mut();
-                // SAFETY: inline storage is aligned to `INLINE_ALIGN` and large
-                // enough for `F::Output`; the future has been dropped.
-                unsafe { ptr::write(slot.storage.0.as_mut_ptr().cast::<F::Output>(), val) };
+                // SAFETY: inline storage is aligned to `INLINE_ALIGN` and large enough for
+                // `F::Output`; the future has been dropped.
+                unsafe {
+                    (*cell).slot.boxed_output = false;
+                    ptr::write(ptr::addr_of_mut!((*cell).storage).cast::<F::Output>(), val);
+                }
             } else {
-                slot.boxed_output = true;
-                // SAFETY: `F::Output` does not fit inline, so we allocate a
-                // fresh body for it.
-                let p = unsafe { alloc_body::<F::Output>() };
-                slot.heap = p;
-                // SAFETY: `p` is valid for `F::Output`.
-                unsafe { ptr::write(p.cast::<F::Output>(), val) };
+                // SAFETY: `F::Output` does not fit inline, so we allocate a fresh body for it;
+                // `p` is valid for `F::Output`.
+                unsafe {
+                    let p = alloc_body::<F::Output>();
+                    ptr::write(p.cast::<F::Output>(), val);
+                    (*cell).slot.boxed_output = true;
+                    (*cell).slot.heap = p;
+                }
             }
-            slot.state = ST_OUTPUT;
+            // SAFETY: the output is in place.
+            unsafe { (*cell).slot.state = ST_OUTPUT };
             Poll::Ready(())
         }
     }
 }
 
-unsafe fn drop_body_f<F: Future + 'static>(slot: *mut Slot) {
-    // SAFETY: owner-exclusive slot; state tells us whether the body is `F` or `F::Output`.
-    let slot = unsafe { &mut *slot };
-    match slot.state {
-        ST_FUTURE => {
-            let fut = slot.body_ptr().cast::<F>();
-            // SAFETY: state is FUTURE, so the body is a live `F`.
-            unsafe { ptr::drop_in_place(fut) };
-            if slot.boxed_future {
-                // SAFETY: heap holds the `F` allocation; the value is dropped.
-                unsafe { dealloc_body::<F>(slot.heap) };
+unsafe fn drop_body_f<F: Future + 'static>(cell: *mut Cell) {
+    // SAFETY (whole fn): owner-exclusive cell; state tells us whether the body is `F` or
+    // `F::Output`. The cell is marked empty and detached from its body *before* the value is
+    // dropped, so a panicking `Drop` leaves nothing that could be dropped a second time.
+    unsafe {
+        let body = body_ptr(cell);
+        let state = (*cell).slot.state;
+        let (heap, boxed_future, boxed_output) = ((*cell).slot.heap, (*cell).slot.boxed_future, (*cell).slot.boxed_output);
+        (*cell).slot.state = ST_EMPTY;
+        (*cell).slot.heap = ptr::null_mut();
+        (*cell).slot.boxed_future = false;
+        (*cell).slot.boxed_output = false;
+        (*cell).slot.vtable = None;
+        (*cell).slot.join_waker = None;
+        match state {
+            ST_FUTURE => {
+                let _free = DeallocOnUnwind::<F> { heap, armed: boxed_future, _t: PhantomData };
+                ptr::drop_in_place(body.cast::<F>());
             }
-        }
-        ST_OUTPUT => {
-            let out = slot.body_ptr().cast::<F::Output>();
-            // SAFETY: state is OUTPUT, so the body is a live `F::Output`.
-            unsafe { ptr::drop_in_place(out) };
-            if slot.boxed_output {
-                // SAFETY: heap holds the output allocation; the value is dropped.
-                unsafe { dealloc_body::<F::Output>(slot.heap) };
+            ST_OUTPUT => {
+                let _free = DeallocOnUnwind::<F::Output> { heap, armed: boxed_output, _t: PhantomData };
+                ptr::drop_in_place(body.cast::<F::Output>());
             }
+            _ => {}
         }
-        _ => {}
     }
-    slot.heap = ptr::null_mut();
-    slot.boxed_future = false;
-    slot.boxed_output = false;
-    slot.state = ST_EMPTY;
-    slot.vtable = None;
-    slot.join_waker = None;
 }
 
-unsafe fn take_output<T>(slot: *mut Slot, dst: *mut ()) {
-    // SAFETY: owner-exclusive slot in ST_OUTPUT holding a `T`.
-    let slot = unsafe { &mut *slot };
-    let src = slot.body_ptr().cast::<T>();
-    // SAFETY: `src` is a live `T` and `dst` is a valid write for `T` provided
-    // by `JoinHandle::poll`.
+unsafe fn take_output<T>(cell: *mut Cell, dst: *mut ()) {
+    // SAFETY (whole fn): owner-exclusive cell in ST_OUTPUT holding a `T`; `dst` is a valid write
+    // for `T` provided by `JoinHandle::poll`.
     unsafe {
+        let src = body_ptr(cell).cast::<T>();
         ptr::write(dst.cast::<T>(), ptr::read(src));
+        if (*cell).slot.boxed_output {
+            // The value was moved out; free the heap body without dropping.
+            dealloc_body::<T>((*cell).slot.heap);
+        }
+        (*cell).slot.heap = ptr::null_mut();
+        (*cell).slot.boxed_output = false;
+        (*cell).slot.state = ST_EMPTY;
+        (*cell).slot.vtable = None;
+        (*cell).slot.join_waker = None;
     }
-    if slot.boxed_output {
-        // SAFETY: the value was moved out; free the heap body without dropping.
-        unsafe { dealloc_body::<T>(slot.heap) };
-    }
-    slot.heap = ptr::null_mut();
-    slot.boxed_output = false;
-    slot.state = ST_EMPTY;
-    slot.vtable = None;
-    slot.join_waker = None;
 }
 
 /// Poll a live slot. Returns true if the future completed on this poll.
@@ -286,9 +356,12 @@ unsafe fn take_output<T>(slot: *mut Slot, dst: *mut ()) {
 /// `spawn` or wake, which re-enters the runtime.
 pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
     let (generation, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
-        let generation = local.slab.get(index).generation;
-        let state = local.slab.get(index).state;
-        let vtable = local.slab.get(index).vtable;
+        let slot = local.slab.get(index);
+        let (generation, state, vtable, pending_free) = (slot.generation, slot.state, slot.vtable, slot.pending_free);
+        if pending_free {
+            // The task finished while its index was still queued; this is that entry.
+            local.slab.free_slot(index);
+        }
         (generation, state, vtable, local.slab.ptr_mut(index))
     });
     if state != ST_FUTURE {
@@ -318,18 +391,26 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
 }
 
 /// Drop a live task exactly once: future or unread output.
+///
+/// If the value's `Drop` panics, the slot is still given back (the body is already detached from
+/// it) and the panic continues.
 pub(crate) fn drop_slot(slab: &mut Slab, index: u32) {
-    let slot_ptr = ptr::from_mut(slab.get_mut(index));
-    // SAFETY: owner-exclusive; vtable matches the stored body.
-    let state = unsafe { (*slot_ptr).state };
+    let cell = slab.ptr_mut(index);
+    let state = slab.get(index).state;
     if state == ST_EMPTY {
         return;
     }
-    // SAFETY: live slot has a vtable.
-    let vtable = unsafe { (*slot_ptr).vtable.expect("live task has a vtable") };
-    // SAFETY: drop_body drops the future or the output according to state.
-    unsafe { (vtable.drop_body)(slot_ptr) };
-    slab.free_slot(index);
+    let vtable = slab.get(index).vtable.expect("live task has a vtable");
+    struct Release<'a>(&'a mut Slab, u32);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.release(self.1);
+        }
+    }
+    let rel = Release(slab, index);
+    // SAFETY: drop_body drops the future or the output according to state; `cell` is this slot's cell.
+    unsafe { (vtable.drop_body)(cell) };
+    drop(rel);
 }
 
 /// Reserved index for the `block_on` future, which does not live in the slab.
@@ -382,11 +463,17 @@ pub(crate) fn waker_for(runtime_id: u8, generation: u32, index: u32) -> Waker {
 }
 
 /// Await for the task's output. Dropping it detaches the task.
+///
+/// A handle belongs to the runtime that spawned it and to that thread: it is
+/// `!Send`, and polling it on another runtime panics.
 pub struct JoinHandle<T> {
     index: u32,
     generation: u32,
+    /// Unique per `Runtime`, so a handle cannot read another runtime's slot.
+    runtime_uid: u64,
     taken: bool,
-    _t: PhantomData<T>,
+    // `*const ()` makes the handle `!Send` and `!Sync`.
+    _t: PhantomData<(T, *const ())>,
 }
 
 // The output lives in the slab slot, never inside the handle, so moving the handle moves no `T`.
@@ -397,54 +484,73 @@ impl<T> Unpin for JoinHandle<T> {}
 /// stack without bound.
 const MAX_INLINE_DEPTH: u32 = 64;
 
+/// Restores `inline_depth` when an inline poll returns or unwinds.
+struct InlineDepth(*mut crate::rt2::Local);
+
+impl Drop for InlineDepth {
+    fn drop(&mut self) {
+        // SAFETY: the pointer is the live owner-thread `Local`; no other reference to it is live
+        // here, because the inline poll has ended.
+        unsafe { (*self.0).inline_depth -= 1 };
+    }
+}
+
 impl<T> Future for JoinHandle<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
-        let local_ptr = crate::rt2::local_ptr();
-        // SAFETY: `local_ptr` is the live owner-thread `Local`. Every reference
-        // made from it below ends before the child is polled, because the child
-        // may re-enter the runtime.
-        let local = unsafe { &mut *local_ptr };
-        let slot = local.slab.get_mut(this.index);
-        if slot.generation != this.generation {
-            panic!("rt2: JoinHandle polled after its slot was reused");
-        }
-        if slot.state == ST_FUTURE
-            && local.inline_depth < MAX_INLINE_DEPTH
-            && local.queue.take_fresh(&mut local.slab, this.index)
-        {
-            // The child was spawned last and has not run: run it now, here,
-            // instead of queueing it, leaving this poll and coming back.
-            let vtable = local.slab.get(this.index).vtable.expect("live task has a vtable");
-            let slot_ptr = local.slab.ptr_mut(this.index);
-            let waker = waker_for(local.runtime_id, this.generation, this.index);
+        // Claim the just-spawned child, if it is still the `fresh` tail of the queue, and run it
+        // here instead of queueing it, leaving this poll and coming back. The uid check comes
+        // first: a handle from another runtime never runs anything. No reference into `Local`
+        // lives across the child's poll, which may re-enter the runtime (spawn, wake itself).
+        let inline = crate::rt2::with_local(|local| {
+            assert!(
+                local.uid == this.runtime_uid,
+                "rt2: JoinHandle polled on a different runtime than the one that spawned it"
+            );
+            if local.inline_depth >= MAX_INLINE_DEPTH {
+                return None;
+            }
+            let slot = local.slab.get(this.index);
+            if slot.generation != this.generation || slot.state != ST_FUTURE {
+                return None;
+            }
+            let vtable = slot.vtable.expect("live task has a vtable");
+            if !local.queue.take_fresh(&mut local.slab, this.index) {
+                return None;
+            }
             local.inline_depth += 1;
-            // SAFETY: the slot is live and its vtable matches its body; the
-            // slab never moves a slot. The `&mut Local` above is not used
-            // across this call.
-            let _ = unsafe { (vtable.poll)(slot_ptr, &waker) };
-            // SAFETY: as above; a fresh reference after the child re-entered.
-            unsafe { &mut *local_ptr }.inline_depth -= 1;
+            Some((vtable, local.slab.ptr_mut(this.index), local.runtime_id))
+        });
+        if let Some((vtable, cell, runtime_id)) = inline {
+            let _depth = InlineDepth(crate::rt2::local_ptr());
+            let waker = waker_for(runtime_id, this.generation, this.index);
+            // SAFETY: the cell is live (a fresh slot is queued, so it cannot have been freed) and
+            // its vtable matches its body; the slab never moves a cell. No borrow of `Local` is
+            // held. A wake of this slot during the poll finds it unqueued and queues it once.
+            let _ = unsafe { (vtable.poll)(cell, &waker) };
         }
-        // SAFETY: as above; a fresh reference after any inline poll.
-        let local = unsafe { &mut *local_ptr };
-        let slot = local.slab.get_mut(this.index);
-        if slot.state == ST_OUTPUT {
-            let mut out = MaybeUninit::<T>::uninit();
-            let slot_ptr = ptr::from_mut(slot);
-            // SAFETY: the slot holds `T` in ST_OUTPUT; `out` is a valid write for `T`.
-            unsafe { take_output::<T>(slot_ptr, out.as_mut_ptr().cast()) };
-            local.slab.free_slot(this.index);
-            this.taken = true;
-            // SAFETY: take_output wrote a live `T` into `out`.
-            Poll::Ready(unsafe { out.assume_init() })
-        } else if slot.state == ST_FUTURE {
-            slot.join_waker = Some(cx.waker().clone());
-            Poll::Pending
-        } else {
-            panic!("rt2: JoinHandle polled an empty slot");
-        }
+        crate::rt2::with_local(|local| {
+            let slot = local.slab.get_mut(this.index);
+            if slot.generation != this.generation {
+                panic!("rt2: JoinHandle polled after its slot was reused");
+            }
+            if slot.state == ST_OUTPUT {
+                let mut out = MaybeUninit::<T>::uninit();
+                let cell = local.slab.ptr_mut(this.index);
+                // SAFETY: the slot holds `T` in ST_OUTPUT; `out` is a valid write for `T`.
+                unsafe { take_output::<T>(cell, out.as_mut_ptr().cast()) };
+                local.slab.release(this.index);
+                this.taken = true;
+                // SAFETY: take_output wrote a live `T` into `out`.
+                Poll::Ready(unsafe { out.assume_init() })
+            } else if slot.state == ST_FUTURE {
+                slot.join_waker = Some(cx.waker().clone());
+                Poll::Pending
+            } else {
+                panic!("rt2: JoinHandle polled an empty slot");
+            }
+        })
     }
 }
 
@@ -454,6 +560,9 @@ impl<T> Drop for JoinHandle<T> {
             return;
         }
         crate::rt2::with_local_if_present(|local| {
+            if local.uid != self.runtime_uid {
+                return;
+            }
             if usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity()).is_none() {
                 return;
             }
@@ -479,17 +588,20 @@ fn task_drop_and_free(local: &mut crate::rt2::Local, index: u32) {
 /// awaits the handle before anything else is queued, it runs inline instead.
 pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
     crate::rt2::with_local(|local| {
+        let runtime_uid = local.uid;
         let index = local.slab.alloc();
-        let generation = {
+        let cell = local.slab.ptr_mut(index);
+        let (generation, runtime_uid) = {
             let slot = local.slab.get_mut(index);
-            // A free slot already has no join waker, no heap body, no boxed
-            // flags, `detached` and `queued` false (`Slot::empty`, `free_slot`).
-            debug_assert!(slot.join_waker.is_none() && slot.heap.is_null() && !slot.detached && !slot.queued);
+            // A free slot already has no join waker, no heap body, no boxed flags, and `detached`,
+            // `queued` and `pending_free` false (`Slot::empty`, `free_slot`).
+            debug_assert!(slot.join_waker.is_none() && slot.heap.is_null() && !slot.detached);
+            debug_assert!(!slot.queued && !slot.pending_free && !slot.boxed_future && !slot.boxed_output);
             slot.state = ST_FUTURE;
             slot.vtable = Some(vtable::<F>());
             if fits_inline::<F>() {
                 // SAFETY: inline storage is aligned and large enough for `F`.
-                unsafe { ptr::write(slot.storage.0.as_mut_ptr().cast::<F>(), fut) };
+                unsafe { ptr::write(ptr::addr_of_mut!((*cell).storage).cast::<F>(), fut) };
             } else {
                 slot.boxed_future = true;
                 // SAFETY: `F` does not fit inline; allocate a body for it.
@@ -498,9 +610,9 @@ pub fn spawn<F: Future + 'static>(fut: F) -> JoinHandle<F::Output> {
                 // SAFETY: `p` is valid for `F`.
                 unsafe { ptr::write(p.cast::<F>(), fut) };
             }
-            slot.generation
+            (slot.generation, runtime_uid)
         };
         local.queue.push_fresh(&mut local.slab, index);
-        JoinHandle { index, generation, taken: false, _t: PhantomData }
+        JoinHandle { index, generation, runtime_uid, taken: false, _t: PhantomData }
     })
 }

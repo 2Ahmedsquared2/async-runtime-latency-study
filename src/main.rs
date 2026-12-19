@@ -316,7 +316,7 @@ fn main() {
             let k: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
             let cfg = async_runtime_latency::rt2::config_from_knobs(&k).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
-            let r = async_runtime_latency::rt2::Runtime::with_config(cfg);
+            let r = async_runtime_latency::rt2::Runtime::try_with_config(cfg).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
             r.block_on(async { workloads!(rt2_spawn, rt2_detach, async_runtime_latency::rt2::sleep, async_runtime_latency::rt2::TcpListener, async_runtime_latency::rt2::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) })
         }
         ("mini", _) => {
@@ -347,7 +347,10 @@ fn main() {
             // Each adapter charges cpu_ms around its measured loop, after warmup and before teardown.
             let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
             let mut meta = serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() });
-            if let Some(p) = async_runtime_latency::adapters::take_uring_probe() { meta["uring_probe"] = p; }
+            if let Some(p) = async_runtime_latency::adapters::take_uring_probe() {
+                if let Some(e) = p.get("enters_per_rt").cloned() { meta["enters_per_rt"] = e; }
+                meta["uring_probe"] = p;
+            }
             tuned_meta = Some(meta);
             h
         }

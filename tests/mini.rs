@@ -333,3 +333,217 @@ fn knob_never_park_never_blocks() {
     assert_eq!(r.stats().blocking_waits, 0);
     assert!(r.config().busy_poll);
 }
+
+// ---- fast queue switches: local_queue, reuse_batch, skip_idle_poll (docs/mini-runtime.md) ----
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_empty_keeps_fast_queue_switches_off() {
+    let c = async_runtime_latency::mini_knob::Config::knobs("{}").unwrap();
+    assert_eq!((c.pin, c.busy_poll, c.cached_wakers), (None, false, false));
+    assert_eq!(c.tuning, Default::default());
+    assert!(!c.local_queue);
+    assert!(!c.reuse_batch);
+    assert!(!c.skip_idle_poll);
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_switches_are_accepted() {
+    let l = async_runtime_latency::mini_knob::Config::knobs(r#"{"local_queue":true}"#).unwrap();
+    assert!(l.local_queue);
+    assert!(!l.reuse_batch && !l.skip_idle_poll);
+    let r = async_runtime_latency::mini_knob::Config::knobs(r#"{"reuse_batch":true}"#).unwrap();
+    assert!(r.reuse_batch);
+    let s = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true}"#).unwrap();
+    assert!(s.skip_idle_poll);
+    assert_eq!(s.io_every, 61, "io_every defaults to 61 with skip_idle_poll");
+    let n = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"io_every":1}"#).unwrap();
+    assert_eq!(n.io_every, 1);
+    let m = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"io_every":65536}"#).unwrap();
+    assert_eq!(m.io_every, 65536);
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_unknown_values_are_refused() {
+    for bad in [
+        r#"{"local_queue":"yes"}"#, r#"{"local_queue":1}"#,
+        r#"{"reuse_batch":"yes"}"#, r#"{"reuse_batch":1}"#,
+        r#"{"skip_idle_poll":"yes"}"#, r#"{"skip_idle_poll":1}"#,
+        r#"{"io_every":61}"#,
+        r#"{"skip_idle_poll":false,"io_every":61}"#,
+        r#"{"skip_idle_poll":true,"io_every":0}"#,
+        r#"{"skip_idle_poll":true,"io_every":65537}"#,
+        r#"{"skip_idle_poll":true,"io_every":"61"}"#,
+        r#"{"skip_idle_poll":true,"io_every":1.5}"#,
+        r#"{"event_interval":61,"skip_idle_poll":true}"#,
+    ] {
+        assert!(async_runtime_latency::mini_knob::Config::knobs(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_with_event_interval_is_refused() {
+    let e = async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61,"skip_idle_poll":true}"#).unwrap_err();
+    assert_eq!(e, "skip_idle_poll cannot act when event_interval is set");
+    let e = async_runtime_latency::mini_knob::Config::knobs(r#"{"skip_idle_poll":true,"event_interval":61}"#).unwrap_err();
+    assert_eq!(e, "skip_idle_poll cannot act when event_interval is set");
+    assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61}"#).is_ok());
+    assert!(async_runtime_latency::mini_knob::Config::knobs(r#"{"event_interval":61,"skip_idle_poll":false}"#).is_ok());
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_binary_refuses_skip_idle_poll_with_event_interval() {
+    let out = std::env::temp_dir().join(format!("mini-knob-skip-ei-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .env("ARL_KNOBS", r#"{"event_interval":61,"skip_idle_poll":true}"#)
+        .args(["mini-knob", "spawn", "0.02", "0.05", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(err.contains("skip_idle_poll cannot act when event_interval is set"), "stderr: {err}");
+    assert!(!out.exists(), "refused run must not write {}", out.display());
+}
+
+#[cfg(feature = "mini-knob")]
+async fn spawn_await_n(n: usize) {
+    for _ in 0..n { let _ = async_runtime_latency::mini_knob::spawn(async { 1u32 }).await; }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_fast_queue_spawn_heavy_completes() {
+    for raw in [
+        r#"{"local_queue":true}"#,
+        r#"{"reuse_batch":true}"#,
+        r#"{"skip_idle_poll":true}"#,
+        r#"{"local_queue":true,"reuse_batch":true,"skip_idle_poll":true}"#,
+    ] {
+        with_timeout(20, move || knob(raw).block_on(spawn_await_n(10_000)));
+    }
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_local_queue_cross_thread_wake_completes() {
+    with_timeout(10, || knob(r#"{"local_queue":true}"#).block_on(async {
+        let ev = std::sync::Arc::new(event_listener::Event::new());
+        let l = ev.listen();
+        let e2 = ev.clone();
+        let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(5)); e2.notify(1); });
+        l.await;
+        th.join().unwrap();
+    }));
+}
+
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_echo_progresses_while_tasks_keep_spawning() {
+    with_timeout(20, || knob(r#"{"skip_idle_poll":true}"#).block_on(async {
+        let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+        let s2 = stop.clone();
+        async_runtime_latency::mini_knob::spawn(async move {
+            while !s2.get() { let _ = async_runtime_latency::mini_knob::spawn(async { 1u32 }).await; }
+        });
+        let l = async_runtime_latency::mini_knob::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        async_runtime_latency::mini_knob::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let mut c = async_runtime_latency::mini_knob::TcpStream::connect(a).await.unwrap();
+        c.set_nodelay(true).unwrap();
+        let mut b = [7u8; 64];
+        c.write_all(&b).await.unwrap();
+        b = [0u8; 64];
+        c.read_exact(&mut b).await.unwrap();
+        assert!(b.iter().all(|&x| x == 7));
+        stop.set(true);
+    }));
+}
+
+/// 1000 spawn+await: 2000 busy batches poll I/O on `{}`. `skip_idle_poll` polls once per
+/// `io_every + 1` busy batches, so the default 61 gives 32 (2000/62) and `io_every` 1 gives 1000.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_io_counts_over_1000_spawns() {
+    let io = |raw: &'static str| with_timeout(10, move || {
+        let r = knob(raw);
+        r.block_on(spawn_await_n(1000));
+        r.stats().io_polls
+    });
+    assert_eq!(io("{}"), 2000, "base polls I/O after every busy batch");
+    assert_eq!(io(r#"{"skip_idle_poll":true}"#), 32, "skip_idle_poll with default io_every 61");
+    assert_eq!(io(r#"{"skip_idle_poll":true,"io_every":1}"#), 1000, "io_every 1 polls every other busy batch");
+}
+
+/// Task B parks, another thread wakes it and is joined, then the owner spawns A.
+/// `{}` is FIFO on the shared queue. `local_queue` drains the owner spawn first.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_local_queue_polls_owner_spawn_before_completed_remote_wake() {
+    let order = |raw: &'static str| with_timeout(10, move || {
+        knob(raw).block_on(async {
+            let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let parked = std::rc::Rc::new(std::cell::Cell::new(false));
+            let ev = std::sync::Arc::new(event_listener::Event::new());
+            let listener = ev.listen();
+            let log_b = log.clone();
+            let parked_b = parked.clone();
+            let hb = async_runtime_latency::mini_knob::spawn(async move {
+                let mut listener = std::pin::pin!(listener);
+                std::future::poll_fn(|cx| {
+                    match std::future::Future::poll(listener.as_mut(), cx) {
+                        std::task::Poll::Pending => { parked_b.set(true); std::task::Poll::Pending }
+                        std::task::Poll::Ready(()) => std::task::Poll::Ready(()),
+                    }
+                }).await;
+                log_b.borrow_mut().push("B-remote");
+            });
+            while !parked.get() { yield_n(1).await; }
+            let e2 = ev.clone();
+            std::thread::spawn(move || e2.notify(1)).join().unwrap();
+            let log_a = log.clone();
+            let ha = async_runtime_latency::mini_knob::spawn(async move { log_a.borrow_mut().push("A-owner"); });
+            ha.await;
+            hb.await;
+            let order = log.borrow().clone();
+            order
+        })
+    });
+    assert_eq!(order("{}"), vec!["B-remote", "A-owner"]);
+    assert_eq!(order(r#"{"local_queue":true}"#), vec!["A-owner", "B-remote"]);
+}
+
+/// Same 1000 spawn+await as the I/O counts: MAIN plus 1000 tasks is 2001 polls.
+/// A reused batch that is not cleared re-polls stale ids and the count rises.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_reuse_batch_polls_exactly_once_per_task_over_1000_spawns() {
+    let polls = |raw: &'static str| with_timeout(10, move || {
+        let r = knob(raw);
+        r.block_on(spawn_await_n(1000));
+        r.stats().polls
+    });
+    assert_eq!(polls(r#"{"reuse_batch":true}"#), 2001);
+    assert_eq!(polls(r#"{"local_queue":true,"reuse_batch":true}"#), 2001);
+}
+
+/// Timing cannot tell a reused batch from a fresh `Vec`; the run loop must take the kept one.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_reuse_batch_path_takes_the_kept_vec() {
+    let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mini_knob.rs")).unwrap();
+    assert!(
+        s.contains("if c.cfg.reuse_batch { std::mem::take(&mut *c.batch.borrow_mut()) }"),
+        "reuse_batch must take the kept batch Vec"
+    );
+    assert!(s.contains("b.clear()"), "the reused batch must be cleared before refill");
+}

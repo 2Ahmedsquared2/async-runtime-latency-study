@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -58,6 +58,8 @@ pub(crate) struct Local {
     pub slab: Slab,
     pub queue: LocalQueue,
     pub runtime_id: u8,
+    /// Never reused, unlike `runtime_id`; `JoinHandle` checks it.
+    pub uid: u64,
     pub poll_main: bool,
     pub timers: timer::TimerSlab,
     pub idle: Idle,
@@ -94,7 +96,6 @@ pub(crate) fn local_ptr_if_present() -> Option<*mut Local> {
 
 /// Run `f` with exclusive access to `Local`. Callers must not poll a future
 /// or wake a task while the borrow is live: those paths re-enter this function.
-#[inline]
 pub(crate) fn with_local<R>(f: impl FnOnce(&mut Local) -> R) -> R {
     let ptr = local_ptr();
     // SAFETY: `ptr` was stored by `block_on` on this thread and stays valid
@@ -114,6 +115,8 @@ struct Shared {
     inbox: Inbox,
     ready: ReadyFlag,
     parked: AtomicBool,
+    /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
+    overflow: AtomicBool,
     idle: Idle,
     #[cfg(target_os = "linux")]
     efd: i32,
@@ -125,8 +128,17 @@ struct Shared {
     owner_thread: std::thread::Thread,
 }
 
-static REGISTRY: [AtomicPtr<Shared>; MAX_RUNTIMES] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_RUNTIMES];
+/// One registry entry. `inflight` counts remote wakers that may still touch `ptr`'s target:
+/// `Runtime::drop` nulls `ptr`, waits for `inflight` to reach zero, and only then frees `Shared`.
+struct Entry {
+    ptr: AtomicPtr<Shared>,
+    inflight: AtomicUsize,
+}
+
+static REGISTRY: [Entry; MAX_RUNTIMES] =
+    [const { Entry { ptr: AtomicPtr::new(ptr::null_mut()), inflight: AtomicUsize::new(0) } }; MAX_RUNTIMES];
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
 fn register(shared: *const Shared) -> u8 {
     for _ in 0..MAX_RUNTIMES {
@@ -134,7 +146,7 @@ fn register(shared: *const Shared) -> u8 {
         if id == 0 {
             continue;
         }
-        let slot = &REGISTRY[id];
+        let slot = &REGISTRY[id].ptr;
         if slot.compare_exchange(ptr::null_mut(), shared.cast_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
             return u8::try_from(id).expect("runtime id");
         }
@@ -142,20 +154,30 @@ fn register(shared: *const Shared) -> u8 {
     panic!("rt2: too many concurrent runtimes");
 }
 
+/// Remove the runtime from the registry, then wait until no remote waker is inside
+/// `with_shared` for this id. After this returns nothing can reach `Shared` through the registry.
 fn unregister(id: u8) {
-    REGISTRY[usize::from(id)].store(ptr::null_mut(), Ordering::Release);
+    let entry = &REGISTRY[usize::from(id)];
+    entry.ptr.swap(ptr::null_mut(), Ordering::SeqCst);
+    while entry.inflight.load(Ordering::SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
 }
 
-fn lookup(id: u8) -> Option<&'static Shared> {
-    let p = REGISTRY[usize::from(id)].load(Ordering::Acquire);
-    if p.is_null() {
-        None
-    } else {
-        // SAFETY: the pointer was stored by `register` from an `Arc<Shared>` that
-        // lives until `unregister`. A wake after drop sees null or a still-live
-        // runtime; `unregister` happens in `Drop` after the owner has stopped.
-        Some(unsafe { &*p })
+/// Run `f` on the runtime's `Shared` if it is still registered. The in-flight count is raised
+/// before the pointer is read (both SeqCst), so either this call sees null or `unregister` sees
+/// the count and waits for `f` to finish. `f` must not block.
+fn with_shared(id: u8, f: impl FnOnce(&Shared)) {
+    let entry = &REGISTRY[usize::from(id)];
+    entry.inflight.fetch_add(1, Ordering::SeqCst);
+    let p = entry.ptr.load(Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: `p` came from `register` for a `Shared` that `Runtime` keeps alive until after
+        // `unregister` returns, and `unregister` returns only once `inflight` is zero. We hold a
+        // count, so the target is live until the decrement below.
+        f(unsafe { &*p });
     }
+    entry.inflight.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// One executor, owned by the thread that calls [`Runtime::block_on`].
@@ -171,13 +193,27 @@ impl Runtime {
         Self::with_config(Config::default())
     }
 
-    pub fn with_config(cfg: Config) -> Self {
+    /// Like [`Runtime::with_config`], but a failed core pin is an `Err`, not a panic.
+    pub fn try_with_config(cfg: Config) -> Result<Self, String> {
         if let Some(core) = cfg.pin_core {
-            assert!(
-                core_affinity::set_for_current(core_affinity::CoreId { id: core }),
-                "rt2: pinning to core {core} failed; refusing to run"
-            );
+            // `core_affinity` aborts the process on an id outside the CPU set, so check first.
+            let known = core_affinity::get_core_ids().is_some_and(|ids| ids.iter().any(|c| c.id == core));
+            if !known {
+                return Err(format!("core {core} is not in this process's CPU set; refusing to run"));
+            }
+            if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
+                return Err(format!("pinning to core {core} failed; refusing to run"));
+            }
         }
+        Ok(Self::build(cfg))
+    }
+
+    /// Panics if `cfg.pin_core` cannot be applied. The harness arm uses `try_with_config`.
+    pub fn with_config(cfg: Config) -> Self {
+        Self::try_with_config(cfg).unwrap_or_else(|e| panic!("rt2: {e}"))
+    }
+
+    fn build(cfg: Config) -> Self {
         #[cfg(target_os = "linux")]
         let (efd, epfd, tfd) = if idle_parks(cfg.idle) {
             open_parker()
@@ -190,6 +226,7 @@ impl Runtime {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
             parked: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
             idle: cfg.idle,
             #[cfg(target_os = "linux")]
             efd,
@@ -209,6 +246,7 @@ impl Runtime {
                 slab: Slab::new(),
                 queue: LocalQueue::new(),
                 runtime_id,
+                uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
                 poll_main: false,
                 timers: timer::TimerSlab::new(),
                 idle,
@@ -234,17 +272,30 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {
         let mut guard = self.local.borrow_mut();
         let local_ptr: *mut Local = &mut *guard;
+        // Restore what was current before on every exit (return or panic), so a
+        // nested `block_on` hands back its outer runtime and nothing keeps a
+        // pointer to a `Runtime` that may move afterwards.
+        struct Reset {
+            current: *mut Local,
+            is_owner: bool,
+            owner_id: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CURRENT.with(|c| c.set(self.current));
+                IS_OWNER.with(|o| o.set(self.is_owner));
+                OWNER_ID.with(|o| o.set(self.owner_id));
+            }
+        }
+        let _reset = Reset {
+            current: CURRENT.with(Cell::get),
+            is_owner: IS_OWNER.with(Cell::get),
+            owner_id: OWNER_ID.with(Cell::get),
+        };
         CURRENT.with(|c| c.set(local_ptr));
         let runtime_id = with_local(|l| l.runtime_id);
         IS_OWNER.with(|o| o.set(true));
         OWNER_ID.with(|o| o.set(runtime_id));
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                IS_OWNER.with(|o| o.set(false));
-            }
-        }
-        let _reset = Reset;
         // `guard` stays live so `Local` is not borrowed through the `RefCell`
         // again; the loop talks to `Local` only through the TLS pointer.
         let _guard = &guard;
@@ -297,7 +348,7 @@ impl Runtime {
                 match self.cfg.idle {
                     Idle::NeverPark => {
                         while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
-                            if !self.shared.inbox.is_empty() {
+                            if !self.shared.inbox.is_empty() || self.shared.overflow.load(Ordering::SeqCst) {
                                 break;
                             }
                             if timer_due() {
@@ -323,6 +374,9 @@ impl Runtime {
     }
 
     fn drain_inbox(&self) {
+        // Take the flag before draining: a wake dropped after this swap sets it again and
+        // `ready`, so the next pass sees it. Everything dropped before it is covered below.
+        let overflowed = self.shared.overflow.swap(false, Ordering::SeqCst);
         while let Some(v) = self.shared.inbox.pop() {
             let (generation, index) = unpack_inbox(v);
             with_local(|local| {
@@ -340,6 +394,18 @@ impl Runtime {
                 local.queue.push(&mut local.slab, index);
             });
         }
+        if overflowed {
+            // Some wakes were dropped on a full inbox. Poll everything that could be waiting;
+            // a spurious poll of a pending future is allowed.
+            with_local(|local| {
+                for index in local.slab.live_indices() {
+                    if local.slab.get(index).state == task::ST_FUTURE {
+                        local.queue.push(&mut local.slab, index);
+                    }
+                }
+                local.poll_main = true;
+            });
+        }
     }
 
     fn park(&self) {
@@ -347,6 +413,7 @@ impl Runtime {
         let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
             && !self.shared.ready.load()
             && self.shared.inbox.is_empty()
+            && !self.shared.overflow.load(Ordering::SeqCst)
             && !timer_due();
         if idle {
             let park_until = park_deadline();
@@ -367,13 +434,25 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
-        CURRENT.with(|c| c.set(&raw mut *local));
+        let prev = CURRENT.with(|c| c.replace(&raw mut *local));
+        // A task whose `Drop` panics must not stop the others from being dropped or leave the
+        // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
+        let mut first_panic = None;
         for index in local.slab.live_indices() {
-            drop_slot(&mut local.slab, index);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop_slot(&mut local.slab, index)));
+            if let Err(p) = r {
+                first_panic.get_or_insert(p);
+            }
         }
-        CURRENT.with(|c| c.set(ptr::null_mut()));
+        CURRENT.with(|c| c.set(prev));
         unregister(local.runtime_id);
         close_parker(&self.shared);
+        // Re-raising while already unwinding would abort; the first panic is the one that counts.
+        if let Some(p) = first_panic {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
+        }
     }
 }
 
@@ -611,9 +690,11 @@ fn close_parker(_shared: &Shared) {}
 /// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
 ///
 /// `fresh` is a one-entry cache of the queue's tail: the task `spawn` just
-/// added. It counts as queued and keeps its FIFO place (any later push moves
-/// it into the list first), but its spawner can claim it back in O(1) with
-/// [`LocalQueue::take_fresh`] and run it inline when it awaits the handle.
+/// added. It counts as queued (its `queued` flag is set, so `Slab::release`
+/// marks it `pending_free` rather than freeing it) and keeps its FIFO place
+/// (any later push moves it into the list first), but its spawner can claim it
+/// back in O(1) with [`LocalQueue::take_fresh`] and run it inline when it
+/// awaits the handle.
 pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
@@ -749,7 +830,8 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn push(&self, value: u64) {
+    /// Try to enqueue `value`. Returns `false` when the ring is full; never blocks.
+    pub(crate) fn try_push(&self, value: u64) -> bool {
         loop {
             let pos = self.tail.load(Ordering::Relaxed);
             let cell = &self.cells[pos & self.mask];
@@ -767,11 +849,13 @@ impl Inbox {
                     // the consumer will not read it until we publish seq = pos+1.
                     unsafe { *cell.value.get() = value };
                     cell.seq.store(pos.wrapping_add(1), Ordering::Release);
-                    return;
+                    return true;
                 }
+            } else if diff < 0 {
+                // The cell still holds an unconsumed value from one lap ago: the ring is full.
+                return false;
             } else {
-                // diff < 0: the ring is full, so wait for the owner to drain a slot.
-                // diff > 0: another producer took this position, so reload the tail.
+                // Another producer took this position, so reload the tail.
                 std::hint::spin_loop();
             }
         }
@@ -819,13 +903,13 @@ impl ReadyFlag {
         ReadyFlag(AtomicBool::new(false))
     }
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.store(true, Ordering::SeqCst);
     }
     pub(crate) fn take(&self) -> bool {
-        self.0.swap(false, Ordering::AcqRel)
+        self.0.swap(false, Ordering::SeqCst)
     }
     pub(crate) fn load(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -852,12 +936,15 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
         });
         return;
     }
-    let Some(shared) = lookup(runtime_id) else { return };
-    shared.inbox.push(pack_inbox(generation, index));
-    shared.ready.set();
-    if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {
-        notify_parker(shared);
-    }
+    with_shared(runtime_id, |shared| {
+        if !shared.inbox.try_push(pack_inbox(generation, index)) {
+            shared.overflow.store(true, Ordering::SeqCst);
+        }
+        shared.ready.set();
+        if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {
+            notify_parker(shared);
+        }
+    });
 }
 
 /// High-water slot count of the current runtime's slab.
