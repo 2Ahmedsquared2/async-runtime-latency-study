@@ -440,3 +440,19 @@ fn knob_skip_idle_poll_echo_progresses_while_tasks_keep_spawning() {
         stop.set(true);
     }));
 }
+
+/// 1000 spawn+await: 2000 busy batches poll I/O on `{}`. `skip_idle_poll` polls once per
+/// `io_every + 1` busy batches, so the default 61 gives 32 (2000/62) and `io_every` 1 gives 1000.
+#[cfg(feature = "mini-knob")]
+#[test]
+fn knob_skip_idle_poll_io_counts_over_1000_spawns() {
+    let io = |raw: &'static str| with_timeout(10, move || {
+        let r = knob(raw);
+        r.block_on(spawn_await_n(1000));
+        r.stats().io_polls
+    });
+    assert_eq!(io("{}"), 2000, "base polls I/O after every busy batch");
+    assert_eq!(io(r#"{"skip_idle_poll":true}"#), 32, "skip_idle_poll with default io_every 61");
+    assert_eq!(io(r#"{"skip_idle_poll":true,"io_every":1}"#), 1000, "io_every 1 polls every other busy batch");
+}
+
