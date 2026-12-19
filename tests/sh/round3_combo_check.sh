@@ -6,12 +6,12 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"; s="$root/scripts/round3_combo_check
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/r3combo.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $1" >&2; exit 1; }
 cd "$tmp"; mkdir -p target/release target/release-mimalloc
-# The fake refuses as Linux 6.1 does: SQPOLL with COOP_TASKRUN. FAKE_REFUSE is a runtime it refuses when two keys are set.
+# The fake refuses as the code does (exit 2), SQPOLL with COOP_TASKRUN included, which the code refuses before the kernel can.
+# FAKE_REFUSE is a runtime it refuses as the kernel would (exit 3) when two keys are set.
 cat > target/release/async-runtime-latency <<'EOF'
 #!/usr/bin/env bash
 echo "$1|$2|$3|$4|${ARL_KNOBS:-}|${SMOL_THREADS:-}" >> "$FAKE_LOG"
-case "${ARL_KNOBS:-}" in *coop_taskrun*sqpoll*|*sqpoll*coop_taskrun*) echo "NOT RUN" >&2; exit 3 ;; esac
-case "${ARL_KNOBS:-}" in *legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*legacy*issuer*|*issuer*legacy*|*legacy*entries*|*entries*legacy*|*legacy*timer*|*timer*legacy*|*sqpoll*defer*|*defer*sqpoll*) [ "${FAKE_TAKE:-}" = 1 ] || { echo "cannot" >&2; exit 2; } ;; esac
+case "${ARL_KNOBS:-}" in *coop_taskrun*sqpoll*|*sqpoll*coop_taskrun*|*legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*legacy*issuer*|*issuer*legacy*|*legacy*entries*|*entries*legacy*|*legacy*timer*|*timer*legacy*|*sqpoll*defer*|*defer*sqpoll*) [ "${FAKE_TAKE:-}" = 1 ] || { echo "cannot" >&2; exit 2; } ;; esac
 case "$1|${ARL_KNOBS:-}" in "${FAKE_REFUSE:-none}|"*,*) echo "NOT RUN" >&2; exit 3 ;; esac
 [ "${FAKE_SILENT:-}" = 1 ] || echo '{}' > "$5"
 EOF
@@ -62,7 +62,8 @@ OUT=ref.csv bash "$s" --refused > out 2>&1 || fail "all listed pairs refused, bu
 bash "$s" --refused --expect > want.csv; cmp want.csv ref.csv || fail "--refused --expect is not the CSV of the run"
 rows="$(grep -cE '^[^#]*\|the (code|kernel) refuses it' "$root/configs/round3/incompatible")"
 [ "$rows" -gt 0 ] && [ "$(($(wc -l < ref.csv) - 1))" = "$((rows * 4))" ] || fail "$rows listed pairs to refuse, but $(($(wc -l < ref.csv) - 1)) runs"
-grep -q '^monoio-knob,monoio-sqpoll,monoio-coop,spawn,3,refused$' ref.csv || fail "no kernel row"
+# SQPOLL with COOP_TASKRUN is EINVAL in the kernel, so the code refuses it first (exit 2) and the table says so.
+grep -q '^monoio-knob,monoio-sqpoll,monoio-coop,spawn,2,refused$' ref.csv || fail "no row for the pair the kernel would refuse"
 grep -q '^monoio-knob,monoio-legacy,monoio-timerfd,echo64,2,refused$' ref.csv || fail "no code row"
 ! grep -q '^tokio-knob' ref.csv || fail "a pair that is listed for another reason was run"
 rc=0; OUT=taken.csv FAKE_TAKE=1 bash "$s" --refused > out 2>&1 || rc=$?

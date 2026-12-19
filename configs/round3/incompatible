@@ -22,9 +22,9 @@ tokio-knob|tokio-pinned|tokio-workers4|not measurable: with fewer tokio workers 
 monoio-knob|monoio-sqpoll|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
 monoio-knob|monoio-sqpoll1|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
 monoio-knob|monoio-sqpoll100|monoio-defer|the code refuses it: src/adapters.rs:96; so would the kernel, EINVAL at io_uring.c:3470
-monoio-knob|monoio-sqpoll|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
-monoio-knob|monoio-sqpoll1|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
-monoio-knob|monoio-sqpoll100|monoio-coop|the kernel refuses it: SQPOLL with COOP_TASKRUN is EINVAL, io_uring.c:3470; src/adapters.rs:97 and 98 set both
+monoio-knob|monoio-sqpoll|monoio-coop|the code refuses it: src/adapters.rs:132, coop_taskrun with sqpoll_idle_ms is a bad setting (exit 2), because the kernel would return EINVAL for SQPOLL with COOP_TASKRUN, io_uring.c:3470
+monoio-knob|monoio-sqpoll1|monoio-coop|the code refuses it: src/adapters.rs:132, coop_taskrun with sqpoll_idle_ms is a bad setting (exit 2), because the kernel would return EINVAL for SQPOLL with COOP_TASKRUN, io_uring.c:3470
+monoio-knob|monoio-sqpoll100|monoio-coop|the code refuses it: src/adapters.rs:132, coop_taskrun with sqpoll_idle_ms is a bad setting (exit 2), because the kernel would return EINVAL for SQPOLL with COOP_TASKRUN, io_uring.c:3470
 monoio-knob|monoio-coop|monoio-defer|no effect: COOP_TASKRUN only picks how the task is notified (io_uring.c:3476, used at 1148), and with DEFER_TASKRUN completion work goes to the ring's own list before that (io_uring.c:1136)
 monoio-knob|monoio-defer|monoio-singleissuer|no effect: defer_taskrun already sets SINGLE_ISSUER (src/adapters.rs:99), so single_issuer adds nothing
 # The legacy driver is epoll, so there is no ring for these to act on.
