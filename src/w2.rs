@@ -40,9 +40,17 @@ pub fn parse_spinner_us(k: &Map<String, Value>) -> Result<u64, String> {
     match k.get("spinner_us") {
         None => Ok(0),
         Some(Value::String(s)) if s == "forever" => Ok(SPINNER_FOREVER),
-        Some(v) => v.as_u64().ok_or_else(|| format!("unsupported value spinner_us={v}")),
+        Some(v) => match v.as_u64() {
+            Some(us) if us <= SPINNER_MAX_US => Ok(us),
+            Some(us) => Err(format!("spinner_us={us} is above the {SPINNER_MAX_US} us bound: a longer finite spin acts as \"forever\" (write that instead, where it is allowed)")),
+            None => Err(format!("unsupported value spinner_us={v}")),
+        },
     }
 }
+
+/// The longest finite spin accepted (1 s). A finite value past a trial's length acts as
+/// "forever", which monoio and glommio refuse, so it must not slip past that refusal.
+pub const SPINNER_MAX_US: u64 = 1_000_000;
 
 /// Tokio accepts `spinner_us` only with the worker-driven position: on the
 /// measuring thread, `block_on` still parks.

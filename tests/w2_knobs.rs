@@ -67,6 +67,19 @@ fn unknown_spinner_us_value_is_refused() {
 }
 
 #[test]
+fn spinner_us_above_the_bound_is_refused() {
+    for (rt, wl, k) in [
+        ("monoio-knob", "timer1ms", r#"{"timer":"timerfd","spinner_us":18446744073709551614}"#),
+        ("monoio-knob", "timer1ms", r#"{"timer":"timerfd","spinner_us":120000000}"#),
+        ("glommio-knob", "timer1ms", r#"{"spinner_us":18446744073709551614}"#),
+        ("smol", "timer1ms", r#"{"spinner_us":1000001}"#),
+    ] {
+        let err = refuse(rt, wl, k);
+        assert!(err.contains("bound"), "{rt} {k}: {err}");
+    }
+}
+
+#[test]
 fn unknown_driven_value_is_refused() {
     let err = refuse("tokio-knob", "spawn", r#"{"flavor":"multi_thread","driven":"worker"}"#);
     assert!(err.contains("driven"), "{err}");

@@ -12,7 +12,7 @@ Reference: tokio-hrtime (timerfd instead of the runtime timer wheel). monoio-kno
 
 ## `spinner_us`
 
-On tokio, smol, monoio, compio and glommio knob adapters, one extra task loops `yield_now` until `spinner_us` microseconds have passed since the last real wake of the measured task, so the runtime thread does not park in that window. `0` means no spinner. `"forever"` means the spinner never stops (`u64::MAX`). `cpu_ms` already records the extra CPU cost. The record also carries `measured_thread_vcsw`, the measuring thread's voluntary context switches during the measured section.
+On tokio, smol, monoio, compio and glommio knob adapters, one extra task loops `yield_now` until `spinner_us` microseconds have passed since the last real wake of the measured task, so the runtime thread does not park in that window. `0` means no spinner. `"forever"` means the spinner never stops (`u64::MAX`). A finite value is at most 1 000 000 (1 s); a larger one is refused, because a spin longer than the trial acts as `"forever"` and would get past the refusals below. `cpu_ms` already records the extra CPU cost. The record also carries `measured_thread_vcsw`, the measuring thread's voluntary context switches during the measured section.
 
 The spinner runs on the measured thread: smol drives it on a `LocalExecutor` inside `block_on`; glommio, monoio and compio spawn it on their thread-per-core runtime; tokio runs it on the worker that holds the driven future.
 
