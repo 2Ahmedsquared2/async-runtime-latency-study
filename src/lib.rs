@@ -7,6 +7,7 @@ pub mod fakex;
 pub mod freeze;
 pub mod hl;
 pub mod mini;
+#[cfg(feature = "mini-knob")]
 pub mod mini_knob;
 pub mod placement;
 pub mod replay;

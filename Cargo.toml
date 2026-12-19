@@ -38,3 +38,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 [features]
 mimalloc = ["dep:mimalloc"]
+mini-knob = []
