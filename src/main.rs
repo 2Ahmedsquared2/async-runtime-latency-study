@@ -19,8 +19,10 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     while Instant::now() < end { op().await; }
     wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut h = wl_lib::hist();
+    let cpu = async_runtime_latency::proc_cpu_us();
     let end = Instant::now() + meas;
     while Instant::now() < end { let ns = op().await; wl_lib::record_ns(&mut h, ns); }
+    async_runtime_latency::charge_measured_cpu(cpu);
     h
 }
 
@@ -248,7 +250,10 @@ fn main() {
             let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
             let k: async_runtime_latency::adapters::Knobs = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
             let f = match rt { "glommio-knob" => async_runtime_latency::adapters::glommio, "monoio-knob" => async_runtime_latency::adapters::monoio, "compio-knob" => async_runtime_latency::adapters::compio, "uring-fixed" => async_runtime_latency::adapters::uring_fixed, _ => async_runtime_latency::adapters::busypoll };
+            // Warmup stays inside the adapter. The sample is the whole call.
+            let cpu = async_runtime_latency::proc_cpu_us();
             let h = f(wl, w, m, &k).unwrap_or_else(|e| { eprintln!("{rt} refused: {e}"); std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 }) });
+            async_runtime_latency::charge_measured_cpu(cpu);
             let mut meta = serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() });
             if let Some(p) = async_runtime_latency::adapters::take_uring_probe() { meta["uring_probe"] = p; }
             tuned_meta = Some(meta);
@@ -267,6 +272,7 @@ fn main() {
     let text = async_runtime_latency::append_record_fields(&o, &[
         ("timerslack_ns", match timerslack_ns { Some(n) => serde_json::Value::from(n), None => serde_json::Value::Null }),
         ("allocator", serde_json::Value::from(async_runtime_latency::tuned_rt::linked_allocator())),
+        ("cpu_ms", serde_json::Value::from(async_runtime_latency::measured_cpu_ms())),
     ]);
     std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }

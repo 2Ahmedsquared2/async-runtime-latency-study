@@ -127,3 +127,37 @@ fn read_timerslack() -> Result<u64, String> {
         Ok(u64::try_from(rc).unwrap_or(0))
     }
 }
+
+/// User plus system CPU time of this process, in microseconds.
+pub fn proc_cpu_us() -> u64 {
+    // SAFETY: rusage is a C struct that getrusage(RUSAGE_SELF) fills in for this process.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        eprintln!("getrusage(RUSAGE_SELF) failed: {}", std::io::Error::last_os_error());
+        std::process::exit(2);
+    }
+    timeval_us(usage.ru_utime).saturating_add(timeval_us(usage.ru_stime))
+}
+
+fn timeval_us(t: libc::timeval) -> u64 {
+    let sec = u64::try_from(t.tv_sec).unwrap_or(0);
+    let usec = u64::try_from(t.tv_usec).unwrap_or(0);
+    sec.saturating_mul(1_000_000).saturating_add(usec)
+}
+
+/// Milliseconds of user+sys CPU between two [`proc_cpu_us`] samples.
+pub fn cpu_ms_between(before_us: u64, after_us: u64) -> u64 {
+    after_us.saturating_sub(before_us) / 1_000
+}
+
+static MEASURED_CPU_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Store user+sys CPU since `before_us` as this trial's measured-section `cpu_ms`.
+pub fn charge_measured_cpu(before_us: u64) {
+    MEASURED_CPU_MS.store(cpu_ms_between(before_us, proc_cpu_us()), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn measured_cpu_ms() -> u64 {
+    MEASURED_CPU_MS.load(std::sync::atomic::Ordering::Relaxed)
+}

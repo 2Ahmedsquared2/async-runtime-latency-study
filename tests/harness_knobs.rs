@@ -92,7 +92,7 @@ fn timerslack_is_read_back_on_linux() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["timerslack_ns"].as_u64(), Some(12345));
-    assert_appended(&text, &["timerslack_ns", "allocator"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -112,7 +112,7 @@ fn timerslack_is_ignored_off_linux() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v["timerslack_ns"].is_null(), "{v}");
-    assert_appended(&text, &["timerslack_ns", "allocator"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn record_carries_timerslack_ns_after_existing_fields() {
     );
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(v.get("timerslack_ns").is_some(), "{text}");
-    assert_appended(&text, &["timerslack_ns", "allocator"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
 }
 
 #[test]
@@ -141,5 +141,32 @@ fn record_names_the_linked_allocator() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["allocator"].as_str(), Some(name));
-    assert_appended(&text, &["timerslack_ns", "allocator"]);
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+}
+
+#[test]
+fn cpu_ms_is_user_plus_sys() {
+    assert_eq!(async_runtime_latency::cpu_ms_between(1_000_000, 1_500_000), 500);
+    assert_eq!(async_runtime_latency::cpu_ms_between(0, 1_999), 1);
+    assert_eq!(async_runtime_latency::cpu_ms_between(2_000, 1_000), 0);
+    let before = async_runtime_latency::proc_cpu_us();
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(40) {
+        std::hint::spin_loop();
+    }
+    let ms = async_runtime_latency::cpu_ms_between(before, async_runtime_latency::proc_cpu_us());
+    assert!(ms >= 1, "spin used {ms} ms of user+sys CPU");
+}
+
+#[test]
+fn record_carries_cpu_ms_for_the_measured_section() {
+    let (o, text) = trial(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let cpu = v["cpu_ms"].as_u64().unwrap_or_else(|| panic!("cpu_ms missing: {text}"));
+    assert!(v["allocator"].is_string(), "{text}");
+    assert!(v.get("timerslack_ns").is_some(), "{text}");
+    assert_appended(&text, &["timerslack_ns", "allocator", "cpu_ms"]);
+    // spawn's measured loop is busy; 50 ms of it is more than 1 ms of CPU.
+    assert!(cpu >= 1, "cpu_ms {cpu} for a 50 ms spawn measure");
 }
