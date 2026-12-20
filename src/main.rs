@@ -120,6 +120,49 @@ fn mini_knob_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(
 async fn ours_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { tpc::spawn_local(f).expect("tpc slab full").await }
 fn ours_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(tpc::spawn_local(f).expect("tpc slab full")); }
 
+#[cfg(feature = "rt2")]
+async fn rt2_spawn<F: std::future::Future<Output = ()> + 'static>(f: F) { async_runtime_latency::rt2::spawn(f).await }
+#[cfg(feature = "rt2")]
+fn rt2_detach<F: std::future::Future<Output = ()> + 'static>(f: F) { drop(async_runtime_latency::rt2::spawn(f)); }
+
+#[cfg(feature = "rt2")]
+async fn rt2_sleep_unsupported(_d: Duration) {
+    eprintln!("runtime rt2: timers are not supported yet");
+    std::process::exit(2);
+}
+
+#[cfg(feature = "rt2")]
+struct Rt2NoIo;
+#[cfg(feature = "rt2")]
+impl Rt2NoIo {
+    async fn bind(_a: &str) -> std::io::Result<Self> {
+        eprintln!("runtime rt2: sockets are not supported yet");
+        std::process::exit(2);
+    }
+    async fn connect(_a: std::net::SocketAddr) -> std::io::Result<Self> {
+        eprintln!("runtime rt2: sockets are not supported yet");
+        std::process::exit(2);
+    }
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        unreachable!("rt2 sockets refused before bind")
+    }
+    fn set_nodelay(&self, _v: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    async fn accept(&self) -> std::io::Result<(Rt2NoIo, std::net::SocketAddr)> {
+        unreachable!("rt2 sockets refused before accept")
+    }
+}
+#[cfg(feature = "rt2")]
+impl AsyncRwAny for Rt2NoIo {
+    async fn rexact(&mut self, _b: &mut [u8]) -> std::io::Result<()> {
+        unreachable!("rt2 sockets refused before read")
+    }
+    async fn wall(&mut self, _b: &[u8]) -> std::io::Result<()> {
+        unreachable!("rt2 sockets refused before write")
+    }
+}
+
 fn main() {
     // Before any runtime thread, so every thread inherits the slack.
     let timerslack_ns = match std::env::var("ARL_TIMERSLACK_NS") {
@@ -294,6 +337,19 @@ fn main() {
             eprintln!("runtime ours: pin = {:?}", r.pin());
             if r.pin() != tpc::Pin::Pinned(core) { eprintln!("runtime ours: pinning to core {core} failed ({:?}); refusing to measure", r.pin()); std::process::exit(2); }
             r.block_on(async { workloads!(ours_spawn, ours_detach, tpc::sleep, tokio::net::TcpListener, tokio::net::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) })
+        }
+        #[cfg(feature = "rt2")]
+        ("rt2", _) => {
+            if matches!(wl, "timer1ms" | "timer100us" | "echo64" | "echo4k" | "fanout64" | "uneven") {
+                eprintln!("runtime rt2: {wl} not supported yet (timers and sockets come later)");
+                std::process::exit(2);
+            }
+            let raw = std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into());
+            let k: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap_or_else(|e| { eprintln!("ARL_KNOBS: {e}"); std::process::exit(2) });
+            let cfg = async_runtime_latency::rt2::config_from_knobs(&k).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
+            tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
+            let r = async_runtime_latency::rt2::Runtime::try_with_config(cfg).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
+            r.block_on(async { workloads!(rt2_spawn, rt2_detach, rt2_sleep_unsupported, Rt2NoIo, Rt2NoIo, rt, wl, w, m, std::cell::RefCell<_>) })
         }
         ("mini", _) => {
             // Staged own runtime (docs/mini-runtime.md): MINI_STEP selects the cumulative design.
