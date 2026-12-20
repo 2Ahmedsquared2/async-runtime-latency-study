@@ -1,12 +1,26 @@
 //! Open-loop load generator: fixed schedule, latency from the intended send time, lag check.
-use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step, uncorrected_ns, Config};
+use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step as run_step_unlocked, uncorrected_ns, Config, StepResult};
 use async_runtime_latency::workloads::hist;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MS: u64 = 1_000_000;
+
+/// The checks that time a generator step run one at a time, whatever `--test-threads` says: a second step
+/// competing for the same cores shows up as generator lag.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner()) // a failed check must not fail the ones after it
+}
+
+fn run_step(addr: SocketAddr, cfg: &Config) -> std::io::Result<StepResult> {
+    let _g = serial();
+    run_step_unlocked(addr, cfg)
+}
 
 /// Echo server on plain threads, one per connection. It stops reading for `len` starting `at` after
 /// it came up (a server that freezes), then carries on.
@@ -119,10 +133,11 @@ fn null_server_achieves_the_offered_rate_and_is_valid() {
 
 #[test]
 fn server_stall_shows_in_corrected_p99_and_a_closed_loop_client_misses_it() {
+    let _g = serial(); // held for the closed-loop part too, so it calls the step without the lock
     let stall = Some((Duration::from_millis(500), Duration::from_millis(100)));
     let mut c = cfg(2000, 1000);
     c.msg_len = 16;
-    let r = run_step(echo_server(16, stall), &c).unwrap();
+    let r = run_step_unlocked(echo_server(16, stall), &c).unwrap();
     let p99 = r.corrected.value_at_quantile(0.99);
     assert!((70 * MS..=160 * MS).contains(&p99), "corrected p99 {} ms", p99 / MS);
 
@@ -148,7 +163,10 @@ fn blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag() {
     let mut c = cfg(500, 1500);
     c.conns = 1;
     c.msg_len = 65536;
-    let r = run_step(echo_server(65536, stall), &c).unwrap();
+    // Lock first: the server's stall clock starts when it is made, so it must not be made while another
+    // check holds the lock.
+    let _g = serial();
+    let r = run_step_unlocked(echo_server(65536, stall), &c).unwrap();
     // Requests written into the socket buffers before it filled wait out the stall in both histograms;
     // those that were blocked count only in corrected. Count samples at or above 200 ms in each (no quantile:
     // the split depends on the host's socket buffer sizes).
@@ -209,13 +227,19 @@ fn record_carries_v2_histograms_and_the_achieved_rate() {
 
 #[test]
 fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
-    // 200,000 requests per second in 10 ms windows: 2000 requests per window, all due at the window's start.
-    // Writing a window takes milliseconds, so the window-mates are far behind their intended time and a
-    // sender that judged every request would show a lag p50 of milliseconds. Lag is judged where the
-    // window starts: one sample per window, and it is small.
-    let mut c = cfg(200_000, 500);
+    // 100,000 requests per second in 10 ms windows: 1000 requests per window, all due at the window's start.
+    // Writing a window takes milliseconds (about 4 ms in the Docker check), so the window-mates are far
+    // behind their intended time and a sender that judged every request would show a lag p50 of
+    // milliseconds. Lag is judged where the window starts: one sample per window, and it is small.
+    // (200,000/s was tried: one thread cannot write 2000 requests in 10 ms there, so the windows run into
+    // each other and the step is rightly invalid.)
+    let mut c = cfg(100_000, 500);
+    c.conns = 1;
     c.msg_len = 16;
     c.burst_window = Some(Duration::from_millis(10));
+    // Spin the whole gap, as a pinned sender does: a timer wake-up that is late by 100 us in a VM is not
+    // what this check is about.
+    c.spin = Duration::from_millis(20);
     // Only 50 lag samples exist, so p99 is the single worst one and one preemption of the test thread on a
     // loaded CI host fails the default 50 us limit. The p50 below is the check that is not loosened.
     c.lag_p99_limit_ns = 3 * MS;
@@ -227,7 +251,7 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
     // The time to write a window is measured, one value per window, and is not zero: it is part of the
     // burst point's corrected latency.
     assert_eq!(r.window_write.len(), 50, "one write time per measured window");
-    assert!(r.window_write.value_at_quantile(0.5) > 200_000, "window write p50 {} ns", r.window_write.value_at_quantile(0.5));
+    assert!(r.window_write.value_at_quantile(0.5) > 500_000, "window write p50 {} ns", r.window_write.value_at_quantile(0.5));
 }
 
 #[test]
