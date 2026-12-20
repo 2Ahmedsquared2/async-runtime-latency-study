@@ -1,5 +1,5 @@
 //! Open-loop load generator: fixed schedule, latency from the intended send time, lag check.
-use async_runtime_latency::loadgen::{intended_offset_ns, lag_ok, run_step, Config};
+use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step, Config};
 use async_runtime_latency::workloads::hist;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -56,6 +56,41 @@ fn burst_mode_releases_each_window_at_its_start() {
     for i in 0..10 { assert_eq!(intended_offset_ns(i, 1000, w), 0); }
     for i in 10..20 { assert_eq!(intended_offset_ns(i, 1000, w), 10 * MS); }
     assert_eq!(intended_offset_ns(25, 1000, w), 20 * MS);
+}
+
+#[test]
+fn lag_counts_only_blocking_that_overlaps_the_wait() {
+    use std::collections::VecDeque;
+    let us = 1_000u64;
+    let mut b: VecDeque<(u64, u64)> = VecDeque::new();
+    // Nothing blocked: lag is reached - due.
+    assert_eq!(lag_ns(100 * us, 300 * us, &mut b), 200 * us);
+    // A block of 5 ms inside the wait (sender due at 1 ms, in write from 1 ms to 6 ms, next request
+    // due at 2 ms and reached at 6 ms): the whole 4 ms of it is not lag.
+    b.push_back((1_000 * us, 6_000 * us));
+    assert_eq!(lag_ns(2_000 * us, 6_000 * us, &mut b), 0);
+    // Caught up. The next request is due at 20 ms and reached 200 us late: that is 200 us, not 0.
+    assert_eq!(lag_ns(20_000 * us, 20_200 * us, &mut b), 200 * us);
+    assert!(b.is_empty(), "a block that ended before the due time is dropped");
+    // A block that starts before the due time counts only from the due time on.
+    b.push_back((0, 10 * us));
+    assert_eq!(lag_ns(4 * us, 12 * us, &mut b), 2 * us);
+    // Two blocks inside one wait are both taken out.
+    let mut b: VecDeque<_> = [(10 * us, 20 * us), (30 * us, 50 * us)].into();
+    assert_eq!(lag_ns(0, 100 * us, &mut b), 70 * us);
+}
+
+#[test]
+fn a_block_in_warm_up_does_not_hide_later_lag() {
+    use std::collections::VecDeque;
+    let mut b: VecDeque<(u64, u64)> = VecDeque::new();
+    b.push_back((10_000_000, 15_000_000)); // 5 ms during warm-up
+    let mut worst = 0;
+    for k in 0..100u64 {
+        let due = 100_000_000 + k * 1_000_000;
+        worst = worst.max(lag_ns(due, due + 80_000, &mut b));
+    }
+    assert_eq!(worst, 80_000, "an 80 us lag stays an 80 us lag after the early block");
 }
 
 #[test]

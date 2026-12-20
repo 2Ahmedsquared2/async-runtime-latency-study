@@ -9,6 +9,7 @@
 //! Prior art: wrk2 (Gil Tene), whose latency is measured from the scheduled send; Lancet (Kogias et
 //! al., ATC 2019), which checks that the generator is not the bottleneck.
 use hdrhistogram::Histogram;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -49,6 +50,17 @@ pub fn intended_offset_ns(i: u64, rate: u64, burst: Option<Duration>) -> u64 {
     match burst { Some(w) if !w.is_zero() => t - t % w.as_nanos() as u64, _ => t }
 }
 
+/// Sender lag of one request, ns: from its due time to when the thread reached it, less the part of that
+/// wait spent blocked on a full socket. `blocks` holds the sender's blocked intervals (start, end), in ns
+/// after the step's start, oldest first. Due times never go down, so an interval that ended before `due`
+/// can never overlap a later wait and is dropped here. Only the overlap with `[due, reached]` is taken
+/// out: a block earlier in the step must not hide lag that comes later.
+pub fn lag_ns(due: u64, reached: u64, blocks: &mut VecDeque<(u64, u64)>) -> u64 {
+    while blocks.front().is_some_and(|&(_, end)| end <= due) { blocks.pop_front(); }
+    let overlap: u64 = blocks.iter().map(|&(s, e)| e.min(reached).saturating_sub(s.max(due))).sum();
+    reached.saturating_sub(due).saturating_sub(overlap)
+}
+
 /// The lag rule: p99 at most the limit, and at least one sample.
 pub fn lag_ok(lag: &Histogram<u64>, limit_ns: u64) -> bool {
     !lag.is_empty() && lag.value_at_quantile(0.99) <= limit_ns
@@ -64,6 +76,7 @@ pub struct StepRecord {
     pub achieved_rate: f64,
     pub sent: u64,
     pub received: u64,
+    pub blocked_ns: u64,
     pub gen_invalid: bool,
 }
 
@@ -79,6 +92,8 @@ pub struct StepResult {
     pub achieved_rate: f64,
     pub sent: u64,
     pub received: u64,
+    /// Total time the sender spent waiting for a full socket (not counted as lag).
+    pub blocked_ns: u64,
     pub gen_invalid: bool,
 }
 
@@ -88,7 +103,7 @@ impl StepResult {
             uncorrected: crate::summarize(runtime, workload, &self.uncorrected),
             lag: crate::summarize(runtime, workload, &self.lag),
             offered_rate: self.offered_rate, achieved_rate: self.achieved_rate, sent: self.sent,
-            received: self.received, gen_invalid: self.gen_invalid }
+            received: self.received, blocked_ns: self.blocked_ns, gen_invalid: self.gen_invalid }
     }
 }
 
@@ -120,7 +135,7 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let t0 = Instant::now() + Duration::from_millis(20);
     let end = t0 + Duration::from_nanos(intended_offset_ns(total, cfg.rate, cfg.burst_window)) + cfg.drain;
 
-    let (lag, sent, recv) = std::thread::scope(|sc| -> io::Result<_> {
+    let (lag, sent, blocked_ns, recv) = std::thread::scope(|sc| -> io::Result<_> {
         let mut rx = Vec::new();
         for r in 0..nrecv {
             let mine: Vec<(usize, TcpStream)> = socks.iter().enumerate().filter(|(c, _)| c % nrecv == r)
@@ -129,26 +144,28 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
             rx.push(sc.spawn(move || receive(mine, cfg, total, warm_n, t0, end, sent_at, cores, r + 1)));
         }
         let tx = sc.spawn(|| send(socks, cfg, total, warm_n, t0, end, &sent_at));
-        let (lag, sent) = tx.join().unwrap()?;
+        let (lag, sent, blocked_ns) = tx.join().unwrap()?;
         let mut recv = Vec::new();
         for h in rx { recv.push(h.join().unwrap()?); }
-        Ok((lag, sent, recv))
+        Ok((lag, sent, blocked_ns, recv))
     })?;
 
     let (mut corrected, mut uncorrected, mut received, mut measured) = (hist(), hist(), 0, 0);
     for (c, u, n, m) in recv { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
     Ok(StepResult { gen_invalid: !lag_ok(&lag, cfg.lag_p99_limit_ns), corrected, uncorrected, lag,
-        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / cfg.measure.as_secs_f64(), sent, received })
+        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / cfg.measure.as_secs_f64(), sent, received, blocked_ns })
 }
 
 type Sent<'a> = &'a [AtomicU64];
 
 fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
-        sent_at: Sent) -> io::Result<(Histogram<u64>, u64)> {
+        sent_at: Sent) -> io::Result<(Histogram<u64>, u64, u64)> {
     pin(&cfg.cores, 0);
     let mut lag = hist();
     let mut buf = vec![0u8; cfg.msg_len];
-    let mut blocked = 0u64; // ns spent waiting for a full socket so far
+    let mut blocks: VecDeque<(u64, u64)> = VecDeque::new(); // (start, end) of each wait for a full socket
+    let mut blocked = 0u64; // their total
+    let ns = |t: Instant| t.saturating_duration_since(t0).as_nanos() as u64;
     let mut prev_due = t0;
     while Instant::now() < t0 { std::hint::spin_loop(); }
     for i in 0..total {
@@ -162,8 +179,9 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
         // In burst mode a window's requests share one intended time; only the first is judged for lag.
         let first_of_window = i == 0 || due != prev_due;
         prev_due = due;
-        if i >= warm_n && first_of_window {
-            record_ns(&mut lag, (reached.saturating_duration_since(due).as_nanos() as u64).saturating_sub(blocked));
+        if first_of_window {
+            let l = lag_ns(ns(due), ns(reached), &mut blocks); // also trims `blocks` during warm-up
+            if i >= warm_n { record_ns(&mut lag, l); }
         }
         buf[..8].copy_from_slice(&i.to_le_bytes());
         let s = &mut socks[i as usize % cfg.conns];
@@ -175,7 +193,9 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
                     if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
                     let b = Instant::now();
                     poll1(s.as_raw_fd(), libc::POLLOUT, 5);
-                    blocked += b.elapsed().as_nanos() as u64;
+                    let e = Instant::now();
+                    blocks.push_back((ns(b), ns(e)));
+                    blocked += (e - b).as_nanos() as u64;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -183,7 +203,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
         }
         sent_at[i as usize].store(t0.elapsed().as_nanos() as u64 + 1, Release);
     }
-    Ok((lag, total))
+    Ok((lag, total, blocked))
 }
 
 #[allow(clippy::too_many_arguments)]
