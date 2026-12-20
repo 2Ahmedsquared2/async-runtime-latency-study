@@ -34,12 +34,15 @@ pub struct Config {
     pub drain: Duration,
     /// Cores for the sender (first) and receivers (round robin over the rest, or the same one). Empty: no pinning.
     pub cores: Vec<usize>,
+    /// The sender busy-waits for the last `spin` before each send, so a late timer wake-up is not counted as
+    /// lag. With `cores` set it busy-waits the whole time (it has a core of its own).
+    pub spin: Duration,
 }
 
 impl Config {
     pub fn new(rate: u64, warmup: Duration, measure: Duration) -> Self {
         Config { rate, warmup, measure, conns: 1, msg_len: 64, burst_window: None, lag_p99_limit_ns: 50_000,
-            drain: Duration::from_secs(2), cores: Vec::new() }
+            drain: Duration::from_secs(2), cores: Vec::new(), spin: Duration::from_millis(1) }
     }
 }
 
@@ -219,7 +222,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
         loop {
             let left = due.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
-            if left > Duration::from_micros(200) { std::thread::sleep(left - Duration::from_micros(100)); } else { std::hint::spin_loop(); }
+            if cfg.cores.is_empty() && left > cfg.spin { std::thread::sleep(left - cfg.spin); } else { std::hint::spin_loop(); }
         }
         let reached = Instant::now();
         // In burst mode a window's requests share one intended time; only the first is judged for lag.

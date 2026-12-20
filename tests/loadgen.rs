@@ -148,12 +148,15 @@ fn blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag() {
     c.conns = 1;
     c.msg_len = 65536;
     let r = run_step(echo_server(65536, stall), &c).unwrap();
-    // Requests written into the socket buffers before it filled wait out the stall in both histograms (the
-    // top 10%); those that were blocked count only in corrected. Measured: p80 corrected ~300 ms, uncorrected ~4 ms.
-    let (cp, up) = (r.corrected.value_at_quantile(0.8), r.uncorrected.value_at_quantile(0.8));
-    assert!(cp >= 200 * MS, "corrected p80 {} ms", cp / MS);
-    assert!(up * 4 < cp, "uncorrected p80 {} ms vs corrected {} ms", up / MS, cp / MS);
-    assert!(!r.gen_invalid, "time blocked on a full socket is not generator lag");
+    // Requests written into the socket buffers before it filled wait out the stall in both histograms;
+    // those that were blocked count only in corrected. Count samples at or above 200 ms in each (no quantile:
+    // the split depends on the host's socket buffer sizes).
+    let (hi_c, hi_u) = (r.corrected.count_between(200 * MS, u64::MAX), r.uncorrected.count_between(200 * MS, u64::MAX));
+    assert!(hi_c >= hi_u + 50, "samples >= 200 ms: corrected {hi_c}, uncorrected {hi_u}");
+    assert!(r.blocked_ns > 0, "the sender never blocked, so this check tested nothing");
+    // The blocked time is not lag, but flushing the backlog afterwards at write speed is: it must show.
+    // (With the cumulative subtraction of 3e1466e every later sample was 0.)
+    assert!(r.lag.max() > 100_000, "lag max {} ns after a block", r.lag.max());
 }
 
 #[test]
