@@ -1,6 +1,6 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
-//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), mini-knob (copy of mini, one switch per mechanism; ARL_KNOBS; build with --features mini-knob), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
+//! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), floor (no-runtime measurement floor; FLOOR_CORE, default 1, core 0 refused), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), mini-knob (copy of mini, one switch per mechanism; ARL_KNOBS; build with --features mini-knob), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
 //! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
@@ -137,7 +137,7 @@ fn main() {
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
     if rt == "smol" { smol_env(); }
     let h = match (rt, wl) {
-        ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed", _)
+        ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed" | "floor", _)
             if w2_knob_present() => {
             eprintln!("timer, spinner_us and driven are not {rt} settings");
             std::process::exit(2);
@@ -304,6 +304,21 @@ fn main() {
             let h = r.block_on(async { workloads!(mini_spawn, mini_detach, mini::sleep, mini::TcpListener, mini::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
             tuned_meta = Some(serde_json::json!({ "mini_step": step, "mini_config": format!("{:?}", r.config()), "mini_stats": format!("{:?}", r.stats()) }));
             h
+        }
+        ("floor", wl) => {
+            // Control, not a runtime: pin like ours, then time the harness floor.
+            if !async_runtime_latency::floor::supported(wl) {
+                eprintln!("floor: unknown workload {wl}");
+                std::process::exit(2);
+            }
+            if wl == "wake" {
+                NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            async_runtime_latency::floor::pin_from_env();
+            async_runtime_latency::floor::run(wl, w, m).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            })
         }
         #[cfg(feature = "mini-knob")]
         ("mini-knob", _) => {

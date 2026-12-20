@@ -23,7 +23,7 @@ fn every_sample_goes_through_record_ns() {
 // numbers cannot be compared with the rest. Every notifier loops over `rx`.
 #[test]
 fn every_wake_notifier_is_placed_by_spawn_notifier() {
-    for f in ["main.rs", "adapters.rs"] {
+    for f in ["main.rs", "adapters.rs", "floor.rs"] {
         let s = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let (loops, placed) = (s.matches("for () in rx").count(), s.matches("placement::spawn_notifier(").count());
         assert!(loops > 0, "{f}: no notifier found");
@@ -53,8 +53,9 @@ fn run(rt: &str, wl: &str) -> serde_json::Value {
 
 #[test]
 fn timer_cells_report_early_wakeups_and_other_cells_do_not() {
-    for rt in ["tokio-ct", "smol", "mini", "glommio-knob", "monoio-knob", "compio-knob", "busypoll"] {
+    for rt in ["tokio-ct", "smol", "mini", "glommio-knob", "monoio-knob", "compio-knob", "busypoll", "floor"] {
         for wl in ["timer100us", "timer1ms"] {
+            if rt == "floor" && wl == "timer100us" { continue; }
             let v = run(rt, wl);
             let n = v["early_wakeups"].as_u64().unwrap_or_else(|| panic!("{rt}/{wl}: no early_wakeups"));
             assert!(n <= v["count"].as_u64().unwrap(), "{rt}/{wl}: {n} early of {}", v["count"]);
