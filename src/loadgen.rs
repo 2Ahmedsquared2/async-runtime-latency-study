@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
 use crate::workloads::{hist, record_ns};
@@ -46,8 +46,36 @@ impl Config {
 /// Intended send time of request `i`, in ns after the step's start: `floor(i * 1e9 / rate)`, or with a
 /// burst window the start of the window that time falls in. It depends on nothing but `i`.
 pub fn intended_offset_ns(i: u64, rate: u64, burst: Option<Duration>) -> u64 {
-    let t = (i as u128 * 1_000_000_000 / rate as u128) as u64;
-    match burst { Some(w) if !w.is_zero() => t - t % w.as_nanos() as u64, _ => t }
+    let t = (i as u128 * 1_000_000_000 / rate.max(1) as u128) as u64;
+    match burst {
+        Some(w) if !w.is_zero() => t - t % w.as_nanos().min(u64::MAX as u128) as u64,
+        _ => t,
+    }
+}
+
+/// Most requests one step may hold. `sent_at` takes 8 bytes each, so this is about 400 MB; a step beyond
+/// it is a mistake in the config, not a measurement.
+pub const MAX_REQUESTS: u128 = 50_000_000;
+const MAX_BURST_WINDOW: Duration = Duration::from_secs(60);
+const MAX_DRAIN: Duration = Duration::from_secs(3600);
+
+fn invalid(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, msg) }
+
+/// Check the config; returns the number of warm-up requests and of all requests.
+fn validate(cfg: &Config) -> io::Result<(u64, u64)> {
+    if cfg.rate == 0 { return Err(invalid("rate must be above 0")); }
+    if cfg.conns == 0 { return Err(invalid("conns must be above 0")); }
+    if cfg.msg_len < 8 { return Err(invalid("msg_len must be at least 8")); }
+    if cfg.measure.is_zero() { return Err(invalid("measure must be above 0")); }
+    if cfg.drain > MAX_DRAIN { return Err(invalid("drain is over one hour")); }
+    if let Some(w) = cfg.burst_window {
+        if w.is_zero() || w > MAX_BURST_WINDOW { return Err(invalid("burst window must be between 1 ns and 60 s")); }
+    }
+    let n = |d: Duration| cfg.rate as u128 * d.as_nanos() / 1_000_000_000;
+    let (warm, meas) = (n(cfg.warmup), n(cfg.measure));
+    if meas == 0 { return Err(invalid("the measured part holds no request")); }
+    if warm + meas > MAX_REQUESTS { return Err(invalid("more requests than MAX_REQUESTS")); }
+    Ok((warm as u64, (warm + meas) as u64))
 }
 
 /// Sender lag of one request, ns: from its due time to when the thread reached it, less the part of that
@@ -107,8 +135,12 @@ impl StepResult {
     }
 }
 
-fn pin(cores: &[usize], k: usize) {
-    if let Some(&id) = cores.get(k).or(cores.last()) { core_affinity::set_for_current(core_affinity::CoreId { id }); }
+fn pin(cores: &[usize], k: usize) -> io::Result<()> {
+    match cores.get(k).or(cores.last()) {
+        Some(&id) if !core_affinity::set_for_current(core_affinity::CoreId { id }) =>
+            Err(io::Error::other(format!("could not pin the thread to core {id}"))),
+        _ => Ok(()),
+    }
 }
 
 fn bad(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg) }
@@ -119,11 +151,7 @@ fn poll1(fd: i32, events: i16, ms: i32) {
 }
 
 pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
-    assert!(cfg.rate > 0 && cfg.conns > 0 && cfg.msg_len >= 8);
-    let rate = cfg.rate as u128;
-    let warm_n = (rate * cfg.warmup.as_nanos() / 1_000_000_000) as u64;
-    let meas_n = (rate * cfg.measure.as_nanos() / 1_000_000_000) as u64;
-    let total = warm_n + meas_n;
+    let (warm_n, total) = validate(cfg)?;
     let mut socks = Vec::new();
     for _ in 0..cfg.conns {
         let s = TcpStream::connect(addr)?;
@@ -132,6 +160,8 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
         socks.push(s);
     }
     let nrecv = if cfg.cores.len() > 2 { (cfg.cores.len() - 1).min(cfg.conns) } else { 1 };
+    let mut groups: Vec<Vec<(usize, TcpStream)>> = (0..nrecv).map(|_| Vec::new()).collect();
+    for (c, s) in socks.iter().enumerate() { groups[c % nrecv].push((c, s.try_clone()?)); }
     // sent_at[i] = ns after t0 at which request i was fully written, plus 1 (0 = not yet).
     let sent_at: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
     // The measured span in ns after t0: from the intended time of the first measured request to that of the
@@ -140,18 +170,28 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let t0 = Instant::now() + Duration::from_millis(20);
     let end = t0 + Duration::from_nanos(intended_offset_ns(total, cfg.rate, cfg.burst_window)) + cfg.drain;
 
+    // Set by whichever thread fails first; the others stop at their next look instead of waiting for `end`.
+    let stop = AtomicBool::new(false);
     let (lag, sent, blocked_ns, recv) = std::thread::scope(|sc| -> io::Result<_> {
         let mut rx = Vec::new();
-        for r in 0..nrecv {
-            let mine: Vec<(usize, TcpStream)> = socks.iter().enumerate().filter(|(c, _)| c % nrecv == r)
-                .map(|(c, s)| Ok((c, s.try_clone()?))).collect::<io::Result<_>>()?;
-            let (sent_at, cores) = (&sent_at, &cfg.cores);
-            rx.push(sc.spawn(move || receive(mine, cfg, total, warm_n, span, t0, end, sent_at, cores, r + 1)));
+        for (r, mine) in groups.into_iter().enumerate() {
+            let (sent_at, cores, stop) = (&sent_at, &cfg.cores, &stop);
+            rx.push(sc.spawn(move || {
+                let out = receive(mine, cfg, total, warm_n, span, t0, end, sent_at, cores, r + 1, stop);
+                if out.is_err() { stop.store(true, Relaxed); }
+                out
+            }));
         }
-        let tx = sc.spawn(|| send(socks, cfg, total, warm_n, t0, end, &sent_at));
-        let (lag, sent, blocked_ns) = tx.join().unwrap()?;
+        let tx = sc.spawn(|| {
+            let out = send(socks, cfg, total, warm_n, t0, end, &sent_at, &stop);
+            if out.is_err() { stop.store(true, Relaxed); }
+            out
+        });
+        let tx = tx.join().unwrap();
+        let rx: Vec<_> = rx.into_iter().map(|h| h.join().unwrap()).collect();
+        let (lag, sent, blocked_ns) = tx?;
         let mut recv = Vec::new();
-        for h in rx { recv.push(h.join().unwrap()?); }
+        for r in rx { recv.push(r?); }
         Ok((lag, sent, blocked_ns, recv))
     })?;
 
@@ -164,8 +204,8 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
 type Sent<'a> = &'a [AtomicU64];
 
 fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
-        sent_at: Sent) -> io::Result<(Histogram<u64>, u64, u64)> {
-    pin(&cfg.cores, 0);
+        sent_at: Sent, stop: &AtomicBool) -> io::Result<(Histogram<u64>, u64, u64)> {
+    pin(&cfg.cores, 0)?;
     let mut lag = hist();
     let mut buf = vec![0u8; cfg.msg_len];
     let mut blocks: VecDeque<(u64, u64)> = VecDeque::new(); // (start, end) of each wait for a full socket
@@ -174,6 +214,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
     let mut prev_due = t0;
     while Instant::now() < t0 { std::hint::spin_loop(); }
     for i in 0..total {
+        if stop.load(Relaxed) { return Ok((lag, i, blocked)); }
         let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window));
         loop {
             let left = due.saturating_duration_since(Instant::now());
@@ -195,6 +236,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
             match s.write(&buf[off..]) {
                 Ok(n) => off += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if stop.load(Relaxed) { return Ok((lag, i, blocked)); }
                     if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
                     let b = Instant::now();
                     poll1(s.as_raw_fd(), libc::POLLOUT, 5);
@@ -213,8 +255,9 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
 
 #[allow(clippy::too_many_arguments)]
 fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: u64, span: (u64, u64), t0: Instant, end: Instant,
-           sent_at: Sent, cores: &[usize], k: usize) -> io::Result<(Histogram<u64>, Histogram<u64>, u64, u64)> {
-    pin(cores, k);
+           sent_at: Sent, cores: &[usize], k: usize, stop: &AtomicBool)
+           -> io::Result<(Histogram<u64>, Histogram<u64>, u64, u64)> {
+    pin(cores, k)?;
     let (mut corr, mut unc) = (hist(), hist());
     let conns = cfg.conns as u64;
     let mut want: u64 = mine.iter().map(|(c, _)| (total + conns - 1 - *c as u64) / conns).sum();
@@ -222,7 +265,7 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
     let mut chunk = vec![0u8; 64 * 1024];
     let (mut got, mut measured) = (0u64, 0u64);
     let mut seen = vec![0u64; (total as usize).div_ceil(64)]; // one bit per request number
-    while want > 0 && Instant::now() < end {
+    while want > 0 && Instant::now() < end && !stop.load(Relaxed) {
         let mut fds: Vec<libc::pollfd> = mine.iter().map(|(_, s)| libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 10) };
         for (j, (c, s)) in mine.iter_mut().enumerate() {
@@ -252,6 +295,7 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
                     record_ns(&mut corr, now.saturating_sub(intended_offset_ns(i, cfg.rate, cfg.burst_window)));
                     let mut at = sent_at[i as usize].load(Acquire);
                     while at == 0 {
+                        if stop.load(Relaxed) { return Ok((corr, unc, got, measured)); }
                         if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
                         std::hint::spin_loop(); at = sent_at[i as usize].load(Acquire); }
                     record_ns(&mut unc, now.saturating_sub(at - 1));
