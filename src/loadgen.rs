@@ -111,6 +111,8 @@ fn pin(cores: &[usize], k: usize) {
     if let Some(&id) = cores.get(k).or(cores.last()) { core_affinity::set_for_current(core_affinity::CoreId { id }); }
 }
 
+fn bad(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg) }
+
 fn poll1(fd: i32, events: i16, ms: i32) {
     let mut p = libc::pollfd { fd, events, revents: 0 };
     unsafe { libc::poll(&mut p, 1, ms) };
@@ -219,10 +221,11 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
     let mut part: Vec<Vec<u8>> = mine.iter().map(|_| Vec::with_capacity(cfg.msg_len)).collect();
     let mut chunk = vec![0u8; 64 * 1024];
     let (mut got, mut measured) = (0u64, 0u64);
+    let mut seen = vec![0u64; (total as usize).div_ceil(64)]; // one bit per request number
     while want > 0 && Instant::now() < end {
         let mut fds: Vec<libc::pollfd> = mine.iter().map(|(_, s)| libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 10) };
-        for (j, (_, s)) in mine.iter_mut().enumerate() {
+        for (j, (c, s)) in mine.iter_mut().enumerate() {
             if fds[j].revents == 0 { continue; }
             loop {
                 let n = match s.read(&mut chunk) {
@@ -237,9 +240,13 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
                 let whole = part[j].len() / cfg.msg_len * cfg.msg_len;
                 for m in part[j][..whole].chunks_exact(cfg.msg_len) {
                     let i = u64::from_le_bytes(m[..8].try_into().unwrap());
-                    if i >= total { return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown sequence number")); }
+                    if i >= total { return Err(bad("unknown sequence number")); }
+                    if i % conns != *c as u64 { return Err(bad("echo on the wrong connection")); }
+                    let (w, bit) = (i as usize / 64, 1u64 << (i % 64));
+                    if seen[w] & bit != 0 { return Err(bad("duplicate sequence number")); }
+                    seen[w] |= bit;
                     got += 1;
-                    want -= 1;
+                    want = want.checked_sub(1).ok_or_else(|| bad("more echoes than sent"))?;
                     if i < warm_n { continue; }
                     if (span.0..=span.1).contains(&now) { measured += 1; }
                     record_ns(&mut corr, now.saturating_sub(intended_offset_ns(i, cfg.rate, cfg.burst_window)));
