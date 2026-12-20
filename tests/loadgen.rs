@@ -88,7 +88,7 @@ fn server_stall_shows_in_corrected_p99_and_a_closed_loop_client_misses_it() {
     c.msg_len = 16;
     let r = run_step(echo_server(16, stall), &c).unwrap();
     let p99 = r.corrected.value_at_quantile(0.99);
-    assert!(p99 >= 70 * MS && p99 <= 160 * MS, "corrected p99 {} ms", p99 / MS);
+    assert!((70 * MS..=160 * MS).contains(&p99), "corrected p99 {} ms", p99 / MS);
 
     // The same stall seen by a closed-loop client (one request at a time): one slow sample, p99 stays low.
     let mut s = TcpStream::connect(echo_server(16, stall)).unwrap();
