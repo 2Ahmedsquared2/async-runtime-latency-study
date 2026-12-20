@@ -182,7 +182,7 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
 
     // Set by whichever thread fails first; the others stop at their next look instead of waiting for `end`.
     let stop = AtomicBool::new(false);
-    let (lag, sent, blocked_ns, recv) = std::thread::scope(|sc| -> io::Result<_> {
+    let (lag, sent, blocked_ns, last_send_ns, window_write, recv) = std::thread::scope(|sc| -> io::Result<_> {
         let mut rx = Vec::new();
         for (r, mine) in groups.into_iter().enumerate() {
             let (sent_at, cores, stop) = (&sent_at, &cfg.cores, &stop);
@@ -199,38 +199,50 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
         });
         let tx = tx.join().unwrap();
         let rx: Vec<_> = rx.into_iter().map(|h| h.join().unwrap()).collect();
-        let (lag, sent, blocked_ns) = tx?;
+        let (lag, sent, blocked_ns, last_send_ns, window_write) = tx?;
         let mut recv = Vec::new();
         for r in rx { recv.push(r?); }
-        Ok((lag, sent, blocked_ns, recv))
+        Ok((lag, sent, blocked_ns, last_send_ns, window_write, recv))
     })?;
 
     let (mut corrected, mut uncorrected, mut received, mut measured) = (hist(), hist(), 0, 0);
     for (c, u, n, m) in recv { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
     Ok(StepResult { gen_invalid: !lag_ok(&lag, cfg.lag_p99_limit_ns), corrected, uncorrected, lag,
         offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / ((span.1 - span.0) as f64 / 1e9), sent, received, blocked_ns,
-        last_send_ns: 0, window_write: hist() })
+        last_send_ns, window_write })
 }
 
 type Sent<'a> = &'a [AtomicU64];
 
+/// What the sender hands back: lag, requests sent, blocked ns, last write done (ns after t0), window write times.
+type SendOut = (Histogram<u64>, u64, u64, u64, Histogram<u64>);
+
 /// Uncorrected latency of the echo of one request, ns: `now` less the time the request was fully written.
+/// The echo can be read before the sender has stored that time; then this waits for it and takes the clock
+/// again, because a `now` from before the wait is earlier than the time just stored and would give 0.
+/// `None` when `stop` is set.
 pub fn uncorrected_ns(slot: &AtomicU64, now: u64, t0: Instant, end: Instant, stop: &AtomicBool) -> io::Result<Option<u64>> {
-    let _ = t0;
     let mut at = slot.load(Acquire);
-    while at == 0 {
-        if stop.load(Relaxed) { return Ok(None); }
-        if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
-        std::hint::spin_loop();
-        at = slot.load(Acquire);
+    let mut now = now;
+    if at == 0 {
+        while at == 0 {
+            if stop.load(Relaxed) { return Ok(None); }
+            if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
+            std::hint::spin_loop();
+            at = slot.load(Acquire);
+        }
+        now = t0.elapsed().as_nanos() as u64;
     }
     Ok(Some(now.saturating_sub(at - 1)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
-        sent_at: Sent, stop: &AtomicBool) -> io::Result<(Histogram<u64>, u64, u64)> {
+        sent_at: Sent, stop: &AtomicBool) -> io::Result<SendOut> {
     pin(&cfg.cores, 0)?;
     let mut lag = hist();
+    let mut window_write = hist();
+    let (mut last_send, mut win_start, mut win_counted) = (0u64, 0u64, false);
     let mut buf = vec![0u8; cfg.msg_len];
     let mut blocks: VecDeque<(u64, u64)> = VecDeque::new(); // (start, end) of each wait for a full socket
     let mut blocked = 0u64; // their total
@@ -238,7 +250,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
     let mut prev_due = t0;
     while Instant::now() < t0 { std::hint::spin_loop(); }
     for i in 0..total {
-        if stop.load(Relaxed) { return Ok((lag, i, blocked)); }
+        if stop.load(Relaxed) { return Ok((lag, i, blocked, last_send, window_write)); }
         let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window));
         loop {
             let left = due.saturating_duration_since(Instant::now());
@@ -250,6 +262,9 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
         let first_of_window = i == 0 || due != prev_due;
         prev_due = due;
         if first_of_window {
+            // The window before this one is complete: from its start to its last request written.
+            if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
+            (win_start, win_counted) = (ns(due), cfg.burst_window.is_some() && i >= warm_n);
             let l = lag_ns(ns(due), ns(reached), &mut blocks); // also trims `blocks` during warm-up
             if i >= warm_n { record_ns(&mut lag, l); }
         }
@@ -260,7 +275,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
             match s.write(&buf[off..]) {
                 Ok(n) => off += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if stop.load(Relaxed) { return Ok((lag, i, blocked)); }
+                    if stop.load(Relaxed) { return Ok((lag, i, blocked, last_send, window_write)); }
                     if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
                     let b = Instant::now();
                     poll1(s.as_raw_fd(), libc::POLLOUT, 5);
@@ -272,9 +287,11 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
                 Err(e) => return Err(e),
             }
         }
-        sent_at[i as usize].store(t0.elapsed().as_nanos() as u64 + 1, Release);
+        last_send = t0.elapsed().as_nanos() as u64;
+        sent_at[i as usize].store(last_send + 1, Release);
     }
-    Ok((lag, total, blocked))
+    if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
+    Ok((lag, total, blocked, last_send, window_write))
 }
 
 #[allow(clippy::too_many_arguments)]
