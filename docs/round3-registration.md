@@ -570,6 +570,26 @@ number of this kind has been seen. Everything below is fixed before the first on
   quota. Every launch is run by a fresh `aws` agent with its own teardown.
 - **Status of every number.** T0 makes no claim. T2a is exploratory. Claims come from T1 and T2b by the rule above.
 
+## Amendment A13: the first throughput wave is narrower than A12 (2026-12-20, decided by the root manager on Ahmed's behalf, written before any throughput workload was run)
+No throughput number exists at the time of writing: the load generator is merged, no server, search or launcher is. Every line below removes
+scope from A12. None changes a metric, a bound, a test, a threshold, a step length or a run count. The reason is time: the article's headline
+is latency, throughput is a secondary section, and the parts cut here are the ones no claim in that section needs.
+
+1. **Wave 1.** T0 and T1 run per workload as each is built. Wave 1 is `echo64r` and `echo4kr` at S = 1. `feed64`, `spawnstorm` and the
+   scaling tier (S = 2, 4) are "not run" until they are launched later, under A12 unchanged.
+2. **Trials.** `uring-base` is not in wave 1. `mini-knob` runs only if the one T1 binary carries its feature. `rt2` is not in wave 1: what is merged has spawn and wake only, no socket I/O, so it cannot serve an echo.
+3. **Levers.** T2a and T2b are not run for the article, and the article makes no lever claim. The lever list K1 to K15 stays closed and
+   untouched.
+4. **T0 is MST only**, 5 runs per trial, no curve (A12 asks no curve of T0). The rule "twin floor above 5%, so 20 runs in T1" is read on
+   T0's twins at 5 runs each, which is the stricter reading.
+5. **Said before the data.** At S = 1 every trial sits on the same one core, so the pin part of each latency final equals its base, and
+   tokio's final (`worker_threads 1`) and its base both have one worker on that core. tokio final against base is expected to behave as a
+   second twin. With these cuts the section cannot say anything about multi-core scaling, a feed pipeline, a raw ring baseline or any
+   lever, and it will say so.
+
+Kept as A12 wrote them: 10 runs in T1, the 7-step search, the step lengths, the 1 ms bound, the twins, both hosts, the generator lag rule
+and the null-server headroom rule. The budget stays inside A12's ($30 per launch, $100 in all).
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
