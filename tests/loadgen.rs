@@ -178,3 +178,119 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
     assert!(!r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
     assert_eq!(r.lag.len(), 50, "one lag sample per measured window");
 }
+
+/// Echo server with a fault per request number: `fault(i)` says how many echoes to send for request `i`
+/// (1 is normal, 0 drops it, 2 duplicates it).
+fn faulty_echo_server(msg_len: usize, fault: fn(u64) -> usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                while s.read_exact(&mut buf).is_ok() {
+                    let i = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                    for _ in 0..fault(i) { if s.write_all(&buf).is_err() { return; } }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Server that answers each message on a bit-for-bit different connection: the first two connections
+/// swap their echoes.
+fn crossed_echo_server(msg_len: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let a = l.accept().unwrap().0;
+        let b = l.accept().unwrap().0;
+        for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                while from.read_exact(&mut buf).is_ok() { if to.write_all(&buf).is_err() { break; } }
+            });
+        }
+    });
+    addr
+}
+
+/// Echo server that takes about 1 ms per message (at most about 1000 per second).
+fn slow_echo_server(msg_len: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                while s.read_exact(&mut buf).is_ok() {
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(1) { std::hint::spin_loop(); }
+                    if s.write_all(&buf).is_err() { break; }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn achieved_rate_is_what_the_server_returned_inside_the_measured_span() {
+    // The server can do about 1000/s; 2000/s are offered. Every echo comes back eventually (the drain
+    // waits), but only about half of them inside the measured span. The rate must say so.
+    let mut c = Config::new(2000, Duration::from_millis(100), Duration::from_millis(500));
+    c.msg_len = 16;
+    let r = run_step(slow_echo_server(16), &c).unwrap();
+    assert_eq!(r.sent, r.received, "every echo came back in the end");
+    assert!(r.achieved_rate < 0.75 * 2000.0, "achieved {} of offered 2000", r.achieved_rate);
+    assert!(r.achieved_rate > 500.0, "achieved {}", r.achieved_rate);
+}
+
+#[test]
+fn a_dropped_request_and_a_duplicated_echo_are_an_error_not_a_clean_step() {
+    // Request 5 is never answered and request 6 is answered twice: the counts add up, the data does not.
+    let mut c = Config::new(2000, Duration::from_millis(50), Duration::from_millis(200));
+    c.msg_len = 16;
+    c.conns = 1;
+    c.drain = Duration::from_millis(500);
+    let r = run_step(faulty_echo_server(16, |i| match i { 5 => 0, 6 => 2, _ => 1 }), &c);
+    assert!(matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData), "got Ok: {}", r.is_ok());
+}
+
+#[test]
+fn an_echo_on_the_wrong_connection_is_an_error() {
+    let mut c = Config::new(2000, Duration::from_millis(50), Duration::from_millis(200));
+    c.msg_len = 16;
+    c.conns = 2;
+    c.drain = Duration::from_millis(500);
+    let r = run_step(crossed_echo_server(16), &c);
+    assert!(matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData), "got Ok: {}", r.is_ok());
+}
+
+#[test]
+fn a_bad_config_is_an_error_not_a_panic() {
+    let addr = echo_server(16, None);
+    let ok = || { let mut c = Config::new(1000, Duration::from_millis(10), Duration::from_millis(50)); c.msg_len = 16; c };
+    let bad: Vec<(&str, Config)> = vec![
+        ("rate 0", Config { rate: 0, ..ok() }),
+        ("msg_len 7", Config { msg_len: 7, ..ok() }),
+        ("conns 0", Config { conns: 0, ..ok() }),
+        ("measure 0", Config { measure: Duration::ZERO, ..ok() }),
+        ("zero burst window", Config { burst_window: Some(Duration::ZERO), ..ok() }),
+        ("huge burst window", Config { burst_window: Some(Duration::new(18_446_744_073, 709_551_616)), ..ok() }),
+        ("too many requests", Config { rate: 10_000_000_000, measure: Duration::from_secs(3600), ..ok() }),
+    ];
+    for (name, c) in bad {
+        let r = std::panic::catch_unwind(|| run_step(addr, &c));
+        match r {
+            Ok(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name}"),
+            Ok(Ok(_)) => panic!("{name}: accepted"),
+            Err(_) => panic!("{name}: panicked"),
+        }
+    }
+}
