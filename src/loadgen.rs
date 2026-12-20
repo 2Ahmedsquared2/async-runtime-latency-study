@@ -88,7 +88,7 @@ pub struct StepResult {
     /// Sender lag: intended time to the moment it reached the request, less time blocked on full sockets.
     pub lag: Histogram<u64>,
     pub offered_rate: f64,
-    /// Echoes received for the measured part, per second of measured time.
+    /// Measured-part echoes that arrived inside the measured span, per second of that span.
     pub achieved_rate: f64,
     pub sent: u64,
     pub received: u64,
@@ -132,6 +132,9 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let nrecv = if cfg.cores.len() > 2 { (cfg.cores.len() - 1).min(cfg.conns) } else { 1 };
     // sent_at[i] = ns after t0 at which request i was fully written, plus 1 (0 = not yet).
     let sent_at: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
+    // The measured span in ns after t0: from the intended time of the first measured request to that of the
+    // request after the last. Only echoes arriving inside it count towards the achieved rate.
+    let span = (intended_offset_ns(warm_n, cfg.rate, None), intended_offset_ns(total, cfg.rate, None));
     let t0 = Instant::now() + Duration::from_millis(20);
     let end = t0 + Duration::from_nanos(intended_offset_ns(total, cfg.rate, cfg.burst_window)) + cfg.drain;
 
@@ -141,7 +144,7 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
             let mine: Vec<(usize, TcpStream)> = socks.iter().enumerate().filter(|(c, _)| c % nrecv == r)
                 .map(|(c, s)| Ok((c, s.try_clone()?))).collect::<io::Result<_>>()?;
             let (sent_at, cores) = (&sent_at, &cfg.cores);
-            rx.push(sc.spawn(move || receive(mine, cfg, total, warm_n, t0, end, sent_at, cores, r + 1)));
+            rx.push(sc.spawn(move || receive(mine, cfg, total, warm_n, span, t0, end, sent_at, cores, r + 1)));
         }
         let tx = sc.spawn(|| send(socks, cfg, total, warm_n, t0, end, &sent_at));
         let (lag, sent, blocked_ns) = tx.join().unwrap()?;
@@ -153,7 +156,7 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let (mut corrected, mut uncorrected, mut received, mut measured) = (hist(), hist(), 0, 0);
     for (c, u, n, m) in recv { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
     Ok(StepResult { gen_invalid: !lag_ok(&lag, cfg.lag_p99_limit_ns), corrected, uncorrected, lag,
-        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / cfg.measure.as_secs_f64(), sent, received, blocked_ns })
+        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / ((span.1 - span.0) as f64 / 1e9), sent, received, blocked_ns })
 }
 
 type Sent<'a> = &'a [AtomicU64];
@@ -207,7 +210,7 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
 }
 
 #[allow(clippy::too_many_arguments)]
-fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
+fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: u64, span: (u64, u64), t0: Instant, end: Instant,
            sent_at: Sent, cores: &[usize], k: usize) -> io::Result<(Histogram<u64>, Histogram<u64>, u64, u64)> {
     pin(cores, k);
     let (mut corr, mut unc) = (hist(), hist());
@@ -238,7 +241,7 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
                     got += 1;
                     want -= 1;
                     if i < warm_n { continue; }
-                    measured += 1;
+                    if (span.0..=span.1).contains(&now) { measured += 1; }
                     record_ns(&mut corr, now.saturating_sub(intended_offset_ns(i, cfg.rate, cfg.burst_window)));
                     let mut at = sent_at[i as usize].load(Acquire);
                     while at == 0 {
