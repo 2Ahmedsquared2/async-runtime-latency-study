@@ -1,8 +1,9 @@
 //! Open-loop load generator: fixed schedule, latency from the intended send time, lag check.
-use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step, Config};
+use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step, uncorrected_ns, Config};
 use async_runtime_latency::workloads::hist;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MS: u64 = 1_000_000;
@@ -157,6 +158,12 @@ fn blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag() {
     // The blocked time is not lag, but flushing the backlog afterwards at write speed is: it must show.
     // (With the cumulative subtraction of 3e1466e every later sample was 0.)
     assert!(r.lag.max() > 100_000, "lag max {} ns after a block", r.lag.max());
+    // The schedule did not move: the last request goes out at its own time, or soon after the backlog is
+    // flushed, not hundreds of ms late (a sender that restarts its clock after a block would be).
+    let last = intended_offset_ns(r.sent - 1, 500, None);
+    assert_eq!(r.sent, 800);
+    assert!(r.last_send_ns >= last && r.last_send_ns <= last + 20 * MS,
+        "last send at {} ms, intended {} ms", r.last_send_ns / MS, last / MS);
 }
 
 #[test]
@@ -202,19 +209,45 @@ fn record_carries_v2_histograms_and_the_achieved_rate() {
 
 #[test]
 fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
-    // 10 requests per window share one intended time; the later ones are not "late", only queued behind
-    // their own window. Lag is judged where the window starts.
-    let mut c = cfg(1000, 500);
+    // 200,000 requests per second in 10 ms windows: 2000 requests per window, all due at the window's start.
+    // Writing a window takes milliseconds, so the window-mates are far behind their intended time and a
+    // sender that judged every request would show a lag p50 of milliseconds. Lag is judged where the
+    // window starts: one sample per window, and it is small.
+    let mut c = cfg(200_000, 500);
     c.msg_len = 16;
     c.burst_window = Some(Duration::from_millis(10));
     // Only 50 lag samples exist, so p99 is the single worst one and one preemption of the test thread on a
-    // loaded CI host fails the default 50 us limit. 3 ms keeps what the test is about: window-mates judged as
-    // late would sit near 1 ms to 10 ms behind their window start and are also ruled out by the sample count.
+    // loaded CI host fails the default 50 us limit. The p50 below is the check that is not loosened.
     c.lag_p99_limit_ns = 3 * MS;
     let r = run_step(echo_server(16, None), &c).unwrap();
     assert_eq!(r.sent, r.received);
     assert!(!r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
     assert_eq!(r.lag.len(), 50, "one lag sample per measured window");
+    assert!(r.lag.value_at_quantile(0.5) < 50_000, "lag p50 {} ns", r.lag.value_at_quantile(0.5));
+    // The time to write a window is measured, one value per window, and is not zero: it is part of the
+    // burst point's corrected latency.
+    assert_eq!(r.window_write.len(), 50, "one write time per measured window");
+    assert!(r.window_write.value_at_quantile(0.5) > 200_000, "window write p50 {} ns", r.window_write.value_at_quantile(0.5));
+}
+
+#[test]
+fn uncorrected_latency_waits_for_the_send_time_and_takes_the_clock_again() {
+    // The echo was read (now = 1 ms) before the sender stored the time it finished writing (0.5 ms,
+    // stored 5 ms later). The sample is the time since the write finished, measured after the wait: at
+    // least 4.5 ms. With `now` from before the wait it would be 0.
+    let t0 = Instant::now();
+    let slot = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let end = t0 + Duration::from_secs(5);
+    let u = std::thread::scope(|sc| {
+        sc.spawn(|| { std::thread::sleep(Duration::from_millis(5)); slot.store(MS / 2 + 1, Ordering::Release); });
+        uncorrected_ns(&slot, MS, t0, end, &stop).unwrap().unwrap()
+    });
+    assert!(u >= 4 * MS, "uncorrected sample {u} ns");
+    // A stop flag ends the wait.
+    let empty = AtomicU64::new(0);
+    stop.store(true, Ordering::Relaxed);
+    assert!(uncorrected_ns(&empty, MS, t0, end, &stop).unwrap().is_none());
 }
 
 /// Echo server with a fault per request number: `fault(i)` says how many echoes to send for request `i`

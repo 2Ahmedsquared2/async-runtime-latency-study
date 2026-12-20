@@ -108,6 +108,8 @@ pub struct StepRecord {
     pub sent: u64,
     pub received: u64,
     pub blocked_ns: u64,
+    pub last_send_ns: u64,
+    pub window_write: crate::Out,
     pub gen_invalid: bool,
 }
 
@@ -125,6 +127,10 @@ pub struct StepResult {
     pub received: u64,
     /// Total time the sender spent waiting for a full socket (not counted as lag).
     pub blocked_ns: u64,
+    /// When the last request was fully written, ns after the step's start.
+    pub last_send_ns: u64,
+    /// Burst mode: per measured window, from the window's start to the last of its requests written.
+    pub window_write: Histogram<u64>,
     pub gen_invalid: bool,
 }
 
@@ -134,7 +140,8 @@ impl StepResult {
             uncorrected: crate::summarize(runtime, workload, &self.uncorrected),
             lag: crate::summarize(runtime, workload, &self.lag),
             offered_rate: self.offered_rate, achieved_rate: self.achieved_rate, sent: self.sent,
-            received: self.received, blocked_ns: self.blocked_ns, gen_invalid: self.gen_invalid }
+            received: self.received, blocked_ns: self.blocked_ns, last_send_ns: self.last_send_ns,
+            window_write: crate::summarize(runtime, workload, &self.window_write), gen_invalid: self.gen_invalid }
     }
 }
 
@@ -201,10 +208,24 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let (mut corrected, mut uncorrected, mut received, mut measured) = (hist(), hist(), 0, 0);
     for (c, u, n, m) in recv { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
     Ok(StepResult { gen_invalid: !lag_ok(&lag, cfg.lag_p99_limit_ns), corrected, uncorrected, lag,
-        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / ((span.1 - span.0) as f64 / 1e9), sent, received, blocked_ns })
+        offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / ((span.1 - span.0) as f64 / 1e9), sent, received, blocked_ns,
+        last_send_ns: 0, window_write: hist() })
 }
 
 type Sent<'a> = &'a [AtomicU64];
+
+/// Uncorrected latency of the echo of one request, ns: `now` less the time the request was fully written.
+pub fn uncorrected_ns(slot: &AtomicU64, now: u64, t0: Instant, end: Instant, stop: &AtomicBool) -> io::Result<Option<u64>> {
+    let _ = t0;
+    let mut at = slot.load(Acquire);
+    while at == 0 {
+        if stop.load(Relaxed) { return Ok(None); }
+        if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
+        std::hint::spin_loop();
+        at = slot.load(Acquire);
+    }
+    Ok(Some(now.saturating_sub(at - 1)))
+}
 
 fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
         sent_at: Sent, stop: &AtomicBool) -> io::Result<(Histogram<u64>, u64, u64)> {
@@ -296,12 +317,10 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
                     if i < warm_n { continue; }
                     if (span.0..=span.1).contains(&now) { measured += 1; }
                     record_ns(&mut corr, now.saturating_sub(intended_offset_ns(i, cfg.rate, cfg.burst_window)));
-                    let mut at = sent_at[i as usize].load(Acquire);
-                    while at == 0 {
-                        if stop.load(Relaxed) { return Ok((corr, unc, got, measured)); }
-                        if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
-                        std::hint::spin_loop(); at = sent_at[i as usize].load(Acquire); }
-                    record_ns(&mut unc, now.saturating_sub(at - 1));
+                    match uncorrected_ns(&sent_at[i as usize], now, t0, end, stop)? {
+                        Some(u) => record_ns(&mut unc, u),
+                        None => return Ok((corr, unc, got, measured)),
+                    }
                 }
                 part[j].drain(..whole);
                 if n < chunk.len() { break; }
