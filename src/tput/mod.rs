@@ -197,6 +197,12 @@ pub struct TputPoint {
     pub histogram: String,
     /// Latency from the actual send, encoded as `histogram`. A12 stores it beside the corrected one; no claim uses it.
     pub uncorrected_histogram: String,
+    /// Echoes received over the whole step, warm-up included: what the two counts below are divided by (A20, point 6).
+    /// These three are null in records from before A20.
+    pub echoes: Option<u64>,
+    /// See [`search::Segments`]. Null where the kernel has no such counters.
+    pub data_segs: Option<u64>,
+    pub all_segs: Option<u64>,
 }
 
 /// What the search hands back for [`TputRecord`].
@@ -322,6 +328,22 @@ fn parse_ladder(raw: &str) -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
+/// The rate of the common burst (A20, point 5), or None when the stage has none.
+fn parse_burst(mode: search::Mode) -> Result<Option<u64>, String> {
+    let raw = match std::env::var("ARL_TPUT_BURST") {
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => return Err("ARL_TPUT_BURST: not unicode".into()),
+        Ok(raw) => raw,
+    };
+    if mode != search::Mode::Full {
+        return Err("ARL_TPUT_BURST: only in full mode".into());
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err(format!("ARL_TPUT_BURST: not a rate above 0: {raw}")),
+    }
+}
+
 fn parse_knobs() -> Result<Knobs, String> {
     match std::env::var("ARL_KNOBS") {
         Err(std::env::VarError::NotPresent) => Ok(Knobs::new()),
@@ -415,6 +437,7 @@ fn run_inner(rt: &str, wl: &str) -> Result<(), RunFail> {
         }
         _ => Vec::new(),
     };
+    let burst = parse_burst(mode).map_err(RunFail::Usage)?;
     let knobs = parse_knobs().map_err(RunFail::Usage)?;
     // These servers take settings from ARL_KNOBS only: a trial that sets ARL_SMOL_* would measure its own base.
     if let Some((k, _)) = std::env::vars_os().find(|(k, _)| k.to_string_lossy().starts_with("ARL_SMOL_")) {
@@ -433,7 +456,13 @@ fn run_inner(rt: &str, wl: &str) -> Result<(), RunFail> {
     // After the server's threads exist, so that none of them inherits it. This thread connects the sockets and adds up the
     // histograms: on the server's core that work would count as server CPU time.
     search::pin_gen(&gen_cpus, gen_cpus.len() - 1).map_err(StartError::Io)?;
-    let outcome = search::run_all(handle.addr, msg_bytes, mode, &ladder, &gen_cpus, server_cpu)?;
+    let mut outcome = search::run_all(handle.addr, msg_bytes, mode, &ladder, &gen_cpus, server_cpu)?;
+    if let Some(rate) = burst {
+        search::add_common_burst(&mut outcome, rate, |ask| {
+            search::observe_step(handle.addr, ask, msg_bytes, &gen_cpus, server_cpu)
+        })
+        .map_err(StartError::Io)?;
+    }
     let rec = TputRecord::from_search(rt, wl, trial_label(), knobs, server_cpu, gen_cpus, outcome);
     match serde_json::to_string(&rec) {
         Ok(line) => {
