@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from round2_verdict import ALPHA, SEED, boot_ci, holm, perm_p
 
 BAR, CPU_RATIO, MIN_TEST, MIN_WIN = 1.05, 1.25, 5, 10
+SMALL = 1.20   # A17: a win is small below this, or below twice the distance of the twin floor from 1
 RUNS = {"t0": 5, "t1": 10}   # registered runs of a trial
 RUNTIMES = ("tokio", "smol", "monoio", "glommio", "compio")
 CAL_WORKLOADS, CAL_BASES = ("echo64r", "echo4kr"), 4
@@ -109,6 +110,7 @@ class Cell:
                         for kind, field in LIMITS.items()}
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
+        self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
         self.twins = {}
         for b in self.bases:
             t = twin_of(self.trials, b)
@@ -178,6 +180,11 @@ class Cell:
                 c["limits"] = self.limits(a, b)
                 c["ahead"] = self.ahead(a, b, c)
         return out
+
+    def note(self, a, b):
+        """A17: the kernel may merge the echoes of a trial with TCP_NODELAY off, so its pairs with other trials say so."""
+        off = [t for t in (a, b) if t in self.nagle]
+        return f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
 
     def ahead(self, a, b, c):
         """The trial that clears the bar on this host, or None."""
@@ -310,6 +317,7 @@ def print_pairs(c, scores):
         says = f"{r['ahead']} ahead" if r["ahead"] else unsure([r])
         if r["ahead"] and scaling(r):
             says += ", scaling"
+        says += c.note(a, b)
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
@@ -343,11 +351,11 @@ def report_both(one, two):
             rs = [x.get(pair), y.get(pair)]
             cols = ["-" if not r else f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" for r in rs]
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
-            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {reading(pair, rs, untested)} |")
+            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {reading(pair, rs, untested, (c0.floor, c1.floor))}{c0.note(*pair) or c1.note(*pair)} |")
         print()
 
 
-def reading(pair, rs, untested):
+def reading(pair, rs, untested, floors):
     if not all(rs) or not rs[0]["ahead"] or rs[0]["ahead"] != rs[1]["ahead"]:
         return unsure(rs, untested)
     who = rs[0]["ahead"]
@@ -360,6 +368,8 @@ def reading(pair, rs, untested):
         kind = "win, server CPU not compared"
     else:
         kind = "win"
+    if kind.startswith("win") and low < max(SMALL, *(1 + 2 * (f - 1) for f in floors)):
+        kind = "small " + kind
     return f"{who}: {kind}, {format_factor(min(factors), low)}"
 
 

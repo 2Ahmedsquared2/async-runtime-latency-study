@@ -171,7 +171,7 @@ def test_no_twin_means_no_claim(tmp_path):
 def test_two_agreeing_hosts_give_the_win(tmp_path):
     o = run(fixture("t1_host0.jsonl"), rewrite(tmp_path, "h1.jsonl", lambda r: None)).stdout
     assert "tokio-final: win, " in pair_line(o, "tokio-final", "tokio-base"), o
-    assert "could not tell" in pair_line(o, "tokio-base", "smol-base") or "smol-base: win" in pair_line(o, "tokio-base", "smol-base"), o
+    assert "could not tell" in pair_line(o, "tokio-base", "smol-base") or "smol-base: small win" in pair_line(o, "tokio-base", "smol-base"), o
 
 
 def test_more_server_cpu_is_scaling_not_a_win(tmp_path):
@@ -544,3 +544,38 @@ def test_calibration_prints_blocked_time_at_the_lowest_step_that_did_not_pass(tm
     assert "| ok | - | - |" in next(ln for ln in o.splitlines() if ln.startswith("| tokio-base |")), o   # every step passed
     o = cal(cal_file(tmp_path, lambda r: None if r["trial"] == "null" else r))
     assert "| null | - | - | - | - | missing | - | - |" in o, o
+
+
+def test_a_pair_with_tcp_nodelay_off_on_one_side_says_so(tmp_path):
+    def off(*trials):
+        return lambda r: r.update(knobs={"pin_core": 3, "nodelay": r["trial"] not in trials}) if r["trial"].endswith("-final") else None
+    note = "TCP_NODELAY is off in smol-final only, see its latency curve"
+    o = run(*(rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1))).stdout
+    pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
+    assert len(pairs) > 6 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
+    both = run(rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))).stdout
+    assert "TCP_NODELAY" not in pair_line(both, "tokio-final", "smol-final"), both
+    assert "TCP_NODELAY" not in run(fixture("t1_host0.jsonl")).stdout
+
+
+def test_a_small_win_is_called_small(tmp_path):
+    def times(k):
+        return lambda r: r.update(mst1ms=r["mst1ms"] * k) if r["trial"] == "tokio-final" else None
+
+    def read(k0, k1):
+        o = run(rewrite(tmp_path, "h0.jsonl", times(k0)), rewrite(tmp_path, "h1.jsonl", times(k1))).stdout
+        return pair_line(o, "tokio-final", "tokio-base")
+    # tokio-final is about 2.43 times tokio-base in the fixture of host 0, which stands for both hosts here.
+    assert "tokio-final: small win, 1.1" in read(0.48, 0.48), read(0.48, 0.48)
+    assert "tokio-final: win, 1.2" in read(0.56, 0.56), read(0.56, 0.56)
+    assert "tokio-final: small win, 1.1" in read(0.48, 0.9), "one host below the line is enough"
+
+
+def test_the_small_line_follows_a_wide_twin_floor():
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import tput_verdict as t
+    r = {"ratio": 1.4, "lo": 1.3, "hi": 1.5, "ahead": "a", "cpu": (100, 100), "limits": {}}
+    assert t.reading(("a", "b"), [r, r], [], (1.05, 1.14)) == "a: win, 1.40x"
+    assert t.reading(("a", "b"), [r, r], [], (1.05, 1.16)) == "a: small win, 1.40x"
+    lose = {**r, "ratio": 1 / 1.4, "lo": 1 / 1.5, "hi": 1 / 1.15, "ahead": "b"}
+    assert t.reading(("a", "b"), [lose, lose], [], (1.05, 1.05)) == "b: small win, 1.40x"

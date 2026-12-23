@@ -138,3 +138,35 @@ fn a_server_that_closes_its_connections_is_an_error() {
     let Some((server, gen)) = cores() else { return };
     assert!(observe_step(bad_server(true), &ask(1_000.0), 64, &gen, server).is_err());
 }
+
+/// The main thread connects the sockets and adds up the histograms, so on the server's core it would count as server CPU time.
+#[test]
+fn the_main_thread_leaves_the_servers_core() {
+    let _g = serial();
+    let Some((server, gen)) = cores() else { return };
+    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args(["null", "echo64r"])
+        .env("ARL_TPUT_SERVER_CPU", server.to_string())
+        .env("ARL_TPUT_GEN_CPUS", format!("{},{}", gen[0], gen[1]))
+        .env("ARL_TPUT_MODE", "mst")
+        .env_remove("ARL_TPUT_LADDER")
+        .env_remove("ARL_KNOBS")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The probe alone takes 2 s, so a second after the start the run is under way.
+    std::thread::sleep(Duration::from_secs(1));
+    let task = format!("/proc/{0}/task", run.id());
+    let allowed = |tid: &str| {
+        let s = std::fs::read_to_string(format!("{task}/{tid}/status")).unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:").map(|v| v.trim().to_string())).unwrap_or_default()
+    };
+    let main = allowed(&run.id().to_string());
+    let null = std::fs::read_dir(&task).unwrap().flatten().map(|t| t.file_name().into_string().unwrap())
+        .find(|t| std::fs::read_to_string(format!("{task}/{t}/comm")).unwrap_or_default().trim() == "tput-null")
+        .map(|t| allowed(&t));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert_eq!(main, gen[1].to_string(), "the main thread");
+    assert_eq!(null, Some(server.to_string()), "the server's thread");
+}

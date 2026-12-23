@@ -52,9 +52,9 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge
   registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
-# tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
+# tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
-  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10 ;; cal) n=1 h=1 b=0.55 ;; esac
+  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; cal) n=1 h=1 b=0.55 ;; esac
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -248,7 +248,7 @@ next_registered() { local f
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done; }
 # ROUND=tput: TPUT_STAGE t0|t1, WORKLOADS one of echo64r echo4kr; t1 needs a ladder line for that workload. cal takes both workloads at once.
-tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || b=10
+tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS" != 20 ] || b=20; }   # A17: 20 runs take twice the time
   case ${TPUT_STAGE:-}:${WORKLOADS:-} in
     t0:echo64r|t0:echo4kr|t1:echo64r|t1:echo4kr) ;;
     cal:"echo64r echo4kr") h=1 b=0.55 ;;

@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
-# Generator overhead against the in-process echo in tests/loadgen.rs (the cheapest echo those
-# tests already use). Prints one table: corrected p50 and p99, lag p99, generator CPU per operation.
-# Linux, no arguments. Release build of the loadgen test binary.
+# What the load generator costs in the setup of the throughput runs: server CPU 3, the generator on the other physical cores that
+# scripts/round2_pick_cpus.sh picks, 64 connections, 64 B and 4 KiB, from idle to 200,000 requests per second and one burst point.
+# The server is a plain echo with one thread per connection, not a runtime. Prints one table. Linux, no arguments, a quiet host.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "$(uname -s)" != Linux ]; then
-  echo "loadgen_overhead: Linux only (needs the release test binary and a quiet host)" >&2
-  exit 2
-fi
-if [ "$#" -ne 0 ]; then
-  echo "usage: scripts/loadgen_overhead.sh" >&2
-  exit 2
-fi
+[ "$(uname -s)" = Linux ] || { echo "loadgen_overhead: Linux only" >&2; exit 2; }
+[ "$#" -eq 0 ] || { echo "usage: scripts/loadgen_overhead.sh" >&2; exit 2; }
+eval "$(scripts/round2_pick_cpus.sh)"
+gen=$(tr , '\n' <<< "$PIN" | grep -vx 3 | paste -sd, -)
+[[ ",$PIN," == *,3,* && "$gen" == *,* ]] || { echo "loadgen_overhead: need CPU 3 and two more physical cores, PIN=$PIN" >&2; exit 2; }
+export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen
 out=$(cargo test --release --locked --test loadgen generator_overhead -- --ignored --exact --nocapture)
-# Keep the header and the three rate rows; drop cargo's test harness lines.
-echo "$out" | awk '
-  $1 == "rate_per_s" { p = 1 }
-  p { print }
-  p && $1 ~ /^[0-9]+$/ { n++; if (n == 3) exit }
-'
+grep -E '^(bytes|64|4096)  ' <<< "$out"

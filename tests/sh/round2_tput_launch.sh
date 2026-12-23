@@ -123,6 +123,12 @@ t "plan cal: RUNS=5 is named a deviation from 1" eval 'grep -qxF "DEVIATION from
 # RUNS=20 for t1 is a deviation (registered 10), as the script already does for other registered numbers
 rc=0; env ROUND=tput TPUT_STAGE=t1 WORKLOADS=echo64r RUNS=20 bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
 t "plan t1: RUNS=20 is named a deviation from 10" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round tput: RUNS=20 (registered: 10)" "$Q/err"'
+# A17: 20 runs take 29240 s, which the $10 of 10 runs does not cover, so the budget is $20, and no more than that
+t "plan t1: 20 runs get a budget of 20 and fit" eval '! grep -q "BUDGET_USD" "$Q/err" && grep -q "^PLAN .* cap=\$20 total .* runs/cell=20\$" "$Q/out" && grep -q "est_s_per_host=29240 " "$Q/out"'
+rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=t1 WORKLOADS=echo64r RUNS=20 BUDGET_USD=20.01 bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+t "plan t1: 20 runs with more than 20 dollars are refused" eval 'refused && grep -q "above the registered 20" "$Q/err"'
+rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=t1 WORKLOADS=echo64r RUNS=19 BUDGET_USD=11 bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+t "plan t1: only 20 runs lift the budget" eval 'refused && grep -q "above the registered 10" "$Q/err"'
 
 # ---- trials files: t0/t1 names, no rt2, no uring-base; host table knows tput ----
 t "t0.trials: base and twin of the five runtimes, plus null" eval '

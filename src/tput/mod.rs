@@ -416,6 +416,9 @@ fn run_inner(rt: &str, wl: &str) -> Result<(), RunFail> {
         knobs: knobs.clone(),
     };
     let handle = start_server(&spec)?;
+    // After the server's threads exist, so that none of them inherits it. This thread connects the sockets and adds up the
+    // histograms: on the server's core that work would count as server CPU time.
+    search::pin_gen(&gen_cpus, gen_cpus.len() - 1).map_err(StartError::Io)?;
     let outcome = search::run_all(handle.addr, msg_bytes, mode, &ladder, &gen_cpus, server_cpu)?;
     let rec = TputRecord::from_search(rt, wl, trial_label(), knobs, server_cpu, gen_cpus, outcome);
     match serde_json::to_string(&rec) {

@@ -613,25 +613,28 @@ fn a_step_that_times_out_still_reports_receiver_load() {
     assert!(t.recv_busy < 0.2, "it only waited: {}", t.recv_busy);
 }
 
-/// Generator overhead against the same in-process echo the other checks use. Ignored: the
-/// committed script `scripts/loadgen_overhead.sh` runs it and prints the table.
+/// The generator as the throughput runs use it: 64 pinned connections, 64 B and 4 KiB, against an echo on a core of its own.
+/// Ignored: `scripts/loadgen_overhead.sh` sets the two variables, runs it and prints the table.
 #[test]
 #[ignore]
 fn generator_overhead() {
-    let addr = echo_server(16, None);
-    println!("rate_per_s  corr_p50_ns  corr_p99_ns  lag_p99_ns  gen_cpu_ns_per_op");
-    for rate in [1_000u64, 10_000, 50_000] {
-        let mut c = Config::new(rate, Duration::from_millis(200), Duration::from_secs(1));
-        c.msg_len = 16;
-        c.conns = 4;
-        let cpu0 = async_runtime_latency::proc_cpu_us();
-        let r = run_step(addr, &c).unwrap();
-        let cpu1 = async_runtime_latency::proc_cpu_us();
-        let ops = r.corrected.len().max(1);
-        let cpu_ns_per_op = (cpu1.saturating_sub(cpu0) as u128 * 1_000 / ops as u128) as u64;
-        println!("{rate}  {}  {}  {}  {cpu_ns_per_op}",
-            r.corrected.value_at_quantile(0.5),
-            r.corrected.value_at_quantile(0.99),
-            r.lag.value_at_quantile(0.99));
+    let list = |k: &str| -> Vec<usize> { std::env::var(k).expect(k).split(',').map(|c| c.parse().unwrap()).collect() };
+    let (echo, gen) = (list("ARL_TPUT_SERVER_CPU")[0], list("ARL_TPUT_GEN_CPUS"));
+    let pin = |id| assert!(core_affinity::set_for_current(core_affinity::CoreId { id }), "core {id}");
+    println!("bytes  load  offered_per_s  achieved_per_s  corr_p50_ns  corr_p99_ns  lag_p99_ns  recv_busy  gen_cpu_ns_per_op");
+    for len in [64, 4096] {
+        pin(echo); // the echo's threads inherit this core, then this thread leaves it
+        let addr = echo_server(len, None);
+        pin(gen[gen.len() - 1]);
+        for (load, rate) in [("idle", 1_000u64), ("mid", 50_000), ("high", 100_000), ("peak", 200_000), ("burst", 50_000)] {
+            let mut c = Config::new(rate, Duration::from_millis(500), Duration::from_secs(3));
+            (c.msg_len, c.conns, c.cores) = (len, 64, gen.clone());
+            if load == "burst" { c.burst_window = Some(Duration::from_millis(10)); }
+            match run_step(addr, &c) {
+                Ok(r) => println!("{len}  {load}  {rate}  {:.0}  {}  {}  {}  {:.2}  {}", r.achieved_rate, r.corrected.value_at_quantile(0.5),
+                    r.corrected.value_at_quantile(0.99), r.lag.value_at_quantile(0.99), r.recv_busy, r.gen_cpu_ns / r.received.max(1)),
+                Err(e) => println!("{len}  {load}  {rate}  the echo did not keep up: {e}"),
+            }
+        }
     }
 }

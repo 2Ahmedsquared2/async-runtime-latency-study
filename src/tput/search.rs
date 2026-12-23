@@ -272,10 +272,10 @@ fn hist_b64(h: &hdrhistogram::Histogram<u64>) -> String {
     crate::base64(&buf)
 }
 
-fn pin_gen(gen_cpus: &[usize], k: usize) -> std::io::Result<()> {
+pub(crate) fn pin_gen(gen_cpus: &[usize], k: usize) -> std::io::Result<()> {
     match gen_cpus.get(k % gen_cpus.len().max(1)) {
         Some(&id) if !core_affinity::set_for_current(core_affinity::CoreId { id }) => Err(
-            std::io::Error::other(format!("could not pin a probe thread to core {id}")),
+            std::io::Error::other(format!("could not pin the thread to core {id}")),
         ),
         _ => Ok(()),
     }
