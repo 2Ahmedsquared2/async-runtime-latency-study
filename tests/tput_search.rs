@@ -26,6 +26,7 @@ fn pass_obs(rate: f64) -> StepObs {
         gen_cpu_ms: 1_000,
         blocked_ms: Some(7),
         recv_busy: 0.3,
+        wall_ms: 3_600,
         histogram: "HIST".into(),
         uncorrected_histogram: "RAW".into(),
     }
@@ -302,6 +303,7 @@ fn full_mode_walks_the_curve_and_the_ladder() {
     for p in &out.points {
         // 90,000 echoes over 3,000 ms of server CPU, both over the whole step.
         assert_eq!(p.ops_per_cpu_s, 30_000.0);
+        assert_eq!((p.blocked_ms, p.recv_busy, p.wall_ms), (Some(7), 0.3, 3_600));
         assert_eq!(p.histogram, "HIST");
         assert_eq!(p.uncorrected_histogram, "RAW");
     }
@@ -351,7 +353,7 @@ fn a_generator_step_is_read_figure_by_figure() {
         blocked_ns: 17_000_000, last_send_ns: 1, window_write: hist(), gen_cpu_ns: 23_000_000, recv_busy: 0.61, gen_invalid: false,
     };
     let near = |a: u64, b: u64| assert!(a.abs_diff(b) <= b / 500 + 1, "{a} is not {b}");
-    let o = obs_of(&r, 29);
+    let o = obs_of(&r, 29, 31);
     near(o.corrected_p50, 1_000);
     near(o.corrected_p75, 2_000);
     near(o.corrected_p99, 3_000);
@@ -360,9 +362,10 @@ fn a_generator_step_is_read_figure_by_figure() {
     near(o.lag_p99.unwrap(), 30);
     assert_eq!((o.achieved, o.samples, o.ops, o.lost, o.valid), (8.5, 1_000, 1_200, 100, true));
     assert_eq!((o.server_cpu_ms, o.gen_cpu_ms, o.blocked_ms, o.recv_busy), (29, 23, Some(17), 0.61));
+    assert_eq!(o.wall_ms, 31);
     assert!(!o.histogram.is_empty() && o.histogram != o.uncorrected_histogram);
     (r.gen_invalid, r.lag) = (true, hist());
-    let o = obs_of(&r, 29);
+    let o = obs_of(&r, 29, 31);
     assert_eq!((o.valid, o.lag_p99), (false, Some(u64::MAX)), "a step without lag samples is not valid");
 }
 
@@ -377,8 +380,8 @@ fn the_generator_gets_the_step_that_was_asked_for() {
 #[test]
 fn a_time_out_keeps_what_is_known_of_the_step() {
     let ask = StepAsk { rate: 1_000.0, warmup: Duration::from_millis(500), measure: Duration::from_secs(3), burst_window: None };
-    let o = timed_out_obs(&StepTimedOut { recv_busy: 0.97, gen_cpu_ns: 41_000_000 }, &ask, 29);
+    let o = timed_out_obs(&StepTimedOut { recv_busy: 0.97, gen_cpu_ns: 41_000_000 }, &ask, 29, 31);
     assert_eq!((o.recv_busy, o.gen_cpu_ms, o.server_cpu_ms), (0.97, 41, 29), "a busy receiver can be the cause");
     assert_eq!((o.achieved, o.lost, o.ops, o.corrected_p99, o.valid), (0.0, 3_500, 0, u64::MAX, true));
-    assert_eq!((o.lag_p99, o.blocked_ms), (None, None));
+    assert_eq!((o.lag_p99, o.blocked_ms, o.wall_ms), (None, None, 31));
 }

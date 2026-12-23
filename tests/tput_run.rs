@@ -99,6 +99,7 @@ fn a_step_reports_server_and_generator_cpu_time() {
     // The core was busy at least as long as the server's thread ran on it, less the 10 ms steps of both readings.
     assert!(thread_ms > 0);
     assert!(o.server_cpu_ms > 0 && o.server_cpu_ms + 20 >= thread_ms, "server core {} ms, thread {thread_ms} ms", o.server_cpu_ms);
+    assert!(o.wall_ms >= 1_200 && o.wall_ms >= o.server_cpu_ms, "the 1.2 s step took {} ms", o.wall_ms);
     assert!(o.server_cpu_ms <= 5_000, "server {} ms", o.server_cpu_ms);
     assert!(o.recv_busy > 0.0 && o.recv_busy <= 1.0, "receiver {}", o.recv_busy);
     // The sender has a core of its own and spins for the whole 1.2 s step.

@@ -127,6 +127,7 @@ fn sample_record() -> TputRecord {
             ops_per_cpu_s: 330_000.0,
             blocked_ms: Some(0),
             recv_busy: 0.25,
+            wall_ms: 3_520,
             phase: Phase::Range,
         }],
         points: vec![
@@ -145,6 +146,9 @@ fn sample_record() -> TputRecord {
                 server_cpu_ms: 40,
                 gen_cpu_ms: 30,
                 ops_per_cpu_s: 25_000.0,
+                blocked_ms: Some(0),
+                recv_busy: 0.25,
+                wall_ms: 4_520,
                 histogram: "HIST_IDLE".into(),
                 uncorrected_histogram: "RAW_IDLE".into(),
             },
@@ -163,6 +167,9 @@ fn sample_record() -> TputRecord {
                 server_cpu_ms: 80,
                 gen_cpu_ms: 50,
                 ops_per_cpu_s: 112_375.0,
+                blocked_ms: Some(0),
+                recv_busy: 0.25,
+                wall_ms: 4_520,
                 histogram: "HIST_P90".into(),
                 uncorrected_histogram: "RAW_P90".into(),
             },
@@ -228,7 +235,8 @@ fn tput_record_json_field_names() {
             "phase",
             "recv_busy",
             "server_cpu_ms",
-            "valid"
+            "valid",
+            "wall_ms"
         ]
     );
     assert_eq!(v["steps"][0]["phase"], json!("range"));
@@ -237,6 +245,7 @@ fn tput_record_json_field_names() {
         keys(&v["points"][0]),
         [
             "achieved",
+            "blocked_ms",
             "gen_cpu_ms",
             "histogram",
             "lag_p99",
@@ -248,10 +257,12 @@ fn tput_record_json_field_names() {
             "p75",
             "p99",
             "p99.9",
+            "recv_busy",
             "server_cpu_ms",
             "uncorrected_histogram",
             "uncorrected_p99",
-            "valid"
+            "valid",
+            "wall_ms"
         ]
     );
     assert!(v["points"][0]["p99.9"].is_null());

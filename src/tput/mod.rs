@@ -152,6 +152,8 @@ pub struct TputStep {
     pub blocked_ms: Option<u64>,
     /// Share of the step the busiest receiver thread was on CPU, 0 to 1: see [`crate::loadgen::StepResult::recv_busy`].
     pub recv_busy: f64,
+    /// The time `server_cpu_ms` was read over: the step with its connecting and draining.
+    pub wall_ms: u64,
     pub phase: Phase,
 }
 
@@ -188,6 +190,10 @@ pub struct TputPoint {
     pub gen_cpu_ms: u64,
     /// Echoes received over the whole step per second of `server_cpu_ms`.
     pub ops_per_cpu_s: f64,
+    /// As in [`TputStep`].
+    pub blocked_ms: Option<u64>,
+    pub recv_busy: f64,
+    pub wall_ms: u64,
     pub histogram: String,
     /// Latency from the actual send, encoded as `histogram`. A12 stores it beside the corrected one; no claim uses it.
     pub uncorrected_histogram: String,

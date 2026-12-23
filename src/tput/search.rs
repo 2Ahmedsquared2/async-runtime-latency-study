@@ -55,6 +55,8 @@ pub struct StepObs {
     pub blocked_ms: Option<u64>,
     /// Share of the step the busiest receiver thread was on CPU, 0 to 1.
     pub recv_busy: f64,
+    /// The time `server_cpu_ms` was read over: the step with its connecting and draining.
+    pub wall_ms: u64,
     pub histogram: String,
     pub uncorrected_histogram: String,
 }
@@ -132,6 +134,9 @@ fn point_from(name: &str, ask: &StepAsk, obs: &StepObs) -> TputPoint {
         server_cpu_ms: obs.server_cpu_ms,
         gen_cpu_ms: obs.gen_cpu_ms,
         ops_per_cpu_s: ops_per_cpu_s(obs),
+        blocked_ms: obs.blocked_ms,
+        recv_busy: obs.recv_busy,
+        wall_ms: obs.wall_ms,
         histogram: obs.histogram.clone(),
         uncorrected_histogram: obs.uncorrected_histogram.clone(),
     }
@@ -189,6 +194,7 @@ where
             ops_per_cpu_s: ops_per_cpu_s(&obs),
             blocked_ms: obs.blocked_ms,
             recv_busy: obs.recv_busy,
+            wall_ms: obs.wall_ms,
             phase,
         });
         Ok(passed)
@@ -355,32 +361,32 @@ pub fn observe_step(
     let cfg = step_config(ask, msg_len, gen_cpus);
 
     #[cfg(target_os = "linux")]
-    let (idle0, clock) = (core_idle_ticks(server_cpu)?, Instant::now());
+    let idle0 = core_idle_ticks(server_cpu)?;
     #[cfg(not(target_os = "linux"))]
     let _ = server_cpu;
+    let clock = Instant::now();
 
     let ran = loadgen::run_step(addr, &cfg);
     #[cfg(target_os = "linux")]
-    let server_cpu_ms = {
-        let idle = ticks_to_ms(core_idle_ticks(server_cpu)?.saturating_sub(idle0));
-        (clock.elapsed().as_millis() as u64).saturating_sub(idle)
-    };
+    let idle_ms = ticks_to_ms(core_idle_ticks(server_cpu)?.saturating_sub(idle0));
+    let wall_ms = clock.elapsed().as_millis() as u64;
     #[cfg(not(target_os = "linux"))]
-    let server_cpu_ms = 0;
+    let idle_ms = wall_ms;
+    let server_cpu_ms = wall_ms.saturating_sub(idle_ms);
     match ran {
-        Ok(r) => Ok(obs_of(&r, server_cpu_ms)),
+        Ok(r) => Ok(obs_of(&r, server_cpu_ms, wall_ms)),
         // The sender was still blocked on a full socket after the drain time: the server is far behind. That is the server's
         // failure, so the step counts as failed; calling it invalid would drop the server's worst runs. A busy receiver can
         // cause it too, so its share is kept. Any other timeout, of a connection for example, is an error and ends the run.
         Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<loadgen::StepTimedOut>()) {
-            Some(t) => Ok(timed_out_obs(t, ask, server_cpu_ms)),
+            Some(t) => Ok(timed_out_obs(t, ask, server_cpu_ms, wall_ms)),
             None => Err(e),
         },
     }
 }
 
 /// A finished generator step as the search reads it.
-pub fn obs_of(r: &loadgen::StepResult, server_cpu_ms: u64) -> StepObs {
+pub fn obs_of(r: &loadgen::StepResult, server_cpu_ms: u64, wall_ms: u64) -> StepObs {
     StepObs {
         achieved: r.achieved_rate,
         corrected_p50: r.corrected.value_at_quantile(0.5),
@@ -397,13 +403,14 @@ pub fn obs_of(r: &loadgen::StepResult, server_cpu_ms: u64) -> StepObs {
         gen_cpu_ms: r.gen_cpu_ns / 1_000_000,
         blocked_ms: Some(r.blocked_ns / 1_000_000),
         recv_busy: r.recv_busy,
+        wall_ms,
         histogram: hist_b64(&r.corrected),
         uncorrected_histogram: hist_b64(&r.uncorrected),
     }
 }
 
 /// A step whose sender did not finish: the server's failure, with only what is known of it.
-pub fn timed_out_obs(t: &loadgen::StepTimedOut, ask: &StepAsk, server_cpu_ms: u64) -> StepObs {
+pub fn timed_out_obs(t: &loadgen::StepTimedOut, ask: &StepAsk, server_cpu_ms: u64, wall_ms: u64) -> StepObs {
     StepObs {
         achieved: 0.0,
         corrected_p50: u64::MAX,
@@ -420,6 +427,7 @@ pub fn timed_out_obs(t: &loadgen::StepTimedOut, ask: &StepAsk, server_cpu_ms: u6
         gen_cpu_ms: t.gen_cpu_ns / 1_000_000,
         blocked_ms: None,
         recv_busy: t.recv_busy,
+        wall_ms,
         histogram: String::new(),
         uncorrected_histogram: String::new(),
     }
