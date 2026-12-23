@@ -75,7 +75,7 @@ for h in range(3):
                     for r in range(1, 21):
                         x = (5000 if rt == "rt2" else 10000) * rng.uniform(0.99, 1.01); at = f"{label}/{t}/{wl}/rep{r}.json"
                         os.makedirs(os.path.dirname(f"{d}/{at}"), exist_ok=True)
-                        json.dump({"cpu_ms": 10000 if "awake" in t or rt == "rt2" else 2500, "count": 14000, "measured_thread_vcsw": 7000}, open(f"{d}/{at}", "w"))
+                        json.dump({"cpu_ms": 10000 if "awake" in t or rt == "rt2" else 2500, "count": 14000, "measured_thread_vcsw": 7000, "t2o_send_lag_p99_ns": 12000 if t == "smol-pin" else 900}, open(f"{d}/{at}", "w"))
                         w.writerow(["rt2-t2o", label, t, rt, wl, r, "", x / 2, x, x * 2, 14000, "h", "c", f"results/rt2-t2o/{at}", 10, "b", 0, r, 1 + h])
         with tarfile.open(f"{q}/run/host-{h}/phase{p}.tgz", "w:gz") as z: z.add(f"{q}/tmp/{h}{p}/results", "results")
     open(f"{q}/run/host-{h}/DONE", "w").close()
@@ -89,8 +89,9 @@ t "report: rt2 is ranked over a sleeping and an always-awake trial on three host
 t "report: rt2 asleep and awake have the same made-up numbers, so that pair is a tie" eval '[ "$(grep -c "| rt2-park | rt2-base | .* tie |\$" "$V")" -ge 1 ] && ! grep -Eq "\| rt2-park \| rt2-base .*ranked" "$V"'
 t "report: the A/A pairs are apart from the others" eval 'grep -q "| tokio-aa | tokio-base |" "$Q/run/report-aa/VERDICTS.md" && ! grep -q "tokio-aa" "$V"'
 t "CPU table: every trial says who keeps a core awake, and the cores used" eval '
-  grep -q "^| rt2-base | always: the runtime itself, its default | 20 | .* | 1.00 | 0.500 |\$" "$Q/run/report/RT2.md" && grep -q "^| tokio-final | never: .* | 0.25 | 0.500 |\$" "$Q/run/report/RT2.md" &&
+  grep -q "^| rt2-base | always: the runtime itself, its default | 20 | .* | 1.00 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" && grep -q "^| tokio-final | never: .* | 0.25 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" &&
   [ "$(grep -c "^| .* | 20 | " "$Q/run/report/RT2.md")" = 240 ]'
+t "CPU table: a trial whose exchange was late has no result" eval '[ "$(grep -c "NO RESULT" "$Q/run/report/RT2.md")" = 12 ] && [ "$(grep "^| smol-pin" "$Q/run/report/RT2.md" | grep -c "12.0: NO RESULT |\$")" = 12 ]'
 sed '/^# awake: busypoll/d' configs/rt2/t2o.trials > "$Q/silent.trials"
 t "CPU table: a trial that does not say it is refused" eval '! python3 scripts/rt2_table.py "$Q"/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv --trials "$Q/silent.trials" >/dev/null 2>"$Q/err" && grep -q "no awake line for busypoll" "$Q/err"'
 exit $bad
