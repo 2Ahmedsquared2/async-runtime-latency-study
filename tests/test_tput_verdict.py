@@ -7,8 +7,8 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 
 def run(*args):
-    """The T1 fixtures hold tokio and smol only, so they get their own trials file; --t0 and --cal read the real one."""
-    if not {"--t0", "--cal", "--trials"} & set(args):
+    """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
+    if not {"--t0", "--cal", "--nagle", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -880,3 +880,109 @@ def test_curve_points_of_a_run_where_no_rate_passed_are_left_out(tmp_path):
     # With every run at 0 there is no such point at all, and MST100us comes from idle and the ladder.
     o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(mst1ms=0) if r["trial"] == "tokio-base" else None)).stdout
     assert row(before, "c90") and not row(o, "c90") and not row(o, "burst") and row(o, "idle") and row(o, "ladder4"), o
+
+
+# ---- A20: stage nagle ----
+NAGLE = {"smol-base": 1.0, "smol-twin": 1.0, "smol-nagle": 2.4, "smol-pin": 1.0, "smol-final": 2.4, "tokio-base": 1.0, "tokio-twin": 1.0,
+         "tokio-nagle": 1.0, "glommio-base": 1.0, "glommio-twin": 1.0, "glommio-nagle": 1.0}
+
+
+def nagle_file(tmp_path, name, factors=NAGLE, segs=lambda trial, point: 1.4 if trial in ("smol-nagle", "smol-final") else 2.0, change=lambda r, i: None):
+    """20 runs of each trial, from one fixture record; segs gives the data segments per echo."""
+    base = json.loads(open(fixture("t1_host0.jsonl")).readline())
+    host = int(name[1])
+    lines = []
+    for t, f in factors.items():
+        for i in range(20):
+            r = json.loads(json.dumps(base))
+            wobble = 1 + 0.001 * ((i * 7 + 3 * host + len(t)) % 11 - 5)
+            r.update(trial=t, runtime=t.split("-")[0], mst1ms=100_000 * f * wobble + i / 1000 + host / 7, knobs={"nodelay": False} if t.endswith(("-nagle", "-final")) else {})
+            r["points"].append(dict(r["points"][-1], name="burst-common", p99=50_000, offered=500_000, achieved=500_000))
+            for p in r["points"]:
+                p.update(echoes=1000, data_segs=round(1000 * segs(t, p["name"]) * wobble), all_segs=2500)
+            change(r, i)
+            lines.append(json.dumps(r) + "\n")
+    p = tmp_path / name
+    p.write_text("".join(lines))
+    return str(p)
+
+
+def test_nagle_prints_the_ten_registered_pairs_and_no_other(tmp_path):
+    o = run(nagle_file(tmp_path, "h0.jsonl"), nagle_file(tmp_path, "h1.jsonl"), "--nagle")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1].split("Are echoes merged?")[0]
+    pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
+    assert sorted(pairs) == sorted([("smol-nagle", "smol-base"), ("tokio-nagle", "tokio-base"), ("glommio-nagle", "glommio-base"), ("smol-pin", "smol-base"),
+        ("smol-final", "smol-base"), ("smol-final", "smol-nagle"), ("smol-final", "smol-pin"), ("smol-nagle", "tokio-nagle"), ("smol-nagle", "glommio-nagle"),
+        ("tokio-nagle", "glommio-nagle")]), pairs
+    assert "Holm over 10 tests" in o.stdout and "Null server" not in o.stdout
+    assert "smol-nagle: win, 2.4" in pair_line(both, "smol-nagle", "smol-base")
+    assert "TCP_NODELAY is off in smol-nagle only" in pair_line(both, "smol-nagle", "smol-base")
+    for a, b in (("tokio-nagle", "tokio-base"), ("smol-pin", "smol-base"), ("smol-final", "smol-nagle")):
+        assert "could not tell" in pair_line(both, a, b), both
+
+
+def test_nagle_needs_20_runs_and_every_twin(tmp_path):
+    drop = nagle_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(gen_invalid=r["trial"] == "smol-nagle" and i == 0))
+    o = run(drop, nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    assert "could not tell" in pair_line(o.split("Are echoes merged?")[0], "smol-nagle", "smol-base"), o
+    fewer = {t: f for t, f in NAGLE.items() if t != "tokio-twin"}
+    o = run(nagle_file(tmp_path, "h0.jsonl", fewer), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    assert "Floor used: none" in o and "could not tell" in pair_line(o.split("Are echoes merged?")[0], "smol-nagle", "smol-base"), o
+    # A trial that is not there is named, and the rest is still scored.
+    fewer = {t: f for t, f in NAGLE.items() if t != "smol-pin"}
+    o = run(nagle_file(tmp_path, "h0.jsonl", fewer), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    assert "no records of smol-pin" in pair_line(o, "smol-pin", "smol-base") and "Missing runs (20 expected a trial): smol-pin 0" in o, o
+
+
+def merging(text, pair, point):
+    return next(ln for ln in text.split("Are echoes merged?")[1].splitlines() if ln.startswith(f"| {pair} | {point} |"))
+
+
+def test_merging_is_shown_only_when_both_hosts_have_fewer_segments(tmp_path):
+    a, b = nagle_file(tmp_path, "h0.jsonl"), nagle_file(tmp_path, "h1.jsonl")
+    o = run(a, b, "--nagle").stdout
+    for n in (1, 2, 3, 4):
+        assert merging(o, "smol-nagle over smol-base", f"ladder{n}").endswith("shown: fewer segments on both hosts |"), o
+        assert merging(o, "tokio-nagle over tokio-base", f"ladder{n}").endswith("| not shown |"), o
+    assert re.search(r"^\| smol-nagle \| burst-common \| 20 \| 500,000 \| 1\.4\d\d \| 1\.\d+ to 1\.\d+ \| 2\.500 \|$", o, re.M), o
+    # One host is not enough, and overlapping intervals are not either.
+    o = run(a, nagle_file(tmp_path, "h1.jsonl", segs=lambda t, p: 2.0), "--nagle").stdout
+    assert merging(o, "smol-nagle over smol-base", "ladder4").endswith("| not shown |"), o
+
+
+def test_merging_in_bursts_is_a_second_reading_beside_the_one_at_the_ladder_rates(tmp_path):
+    """A21. The rule is the same, and neither reading changes the other."""
+    only = lambda points: lambda t, p: 1.5 if t == "smol-nagle" and p in points else 2.0
+    files = lambda segs0, segs1: run(nagle_file(tmp_path, "h0.jsonl", segs=segs0), nagle_file(tmp_path, "h1.jsonl", segs=segs1), "--nagle").stdout
+    pair, ladder, burst = "smol-nagle over smol-base", ("ladder1", "ladder2", "ladder3", "ladder4"), ("burst-common",)
+    o = files(only(burst), only(burst))
+    assert merging(o, pair, "burst-common").endswith("| shown in bursts: fewer segments on both hosts |"), o
+    assert all(merging(o, pair, n).endswith("| not shown |") for n in ladder), o
+    assert merging(o, "tokio-nagle over tokio-base", "burst-common").endswith("| not shown in bursts |"), o
+    assert o.index("Are echoes merged?") < o.index("Are echoes merged in bursts?") and "says nothing about steady load" in o, o
+    o = files(only(ladder), only(ladder))
+    assert merging(o, pair, "burst-common").endswith("| not shown in bursts |") and merging(o, pair, "ladder4").endswith("| shown: fewer segments on both hosts |"), o
+    o = files(only(burst), only(()))   # one host is not enough
+    assert merging(o, pair, "burst-common").endswith("| not shown in bursts |"), o
+    o = files(only(("c90", "burst")), only(("c90", "burst")))   # there the loads differ, so neither point gets a reading
+    assert "shown: fewer" not in o and "shown in bursts: fewer" not in o, o
+
+
+def test_points_without_counts_are_not_read_as_zero(tmp_path):
+    def none(r, i):
+        for p in r["points"]:
+            p.update(data_segs=None, all_segs=None)
+    o = run(nagle_file(tmp_path, "h0.jsonl", change=none), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    assert merging(o, "smol-nagle over smol-base", "ladder1").endswith("| not tested |") and merging(o, "smol-nagle over smol-base", "burst-common").endswith("| not tested |") and "not counted" in o, o
+
+
+def test_the_common_burst_is_no_mst100us_point(tmp_path):
+    """Its p99 is under 100 us and its rate is the highest here, but a burst is not a steady rate."""
+    o = run(nagle_file(tmp_path, "h0.jsonl"), "--nagle").stdout
+    assert "| smol-base | burst-common | 500,000 |" in o and "- smol-base: 500,000 ops/s" not in o, o
+
+
+def test_nagle_takes_no_runs_option():
+    o = run(fixture("t1_host0.jsonl"), "--nagle", "--runs", "10")
+    assert o.returncode == 2 and "--runs is for T1" in o.stderr, o.stderr

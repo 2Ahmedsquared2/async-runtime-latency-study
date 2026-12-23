@@ -72,12 +72,19 @@ fn missing_or_malformed_tput_env_exits_2_and_names_the_variable() {
             Some("full"),
             "ARL_TPUT_LADDER",
         ),
+        // The common burst (A20) is a point of the full mode only.
+        ("ARL_TPUT_BURST", Some("100"), None, "ARL_TPUT_BURST"),
+        ("ARL_TPUT_BURST", Some("0"), Some("full"), "ARL_TPUT_BURST"),
+        ("ARL_TPUT_BURST", Some("x"), Some("full"), "ARL_TPUT_BURST"),
     ];
     for (var, value, mode, name) in cases {
         let mut c = bin();
         with_valid_tput_env(&mut c);
         if let Some(m) = mode {
             c.env("ARL_TPUT_MODE", m);
+            if *var == "ARL_TPUT_BURST" {
+                c.env("ARL_TPUT_LADDER", "1,2,3,4");
+            }
         }
         match value {
             Some(val) => {
@@ -151,6 +158,9 @@ fn sample_record() -> TputRecord {
                 wall_ms: 4_520,
                 histogram: "HIST_IDLE".into(),
                 uncorrected_histogram: "RAW_IDLE".into(),
+                echoes: Some(10),
+                data_segs: Some(20),
+                all_segs: Some(25),
             },
             TputPoint {
                 name: "c90".into(),
@@ -172,6 +182,9 @@ fn sample_record() -> TputRecord {
                 wall_ms: 4_520,
                 histogram: "HIST_P90".into(),
                 uncorrected_histogram: "RAW_P90".into(),
+                echoes: Some(10),
+                data_segs: Some(20),
+                all_segs: Some(25),
             },
         ],
         dropped: 0,
@@ -245,7 +258,10 @@ fn tput_record_json_field_names() {
         keys(&v["points"][0]),
         [
             "achieved",
+            "all_segs",
             "blocked_ms",
+            "data_segs",
+            "echoes",
             "gen_cpu_ms",
             "histogram",
             "lag_p99",
