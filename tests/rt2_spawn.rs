@@ -115,7 +115,10 @@ fn dropping_a_fresh_handle_detaches_and_the_child_runs_once() {
         rt().block_on(async move {
             let c = m.clone();
             drop(rt2::spawn(async move { c.set(c.get() + 1) }));
-            rt2::sleep(Duration::from_millis(2)).await;
+            // Turns, not time: a sleep that is over when it is first polled ends `block_on` before the child ran.
+            for _ in 0..10 {
+                rt2::yield_now().await;
+            }
         });
         n.get()
     });
