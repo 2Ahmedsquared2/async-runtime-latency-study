@@ -90,11 +90,11 @@ class Reproduce(unittest.TestCase):
         self.sums(); self.fails("report/VERDICTS.md")
 
     def test_the_cpu_table_is_made_from_the_json_files_and_compared(self):
-        self.take("short"); p = self.reproduce(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("No CPU table is published for this run", p.stdout)
+        self.take("short"); p = self.reproduce(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("No CPU table is published with this run", p.stdout)
         for f in glob.glob(self.run + "/host-*/phase*/aws-*/*/*/rep*.json"):   # the made-up run files have no CPU time
             with open(f) as fh: r = json.load(fh)
             with open(f, "w") as fh: json.dump({**r, "cpu_ms": 1500, "count": 1000, "p99": 9}, fh)
-        self.sums(); table = os.path.join(self.copy, "results/tables", ID + "-cpu.csv"); os.makedirs(os.path.dirname(table), exist_ok=True); self.addCleanup(os.remove, table)
+        self.sums(); table = os.path.join(self.d, "results/tables", ID + "-cpu.csv"); os.makedirs(os.path.dirname(table), exist_ok=True)   # beside the run, not beside the script
         with open(table, "w") as fh: subprocess.run([sys.executable, os.path.join(self.copy, "scripts/latency_tables.py"), "cpu", self.run], stdout=fh, check=True)
         p = self.reproduce(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn(f"byte for byte: results/tables/{ID}-cpu.csv", p.stdout)
         with open(table) as fh: text = fh.read()
@@ -106,6 +106,9 @@ class Reproduce(unittest.TestCase):
 
     def test_a_file_that_does_not_fit_its_checksum_stops_it_first(self):
         self.take("short"); self.change("host-0/phase2/env.txt", "sha=", "sha =", sums=False); self.fails("SHA256SUMS")
+
+    def test_a_file_that_is_not_listed_is_found(self):
+        self.take("short"); write(os.path.join(self.run, "host-0/phase2/unlisted.txt"), "x\n"); self.fails("host-0/phase2/unlisted.txt", "not listed")
 
     def test_a_host_that_is_gone_is_found(self):
         self.take("short"); shutil.rmtree(os.path.join(self.run, "host-1")); self.sums(); self.fails("host-1")

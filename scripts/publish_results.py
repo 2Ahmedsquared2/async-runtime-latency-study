@@ -9,7 +9,10 @@ Every file is read once into memory, checked (name and contents), and only then 
 the line and the kind, never the value. The kinds are in RULES. No archive is opened and none is published: the tarballs stay behind, and
 one among the files to publish is refused like every file that is not plain text. Encoded values (base64, hex) are seen only for what is
 in the --private-values file. After the commit, what git has is compared with what was checked, since a hook can change a commit.
-docs/publishing-results.md says how to use it and what to do after a refusal."""
+docs/publishing-results.md says how to use it and what to do after a refusal.
+
+With --check FILE... instead of RUN and CHECKOUT, it applies the same rules to files that are committed by hand (the CPU table, figures, a
+throughput run) and writes nothing. A PNG passes only beside its SVG, which holds the same text and is read in its place."""
 from __future__ import annotations
 
 import argparse
@@ -105,7 +108,7 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
 ]
 # An account id with no label looks like a measured count. No file name holds such a count, and no file but these kinds does.
 BARE_ID = ("12-digit number", pattern(r"(?<![a-z0-9.])\d{12}(?![a-z0-9])"))
-WITH_COUNTS = (".json", ".csv", ".svg")
+WITH_COUNTS = (".json", ".jsonl", ".csv", ".svg")
 
 
 @lru_cache(maxsize=8)   # one line is compared with every value
@@ -353,12 +356,12 @@ def checksums(files: dict[str, bytes]) -> bytes:
     return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())).encode()
 
 
-def bucket_name(state: Path, run_id: str) -> str:
+def bucket_name(state: Path, run_id: str | None) -> str:
     """From the state file that round2_launch.sh wrote. It is never run, and no message holds a value of it."""
     if not state.is_file():
         raise Refused("the state file is not there")
     found = dict(re.findall(r"^([A-Z_]+)=(.*)$", state.read_text("utf-8"), re.MULTILINE))
-    if found.get("RUN_ID") != run_id:
+    if run_id is not None and found.get("RUN_ID") != run_id:
         raise Refused("the state file is not of this run")
     name = found.get("RESULTS_BUCKET", "").strip("'\" \r")
     if not re.fullmatch(r"[a-z0-9.-]{3,63}", name):
@@ -509,7 +512,79 @@ def publish(args: argparse.Namespace) -> None:
     print(f"Then a person, and nobody else, runs:\n  {at} push origin {shlex.quote(dest.branch)}:{shlex.quote(dest.branch)}")
 
 
+PNG_START, PNG_CHUNKS = b"\x89PNG\r\n\x1a\n", (b"IHDR", b"pHYs", b"IDAT", b"IEND")
+
+
+def png_problem(data: bytes) -> str | None:
+    """A picture may hold its pixels and the name of the program that drew it, and no other text."""
+    if not data.startswith(PNG_START):
+        return "not a PNG"
+    at = len(PNG_START)
+    while at < len(data):
+        size, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
+        body = data[at + 8:at + 8 + size]
+        at += size + 12
+        if at > len(data):
+            return "a PNG that is cut off"
+        if kind == b"tEXt" and re.fullmatch(rb"Software\0Matplotlib version[0-9.]+, https://matplotlib\.org/", body):
+            continue
+        if kind not in PNG_CHUNKS:
+            return "a PNG with more in it than a picture"
+        if kind == b"IEND":
+            return None if at == len(data) else "a PNG with more behind its end"
+    return "a PNG that is cut off"
+
+
+def check(args: argparse.Namespace) -> None:
+    rules = [*RULES, *private_rules(args.private_values)]
+    for state in args.state or []:
+        rules.append(value_rule("bucket name", bucket_name(state, None)))
+    if not args.state and not " ".join((args.no_bucket_check or "").split()):
+        raise Refused("give --state <file>, or --no-bucket-check with a reason")
+    files: dict[str, bytes] = {}
+    found = []
+    given = {path.name for path in args.files}
+    for path in args.files:
+        if path.is_symlink() or not path.is_file():
+            found.append(f"{shown(path.name, rules)}: a link or a special file, or not there")
+        elif path.name in files:
+            raise Refused("two of the files have the same name: check them one at a time")
+        elif path.suffix == ".png":
+            files[path.name] = b""   # its name is checked with the others
+            if problem := png_problem(path.read_bytes()):
+                found.append(f"{shown(path.name, rules)}: {problem}")
+            if path.with_suffix(".svg").name not in given:
+                found.append(f"{shown(path.name, rules)}: a picture cannot be read, so give the SVG of the same figure too")
+        else:
+            files[path.name] = path.read_bytes()
+    found += findings(files, rules)
+    if found:
+        more = [f"and {len(found) - MOST_FINDINGS} more"] if len(found) > MOST_FINDINGS else []
+        raise Refused("\n  ".join([f"{len(found)} finding(s), the values are not shown:", *found[:MOST_FINDINGS], *more]))
+    print(f"{len(args.files)} file(s) checked, nothing found. " + ("" if args.state else "NOT compared with the bucket name. ") + "Nothing was written.")
+
+
+def check_main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="publish_results.sh", allow_abbrev=False)
+    p.add_argument("--check", dest="files", nargs="+", type=Path, required=True, metavar="FILE")
+    bucket = p.add_mutually_exclusive_group()
+    bucket.add_argument("--state", type=Path, action="append", help="state file of a run the files were made from; once for each run")
+    bucket.add_argument("--no-bucket-check", metavar="REASON")
+    p.add_argument("--private-values", type=Path, required=True, metavar="FILE")
+    try:
+        check(p.parse_args(argv))
+    except Refused as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:   # its text could hold a value from a file or a file name
+        print(f"error: {type(e).__name__}; the files are not checked", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
+    if "--check" in sys.argv[1:]:
+        return check_main(sys.argv[1:])
     p = argparse.ArgumentParser(prog="publish_results.sh", description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run", type=Path, metavar="RUN")
     p.add_argument("checkout", type=Path, metavar="CHECKOUT")

@@ -22,7 +22,26 @@ results/article2/
 !/results/round2/report/
 # the published comparison run is tracked; what `collect` and round2_all.sh leave beside the published files is not
 !/results/comparison/art2-rcmp-1797662893-4931/
-/results/comparison/*/unpacked/
-/results/comparison/*/partial-host-*/
+# (a .state file holds the bucket name): only the published names are let in
+/results/comparison/*/*
+!/results/comparison/*/NOTE.md
+!/results/comparison/*/SHA256SUMS
+!/results/comparison/*/hosts_launched
+!/results/comparison/*/report/
+!/results/comparison/*/report-aa/
+/results/comparison/*/report*/*
+!/results/comparison/*/report*/PERCENTILES.md
+!/results/comparison/*/report*/VERDICTS.md
+!/results/comparison/*/report*/p99-host-*.svg
+!/results/comparison/*/host-*/
 /results/comparison/*/host-*/*
 !/results/comparison/*/host-*/phase*/
+/results/comparison/*/host-*/phase*/**
+!/results/comparison/*/host-*/phase*/**/
+!/results/comparison/*/host-*/phase*/index.csv
+!/results/comparison/*/host-*/phase*/status.txt
+!/results/comparison/*/host-*/phase*/env.txt
+!/results/comparison/*/host-*/phase*/tune.txt
+!/results/comparison/*/host-*/phase*/order-*.txt
+!/results/comparison/*/host-*/phase*/*/*/*/rep*.json
+!/results/comparison/*/host-*/phase*/*/*/*/rep*.err

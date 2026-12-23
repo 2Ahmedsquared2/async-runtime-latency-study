@@ -89,7 +89,7 @@ Never loosen a rule to get a file through.
 scripts/reproduce_tables.sh results/comparison/<run id>
 ```
 
-It needs `python3` and `shasum`, no build and no network, and it only reads the folder. It checks every file against `SHA256SUMS`, makes
+It needs `python3` and `shasum`, no build and no network, and it only reads the folder. It checks every file against `SHA256SUMS`, stops at a file that is not listed there, makes
 the reports again from the `index.csv` files with the same scripts and arguments as `round2_all.sh`, and compares them with the published
 ones, byte for byte. It prints `REPRODUCED` and ends with status 0 when the difference is empty. Otherwise it prints the difference.
 
@@ -107,7 +107,23 @@ tables do not depend on it. The script prints both values. When no phase was lef
 - `hosts_launched`: the number of hosts. `NOTE.md`: what was published and what was left out. `SHA256SUMS`: a checksum of every other file.
 
 **The CPU table.** `results/tables/<run id>-cpu.csv`, when it is published with the run, has the CPU time, the operation count and the CPU time per operation beside every cell, made
-by `scripts/latency_tables.py cpu` from the JSON files. `reproduce_tables.sh` makes it again too, or says that the run has none.
+by `scripts/latency_tables.py cpu` from the JSON files. `reproduce_tables.sh` makes it again too, or says that the run has none. It is committed
+by hand, after the check below.
+
+## Files that are committed by hand
+The CPU table, a figure, and the host files and report of a throughput run (`art2-rtput-...`) do not go through the copy above. Check them with
+the same rules first:
+
+```
+scripts/publish_results.sh --check <file>... --state .round2/<run id>.state --private-values <file>
+```
+
+It writes nothing. Give `--state` once for each run that the files were made from. A PNG cannot be read, so it passes only when the SVG of the same figure is given too
+(`tput_figures.py --format svg` on the same report), and when the PNG holds nothing but its picture and the name of the program that drew it.
+Only a person can see that the two show the same.
+
+A throughput report names each host file from its run folder on, and not by its full path. A report that was made before that has the full
+path, with a user name: score the run again, and do not commit the old one.
 
 ## Base and final percentiles
 `results/tables/base-final-percentiles.md` has p50, p75 and p99 of each runtime's base and final, from the search runs that

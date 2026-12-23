@@ -592,4 +592,43 @@ class Local(Case):
         self.assertIn("git commit", called); self.assertLessEqual(called, {f"git {c}" for c in ("rev-parse", "symbolic-ref", "var", "ls-files", "diff", "add", "commit", "diff-tree", "cat-file")})
 
 
+class Check(Case):
+    """--check: the same rules for files that are committed by hand. It writes nothing."""
+    PNG = b"\x89PNG\r\n\x1a\n"
+
+    def chunk(self, kind, body=b""): return len(body).to_bytes(4, "big") + kind + body + bytes(4)
+
+    def png(self, *more, end=b""):
+        return self.PNG + self.chunk(b"IHDR", bytes(13)) + b"".join(more) + self.chunk(b"IDAT", b"x") + self.chunk(b"IEND") + end
+
+    def check(self, files, *more, state=True):
+        paths = []
+        for name, data in files.items(): write(os.path.join(self.d, "by-hand", name), data); paths.append(os.path.join(self.d, "by-hand", name))
+        return subprocess.run(["bash", SCRIPT, "--check", *paths, *(["--state", self.state] if state else []), "--private-values", self.values, *more], capture_output=True, text=True)
+
+    def test_a_table_a_host_file_and_a_figure_pass(self):
+        soft = self.chunk(b"tEXt", b"Software\0Matplotlib version3.9.2, https://matplotlib.org/")
+        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft)})
+        self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("4 file(s) checked, nothing found", p.stdout); self.assertIn("Nothing was written", p.stdout)
+
+    def test_a_private_value_in_any_of_them_is_refused_and_not_shown(self):
+        for name in ("x-cpu.csv", "host-0.jsonl", "c10.svg", "t1.md"):
+            for secret in (DOTS, BUCKET, PRIVATE[0], ARN, LOGIN):
+                with self.subTest(name=name, secret=secret):
+                    p = self.check({name: f"a\nb {secret} c\n"}); self.assertEqual(p.returncode, 1); self.assertIn(f"{name}:2:", p.stderr)
+                    self.assertNotIn(secret.lower(), (p.stdout + p.stderr).lower())
+        p = self.check({f"{BUCKET}.csv": "x\n"}); self.assertEqual(p.returncode, 1); self.assertNotIn(BUCKET, p.stderr)
+
+    def test_a_picture_is_refused_without_its_svg_or_with_anything_else_in_it(self):
+        svg = {"c10.svg": "<svg/>\n"}
+        for says, files in (("give the SVG", {"c10.png": self.png()}), ("more in it than", {**svg, "c10.png": self.png(self.chunk(b"tEXt", b"Comment\0x"))}),
+                            ("behind its end", {**svg, "c10.png": self.png(end=b"x")}), ("cut off", {**svg, "c10.png": self.png()[:-6]}), ("not a PNG", {**svg, "c10.png": b"x"})):
+            with self.subTest(says): p = self.check(files); self.assertEqual(p.returncode, 1); self.assertIn(says, p.stderr)
+
+    def test_it_needs_the_bucket_name_or_a_reason_and_an_archive_is_refused(self):
+        p = self.check({"a.csv": "x\n"}, state=False); self.assertEqual(p.returncode, 1); self.assertIn("--state", p.stderr)
+        p = self.check({"a.csv": "x\n"}, "--no-bucket-check", "no state file", state=False); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("NOT compared", p.stdout)
+        p = self.check({"a.tgz": gzip.compress(b"x")}); self.assertEqual(p.returncode, 1); self.assertIn("not plain UTF-8", p.stderr)
+
+
 if __name__ == "__main__": unittest.main()

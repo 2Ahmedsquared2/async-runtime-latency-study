@@ -11,12 +11,16 @@ Every number is read from the report as printed. Nothing is worked out here but 
 multiplied by the floor), so a figure cannot disagree with the tables. Hosts are never pooled. The marks of the scorer go with the numbers: runs
 where A18 applied, runs whose rate is only a lower bound, dropped runs, lost requests, TCP_NODELAY.
 
-A report made from host files outside one folder art2-rtput-<id>/ is not a measurement: each picture then says MADE-UP DATA."""
+c11 and c12 show the gain of smol's final, so both have its latency curve (A17, point 2).
+
+A report is taken as a measurement only when both host files stood where a collected run has them, in one folder with a real run id: art2-rtput-<10
+digits>-<number>/[unpacked/]host-<i>/[results/throughput/]host-<i>.jsonl. Otherwise each picture says MADE-UP DATA. The folder name is all that is looked at."""
 import argparse, os, re, sys, textwrap
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 
 RUNTIMES = ("tokio", "smol", "monoio", "glommio", "compio")
 PANELS = (*RUNTIMES, "mini-knob")
@@ -24,7 +28,7 @@ CURVE = ("idle", "c25", "c50", "c75", "c90")
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 BLUE, ORANGE, INK, SOFT, GRID, BAND = "#257de0", "#f47230", "#191919", "#666666", "#e4e4e4", "#e3e3e3"
 KIND = {"base": (BLUE, "base"), "final": (ORANGE, "final")}   # color follows the setup, in every figure
-RUN_ID = re.compile(r"(?:^|/)(art2-rtput-\d+-\d+)/")
+RUN_ID = re.compile(r"(?:^|/)(art2-rtput-\d{10}-\d+)/(?:unpacked/)?host-\d+/(?:results/throughput/)?host-\d+\.jsonl$")   # as `collect` and the unpacking leave it
 RATE = "offered rate, thousand requests per second"
 
 
@@ -100,11 +104,13 @@ class Host:
         self.floor = float(floor[1]) if floor[1] else None
         self.null = need(lines, "Null server: ")
         self.marks = [x for x in (line(lines, "Runs where the server and not the generator was the limit (A18, so MST1ms"),
-                                  line(lines, "Capped runs ("), line(lines, "Generator-limited runs ("), line(lines, "Missing runs ("),
+                                  line(lines, "Capped runs ("), line(lines, "Generator-limited runs ("),
                                   line(lines, "No rate passed in at least one run")) if x]
+        self.missing = line(lines, "Missing runs (")
         self.late = line(lines, "Runs where the server and not the generator was the limit (A18, so a late")
         self.left_out = line(lines, "Left out, because no rate passed in the run")
-        self.nagle = (line(lines, "TCP_NODELAY is off in ") or "").removeprefix("TCP_NODELAY is off in ").split(":")[0]
+        nagle = (line(lines, "TCP_NODELAY is off in ") or "").removeprefix("TCP_NODELAY is off in ").split(":")[0]
+        self.nagle = f"TCP_NODELAY is off in {nagle}: a gain of it is a gain of the setup, not of the runtime." if nagle else None
         self.least = {t for x in self.marks if x.startswith(("Capped", "Generator")) for t in re.findall(r"([a-z0-9-]+) \d+ of \d+", x.split("): ", 1)[1])}
 
     def dropped(self):
@@ -147,7 +153,7 @@ def style(ax):
     ax.set_axisbelow(True)
 
 
-def finish(fig, title, notes, run, path, height, legend=()):
+def finish(fig, title, notes, run, path, height, *legends):
     """Title above, notes below, and the stamp on anything that is not a measured run."""
     short = lambda n: re.sub(r" \(lines? [\d, ]+\)|\. Lines of the host file(?=\.)", "", n)   # the line numbers of the runs stay in the report
     text = "\n".join(textwrap.fill(short(n), 165) for n in notes if n)
@@ -155,10 +161,10 @@ def finish(fig, title, notes, run, path, height, legend=()):
     height += foot   # inches: long notes make the picture longer and not the panels smaller
     fig.set_size_inches(11, height)
     fig.suptitle(title, x=.012, y=1 - .1 / height, ha="left", va="top", fontsize=12, color=INK)
-    if legend:
-        fig.legend(handles=legend, loc="upper left", bbox_to_anchor=(.005, 1 - .36 / height), ncols=len(legend), frameon=False, fontsize=8.5, labelcolor=INK)
+    for n, legend in enumerate(legends):
+        fig.legend(handles=legend, loc="upper left", bbox_to_anchor=(.005, 1 - (.36 + .22 * n) / height), ncols=len(legend), frameon=False, fontsize=8.5, labelcolor=INK)
     fig.text(.012, .08 / height, text, ha="left", va="bottom", fontsize=8, color=SOFT, linespacing=1.25)
-    fig.tight_layout(rect=(0, foot / height, 1, 1 - .62 / height))
+    fig.tight_layout(rect=(0, foot / height, 1, 1 - (.4 + .22 * len(legends)) / height))
     if run is None:
         fig.text(.5, .5, "MADE-UP DATA\nnot a measurement", ha="center", va="center", rotation=24, fontsize=46, color="#ec4647", alpha=.28, weight="bold", zorder=99)
     meta = {"Date": None} if path.endswith(".svg") else None
@@ -181,7 +187,8 @@ def curve(ax, points, names, values):
                 ax.plot(x, y, marker="^" if least else "o", markersize=(6.5 if least else 4.5) + 1.5 * (kind == "base"), color=color, markeredgecolor="white", markeredgewidth=.8, linestyle="", zorder=4)
             b = points[t].get("burst")
             if b and b[field] is not None and field != "ops":
-                ax.plot(b["rate"] / 1000, b[field], marker="D", markersize=5, markerfacecolor="white" if dash != "-" else color, markeredgecolor=color, linestyle="", zorder=5)
+                ax.plot(b["rate"] / 1000, b[field], marker="^" if b["least"] else "D", markersize=8 if kind == "base" else 4.5, markeredgewidth=1.4,
+                        markerfacecolor="white" if dash != "-" else color, markeredgecolor=color, linestyle="", zorder=5)   # an equal base shows around the final
 
 
 def latency_axis(ax):
@@ -192,15 +199,37 @@ def latency_axis(ax):
     ax.set_ylim(top=max(2000, ax.get_ylim()[1]))
 
 
-def curve_notes(h, latencies=True):
-    dead = [f"{t} {n}" for t, ps in h.points.items() if any(t in dict(trials(p, h.points)) for p in PANELS) for n, p in ps.items() if p["p99"] is None]
-    return [h.late, h.left_out, h.dropped(),
-            f"Not drawn, because the server never kept up and there is no latency: {', '.join(dead)}." if dead and latencies else None]
+def gaps(h, runtimes=PANELS, names=(*CURVE, "burst", *LADDER)):
+    """What a latency curve of these runtimes does not show, or shows only as a lower bound."""
+    at = [(f"{t} {n}", h.points[t][n]) for p in runtimes for t, _ in trials(p, h.points) for n in names if n in h.points[t]]
+    dead, lost = [n for n, p in at if p["p99"] is None], [n for n, p in at if p["p99"] is not None and p["least"]]
+    return [f"Not drawn, because the server never kept up and there is no latency: {', '.join(dead)}." if dead else None,
+            f"Requests were lost, so the latency is at least what is drawn (triangle): {', '.join(lost)}." if lost else None]
 
 
-def panels(h):
-    """A grid of one panel per runtime, and the panels that have data."""
-    fig, axes = plt.subplots(2, 3, figsize=(11, 6.4), sharex=True, sharey=True)
+def curve_notes(h):
+    return [h.late, h.left_out, h.missing, h.dropped()]
+
+
+SMOL = ("smol",), (*CURVE, "burst")   # what smol_curve draws
+
+
+def smol_curve(ax, h, where):
+    """A17, point 2: a gain of smol's final is never shown without its latency at idle, 25, 50, 75, 90% and burst beside that of its base."""
+    style(ax)
+    names = trials("smol", h.points)
+    curve(ax, {t: {n: p for n, p in h.points[t].items() if n in SMOL[1]} for t, _ in names}, names, (("p50", "--"), ("p99", "-")))
+    latency_axis(ax)
+    ax.set_title(f"smol, {where}: latency at idle, 25, 50, 75, 90% and burst", loc="left", fontsize=10, color=INK)
+    ax.set_xlabel(RATE, fontsize=8.5, color=SOFT)
+
+
+def panels(h, below=False):
+    """A grid of one panel per runtime, the panels that have data, and with below one wide panel under them."""
+    fig = plt.figure(figsize=(11, 9.2 if below else 6.4))
+    grid = fig.add_gridspec(3 if below else 2, 3)
+    first = fig.add_subplot(grid[0, 0])
+    axes = np.array([[first if r == c == 0 else fig.add_subplot(grid[r, c], sharex=first, sharey=first) for c in range(3)] for r in range(2)])
     used = []
     for ax, panel in zip(axes.flat, PANELS):
         names = trials(panel, h.points)
@@ -215,15 +244,20 @@ def panels(h):
         raise Bad("no base or final trial in the report")
     for ax in axes[1]:
         ax.set_xlabel(RATE, fontsize=8.5, color=SOFT)
-    return fig, axes, used
+    return fig, axes, used, fig.add_subplot(grid[2, :]) if below else None
 
 
 def setups():
     return [key(color=c, linewidth=2, label=name) for c, name in KIND.values()]
 
 
+def points_key():
+    return [key(color=INK, linestyle="-", label="p99"), key(color=INK, linestyle="--", label="p50"),
+            key(color=INK, marker="D", linestyle="", markersize=5, label="burst (hollow: p50)"), key(color=INK, marker="^", linestyle="", label="requests lost: at least this")]
+
+
 def c10(w, i, h, run, path):
-    fig, axes, used = panels(h)
+    fig, axes, used, _ = panels(h)
     for ax, names in used:
         curve(ax, h.points, names, (("p50", "--"), ("p99", "-")))
     for ax, _ in used:
@@ -231,27 +265,31 @@ def c10(w, i, h, run, path):
     axes[0, 0].set_xlim(left=0)
     for ax in axes[:, 0]:
         ax.set_ylabel("latency, us (log)", fontsize=8.5, color=SOFT)
-    off = f"TCP_NODELAY is off in {h.nagle}: a gain of it is a gain of the setup, not of the runtime." if h.nagle else None
-    legend = [*setups(), key(color=INK, linestyle="-", label="p99"), key(color=INK, linestyle="--", label="p50"),
-              key(color=INK, marker="D", linestyle="", markersize=5, label="burst (hollow: p50)"), key(color=INK, marker="^", linestyle="", label="requests lost: at least this")]
     finish(fig, f"Latency against load, {w}, host {i}" + (f"  ({run})" if run else ""),
            ["Medians over the valid runs of this host, as tput_verdict.py prints them, from the intended send time. Points: idle, 25, 50, 75 and 90% of each "
-            "run's own highest rate, and the four rates that all setups share. No interval is registered for a point. Dotted line: the 1 ms limit.",
-            off, *curve_notes(h)], run, path, 6.4, legend)
+            "run's own highest rate, and the four rates that all setups share. No interval is registered for a point. Dotted line: the 1 ms limit. "
+            f"Server CPU at these points: figure c12-{w}-host-{i}.",
+            h.nagle, *curve_notes(h), *gaps(h)], run, path, 6.4, [*setups(), *points_key()])
 
 
 def c12(w, i, h, run, path):
-    fig, axes, used = panels(h)
+    smol = "smol-final" in h.points
+    fig, axes, used, below = panels(h, smol)
     for ax, names in used:
         curve(ax, {t: {n: p | {"ops": p["ops"] / 1000} for n, p in h.points[t].items() if p["ops"] is not None} for t, _ in names}, names, (("ops", "-"),))
     axes[0, 0].set_ylim(bottom=0)
     axes[0, 0].set_xlim(left=0)
     for ax in axes[:, 0]:
         ax.set_ylabel("thousand ops per server CPU second", fontsize=8, color=SOFT)
+    if smol:
+        smol_curve(below, h, f"host {i}")
+        below.set_xlim(left=0)
+        below.set_ylabel("latency, us (log)", fontsize=8.5, color=SOFT)
     finish(fig, f"Work per CPU second against load, {w}, host {i}" + (f"  ({run})" if run else ""),
            ["Medians over the valid runs of this host, as tput_verdict.py prints them. Server CPU is the time the server's core was not idle, in steps of 10 ms and "
             "sampled at the clock tick, so an evenly spaced load can fall between the ticks. No test is made on it.",
-            "The burst point is not drawn: its rate changes within the step.", *curve_notes(h, False)], run, path, 6.4, setups())
+            "The burst point has no work per CPU second here: its rate changes within the step.", h.nagle, *curve_notes(h), *(gaps(h, *SMOL) if smol else [])],
+           run, path, 9.2 if smol else 6.4, [*setups(), *(points_key() if smol else [])])
 
 
 def c11(w, hosts, both, run, path):
@@ -287,25 +325,21 @@ def c11(w, hosts, both, run, path):
               key(color=INK, marker=">", linestyle="", label="only a lower bound")]
     if smol:
         for i, (h, ax) in enumerate(zip(hosts, axes[1])):
-            style(ax)
-            names = trials("smol", h.points)
-            only = {t: {n: p for n, p in h.points[t].items() if n not in LADDER} for t, _ in names}
-            curve(ax, only, names, (("p50", "--"), ("p99", "-")))
-            latency_axis(ax)
-            ax.set_title(f"smol, host {i}: latency at idle, 25, 50, 75, 90% and burst", loc="left", fontsize=10, color=INK)
-            ax.set_xlabel(RATE, fontsize=8.5, color=SOFT)
+            smol_curve(ax, h, f"host {i}")
         axes[1][0].set_xlim(left=0)   # after both hosts are drawn: the axis is shared, and a limit set earlier cuts off the second
-        axes[1][0].set_ylabel("latency, us (log); dashed and hollow: p50", fontsize=8.5, color=SOFT)
+        axes[1][0].set_ylabel("latency, us (log)", fontsize=8.5, color=SOFT)
     say = [f"{r['pair']}: {r['reading']}." for r in both if re.fullmatch(r"([a-z]+)-final over \1-base", r["pair"])]
-    notes = ["Medians and 95% intervals over the runs of each host, as tput_verdict.py prints them. Reading of both hosts together. " + " ".join(say),
+    notes = ["Medians and 95% intervals over the runs of each host, as tput_verdict.py prints them. Reading of both hosts together. " + " ".join(say)
+             + f" Server CPU: figures c12-{w}-host-0 and -1.",
              "The null server is a loop with no runtime. It is information only (A14, point 5) and not an upper bound: "
              + " ".join(f"Host {i}: {h.null.removeprefix('Null server: ').rstrip('.')}." for i, h in enumerate(hosts))]
-    if smol and any("smol-final" in h.nagle for h in hosts):
-        notes.append("TCP_NODELAY is off in smol-final: a gain of it is a gain of the setup, not of the runtime. Against another final, read it with figure c10.")
+    if off := next((h.nagle for h in hosts if h.nagle), None):
+        notes.append(off + " Against another final, read it with figure c10.")
     if w == "echo4kr":
         notes.append("Every echo4kr result depends on A18: without it T0 gave no ladder and no twin floor here (A19, point 4).")
-    notes += [f"Host {i}: {x}" for i, h in enumerate(hosts) for x in (*h.marks, h.dropped()) if x]
-    finish(fig, f"Highest rate with p99 at most 1 ms, {w}" + (f"  ({run})" if run else ""), notes, run, path, height, legend)
+    notes += [f"Host {i}: {x}" for i, h in enumerate(hosts) 
+              for x in (*h.marks, h.missing, h.dropped(), *([h.late, h.left_out, *gaps(h, *SMOL)] if smol else [])) if x]
+    finish(fig, f"Highest rate with p99 at most 1 ms, {w}" + (f"  ({run})" if run else ""), notes, run, path, height, legend, *([points_key()] if smol else []))
 
 
 def main():

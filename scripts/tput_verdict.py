@@ -436,8 +436,14 @@ def print_pairs(c, scores):
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
+def from_run(path):
+    """The path from the run folder on, or the file name alone: the rest can hold a user name, and a report may be published."""
+    m = re.search(r"(?:^|/)(art2-[a-z0-9]+-\d+-\d+/.+)$", os.path.abspath(path))
+    return m[1] if m else os.path.basename(path)
+
+
 def report_host(path, rows, want, runs):
-    print(f"# Throughput, host file {path}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
     for w, c in cells(rows, want, runs).items():
         print(f"## {w}\n")
@@ -491,7 +497,7 @@ def reading(pair, rs, untested, floors):
 
 
 def report_t0(path, rows, want):
-    print(f"# T0, host file {path}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    print(f"# T0, host file {from_run(path)}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     for w, c in cells(rows, want).items():
         print(f"## {w}\n")
         print_runs(c, RUNS["t0"])
@@ -524,7 +530,7 @@ def report_t0(path, rows, want):
 def report_cal(path, rows):
     """A14, point 6: on both workloads the null server and at least four of the five bases are neither capped nor generator-limited,
     and have an MST1ms above 0."""
-    print(f"# Calibration, host file {path}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
+    print(f"# Calibration, host file {from_run(path)}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
     print("Blocked ms (time the senders waited on a full socket) and receiver busy (0 to 1) are at the lowest step that did not pass. After such")
     print("a wait the senders catch up, which counts as their lag: with much blocked time a generator-limited run may be a slow server.")
     print("The blocked time of a step that timed out is not known, and no median counts it.\n")

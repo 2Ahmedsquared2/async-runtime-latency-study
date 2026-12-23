@@ -4,6 +4,9 @@ Made by `scripts/latency_tables.py percentiles` from the search runs in `configs
 Descriptive: no test and no interval. The comparison run, and not this table, is the source of latency claims. The hosts of two run ids are
 different machines, so a number here is read beside its own base only.
 
+Some finals were chosen on these same runs, which can make their speed-ups look larger than they are. A final is a setup and not only a runtime:
+`smol-pin3-nodelayoff` has TCP_NODELAY off, and `glommio-pin3-spin7` keeps its core busy for up to 7 us before it sleeps. CPU time is not in this table.
+
 | runtime | workload | host | n | base p50 / p75 / p99 (us) | final p50 / p75 / p99 (us) | speed-up p50 / p75 / p99 |
 |---|---|---|---|---|---|---|
 | tokio | wake | h0 | 10/10 | 2.69 / 2.75 / 2.96 | 2.71 / 2.76 / 2.93 | 1.0x / 1.0x / 1.0x |
