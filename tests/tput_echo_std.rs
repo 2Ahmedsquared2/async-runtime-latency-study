@@ -170,7 +170,7 @@ fn every_server_writes_once_per_message_when_several_wait() {
 #[test]
 fn rt2_answers_waiting_messages_together_only_with_batch_io() {
     let _g = serial();
-    for (setting, on, want) in [("batch_io", false, 8), ("read_ahead", true, 8), ("batch_io", true, 1)] {
+    for (setting, on, want) in [("batch_io", false, 8), ("read_ahead", false, 8), ("batch_io", true, 1)] {
         let mut s = spec("rt2", 64, test_core());
         s.knobs.insert(setting.into(), json!(on));
         let h = start_server(&s).unwrap();

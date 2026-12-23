@@ -85,7 +85,7 @@ Live timers sit in slots, their deadlines in a binary heap, so arming and firing
 The runtime reaches its sockets in one of two ways:
 
 - **Direct**, for a spinning runtime with at most `direct_sockets` of them open. On every idle turn each waiting task makes its call again. There is no epoll between the kernel's receive queue and the task, which is the shortest way for a handful of feeds.
-- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. A read that was filled exactly asks nothing more either: with `TCP_INQ` (Linux 4.18) the kernel tells with each read how much is left. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
+- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
 
 A spinning runtime starts direct and changes to epoll for good when one socket too many is opened. The cost of direct mode is one failed call for each socket on each turn, which is why it has a limit.
 
@@ -93,11 +93,19 @@ The peer's close can come in the same event as its last bytes. It is remembered 
 
 A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
-### `read_ahead` and `batch_io`
+### `read_ahead`
 
-Both are off by default. With `read_ahead`, a stream takes what the socket holds with one call, up to 32 KB, and serves the next reads from that. Every write still goes out by itself.
+On by default. A read hands the kernel two buffers in one `readv`: the caller's, and behind it a spare one of 32 KB that belongs to the runtime. What the caller asked for is written where it belongs, and what had arrived behind it is served to the next reads without a call.
 
-`batch_io` does the same, and the stream also holds a small write back while it still has unread input in hand. Requests that arrived together are then answered with one call as well. Three rules keep this from costing latency:
+- One message at a time costs what it did: one call, one copy. The read comes back short, so the runtime also knows that the socket is empty.
+- A stream holds a buffer only while it has unread bytes in it. Idle connections cost no memory, and a stream is at most 32 KB ahead of its caller, so a slow reader still pushes back on its peer.
+- Reads from the buffer count toward the 128 calls of a poll.
+- A read that is given up loses nothing: the bytes belong to the stream before the caller sees them.
+- Every write is still a call of its own.
+
+### `batch_io`
+
+Off by default. The stream also reads ahead, and it also holds a small write back while it still has unread input in hand. Requests that arrived together are then answered with one call as well. Three rules keep this from costing latency:
 
 - a write with no input left in hand goes out at once, so a single message is never held;
 - what is held goes out at the latest when the task's poll ends, and there is no timer;
@@ -105,7 +113,7 @@ Both are off by default. With `read_ahead`, a stream takes what the socket holds
 
 This is not Nagle's algorithm: it needs no acknowledgement from the peer, and `TCP_NODELAY` can stay on. The price is that `write_all` may return before the kernel has the bytes. A failure then shows up in the next call, `flush` waits until they are out, and a dropped stream still sends what it accepted.
 
-The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has both off, and a run with one of them on is a setup of its own, like a run with `TCP_NODELAY` off.
+The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has it off, and a run with it on is a setup of its own, like a run with `TCP_NODELAY` off.
 
 A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 
