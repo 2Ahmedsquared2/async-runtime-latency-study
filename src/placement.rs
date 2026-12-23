@@ -16,7 +16,7 @@ pub fn notifier_cpus(start: &[usize], runtime: &[usize]) -> Vec<usize> {
 pub fn remember_start_cpus() { START.get_or_init(current_cpus); }
 
 /// Start the notifier from the runtime's thread and place it with [`notifier_cpus`] before `body` runs.
-pub fn spawn_notifier<F: FnOnce() + Send + 'static>(body: F) -> std::thread::JoinHandle<()> {
+pub fn spawn_notifier<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(body: F) -> std::thread::JoinHandle<T> {
     let start = START.get().expect("remember_start_cpus() runs first in main");
     let cpus = notifier_cpus(start, &current_cpus());
     std::thread::spawn(move || {

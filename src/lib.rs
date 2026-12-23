@@ -15,6 +15,7 @@ pub mod placement;
 pub mod replay;
 #[cfg(feature = "rt2")]
 pub mod rt2;
+pub mod t2o;
 pub mod tpc;
 pub mod tput;
 pub mod tuned_config;
@@ -175,6 +176,11 @@ static MEASURED_CPU_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Store user+sys CPU since `before_us` as this trial's measured-section `cpu_ms`.
 pub fn charge_measured_cpu(before_us: u64) {
     MEASURED_CPU_MS.store(cpu_ms_between(before_us, proc_cpu_us()), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For a workload that works out its CPU time itself.
+pub fn store_measured_cpu_ms(ms: u64) {
+    MEASURED_CPU_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn measured_cpu_ms() -> u64 {
