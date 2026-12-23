@@ -1,0 +1,12 @@
+# tokio round 4 under A15 (docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 3's best is tokio-workers1 = worker_threads 1 (score 0.994, configs/screening-next/finals.md). A15's rule: the base, that best, and
+# the best plus each of the other two settings of round 3 (tokio-r3.trials), one at a time: thread_keep_alive_ms 100, global_queue_interval 127.
+# Exploratory: written after the comparison was read, so it makes no claim and changes no final of it.
+# Run with the pass aws-tokio-r4 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-workers1|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-workers1-keepalive100|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"thread_keep_alive_ms":100}
+tokio-workers1-gqi127|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"global_queue_interval":127}
+# contrast: tokio-workers1|tokio-base
+# contrast: tokio-workers1-keepalive100|tokio-base
+# contrast: tokio-workers1-gqi127|tokio-base
