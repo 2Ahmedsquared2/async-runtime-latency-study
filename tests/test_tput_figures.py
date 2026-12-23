@@ -144,6 +144,28 @@ def test_a_point_without_a_latency_is_named_and_not_drawn(made_up, tmp_path):
     assert "the server never kept up and there is no latency: tokio-final c90" in " ".join((tmp_path / "out/c10-echo64r-host-0.svg").read_text().split())
 
 
+def test_no_point_is_outside_its_panel(made_up, monkeypatch, tmp_path):
+    """Host 1 is made much faster here: the panels of c11 share their axes."""
+    text = made_up.read_text()
+    cut = text.index("# Throughput, host file", 5)
+    faster = re.sub(r"(?m)^(\| smol-final \| c90 \| )[\d,]+", r"\g<1>900,000", text[cut:])
+    hosts, both, run = figs.parse(text[:cut] + faster)
+    seen = []
+    monkeypatch.setattr(figs, "finish", lambda fig, *a: seen.append(fig))
+    (h0, h1), both = hosts["echo64r"], both["echo64r"]
+    figs.c11("echo64r", [h0, h1], both, run, "")
+    for i, h in enumerate((h0, h1)):
+        figs.c10("echo64r", i, h, run, "")
+        figs.c12("echo64r", i, h, run, "")
+    for fig in seen:
+        for ax in fig.axes:
+            (left, right), (low, high) = sorted(ax.get_xlim()), sorted(ax.get_ylim())
+            for ln in (x for x in ax.lines if len(x.get_xdata()) and x.get_transform() == ax.transData):
+                assert all(left <= x <= right for x in ln.get_xdata()) and all(low <= y <= high for y in ln.get_ydata()), ax.get_title(loc="left")
+        figs.plt.close(fig)
+    assert len(seen) == 5
+
+
 def test_other_reports_are_refused(made_up, tmp_path):
     t0 = subprocess.run([sys.executable, os.path.join(ROOT, "scripts/tput_verdict.py"), "--t0", os.path.join(ROOT, "tests/fixtures/tput/t0.jsonl")],
                         capture_output=True, text=True).stdout

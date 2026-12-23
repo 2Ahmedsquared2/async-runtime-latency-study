@@ -176,9 +176,9 @@ def curve(ax, points, names, values):
         color = KIND[kind][0]
         for field, dash in values:
             ps = sorted((p["rate"] / 1000, p[field], p["least"] and field != "ops", n) for n, p in points[t].items() if n in CURVE + LADDER and p[field] is not None)
-            ax.plot([p[0] for p in ps], [p[1] for p in ps], color=color, linestyle=dash, linewidth=1.6, zorder=3)
+            ax.plot([p[0] for p in ps], [p[1] for p in ps], color=color, linestyle=dash, linewidth=3.4 if kind == "base" else 1.4, zorder=3)   # equal curves: the base shows behind the final
             for x, y, least, n in ps:
-                ax.plot(x, y, marker="^" if least else "o", markersize=6.5 if least else 4.5, color=color, markeredgecolor="white", markeredgewidth=.8, linestyle="", zorder=4)
+                ax.plot(x, y, marker="^" if least else "o", markersize=(6.5 if least else 4.5) + 1.5 * (kind == "base"), color=color, markeredgecolor="white", markeredgewidth=.8, linestyle="", zorder=4)
             b = points[t].get("burst")
             if b and b[field] is not None and field != "ops":
                 ax.plot(b["rate"] / 1000, b[field], marker="D", markersize=5, markerfacecolor="white" if dash != "-" else color, markeredgecolor=color, linestyle="", zorder=5)
@@ -190,7 +190,6 @@ def latency_axis(ax):
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
     ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     ax.set_ylim(top=max(2000, ax.get_ylim()[1]))
-    ax.set_xlim(left=0)
 
 
 def curve_notes(h, latencies=True):
@@ -229,6 +228,7 @@ def c10(w, i, h, run, path):
         curve(ax, h.points, names, (("p50", "--"), ("p99", "-")))
     for ax, _ in used:
         latency_axis(ax)
+    axes[0, 0].set_xlim(left=0)
     for ax in axes[:, 0]:
         ax.set_ylabel("latency, us (log)", fontsize=8.5, color=SOFT)
     off = f"TCP_NODELAY is off in {h.nagle}: a gain of it is a gain of the setup, not of the runtime." if h.nagle else None
@@ -294,6 +294,7 @@ def c11(w, hosts, both, run, path):
             latency_axis(ax)
             ax.set_title(f"smol, host {i}: latency at idle, 25, 50, 75, 90% and burst", loc="left", fontsize=10, color=INK)
             ax.set_xlabel(RATE, fontsize=8.5, color=SOFT)
+        axes[1][0].set_xlim(left=0)   # after both hosts are drawn: the axis is shared, and a limit set earlier cuts off the second
         axes[1][0].set_ylabel("latency, us (log); dashed and hollow: p50", fontsize=8.5, color=SOFT)
     say = [f"{r['pair']}: {r['reading']}." for r in both if re.fullmatch(r"([a-z]+)-final over \1-base", r["pair"])]
     notes = ["Medians and 95% intervals over the runs of each host, as tput_verdict.py prints them. Reading of both hosts together. " + " ".join(say),
