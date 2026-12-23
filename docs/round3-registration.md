@@ -908,3 +908,26 @@ numbers are compared only with each other, never with those of T1.
    $300 for the whole article.
 9. **Commit.** The code comes after this page, in its own reviewed pull request: the stage, the trials file, the two counters, the extra burst point and the pairs. The send and receive loops of the generator and the
    steps of the search do not change. The launched commit is tagged `launch/tput-nagle` and compared with `main`, as in A19.
+
+## Amendment A21: a second reading of the segments, in bursts (2026-12-23, written after the code of A20 was tried on a laptop, before any run of it on a benchmark host)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed has not reviewed it.
+
+**What prompted it.** The code was tried on `echo64r` in a Linux container on a laptop, with ladder rates of 20,000 to 72,000 requests per second. Those figures were read before this note was written:
+
+| data segments per echo, TCP_NODELAY off | four ladder rates | 90% of its own maximum | `burst-common` |
+|---|---|---|---|
+| smol | 2.00 | 1.48 | 1.69 |
+| glommio | 2.00 | 2.00 | 1.57 |
+
+With the setting on, both had 2.00 at every one of these points. One earlier run each of smol and tokio, without
+`burst-common`, had 1.19 and 1.41 in the burst at half of their own maximum. These are single runs on a laptop that was doing other work, so this is no result. It shows that A20 point 6 could say "not shown" at every
+ladder rate while the kernel does merge echoes near the limit and in bursts. In A20 the figure at `burst-common` was printed without a reading.
+
+1. **The reading at the ladder rates (A20, point 6) stays exactly as it is.** It is printed first, also when it says "not shown".
+2. **Second reading, "merging shown in bursts".** The same rule at `burst-common`, where every trial has the same load: the 95% interval of the `-nagle` trial lies wholly under that of its base, on both hosts. It has
+   its own table and its own name. It never replaces the reading at the ladder rates, and it says nothing about steady load.
+3. **No reading at 90%** of a trial's own maximum, or at T1's burst point. The figures there stay printed without a verdict, because the loads differ.
+4. **What it means for the explanation**, said before the data. If merging shows only in bursts, and the printed figures fall near the limit, then the gain in the highest rate can come from merging, but equal
+   steady loads below the limit do not show it. That sentence is then used, and not "merging was shown". If neither reading shows it, this round does not support merging as the explanation.
+
+Trials, runs, pairs, the rule for a win, the outcomes of A20 point 7 and the money stay as they are.
