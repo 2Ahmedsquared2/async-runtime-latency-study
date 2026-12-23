@@ -1,10 +1,11 @@
 //! Open-loop load generator: fixed schedule, latency from the intended send time, lag check.
-use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, run_step as run_step_unlocked, uncorrected_ns, Config, StepResult};
+use async_runtime_latency::loadgen::{intended_offset_ns, lag_ns, lag_ok, requests_of, run_step as run_step_unlocked, thread_split,
+    uncorrected_ns, Config, SentAt, StepResult, StepTimedOut};
 use async_runtime_latency::workloads::hist;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MS: u64 = 1_000_000;
@@ -174,8 +175,11 @@ fn blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag() {
     assert!(hi_c >= hi_u + 50, "samples >= 200 ms: corrected {hi_c}, uncorrected {hi_u}");
     assert!(r.blocked_ns > 0, "the sender never blocked, so this check tested nothing");
     // The blocked time is not lag, but flushing the backlog afterwards at write speed is: it must show.
-    // (With the cumulative subtraction of 3e1466e every later sample was 0.)
-    assert!(r.lag.max() > 100_000, "lag max {} ns after a block", r.lag.max());
+    // (With the cumulative subtraction of 3e1466e every later sample was 0.) One late sample anywhere
+    // would satisfy lag.max(); the call site of lag_ns is pinned by a count (real code 514 and 519,
+    // the cumulative-blocked mutant 12 and 28).
+    assert!(r.lag.count_between(100_000, u64::MAX) >= 100,
+        "lag samples above 100 us: {}", r.lag.count_between(100_000, u64::MAX));
     // The schedule did not move: the last request goes out at its own time, or soon after the backlog is
     // flushed, not hundreds of ms late (a sender that restarts its clock after a block would be).
     let last = intended_offset_ns(r.sent - 1, 500, None);
@@ -379,6 +383,8 @@ fn a_bad_config_is_an_error_not_a_panic() {
         ("zero burst window", Config { burst_window: Some(Duration::ZERO), ..ok() }),
         ("huge burst window", Config { burst_window: Some(Duration::new(18_446_744_073, 709_551_616)), ..ok() }),
         ("too many requests", Config { rate: 10_000_000_000, measure: Duration::from_secs(3600), ..ok() }),
+        ("rate times duration overflows", Config { rate: u64::MAX, warmup: Duration::MAX, ..ok() }),
+        ("measured span of 0 ns", Config { rate: 1_500_000_000, warmup: Duration::ZERO, measure: Duration::from_nanos(1), ..ok() }),
     ];
     for (name, c) in bad {
         let r = std::panic::catch_unwind(|| run_step(addr, &c));
@@ -386,6 +392,249 @@ fn a_bad_config_is_an_error_not_a_panic() {
             Ok(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name}"),
             Ok(Ok(_)) => panic!("{name}: accepted"),
             Err(_) => panic!("{name}: panicked"),
+        }
+    }
+}
+
+/// Server that reads one request and closes: the receiver sees EOF and sets `stop`.
+fn close_after_one_echo_server(msg_len: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                let _ = s.read_exact(&mut buf);
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_receiver_error_with_a_long_gap_returns_without_waiting_one_gap() {
+    // 2 ops/s: the gap between requests is 500 ms. After the first echo the server closes, the
+    // receiver errors, and the sender must see `stop` in its wait, not sit out the rest of the gap.
+    let mut c = Config::new(2, Duration::ZERO, Duration::from_secs(2));
+    c.msg_len = 16;
+    c.conns = 1;
+    c.drain = Duration::from_millis(50);
+    let addr = close_after_one_echo_server(16);
+    let _g = serial(); // before the clock starts: waiting for another test's step is not part of this one
+    let t = Instant::now();
+    let r = run_step_unlocked(addr, &c);
+    let elapsed = t.elapsed();
+    assert!(r.is_err(), "expected a receiver error, got Ok");
+    assert!(elapsed < Duration::from_millis(200),
+        "returned in {} ms; a sender that ignores stop waits one 500 ms gap", elapsed.as_millis());
+}
+
+/// The first `n` CPUs this process may use. None on a smaller machine.
+fn cores(n: usize) -> Option<Vec<usize>> {
+    let ids: Vec<usize> = core_affinity::get_core_ids()?.iter().take(n).map(|c| c.id).collect();
+    if ids.len() < n { println!("skip: needs {n} CPUs, has {}", ids.len()); return None; }
+    Some(ids)
+}
+
+#[test]
+fn generator_cores_are_split_into_senders_and_receivers() {
+    // (cores, connections) -> (senders, receivers, index of the first receiver's core)
+    for (n, conns, want) in [(0, 64, (1, 1, 1)), (1, 64, (1, 1, 1)), (2, 64, (1, 1, 1)), (3, 64, (1, 2, 1)), (4, 64, (2, 2, 2)),
+                             (5, 64, (2, 3, 2)), (6, 64, (3, 3, 3)), (7, 64, (3, 4, 3)), (6, 2, (2, 2, 3)), (6, 1, (1, 1, 3))] {
+        assert_eq!(thread_split(n, conns), want, "{n} cores, {conns} connections");
+    }
+}
+
+#[test]
+fn the_senders_together_walk_every_request_once_and_in_order() {
+    for (senders, conns, total) in [(1, 4, 10), (3, 64, 1_000), (3, 64, 1_024), (3, 5, 13), (2, 2, 7), (3, 64, 2)] {
+        let mut owner = vec![None; total as usize];
+        for s in 0..senders {
+            let mut last = None;
+            for i in requests_of(s, senders, conns, total) {
+                assert!(last < Some(i), "sender {s} goes back from {last:?} to {i}");
+                last = Some(i);
+                assert_eq!(i as usize % conns % senders, s, "request {i} is on a connection of another sender");
+                assert_eq!(owner[i as usize].replace(s), None, "request {i} twice");
+            }
+        }
+        assert!(owner.iter().all(Option::is_some), "a request has no sender: {senders} senders, {conns} connections, {total} requests");
+    }
+}
+
+#[test]
+fn two_connections_never_share_a_cache_line_of_send_times() {
+    let (total, conns) = (10_000u64, 64usize);
+    let at = SentAt::new(total, conns);
+    let (mut line_of, mut slots) = (std::collections::HashMap::new(), std::collections::HashSet::new());
+    for i in 0..total {
+        let p = at.slot(i) as *const AtomicU64 as usize;
+        assert!(slots.insert(p), "request {i} shares its slot");
+        let c = i % conns as u64;
+        assert_eq!(*line_of.entry(p / 128).or_insert(c), c, "connections share a line");
+    }
+    assert!(at.bytes() < total as usize * 8 + conns * 136, "{} bytes", at.bytes());
+}
+
+/// Echo server that writes down the request numbers of each connection in the order they arrive.
+type Arrivals = Arc<Mutex<Vec<Vec<u64>>>>;
+fn recording_echo_server(msg_len: usize) -> (SocketAddr, Arrivals) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let log: Arrivals = Arc::default();
+    let out = log.clone();
+    std::thread::spawn(move || {
+        for (c, s) in l.incoming().enumerate() {
+            let (mut s, log) = (s.unwrap(), log.clone());
+            log.lock().unwrap().push(Vec::new());
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; msg_len];
+                while s.read_exact(&mut buf).is_ok() {
+                    log.lock().unwrap()[c].push(u64::from_le_bytes(buf[..8].try_into().unwrap()));
+                    if s.write_all(&buf).is_err() { break; }
+                }
+            });
+        }
+    });
+    (addr, out)
+}
+
+#[test]
+fn one_and_three_senders_send_the_same_requests_in_the_same_order_exactly_once() {
+    let Some(ids) = cores(6) else { return };
+    let (rate, conns) = (5_000u64, 64usize);
+    for msg_len in [64, 4096] {
+        for n in [2, 6] {
+            let (addr, log) = recording_echo_server(msg_len);
+            let mut c = cfg(rate, 500);
+            (c.conns, c.msg_len, c.cores) = (conns, msg_len, ids[..n].to_vec());
+            let r = run_step(addr, &c).unwrap();
+            let what = format!("{msg_len} bytes, {n} generator cores");
+            assert_eq!((r.sent, r.received), (3_000, 3_000), "{what}");
+            assert_eq!((r.corrected.len(), r.uncorrected.len()), (2_500, 2_500), "{what}");
+            // The connections are accepted in the order they were made, so list `k` is connection `k`.
+            for (k, got) in log.lock().unwrap().iter().enumerate() {
+                let want: Vec<u64> = (k as u64..3_000).step_by(conns).collect();
+                assert_eq!(*got, want, "{what}, connection {k}");
+            }
+            // Each sender keeps the schedule of the whole step, not one of its own: it does not finish early.
+            assert!(r.last_send_ns >= intended_offset_ns(2_999, rate, None), "{what}: last send at {} ns", r.last_send_ns);
+        }
+    }
+}
+
+#[test]
+fn the_merged_lag_has_one_sample_per_measured_request_or_per_sender_and_window() {
+    let Some(ids) = cores(6) else { return };
+    let mut c = cfg(5_000, 500);
+    (c.conns, c.cores) = (64, ids);
+    let r = run_step(echo_server(64, None), &c).unwrap();
+    assert_eq!(r.lag.len(), 2_500, "one per measured request");
+    assert_eq!(r.window_write.len(), 0);
+    c.burst_window = Some(Duration::from_millis(10));
+    let r = run_step(echo_server(64, None), &c).unwrap();
+    assert_eq!(r.lag.len(), 3 * 50, "one per sender and measured window");
+    assert_eq!(r.window_write.len(), 3 * 50, "one per sender and measured window");
+}
+
+#[test]
+fn blocked_time_of_every_sender_is_counted() {
+    // Both senders fill their socket while the server is frozen for 600 ms, so the sum is more than one could wait.
+    let Some(ids) = cores(4) else { return };
+    let mut c = cfg(2_000, 900);
+    (c.conns, c.msg_len, c.cores) = (2, 65536, ids);
+    let _g = serial(); // the stall clock starts with the server
+    let r = run_step_unlocked(echo_server(65536, Some((Duration::from_millis(200), Duration::from_millis(600)))), &c).unwrap();
+    assert_eq!(r.sent, r.received);
+    assert!(r.blocked_ns > 700 * MS, "blocked {} ms in all", r.blocked_ns / MS);
+}
+
+/// Answers request 0 with its own echo and, too early, those of `early`; never answers `early` or `never` again.
+/// The receiver then holds an echo whose request is not sent yet, and spins until it is.
+fn early_echo_server(early: u64, never: Option<u64>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_nodelay(true).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16];
+                while s.read_exact(&mut buf).is_ok() {
+                    let i = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                    if i == early || Some(i) == never { continue; }
+                    if s.write_all(&buf).is_err() { break; }
+                    if i == 0 {
+                        buf[..8].copy_from_slice(&early.to_le_bytes());
+                        if s.write_all(&buf).is_err() { break; }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn receiver_load_counts_work_and_not_waiting_in_poll() {
+    let Some(ids) = cores(4) else { return };
+    let step = |addr, rate, measure_ms, conns, n: usize| {
+        let mut c = Config::new(rate, Duration::ZERO, Duration::from_millis(measure_ms));
+        (c.conns, c.msg_len, c.cores, c.drain) = (conns, 16, ids[..n].to_vec(), Duration::from_secs(1));
+        run_step(addr, &c).unwrap().recv_busy
+    };
+    // Four requests in a second: the receiver waits in poll nearly all the time.
+    let idle = step(echo_server(16, None), 4, 1_000, 1, 2);
+    assert!(idle < 0.05, "waiting in poll counted as busy: {idle}");
+    // Requests at 0 and 500 ms, both answered at 0: the receiver spins from 0 to 500 ms, and is then done.
+    let busy = step(early_echo_server(1, None), 2, 1_000, 1, 2);
+    assert!((0.8..=1.0).contains(&busy), "a receiver that never waits: {busy}");
+    // Two receivers, and only that of connection 0 (requests 0 and 2) spins: the busiest one is reported.
+    let one = step(early_echo_server(2, None), 4, 1_000, 2, 4);
+    assert!((0.8..=1.0).contains(&one), "the busiest of two receivers: {one}");
+    // Requests at 0, 250 and 500 ms; it spins to 500 ms, the schedule ends at 750 ms, and it waits for the lost
+    // request 1 until 1,500 ms or later. The window ends with the schedule: about 0.67, and 0.33 with the drain in it.
+    let lost = step(early_echo_server(2, Some(1)), 4, 750, 1, 2);
+    assert!((0.55..=0.75).contains(&lost), "the drain is in the window: {lost}");
+}
+
+#[test]
+fn a_step_that_times_out_still_reports_receiver_load() {
+    // The server never answers, 1 MB messages fill the socket, and the sender is blocked past the drain time.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = Config::new(1_000, Duration::ZERO, Duration::from_millis(100));
+    (c.msg_len, c.drain) = (1 << 20, Duration::from_millis(100));
+    let e = run_step(l.local_addr().unwrap(), &c).err().expect("a step that cannot finish");
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    let t = e.get_ref().and_then(|e| e.downcast_ref::<StepTimedOut>()).expect("the receiver load");
+    assert!(t.recv_busy < 0.2, "it only waited: {}", t.recv_busy);
+}
+
+/// The generator as the throughput runs use it: 64 pinned connections, 64 B and 4 KiB, against an echo on a core of its own.
+/// Ignored: `scripts/loadgen_overhead.sh` sets the two variables, runs it and prints the table.
+#[test]
+#[ignore]
+fn generator_overhead() {
+    let list = |k: &str| -> Vec<usize> { std::env::var(k).expect(k).split(',').map(|c| c.parse().unwrap()).collect() };
+    let (echo, gen) = (list("ARL_TPUT_SERVER_CPU")[0], list("ARL_TPUT_GEN_CPUS"));
+    let pin = |id| assert!(core_affinity::set_for_current(core_affinity::CoreId { id }), "core {id}");
+    println!("bytes  load  offered_per_s  achieved_per_s  corr_p50_ns  corr_p99_ns  lag_p99_ns  recv_busy  gen_cpu_ns_per_op");
+    for len in [64, 4096] {
+        pin(echo); // the echo's threads inherit this core, then this thread leaves it
+        let addr = echo_server(len, None);
+        pin(gen[gen.len() - 1]);
+        for (load, rate) in [("idle", 1_000u64), ("mid", 50_000), ("high", 100_000), ("peak", 200_000), ("burst", 50_000)] {
+            let mut c = Config::new(rate, Duration::from_millis(500), Duration::from_secs(3));
+            (c.msg_len, c.conns, c.cores) = (len, 64, gen.clone());
+            if load == "burst" { c.burst_window = Some(Duration::from_millis(10)); }
+            match run_step(addr, &c) {
+                Ok(r) => println!("{len}  {load}  {rate}  {:.0}  {}  {}  {}  {:.2}  {}", r.achieved_rate, r.corrected.value_at_quantile(0.5),
+                    r.corrected.value_at_quantile(0.99), r.lag.value_at_quantile(0.99), r.recv_busy, r.gen_cpu_ns / r.received.max(1)),
+                Err(e) => println!("{len}  {load}  {rate}  the echo did not keep up: {e}"),
+            }
         }
     }
 }

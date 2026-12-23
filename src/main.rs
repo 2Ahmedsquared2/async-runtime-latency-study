@@ -1,7 +1,7 @@
 //! Async runtime latency harness. One process run = one (runtime, workload) cell.
 //! Usage: async-runtime-latency <runtime> <workload> <warmup_s> <measure_s> <out.json>
 //! runtimes: glommio-knob, monoio-knob, compio-knob, busypoll (no-runtime control; ARL_KNOBS), floor (no-runtime measurement floor; FLOOR_CORE, default 1, core 0 refused), tokio-mt, tokio-ct, tokio-knob, tokio-tuned (TUNED_UC=u1..u6, frozen config), smol, smol-knob, mini (staged own runtime; MINI_STEP, MINI_CORE), mini-knob (copy of mini, one switch per mechanism; ARL_KNOBS; build with --features mini-knob), ours (own thread-per-core busy-poll; core from OURS_CORE, default 1, core 0 refused; no echo/fanout64/uneven yet)
-//! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven
+//! workloads: wake, spawn, timer100us, timer1ms, echo64, echo4k, fanout64, uneven, echo64r, echo4kr
 use async_runtime_latency::tpc;
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -172,6 +172,12 @@ fn main() {
     }.unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     async_runtime_latency::placement::remember_start_cpus();
     let a: Vec<String> = std::env::args().collect();
+    // Throughput workloads print one JSON line on stdout and take their times from ARL_TPUT_*, not from argv.
+    if a.len() >= 3 && matches!(a[2].as_str(), "echo64r" | "echo4kr") {
+        if a.len() != 3 { eprintln!("usage: <runtime> echo64r|echo4kr"); std::process::exit(2); }
+        refuse_unknown_env();
+        std::process::exit(async_runtime_latency::tput::run(&a[1], &a[2]));
+    }
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
@@ -537,8 +543,9 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 10] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
-        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS"];
+    const KNOWN: [&str; 15] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+        "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS",
+        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TRIAL"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
         if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }

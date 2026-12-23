@@ -1,0 +1,20 @@
+# T1 throughput trials: name|binary|runtime|ENV=VAL;ENV2=VAL2
+# T0 trials, plus the latency finals of configs/comparison/trials and mini-knob (A12, A13).
+# rt2 and uring-base are not in this wave (A13). One binary, built on the host with --features mini-knob.
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-final|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+smol-base|target/release/async-runtime-latency|smol|
+smol-twin|target/release/async-runtime-latency|smol|
+smol-final|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+monoio-base|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-twin|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-final|target/release/async-runtime-latency|monoio|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-twin|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-final|target/release/async-runtime-latency|glommio|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+compio-base|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-twin|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-final|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":256,"pin_core":3}
+mini-knob|target/release/async-runtime-latency|mini-knob|ARL_KNOBS={}
+null|target/release/async-runtime-latency|null|

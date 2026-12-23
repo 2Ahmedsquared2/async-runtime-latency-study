@@ -1,0 +1,14 @@
+# T0 throughput trials: name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Base and twin of tokio, smol, monoio, glommio, compio, plus the null server (A12, A13).
+# rt2 and uring-base are not in this wave (A13). One binary, built on the host with --features mini-knob.
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+smol-base|target/release/async-runtime-latency|smol|
+smol-twin|target/release/async-runtime-latency|smol|
+monoio-base|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-twin|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-twin|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+compio-base|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-twin|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+null|target/release/async-runtime-latency|null|

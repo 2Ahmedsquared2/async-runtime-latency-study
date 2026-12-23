@@ -1,0 +1,835 @@
+"""Throughput scorer (scripts/tput_verdict.py): A12/A13 labels from TputRecord lines of one host."""
+import itertools, json, os, re, subprocess, sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPT = os.path.join(ROOT, "scripts", "tput_verdict.py")
+FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
+
+
+def run(*args):
+    """The T1 fixtures hold tokio and smol only, so they get their own trials file; --t0 and --cal read the real one."""
+    if not {"--t0", "--cal", "--trials"} & set(args):
+        args = (*args, "--trials", fixture("t1.trials"))
+    return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
+
+
+def fixture(name):
+    return os.path.join(FIX, name)
+
+
+def test_script_imports_round2_stats():
+    src = open(SCRIPT).read()
+    assert "from round2_verdict import" in src or "import round2_verdict" in src, src[:400]
+    for name in ("holm", "perm_p", "boot_ci"):
+        assert name in src, name
+
+
+def test_twins_give_no_verdict():
+    o = run(fixture("twins.jsonl"))
+    assert o.returncode == 0, o.stderr
+    text = o.stdout
+    assert "floor" in text.lower(), text
+    # The twin against its base sets the floor and is not a claim.
+    twin_lines = [ln for ln in text.splitlines() if "tokio-aa" in ln and "tokio-base" in ln]
+    assert twin_lines, text
+    for ln in twin_lines:
+        assert "win" not in ln.lower() or "twin" in ln.lower() or "floor" in ln.lower(), ln
+        assert "could not tell" not in ln, ln
+
+
+def test_factor_2_3_with_interval_below_2_prints_measured_factor():
+    o = run(fixture("factor_2_3.jsonl"))
+    assert o.returncode == 0, o.stderr
+    text = o.stdout
+    assert "2.30x" in text, text
+    # One host never prints the registered "2x" claim, whatever its low end: that needs both hosts.
+    claim_lines = [ln for ln in text.splitlines() if "tokio-final" in ln and "tokio-base" in ln]
+    assert claim_lines, text
+    joined = "\n".join(claim_lines)
+    assert "2.30x" in joined, joined
+    assert " 2x" not in joined and not joined.strip().endswith("2x"), joined
+
+
+def test_dropped_run_is_counted():
+    o = run(fixture("dropped.jsonl"))
+    assert o.returncode == 0, o.stderr
+    text = o.stdout.lower()
+    assert "dropped" in text, o.stdout
+    assert "1" in text, o.stdout
+
+
+def test_a_null_server_near_the_runtimes_is_information_not_a_veto():
+    o = run(fixture("headroom_fail.jsonl"))
+    assert o.returncode == 0, o.stderr
+    assert "not a result" not in o.stdout and "| tokio-final over tokio-base |" in o.stdout, o.stdout
+    assert re.search(r"Null server: [\d,]+ ops/s, 0\.65 times the fastest runtime \(tokio-final, [\d,]+ ops/s\); information only", o.stdout), o.stdout
+
+
+def test_a_host_without_null_runs_is_still_scored(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(gen_invalid=r["trial"] == "null"))).stdout
+    assert "Null server: no usable runs" in o and "tokio-final ahead" in o, o
+
+
+def test_malformed_line_names_the_line_without_traceback():
+    o = run(fixture("malformed.jsonl"))
+    assert o.returncode != 0, o.stdout
+    err = o.stderr + o.stdout
+    assert "Traceback" not in err, err
+    assert "2" in err, err
+    assert "malformed" in err.lower() or "line" in err.lower() or ":2" in err, err
+
+
+def test_fixed_seed_repeats_the_same_output():
+    a = run(fixture("t1_host0.jsonl"))
+    b = run(fixture("t1_host0.jsonl"))
+    assert a.returncode == 0, a.stderr
+    assert a.stdout == b.stdout
+    assert a.stdout, a.stderr
+
+
+def test_t0_prints_ladder_and_no_verdict():
+    o = run(fixture("t0.jsonl"), "--t0")
+    assert o.returncode == 0, o.stderr
+    text = o.stdout
+    # lowest base MST is tokio at about 8000; ladder is 25, 50, 75, 90% of that
+    for pct in ("25", "50", "75", "90"):
+        assert pct in text, text
+    assert "2000" in text or "2,000" in text or "1999" in text or "2001" in text, text
+    low = text.lower()
+    assert "could not tell" not in low, text
+    assert re.search(r"\bwin\b", low) is None, text
+
+
+def test_t1_prints_curve_ladder_coarse_mst100us_and_holm():
+    o = run(fixture("t1_host0.jsonl"))
+    assert o.returncode == 0, o.stderr
+    text = o.stdout
+    low = text.lower()
+    assert "p50" in low and "p75" in low and "p99" in low, text
+    assert "cpu" in low, text
+    assert "coarse" in low, text
+    assert "mst100" in low.replace(" ", ""), text
+    assert "holm" in low, text
+    assert "echo64r" in low, text
+
+
+def test_two_hosts_keep_a_win_only_when_both_agree():
+    one = run(fixture("t1_host0.jsonl"))
+    two = run(fixture("t1_host0.jsonl"), fixture("t1_host1.jsonl"))
+    assert one.returncode == 0, one.stderr
+    assert two.returncode == 0, two.stderr
+    # Hosts are never pooled: both host reports stay visible.
+    assert "host-0" in two.stdout or "host 0" in two.stdout.lower() or "t1_host0" in two.stdout, two.stdout
+    assert "host-1" in two.stdout or "host 1" in two.stdout.lower() or "t1_host1" in two.stdout, two.stdout
+    # tokio-final wins on host-0 and not on host-1, so the combined reading is not a win.
+    comb = two.stdout.lower()
+    assert "could not tell" in comb or "disagree" in comb, two.stdout
+
+
+def test_format_factor_rule():
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import tput_verdict as t
+    assert t.format_factor(2.3, 1.9) == "2.30x"
+    assert t.format_factor(2.3, 1.999) == "2.30x"
+    assert t.format_factor(2.3, 2.0) == '2.30x ("2x")'
+    assert t.format_factor(3.456, 3.1) == '3.46x ("2x")'
+    assert t.format_factor(1.2, 1.1) == "1.20x"
+
+
+copies = itertools.count(1)
+
+
+def as_another_host(rows):
+    """Two hosts share no record, so each copy of a fixture gets its own closed_ops_s, which the scorer does not read."""
+    k = next(copies)
+    for r in rows:
+        r["closed_ops_s"] += k / 1000
+    return rows
+
+
+def rewrite(tmp_path, name, change, src="t1_host0.jsonl"):
+    rows = as_another_host([json.loads(ln) for ln in open(fixture(src))])
+    for r in rows:
+        change(r)
+    p = tmp_path / name
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return str(p)
+
+
+def pair_line(text, a, b):
+    """The line of that pair in the both-hosts table, which is printed last."""
+    return [ln for ln in text.splitlines() if f"| {a} over {b} |" in ln][-1]
+
+
+def test_twin_name_of_the_trials_file_sets_the_floor(tmp_path):
+    def twin(r):
+        r["trial"] = r["trial"].replace("-aa", "-twin")
+    a = run(fixture("t1_host0.jsonl")).stdout
+    b = run(rewrite(tmp_path, "h.jsonl", twin)).stdout
+    assert "tokio-twin over tokio-base" in b and "Floor used: none" not in b, b
+    assert pair_line(a, "tokio-final", "tokio-base").endswith("tokio-final ahead |"), a
+    assert pair_line(b, "tokio-final", "tokio-base").endswith("tokio-final ahead |"), b
+
+
+def test_no_twin_means_no_claim(tmp_path):
+    p = rewrite(tmp_path, "h.jsonl", lambda r: r.update(trial=r["trial"].replace("smol-aa", "smol-other")))
+    o = run(p).stdout
+    assert "Floor used: none" in o, o
+    assert " ahead" not in o, o
+
+
+def test_two_agreeing_hosts_give_the_win(tmp_path):
+    o = run(fixture("t1_host0.jsonl"), rewrite(tmp_path, "h1.jsonl", lambda r: None)).stdout
+    assert "tokio-final: win, " in pair_line(o, "tokio-final", "tokio-base"), o
+    assert "could not tell" in pair_line(o, "tokio-base", "smol-base") or "smol-base: small win" in pair_line(o, "tokio-base", "smol-base"), o
+
+
+def test_more_server_cpu_is_scaling_not_a_win(tmp_path):
+    def burn(r):
+        if r["trial"] == "tokio-final":
+            for p in r["points"]:
+                p["server_cpu_ms"] *= 2
+    o = run(rewrite(tmp_path, "h0.jsonl", burn), rewrite(tmp_path, "h1.jsonl", burn)).stdout
+    line = pair_line(o, "tokio-final", "tokio-base")
+    assert "scaling, not a speed-up" in line and "win" not in line, line
+
+
+def test_the_slower_side_is_named_when_the_final_loses(tmp_path):
+    def slow(r):
+        if r["trial"] == "tokio-final":
+            r["mst1ms"] /= 5
+    o = run(rewrite(tmp_path, "h0.jsonl", slow), rewrite(tmp_path, "h1.jsonl", slow)).stdout
+    assert "tokio-base: win" in pair_line(o, "tokio-final", "tokio-base"), o
+
+
+def test_run_where_no_rate_passed_is_named_not_a_crash(tmp_path):
+    seen = []
+
+    def zero(r):
+        if r["trial"] == "smol-final" and not seen:
+            seen.append(1)
+            r["mst1ms"] = 0.0
+    o = run(rewrite(tmp_path, "h.jsonl", zero))
+    assert o.returncode == 0, o.stderr
+    assert "No rate passed in at least one run, so not tested: smol-final" in o.stdout, o.stdout
+
+
+def test_same_file_twice_is_refused():
+    o = run(fixture("t1_host0.jsonl"), fixture("t1_host0.jsonl"))
+    assert o.returncode != 0 and "same file" in o.stderr, o.stderr
+
+
+NEVER = 18446744073709551615
+
+
+def lose(name, p99, lost=7):
+    """Change for rewrite(): tokio-base loses requests at that point in every run."""
+    def change(r):
+        if r["trial"] == "tokio-base":
+            for p in r["points"]:
+                if p["name"] == name:
+                    p.update(p50=p99, p75=p99, p99=p99, lost=lost)
+    return change
+
+
+def point_line(text, trial, name):
+    return next(ln for ln in text.splitlines() if ln.startswith(f"| {trial} | {name} |"))
+
+
+def test_lost_requests_are_printed_and_the_latency_is_marked_a_lower_bound(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", lose("c50", 50_000))).stdout
+    line = point_line(o, "tokio-base", "c50")
+    assert "| 70 in 10 of 10 runs |" in line and line.count(">= 50.0") == 3, line
+    clean = point_line(o, "tokio-base", "c25")
+    assert "| 0 |" in clean and ">=" not in clean, clean
+
+
+def test_a_point_the_server_never_kept_up_with_prints_no_latency(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", lose("c50", NEVER)))
+    assert o.returncode == 0, o.stderr
+    line = point_line(o.stdout, "tokio-base", "c50")
+    assert line.count("| no figure ") == 3 and "18446744073709" not in o.stdout.replace(",", ""), line
+
+
+def test_a_point_with_lost_requests_does_not_count_for_mst100us(tmp_path):
+    def coarse(p):
+        return next(ln for ln in run(p).stdout.splitlines() if ln.startswith("- tokio-base: "))
+    assert "- tokio-base: 5,000 ops/s" in coarse(fixture("t1_host0.jsonl"))
+    lost = rewrite(tmp_path, "h.jsonl", lambda r: (lose("c50", 50_000)(r), lose("ladder2", 50_000)(r)))
+    assert "- tokio-base: 2,500 ops/s" in coarse(lost)
+
+
+def test_lost_mst_capped_and_gen_limited_are_required(tmp_path):
+    for name, drop in (("lost", lambda r: [p.pop("lost") for p in r["points"]]), ("mst_capped", lambda r: r.pop("mst_capped")),
+                       ("gen_limited", lambda r: r.pop("gen_limited"))):
+        o = run(rewrite(tmp_path, "h.jsonl", drop))
+        assert o.returncode != 0 and f"missing {name}" in o.stderr, o.stderr
+
+
+def cap(trial, runs=10, field="mst_capped"):
+    """Change for rewrite(): the first runs of that trial have a lower bound for MST1ms."""
+    seen = []
+
+    def change(r):
+        if r["trial"] == trial and len(seen) < runs:
+            seen.append(1)
+            r[field] = True
+    return change
+
+
+def test_a_pair_with_a_capped_run_is_not_a_win(tmp_path):
+    # smol-final is capped in one run and tokio-final over it was a win.
+    clean = run(fixture("t1_host0.jsonl"), rewrite(tmp_path, "h0.jsonl", lambda r: None)).stdout
+    assert "tokio-final: win" in pair_line(clean, "tokio-final", "smol-final"), clean
+    o = run(rewrite(tmp_path, "h1.jsonl", cap("smol-final", 1)), rewrite(tmp_path, "h2.jsonl", lambda r: None)).stdout
+    assert "Capped runs (every step of the search range passed, so MST1ms is only a lower bound): smol-final 1 of 10" in o, o
+    lines = [ln for ln in o.splitlines() if ln.startswith("| tokio-final over smol-final |")]
+    assert "could not tell (capped runs: smol-final)" in lines[0], lines
+    assert "could not tell (capped runs: smol-final)" in lines[-1] and "win" not in lines[-1], lines
+    assert "tokio-final: win" in pair_line(o, "tokio-final", "tokio-base"), o
+
+
+def test_generator_limited_runs_are_read_like_capped_ones(tmp_path):
+    gen = "gen_limited"
+    o = run(rewrite(tmp_path, "h1.jsonl", cap("smol-final", 1, gen)), rewrite(tmp_path, "h2.jsonl", cap("smol-final", 2))).stdout
+    assert "Generator-limited runs (the load generator ended the search, so MST1ms is only a lower bound): smol-final 1 of 10" in o, o
+    lines = [ln for ln in o.splitlines() if ln.startswith("| tokio-final over smol-final |")]
+    assert "could not tell (generator-limited runs: smol-final)" in lines[0], lines
+    assert "could not tell (capped runs: smol-final)" in lines[1], lines
+    assert "could not tell (capped runs: smol-final; generator-limited runs: smol-final)" in lines[-1], lines
+    assert "tokio-final: win" in pair_line(o, "tokio-final", "tokio-base"), o
+    o = run(rewrite(tmp_path, "h.jsonl", cap("smol-aa", 1, gen))).stdout
+    assert "Twin floor, smol-aa over smol-base: generator-limited runs, so the floor may be too low" in o, o
+    assert "Floor used: none" in o and " ahead |" not in o, o
+
+
+def test_a_capped_trial_in_the_null_ratio_is_named_and_voids_nothing(tmp_path):
+    for trial in ("null", "tokio-final", "smol-base"):
+        o = run(rewrite(tmp_path, "h.jsonl", cap(trial))).stdout
+        assert f"The ratio is not exact: capped runs: {trial}" in o and "not a result" not in o, o
+    assert "The ratio is not exact" not in run(fixture("t1_host0.jsonl")).stdout
+
+
+def test_capped_twin_is_named_beside_the_floor(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", cap("smol-aa", 1))).stdout
+    assert "Twin floor, smol-aa over smol-base: capped runs, so the floor may be too low" in o, o
+
+
+def test_t0_prints_no_ladder_when_any_base_has_a_lower_bound(tmp_path):
+    # tokio-base is the lowest; monoio-base, the highest, may be anywhere above its figure, so the rule takes all five.
+    for trial in ("tokio-base", "monoio-base"):
+        for field, kind in (("mst_capped", "capped"), ("gen_limited", "generator-limited")):
+            o = run(rewrite(tmp_path, "h.jsonl", cap(trial, 1, field), "t0.jsonl"), "--t0").stdout
+            assert f"No ladder: the lowest base is uncertain ({kind} runs: {trial})" in o and "echo64r|" not in o, o
+    for trial in ("null", "tokio-aa"):
+        assert "echo64r|" in run(rewrite(tmp_path, "h.jsonl", cap(trial), "t0.jsonl"), "--t0").stdout
+
+
+def test_cpu_of_the_highest_passed_step_stands_beside_the_mst(tmp_path):
+    def steps(r):
+        if r["trial"] == "tokio-base":
+            low = {**r["steps"][0], "offered_rate": 4000, "server_cpu_ms": 1111, "gen_cpu_ms": 555, "ops_per_cpu_s": 7000.0}
+            best = {**low, "offered_rate": 8000, "server_cpu_ms": 2222, "gen_cpu_ms": 1333, "ops_per_cpu_s": 9000.0}
+            fail = {**low, "offered_rate": 9000, "passed": False, "server_cpu_ms": 2999}
+            r["steps"] = [low, best, fail]
+        if r["trial"] == "smol-base":
+            r["steps"][0]["passed"] = False
+    for src, mode in (("t0.jsonl", ["--t0"]), ("t1_host0.jsonl", [])):
+        o = run(rewrite(tmp_path, "h.jsonl", steps, src), *mode)
+        assert o.returncode == 0, o.stderr
+        rows = [ln for ln in o.stdout.splitlines() if ln.startswith("| tokio-base |") or ln.startswith("| smol-base |")]
+        assert rows[0].endswith("| 2,222 | 1,333 | 9,000 |"), rows[0]
+        assert next(ln for ln in rows if "smol" in ln).endswith("| - | - | - |"), rows
+
+
+def test_step_cpu_is_required(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r["steps"][0].pop("server_cpu_ms"), "t0.jsonl"), "--t0")
+    assert o.returncode != 0 and "missing server_cpu_ms" in o.stderr, o.stderr
+
+
+def test_a_trial_with_missing_runs_is_named(tmp_path):
+    rows = open(fixture("t1_host0.jsonl")).read().splitlines(True)
+    gone = [ln for ln in rows if '"trial":"smol-final"' in ln][:2]
+    p = tmp_path / "h.jsonl"
+    p.write_text("".join(ln for ln in rows if ln not in gone))
+    want = "Missing runs (10 expected a trial): "
+    assert want + "smol-final 8" in run(str(p)).stdout
+    assert "Missing runs" not in run(fixture("t1_host0.jsonl")).stdout
+    # A dropped run left a record, so it is not missing.
+    assert "Missing runs" not in run(rewrite(tmp_path, "g.jsonl", lambda r: r.update(gen_invalid=r["trial"] == "smol-final"))).stdout
+
+
+def test_a_capped_twin_leaves_no_floor_and_no_claim(tmp_path):
+    o = run(rewrite(tmp_path, "h.jsonl", cap("smol-aa", 1))).stdout
+    assert "Floor used: none" in o and " ahead |" not in o, o
+
+
+def test_mst100us_needs_the_achieved_rate_too(tmp_path):
+    def short(r):
+        if r["trial"] == "tokio-base":
+            for p in r["points"]:
+                p["p99"], p["achieved"] = 50_000, 0.98 * p["offered"]
+    o = run(rewrite(tmp_path, "h.jsonl", short)).stdout
+    assert "- tokio-base: no point passed" in o, o
+
+
+def cal_file(tmp_path, change=lambda r: r, name="cal.jsonl"):
+    """One run of each T0 trial on both workloads, twins named as in configs/throughput. change returns None to leave a run out."""
+    rows, seen = [json.loads(ln) for ln in open(fixture("t0.jsonl"))], set()
+    first = [r for r in rows if not (r["trial"] in seen or seen.add(r["trial"]))]
+    out = [change({**r, "workload": w, "trial": r["trial"].replace("-aa", "-twin")}) for w in ("echo64r", "echo4kr") for r in first]
+    p = tmp_path / name
+    p.write_text("".join(json.dumps(r) + "\n" for r in out if r))
+    return str(p)
+
+
+def flag(field, *trials, workload="echo4kr"):
+    return lambda r: {**r, field: True} if r["trial"] in trials and r["workload"] == workload else r
+
+
+def cal(path):
+    o = run(path, "--cal")
+    assert o.returncode == 0, o.stderr
+    return o.stdout
+
+
+def test_calibration_passes_and_sets_nothing(tmp_path):
+    o = cal(cal_file(tmp_path))
+    assert "echo64r: PASS" in o and "echo4kr: PASS" in o and "Calibration: PASS" in o and "FAIL" not in o, o
+    assert "| tokio-base | 8,000 | 2,400 | 1,500 | 9,950 | ok |" in o, o
+    assert not re.search(r"ladder|floor|\bwin\b|could not tell", o, re.I) and "echo64r|" not in o, o
+
+
+def test_calibration_allows_one_limited_base_and_not_two(tmp_path):
+    o = cal(cal_file(tmp_path, flag("gen_limited", "smol-base")))
+    assert "echo4kr: PASS" in o and "Calibration: PASS" in o and "| 1,500 | 12,438 | generator-limited |" in o, o
+    o = cal(cal_file(tmp_path, lambda r: flag("mst_capped", "tokio-base")(flag("gen_limited", "smol-base")(r))))
+    assert "echo64r: PASS" in o and "Calibration: FAIL" in o, o
+    assert "echo4kr: FAIL: 3 of the 5 bases are usable, needs 4 (tokio-base: capped, smol-base: generator-limited)" in o, o
+
+
+def test_calibration_needs_the_null_server_and_not_the_twins(tmp_path):
+    o = cal(cal_file(tmp_path, flag("mst_capped", "null")))
+    assert "echo4kr: FAIL: null: capped" in o and "Calibration: FAIL" in o, o
+    o = cal(cal_file(tmp_path, lambda r: flag("mst_capped", "smol-twin")(flag("gen_limited", "smol-twin")(r))))
+    assert "Calibration: PASS" in o and "| capped, generator-limited |" in o, o
+
+
+def test_calibration_reports_what_is_missing(tmp_path):
+    o = cal(cal_file(tmp_path, lambda r: None if r["trial"] in ("null", "tokio-twin") and r["workload"] == "echo4kr" else r))
+    assert "echo4kr: FAIL: null: missing" in o and "| null | - | - | - | - | missing |" in o and "| tokio-twin | - | - | - | - | missing |" in o, o
+    o = cal(cal_file(tmp_path, lambda r: r if r["workload"] == "echo64r" else None))
+    assert "echo64r: PASS" in o and "echo4kr: FAIL: null: missing; 0 of the 5 bases" in o and "Calibration: FAIL" in o, o
+
+
+def test_calibration_run_where_no_rate_passed_is_not_usable(tmp_path):
+    def zero(*trials):
+        return lambda r: {**r, "mst1ms": 0.0} if r["trial"] in trials and r["workload"] == "echo4kr" else r
+    o = cal(cal_file(tmp_path, zero("null")))
+    assert "echo64r: PASS" in o and "echo4kr: FAIL: null: no rate passed" in o and "Calibration: FAIL" in o, o
+    o = cal(cal_file(tmp_path, zero("smol-base")))
+    assert "| no rate passed |" in o and "Calibration: PASS" in o, o
+    o = cal(cal_file(tmp_path, zero("smol-base", "tokio-base")))
+    assert "echo4kr: FAIL: 3 of the 5 bases are usable, needs 4 (tokio-base: no rate passed, smol-base: no rate passed)" in o, o
+    o = cal(cal_file(tmp_path, lambda r: flag("gen_limited", "null")(zero("null")(r))))
+    assert "echo4kr: FAIL: null: generator-limited, no rate passed" in o, o
+
+
+def test_calibration_takes_one_host_and_not_t0():
+    assert run(fixture("t0.jsonl"), fixture("t1_host0.jsonl"), "--cal").returncode == 2
+    assert run(fixture("t0.jsonl"), "--cal", "--t0").returncode == 2
+
+
+def test_the_order_of_the_lines_changes_nothing(tmp_path):
+    # Each host runs its trials in its own shuffled order, so the order in the file must not name or turn round a pair.
+    import random
+    def report(name, src, seed):
+        rows = as_another_host([json.loads(ln) for ln in open(fixture(src))])
+        if seed:
+            random.Random(seed).shuffle(rows)
+        p = tmp_path / name
+        p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(p)
+    def both(seed):
+        return run(report("h0.jsonl", "t1_host0.jsonl", None), report("h1.jsonl", "t1_host0.jsonl", seed)).stdout
+    plain = both(None)
+    assert "| tokio-final over smol-final |" in plain and "tokio-final: win" in pair_line(plain, "tokio-final", "smol-final"), plain
+    for seed in (1, 2, 3):
+        assert both(seed) == plain
+
+
+def without(tmp_path, *trials, src="t1_host0.jsonl", runs=99, name="h.jsonl"):
+    """The fixture with no lines of those trials, and at most that many of each other one."""
+    left, out = {}, []
+    for r in as_another_host([json.loads(ln) for ln in open(fixture(src))]):
+        t = r["trial"]
+        left[t] = left.get(t, 0) + 1
+        if t not in trials and left[t] <= runs:
+            out.append(json.dumps(r) + "\n")
+    p = tmp_path / name
+    p.write_text("".join(out))
+    return str(p)
+
+
+def test_an_absent_base_or_twin_is_named_and_leaves_no_floor(tmp_path):
+    for gone, named in ((("smol-base", "smol-aa"), "smol-base 0, smol-twin 0"), (("smol-aa",), "smol-twin 0"), (("smol-base",), "smol-base 0")):
+        o = run(without(tmp_path, *gone)).stdout
+        assert f"Missing runs (10 expected a trial): {named}\n" in o, o
+        assert "Floor used: none" in o and " ahead" not in o, o
+    o = run(without(tmp_path, "smol-final")).stdout
+    assert "Missing runs (10 expected a trial): smol-final 0\n" in o and "tokio-final ahead" in o, o
+
+
+def test_trials_all_short_by_the_same_number_are_named(tmp_path):
+    o = run(without(tmp_path, runs=8)).stdout
+    assert "Missing runs (10 expected a trial): tokio-base 8, tokio-aa 8, tokio-final 8, smol-base 8, smol-aa 8, smol-final 8, null 8" in o, o
+    o = run(without(tmp_path, runs=4, src="t0.jsonl"), "--t0").stdout
+    assert "Missing runs (5 expected a trial): tokio-base 4, " in o and "null 4" in o, o
+
+
+def test_the_expected_trials_come_from_the_registered_files(tmp_path):
+    trials = os.path.join(ROOT, "configs", "throughput", "t1.trials")
+    default = subprocess.run([sys.executable, SCRIPT, fixture("t1_host0.jsonl")], capture_output=True, text=True, cwd=str(tmp_path)).stdout
+    assert default == run(fixture("t1_host0.jsonl"), "--trials", trials).stdout
+    assert "monoio-base 0, monoio-twin 0, monoio-final 0" in default and "mini-knob 0" in default and "Floor used: none" in default, default
+    assert "Missing runs" not in run(fixture("t0.jsonl"), "--t0").stdout
+    o = run(without(tmp_path, "compio-base", "compio-aa", src="t0.jsonl"), "--t0").stdout
+    assert "compio-base 0, compio-twin 0" in o and "Floor used: none" in o, o
+
+
+def test_an_unreadable_trials_file_is_an_error():
+    o = run(fixture("t1_host0.jsonl"), "--trials", "nowhere")
+    assert o.returncode == 1 and "nowhere" in o.stderr and "Traceback" not in o.stderr, o.stderr
+
+
+def test_a_win_prints_the_measured_factor_and_2x_beside_it(tmp_path):
+    def times(k):
+        return lambda r: r.update(mst1ms=r["mst1ms"] * k) if r["trial"] == "tokio-final" else None
+    # tokio-final is about 2.3 times tokio-base in the fixture.
+    for k, shape in ((1.5, r"tokio-final: win, 3\.\d\dx \(\"2x\"\) \|$"), (0.8, r"tokio-final: win, 1\.\d\dx \|$")):
+        o = run(rewrite(tmp_path, "h0.jsonl", times(k)), rewrite(tmp_path, "h1.jsonl", times(k))).stdout
+        assert re.search(shape, pair_line(o, "tokio-final", "tokio-base")), pair_line(o, "tokio-final", "tokio-base")
+        assert '"2x"' not in o.split("# Both hosts")[0], o
+
+
+def test_an_untested_pair_says_why(tmp_path):
+    seen = []
+
+    def zero(r):
+        if r["trial"] == "smol-final" and not seen:
+            seen.append(1)
+            r["mst1ms"] = 0.0
+    o = run(fixture("t1_host0.jsonl"), rewrite(tmp_path, "h.jsonl", zero)).stdout
+    lines = [ln for ln in o.splitlines() if ln.startswith("| tokio-final over smol-final |")]
+    assert lines[1].endswith("| could not tell (no rate passed in 1 of 10 runs of smol-final) |"), lines
+    assert lines[2].endswith("| could not tell (host 1: no rate passed in 1 of 10 runs of smol-final) |"), lines
+    assert "too few" not in o, o
+
+    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r["trial"] == "smol-aa" and r.update(gen_invalid=True))).stdout
+    assert "Twin floor, smol-aa over smol-base: not tested (smol-aa has 0 usable runs, needs 5)" in o, o
+    o = run(without(tmp_path, runs=4, name="few.jsonl"), without(tmp_path, "smol-final", name="none.jsonl")).stdout
+    lines = [ln for ln in o.splitlines() if ln.startswith("| tokio-final over smol-final |")]
+    assert lines[0].endswith("| could not tell (tokio-final has 4 usable runs, needs 5; smol-final has 4 usable runs, needs 5) |"), lines
+    assert "host 1: no records of smol-final" in lines[-1], lines
+
+
+def test_blocked_time_and_receiver_load_are_required_in_a_step(tmp_path):
+    for k in ("blocked_ms", "recv_busy"):
+        o = run(rewrite(tmp_path, "h.jsonl", lambda r: r["steps"][0].pop(k), "t0.jsonl"), "--t0")
+        assert o.returncode != 0 and f"missing {k}" in o.stderr, o.stderr
+
+
+def test_calibration_prints_blocked_time_at_the_lowest_step_that_did_not_pass(tmp_path):
+    def steps(r):
+        if r["trial"] == "smol-base":
+            s = r["steps"][0]
+            r = {**r, "steps": [{**s, "offered_rate": rate, "passed": ok, "blocked_ms": b, "recv_busy": busy}
+                                for rate, ok, b, busy in ((15000, False, 2900, .9), (10000, True, 3, .5), (11000, False, 1234, .614), (12000, False, 2000, .7))]}
+        return r
+    o = cal(cal_file(tmp_path, steps))
+    assert "| reading | blocked ms | receiver busy |" in o and "at the lowest step that did not pass" in o, o
+    assert "| ok | 1,234 | 0.61 |" in next(ln for ln in o.splitlines() if ln.startswith("| smol-base |")), o
+    assert "| ok | - | - |" in next(ln for ln in o.splitlines() if ln.startswith("| tokio-base |")), o   # every step passed
+    o = cal(cal_file(tmp_path, lambda r: None if r["trial"] == "null" else r))
+    assert "| null | - | - | - | - | missing | - | - |" in o, o
+
+
+def test_a_pair_with_tcp_nodelay_off_on_one_side_says_so(tmp_path):
+    def off(*trials):
+        return lambda r: r.update(knobs={"pin_core": 3, "nodelay": r["trial"] not in trials}) if r["trial"].endswith("-final") else None
+    note = "TCP_NODELAY is off in smol-final only, see its latency curve"
+    o = run(*(rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1))).stdout
+    pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
+    assert len(pairs) > 6 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
+    both = run(rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))).stdout
+    assert "TCP_NODELAY" not in pair_line(both, "tokio-final", "smol-final"), both
+    assert "TCP_NODELAY" not in run(fixture("t1_host0.jsonl")).stdout
+
+
+def test_a_small_win_is_called_small(tmp_path):
+    def times(k):
+        return lambda r: r.update(mst1ms=r["mst1ms"] * k) if r["trial"] == "tokio-final" else None
+
+    def read(k0, k1):
+        o = run(rewrite(tmp_path, "h0.jsonl", times(k0)), rewrite(tmp_path, "h1.jsonl", times(k1))).stdout
+        return pair_line(o, "tokio-final", "tokio-base")
+    # tokio-final is about 2.43 times tokio-base in the fixture of host 0, which stands for both hosts here.
+    assert "tokio-final: small win, 1.1" in read(0.48, 0.48), read(0.48, 0.48)
+    assert "tokio-final: win, 1.2" in read(0.56, 0.56), read(0.56, 0.56)
+    assert "tokio-final: small win, 1.1" in read(0.48, 0.9), "one host below the line is enough"
+
+
+def test_the_small_line_follows_a_wide_twin_floor():
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import tput_verdict as t
+    r = {"ratio": 1.4, "lo": 1.3, "hi": 1.5, "ahead": "a", "cpu": (100, 100), "limits": {}}
+    assert t.reading(("a", "b"), [r, r], [], (1.05, 1.14)) == "a: win, 1.40x"
+    assert t.reading(("a", "b"), [r, r], [], (1.05, 1.16)) == "a: small win, 1.40x"
+    lose = {**r, "ratio": 1 / 1.4, "lo": 1 / 1.5, "hi": 1 / 1.15, "ahead": "b"}
+    assert t.reading(("a", "b"), [lose, lose], [], (1.05, 1.05)) == "b: small win, 1.40x"
+
+
+def both_flags(trial, runs=1):
+    """Change for rewrite(): the first runs of that trial are generator-limited and dropped."""
+    limited, dropped = cap(trial, runs, "gen_limited"), cap(trial, runs, "gen_invalid")
+    return lambda r: (limited(r), dropped(r))
+
+
+def test_a_limited_run_that_is_also_dropped_still_leaves_no_floor_and_no_claim(tmp_path):
+    for trial in ("tokio-aa", "smol-base"):
+        o = run(*(rewrite(tmp_path, f"h{i}.jsonl", both_flags(trial)) for i in (0, 1))).stdout
+        assert f"Generator-limited runs (the load generator ended the search, so MST1ms is only a lower bound): {trial} 1 of 10" in o, o
+        assert o.count("Floor used: none") == 2 and " ahead |" not in o and not re.search(r"\bwin,", o), o
+    # A run that is only dropped costs no floor.
+    assert "Floor used: 1." in run(rewrite(tmp_path, "h.jsonl", cap("tokio-aa", 1, "gen_invalid"))).stdout
+
+
+def test_the_notes_of_a14_stand_beside_the_numbers(tmp_path):
+    server, rate, lag = "the server's core was not idle, in steps of 10 ms", "under 0.04% at 1 ms and 3 s", "a slow server can end a search this way"
+    for o in (run(fixture("t1_host0.jsonl")).stdout, run(fixture("t0.jsonl"), "--t0").stdout):
+        assert server in o and rate in o and lag in o, o
+    o = cal(cal_file(tmp_path))
+    assert server in o and rate in o and "may be a slow server" in o, o
+    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs={"nodelay": r["trial"] != "smol-final"}))).stdout
+    assert "TCP_NODELAY is off in smol-final: with an open loop" in o and "a gain of the setup, not of the runtime" in o, o
+
+
+def cpu_of(trial, server, gen, ops):
+    def change(r):
+        if r["trial"] == trial:
+            for p in r["points"]:
+                p.update(server_cpu_ms=server, gen_cpu_ms=gen, ops_per_cpu_s=ops)
+    return change
+
+
+def test_pairs_have_all_three_cpu_figures(tmp_path):
+    files = [rewrite(tmp_path, f"h{i}.jsonl", cpu_of("tokio-final", 90 + i, 61 + i, 7000 + i)) for i in (0, 1)]
+    lines = [ln for ln in run(*files).stdout.splitlines() if ln.startswith("| tokio-final over tokio-base |")]
+    assert "| 90 / 80 | 61 / 50 | 7,000 / 108,000 | tokio-final ahead |" in lines[0], lines
+    assert "| 90 / 80; 91 / 80 | 61 / 50; 62 / 50 | 7,000 / 108,000; 7,001 / 108,000 | tokio-final: win" in lines[-1], lines
+
+
+def test_mst100us_has_the_cpu_figures_of_its_point(tmp_path):
+    def change(r):
+        for p in r["points"]:
+            if r["trial"] == "tokio-base" and p["name"] == "c50":
+                p.update(server_cpu_ms=71, gen_cpu_ms=33, ops_per_cpu_s=1234.0)
+    o = run(rewrite(tmp_path, "h.jsonl", change)).stdout
+    assert "- tokio-base: 5,000 ops/s (server CPU 71 ms, generator CPU 33 ms, 1,234 ops per server CPU s)" in o, o
+
+
+def test_p999_is_printed_where_it_is_recorded(tmp_path):
+    seen = []
+
+    def change(r):
+        if r["trial"] == "tokio-base":
+            seen.append(1)
+            for p in r["points"]:
+                if p["name"] == "c90" or p["name"] == "c75" and len(seen) <= 3:
+                    p["p99.9"] = 777_000
+    o = run(rewrite(tmp_path, "h.jsonl", change)).stdout
+    assert "| p99 | p99.9 | server CPU ms |" in o, o
+    assert "| 400.0 | 777.0 | 80 |" in point_line(o, "tokio-base", "c90"), o
+    assert "| 120.0 | 777.0 (3 of 10 runs) | 80 |" in point_line(o, "tokio-base", "c75"), o
+    assert "| 70.0 | - | 80 |" in point_line(o, "tokio-base", "c50"), o
+
+
+def test_no_ladder_with_a_rate_of_0(tmp_path):
+    def base(rate):
+        return lambda r: r.update(mst1ms=rate) if r["trial"] == "monoio-base" else None
+    for rate in (0, 1.9):   # a quarter of 1.9 rounds to 0
+        o = run(rewrite(tmp_path, "h.jsonl", base(rate), "t0.jsonl"), "--t0")
+        assert o.returncode == 0 and "No ladder: monoio-base has a median of" in o.stdout and "echo64r|" not in o.stdout, o.stdout
+    assert "\necho64r|1,2,2,3\n" in run(rewrite(tmp_path, "h.jsonl", base(3), "t0.jsonl"), "--t0").stdout
+
+
+def test_the_lines_another_script_reads_keep_their_form(tmp_path):
+    o = run(fixture("t0.jsonl"), "--t0").stdout
+    assert re.search(r"^Floor used: \d\.\d{3}$", o, re.M) and "lowest base (tokio-base, 8,000 ops/s)" in o and "\necho64r|2000,4000,6000,7200\n" in o, o
+    assert cal(cal_file(tmp_path)).splitlines()[-1] == "Calibration: PASS"
+
+
+def test_a_copy_of_the_first_host_is_refused(tmp_path):
+    lines, other = (open(fixture(f"t1_host{i}.jsonl")).read().splitlines(True) for i in (0, 1))
+    p = tmp_path / "h1.jsonl"
+    spaced = json.dumps(json.loads(lines[4]), indent=None, separators=(" , ", " : ")) + "\n"
+    for text, where in (("".join(lines), 1), ("".join([*other[:6], lines[4]]), 7), ("".join([*other[:2], spaced]), 3)):
+        p.write_text(text)
+        for mode in ([], ["--t0"]):
+            o = run(fixture("t1_host0.jsonl"), str(p), *mode)
+            first = 1 if where == 1 else 5
+            assert o.returncode == 1 and o.stdout == "", o.stdout
+            assert f"{p}:{where}: the same record as {fixture('t1_host0.jsonl')}:{first};" in o.stderr, o.stderr
+
+
+def test_a_repeated_record_is_refused(tmp_path):
+    lines = open(fixture("t0.jsonl")).read().splitlines(True)
+    p = tmp_path / "h.jsonl"
+    p.write_text("".join([*lines, lines[2]]))
+    for mode in ("--t0", "--cal"):
+        o = run(str(p), mode)
+        assert o.returncode == 1 and f"{p}:56: the same record as {p}:3;" in o.stderr, o.stderr
+
+
+def test_numbers_that_are_none_are_refused_with_the_line(tmp_path):
+    bad = (float("nan"), float("inf"), float("-inf"), -1, True, None, "5", [1], 10 ** 400)
+    spots = [(None, "mst1ms", bad)] + [(None, k, (None, 0, "no")) for k in ("mst_capped", "gen_limited", "gen_invalid")]
+    spots += [("steps", k, (bad[0], None)) for k in ("offered_rate", "achieved_rate", "server_cpu_ms", "gen_cpu_ms", "ops_per_cpu_s", "blocked_ms", "recv_busy")]
+    spots += [("points", k, (bad[0], None)) for k in ("offered", "achieved", "p50", "p75", "p99", "lost", "server_cpu_ms", "gen_cpu_ms", "ops_per_cpu_s")]
+    spots += [("steps", "passed", (None, 1)), ("points", "valid", (None, 1)), ("points", "p99.9", (bad[0], "x")), ("points", "name", (3,))]
+    spots += [(None, "steps", (None, [3])), (None, "points", ({}, "x")), (None, "workload", (None, [1])), (None, "knobs", ([1], {"nodelay": 0}))]
+    good = open(fixture("t1_host0.jsonl")).readline()
+    p = tmp_path / "h.jsonl"
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import pytest, tput_verdict as t
+    for part, key, values in spots:
+        for v in values:
+            r = json.loads(good)
+            (r[part][0] if part else r)[key] = v
+            p.write_text(good + json.dumps(r) + "\n")
+            with pytest.raises(SystemExit) as e:
+                t.read(str(p), {})
+            assert f"{p}:2: malformed line: {key} is " in str(e.value), (key, v, e.value)
+    p.write_text(good + "[]\n")
+    o = run(str(p))
+    assert o.returncode == 1 and f"{p}:2: malformed line: not an object" in o.stderr and "Traceback" not in o.stderr, o.stderr
+
+
+def test_a_trial_name_with_other_characters_is_refused(tmp_path):
+    for name in ("../../escape", "tokio base", "Tokio-base", "tokio|base", "tokio-base\n", ""):
+        o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(trial=name)))
+        assert o.returncode == 1 and "h.jsonl:1: malformed line: trial is " in o.stderr and "Traceback" not in o.stderr, o.stderr
+
+
+def twenty(tmp_path, name, short=()):
+    """The fixture of host 0 with 20 runs a trial, and 10 of the trials in short."""
+    a, b = ([json.loads(ln) for ln in open(rewrite(tmp_path, "x.jsonl", lambda r: None))] for _ in (0, 1))
+    p = tmp_path / name
+    p.write_text("".join(json.dumps(r) + "\n" for r in [*a, *(r for r in b if r["trial"] not in short)]))
+    return str(p)
+
+
+def test_runs_20_sets_the_missing_runs_and_the_minimum_for_a_win(tmp_path):
+    o = run(fixture("t1_host0.jsonl"), "--runs", "20").stdout
+    assert "Missing runs (20 expected a trial): tokio-base 10, " in o and "Floor used: 1." in o and " ahead" not in o, o
+    assert run(fixture("t1_host0.jsonl"), "--runs", "10").stdout == run(fixture("t1_host0.jsonl")).stdout
+    full = run(twenty(tmp_path, "a.jsonl"), "--runs", "20").stdout
+    assert "Missing runs" not in full and "tokio-final ahead" in full, full
+    # Also without the option: 10 runs are too few beside trials with 20.
+    for option in (["--runs", "20"], []):
+        o = run(twenty(tmp_path, "b.jsonl", ("tokio-final",)), *option).stdout
+        assert "Missing runs (20 expected a trial): tokio-final 10\n" in o and "tokio-final ahead" not in o and "smol-base ahead" in o, o
+
+
+def test_runs_takes_10_or_20_and_only_for_t1():
+    assert run(fixture("t1_host0.jsonl"), "--runs", "15").returncode == 2
+    for mode in ("--t0", "--cal"):
+        o = run(fixture("t0.jsonl"), mode, "--runs", "20")
+        assert o.returncode == 2 and "--runs is for T1" in o.stderr, o.stderr
+
+
+def test_a_step_that_timed_out_has_no_blocked_time(tmp_path):
+    def last(blocked, achieved):
+        return lambda r: {**r, "steps": [*r["steps"], {**r["steps"][0], "offered_rate": 20000, "achieved_rate": achieved, "passed": False,
+                                                      "blocked_ms": blocked, "lag_p99": blocked, "recv_busy": .7}]} if r["trial"] == "smol-base" else r
+
+    def line(path):
+        return next(ln for ln in cal(path).splitlines() if ln.startswith("| smol-base |"))
+    for blocked in (None, 0):
+        assert line(cal_file(tmp_path, last(blocked, 0))).endswith("| ok | not known (1 of 1 timed out) | 0.70 |")
+    assert line(cal_file(tmp_path, last(0, 900))).endswith("| ok | 0 | 0.70 |")
+    # Three runs, one of which timed out: the median is over the other two.
+    rows = [ln for b, a in ((None, 0), (100, 900), (300, 900)) for ln in open(cal_file(tmp_path, last(b, a)))]
+    p = tmp_path / "three.jsonl"
+    p.write_text("".join(dict.fromkeys(rows)))
+    assert line(str(p)).endswith("| ok | 200 (1 of 3 timed out) | 0.70 |")
+    # Null only where the step timed out, and T1 and T0 read such a file too.
+    o = run(cal_file(tmp_path, last(None, 900)), "--cal")
+    assert o.returncode == 1 and "blocked_ms is null" in o.stderr, o.stderr
+    for mode in ([], ["--t0"]):
+        assert run(cal_file(tmp_path, last(None, 0)), *mode).returncode == 0
+
+
+# A step the server could not follow (A18): every condition holds. The figures are close to those of a calibration step.
+BEHIND = {"lag_p99": 14_426_000, "blocked_ms": 3_878, "recv_busy": 0.48, "server_cpu_ms": 3_881, "wall_ms": 3_900}
+NOT_BEHIND = [{"lag_p99": 4_000_000_000}, {"recv_busy": 0.81}, {"server_cpu_ms": 3_600}, {"achieved": 0.995}, {"blocked_ms": 0},
+              {"wall_ms": None}, {"blocked_ms": None}, {"lag_p99": None}]
+
+
+def late(trial, **other):
+    """The lowest step that did not pass, of each run of one trial, was late; the binary marks the run."""
+    fig = {**BEHIND, "achieved": 0.888, **other}
+
+    def change(r):
+        if r["trial"] == trial:
+            r = {**r, "gen_limited": True, "steps": [dict(s) for s in r["steps"]]}
+            s = max(r["steps"], key=lambda s: s["offered_rate"])   # the fixture's runs passed every step; this one did not
+            s["passed"] = False
+            s.update({k: v for k, v in fig.items() if k != "achieved"}, achieved_rate=fig["achieved"] * s["offered_rate"])
+            if fig["blocked_ms"] is None:
+                s["achieved_rate"] = 0
+        return r
+    return change
+
+
+def test_a_late_step_of_a_server_that_did_not_read_is_no_generator_limit(tmp_path):
+    out = cal(cal_file(tmp_path, late("monoio-base")))
+    row = [ln for ln in out.splitlines() if ln.startswith("| monoio-base")][0]
+    assert "| ok |" in row and "(A18, so MST1ms is measured and not a lower bound): monoio-base 1" in out, out
+
+
+def test_each_condition_of_a18_is_needed(tmp_path):
+    for other in NOT_BEHIND:
+        out = cal(cal_file(tmp_path, late("monoio-base", **other)))
+        row = [ln for ln in out.splitlines() if ln.startswith("| monoio-base")][0]
+        assert "generator-limited" in row and "A18, so" not in out, (other, row)
+
+
+def test_a18_needs_the_wall_time_so_an_older_record_keeps_its_mark(tmp_path):
+    def old(r):
+        r = late("monoio-base")(r)
+        for s in r["steps"]:
+            s.pop("wall_ms", None)
+        return r
+    assert "generator-limited" in cal(cal_file(tmp_path, old))
+
+
+def test_a_late_curve_point_of_a_slow_server_is_kept_and_a_late_generator_drops_the_run(tmp_path):
+    def point(**other):
+        fig = {**BEHIND, "achieved": 0.888, **other}
+
+        def change(r):
+            if r["trial"] == "tokio-final":
+                p = [p for p in r["points"] if p["name"] == "c90"][0]
+                p.update(fig, achieved=fig["achieved"] * p["offered"], valid=False, p99=77_000_000)
+                r["gen_invalid"], r["dropped"] = True, 1
+            return r
+        return change
+    good = run(rewrite(tmp_path, "good.jsonl", point())).stdout
+    assert "a late curve or ladder point is kept with its latency): tokio-final" in good, good
+    assert "Dropped runs (generator lag over its limit): 0" in good and "77000.0" in good, good
+    for other in NOT_BEHIND:
+        if other == {"blocked_ms": None}:
+            continue   # a point that timed out is valid already
+        bad = run(rewrite(tmp_path, "bad.jsonl", point(**other))).stdout
+        assert "Dropped runs (generator lag over its limit): 0" not in bad and "A18, so" not in bad, other

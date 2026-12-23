@@ -1,10 +1,13 @@
 //! Open-loop load generator for the throughput rounds. Plain threads, the same code for every runtime.
 //!
-//! One sender thread releases request `i` at the fixed time `t0 + intended_offset_ns(i)`. A late send
-//! is not skipped and the schedule is not moved: later requests keep their own times. Receiver threads
+//! Request `i` is released at the fixed time `t0 + intended_offset_ns(i)` on connection `i % conns`. A late
+//! send is not skipped and the schedule is not moved: later requests keep their own times. Each connection
+//! belongs to one sender thread, which walks only its own requests, so the schedule and the order on a
+//! connection do not depend on the number of senders ([`thread_split`], [`requests_of`]). Receiver threads
 //! (poll on non-blocking sockets) read the echoes, which carry the sequence number, and record
 //! latency from the intended send time (corrected, as wrk2 does) and from the actual send (uncorrected).
-//! The sender also records its own lag per request. A step is invalid when the lag p99 is over the limit.
+//! The senders also record their own lag per request. A step is invalid when the lag p99 of all senders
+//! together is over the limit.
 //!
 //! Prior art: wrk2 (Gil Tene), whose latency is measured from the scheduled send; Lancet (Kogias et
 //! al., ATC 2019), which checks that the generator is not the bottleneck.
@@ -32,10 +35,12 @@ pub struct Config {
     pub lag_p99_limit_ns: u64,
     /// How long after the last send the receivers wait for echoes before counting the rest as lost.
     pub drain: Duration,
-    /// Cores for the sender (first) and receivers (round robin over the rest, or the same one). Empty: no pinning.
+    /// Generator cores, senders first, then one receiver on each core left: see [`thread_split`]. With one core
+    /// the sender and the receiver share it. Empty: one sender, one receiver, no pinning.
     pub cores: Vec<usize>,
-    /// The sender busy-waits for the last `spin` before each send, so a late timer wake-up is not counted as
-    /// lag. With `cores` set it busy-waits the whole time (it has a core of its own).
+    /// A sender busy-waits for the last `spin` before each send, so a late timer wake-up is not counted as
+    /// lag. With two or more `cores` it busy-waits the whole time (each sender has a core of its own). With one
+    /// core the receiver shares that core, so the sender only spins the last `spin`.
     pub spin: Duration,
 }
 
@@ -56,7 +61,52 @@ pub fn intended_offset_ns(i: u64, rate: u64, burst: Option<Duration>) -> u64 {
     }
 }
 
-/// Most requests one step may hold. `sent_at` takes 8 bytes each, so this is about 400 MB; a step beyond
+/// Threads of a step with `cores` generator cores: (senders, receivers, index in `cores` of the first receiver).
+/// Up to 2 cores: one of each. From 3 on: `cores / 2` senders on the first cores and a receiver on each core
+/// left. There are never more senders or receivers than connections.
+pub fn thread_split(cores: usize, conns: usize) -> (usize, usize, usize) {
+    if cores < 3 { return (1, 1, 1); }
+    let senders = cores / 2;
+    (senders.min(conns), (cores - senders).min(conns), senders)
+}
+
+/// The requests of sender `s` of `senders`, in schedule order: those of connections `s`, `s + senders`, and so on.
+/// The senders' lists together are `0..total`, each request once.
+pub fn requests_of(s: usize, senders: usize, conns: usize, total: u64) -> impl Iterator<Item = u64> {
+    (0..total.div_ceil(conns as u64))
+        .flat_map(move |round| (s..conns).step_by(senders).map(move |c| round * conns as u64 + c as u64))
+        .take_while(move |&i| i < total)
+}
+
+/// 16 send times on a 128-byte boundary: two x86 cache lines, because the adjacent-line prefetcher
+/// fetches lines in pairs, and one line on arm64 cores with 128-byte lines.
+#[repr(align(128))]
+struct Line([AtomicU64; 16]);
+
+/// When each request was fully written, ns after the step's start plus 1 (0 = not yet).
+///
+/// Neighbouring requests belong to different senders, so slots in request order would put several senders on
+/// every cache line. Here each connection has its own run of whole [`Line`]s: a line has one writer (the
+/// connection's sender) and one reader (its receiver).
+/// The sender stores with Release and the receiver loads with Acquire; the time itself is all that is handed over.
+pub struct SentAt { lines: Vec<Line>, conns: u64, lines_per_conn: usize }
+
+impl SentAt {
+    pub fn new(total: u64, conns: usize) -> Self {
+        let lines_per_conn = total.div_ceil(conns as u64).div_ceil(16) as usize;
+        // Written here, so the senders do not take the page faults.
+        let lines = (0..conns * lines_per_conn).map(|_| Line(std::array::from_fn(|_| AtomicU64::new(0)))).collect();
+        SentAt { lines, conns: conns as u64, lines_per_conn }
+    }
+    pub fn slot(&self, i: u64) -> &AtomicU64 {
+        let (c, k) = ((i % self.conns) as usize, (i / self.conns) as usize);
+        &self.lines[c * self.lines_per_conn + k / 16].0[k % 16]
+    }
+    /// Memory held: 8 bytes per request, and less than 136 more per connection.
+    pub fn bytes(&self) -> usize { std::mem::size_of_val(&self.lines[..]) }
+}
+
+/// Most requests one step may hold. [`SentAt`] takes 8 bytes each, so this is about 400 MB; a step beyond
 /// it is a mistake in the config, not a measurement.
 pub const MAX_REQUESTS: u128 = 50_000_000;
 const MAX_BURST_WINDOW: Duration = Duration::from_secs(60);
@@ -74,11 +124,17 @@ fn validate(cfg: &Config) -> io::Result<(u64, u64)> {
     if let Some(w) = cfg.burst_window {
         if w.is_zero() || w > MAX_BURST_WINDOW { return Err(invalid("burst window must be between 1 ns and 60 s")); }
     }
-    let n = |d: Duration| cfg.rate as u128 * d.as_nanos() / 1_000_000_000;
-    let (warm, meas) = (n(cfg.warmup), n(cfg.measure));
+    let n = |d: Duration| -> io::Result<u128> {
+        let prod = (cfg.rate as u128).checked_mul(d.as_nanos()).ok_or_else(|| invalid("rate times duration overflows"))?;
+        Ok(prod / 1_000_000_000)
+    };
+    let (warm, meas) = (n(cfg.warmup)?, n(cfg.measure)?);
     if meas == 0 { return Err(invalid("the measured part holds no request")); }
     if warm + meas > MAX_REQUESTS { return Err(invalid("more requests than MAX_REQUESTS")); }
-    Ok((warm as u64, (warm + meas) as u64))
+    let (warm_n, total) = (warm as u64, (warm + meas) as u64);
+    let span = (intended_offset_ns(warm_n, cfg.rate, None), intended_offset_ns(total, cfg.rate, None));
+    if span.1 == span.0 { return Err(invalid("the measured span is 0 ns")); }
+    Ok((warm_n, total))
 }
 
 /// Sender lag of one request, ns: from its due time to when the thread reached it, less the part of that
@@ -125,14 +181,35 @@ pub struct StepResult {
     pub achieved_rate: f64,
     pub sent: u64,
     pub received: u64,
-    /// Total time the sender spent waiting for a full socket (not counted as lag).
+    /// Time spent waiting for a full socket, summed over the senders (not counted as lag).
     pub blocked_ns: u64,
-    /// When the last request was fully written, ns after the step's start.
+    /// When the last request of any sender was fully written, ns after the step's start.
     pub last_send_ns: u64,
-    /// Burst mode: per measured window, from the window's start to the last of its requests written.
+    /// Burst mode: per sender and measured window, from the window's start to the last of that sender's requests written.
     pub window_write: Histogram<u64>,
+    /// CPU time of the sender and receiver threads, ns. Each reads its own clock before it ends: once joined, /proc no longer lists it.
+    pub gen_cpu_ns: u64,
+    /// Share of wall time the busiest receiver thread spent on CPU, 0.0 to 1.0, from its own
+    /// `CLOCK_THREAD_CPUTIME_ID`. The window runs from the step's start (`t0`, warm-up included) to the scheduled
+    /// end of the step, or to the receiver's last echo if that comes first. The receiver reads both clocks at a turn of its
+    /// loop: the last turn before the start and the first after the end, each at most one 10 ms poll away when it is
+    /// idle. The drain after the schedule is left out: waiting there for lost echoes would make a busy receiver look idle.
+    pub recv_busy: f64,
     pub gen_invalid: bool,
 }
+
+/// What `run_step` puts in its `TimedOut` error: a step that did not finish still says how busy its receivers were and
+/// how much CPU time the generator used. The senders' lag and blocked time are lost with it.
+#[derive(Debug)]
+pub struct StepTimedOut { pub recv_busy: f64, pub gen_cpu_ns: u64 }
+
+impl std::fmt::Display for StepTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the step was not finished when its drain time ended (busiest receiver {:.2})", self.recv_busy)
+    }
+}
+
+impl std::error::Error for StepTimedOut {}
 
 impl StepResult {
     pub fn record(&self, runtime: &str, workload: &str) -> StepRecord {
@@ -153,6 +230,33 @@ fn pin(cores: &[usize], k: usize) -> io::Result<()> {
     }
 }
 
+/// CPU time of the calling thread so far, ns.
+fn thread_cpu_ns() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// One receiver's CPU share over the window given at [`StepResult::recv_busy`].
+struct BusyMeter { from: (Instant, u64), share: Option<f64> }
+
+impl BusyMeter {
+    fn new() -> Self { BusyMeter { from: (Instant::now(), thread_cpu_ns()), share: None } }
+    /// Called at every turn of the receive loop.
+    fn look(&mut self, t0: Instant, sched_end: Instant) {
+        if self.share.is_some() { return; }
+        let now = Instant::now();
+        if now <= t0 { *self = Self::new(); }
+        if now >= sched_end { self.share = Some(self.read()); }
+    }
+    // The wall clock is read outside the CPU clock at both ends, so the share cannot pass 1 by the order of the reads.
+    fn read(&self) -> f64 {
+        let cpu = thread_cpu_ns() - self.from.1;
+        (cpu as f64 / self.from.0.elapsed().as_nanos().max(1) as f64).min(1.0)
+    }
+    fn finish(self) -> f64 { self.share.unwrap_or_else(|| self.read()) }
+}
+
 fn bad(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg) }
 
 fn poll1(fd: i32, events: i16, ms: i32) {
@@ -169,11 +273,14 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
         s.set_nonblocking(true)?;
         socks.push(s);
     }
-    let nrecv = if cfg.cores.len() > 2 { (cfg.cores.len() - 1).min(cfg.conns) } else { 1 };
-    let mut groups: Vec<Vec<(usize, TcpStream)>> = (0..nrecv).map(|_| Vec::new()).collect();
-    for (c, s) in socks.iter().enumerate() { groups[c % nrecv].push((c, s.try_clone()?)); }
-    // sent_at[i] = ns after t0 at which request i was fully written, plus 1 (0 = not yet).
-    let sent_at: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
+    let (nsend, nrecv, first_recv) = thread_split(cfg.cores.len(), cfg.conns);
+    let mut rx_socks: Vec<Vec<(usize, TcpStream)>> = (0..nrecv).map(|_| Vec::new()).collect();
+    let mut tx_socks: Vec<Vec<TcpStream>> = (0..nsend).map(|_| Vec::new()).collect();
+    for (c, s) in socks.into_iter().enumerate() {
+        rx_socks[c % nrecv].push((c, s.try_clone()?));
+        tx_socks[c % nsend].push(s);
+    }
+    let sent_at = SentAt::new(total, cfg.conns);
     // The measured span in ns after t0: from the intended time of the first measured request to that of the
     // request after the last. Only echoes arriving inside it count towards the achieved rate.
     let span = (intended_offset_ns(warm_n, cfg.rate, None), intended_offset_ns(total, cfg.rate, None));
@@ -181,40 +288,51 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     let end = t0 + Duration::from_nanos(intended_offset_ns(total, cfg.rate, cfg.burst_window)) + cfg.drain;
 
     // Set by whichever thread fails first; the others stop at their next look instead of waiting for `end`.
+    // Relaxed: it is a flag and guards no data. What the threads hand back is ordered by the joins.
     let stop = AtomicBool::new(false);
-    let (lag, sent, blocked_ns, last_send_ns, window_write, recv) = std::thread::scope(|sc| -> io::Result<_> {
-        let mut rx = Vec::new();
-        for (r, mine) in groups.into_iter().enumerate() {
-            let (sent_at, cores, stop) = (&sent_at, &cfg.cores, &stop);
-            rx.push(sc.spawn(move || {
-                let out = receive(mine, cfg, total, warm_n, span, t0, end, sent_at, cores, r + 1, stop);
-                if out.is_err() { stop.store(true, Relaxed); }
-                out
-            }));
-        }
-        let tx = sc.spawn(|| {
-            let out = send(socks, cfg, total, warm_n, t0, end, &sent_at, &stop);
+    let gen_cpu_ns = AtomicU64::new(0);
+    let (tx, rx): (Vec<_>, Vec<_>) = std::thread::scope(|sc| {
+        let (sent_at, stop, cpu) = (&sent_at, &stop, &gen_cpu_ns);
+        let rx: Vec<_> = rx_socks.into_iter().enumerate().map(|(r, mine)| sc.spawn(move || {
+            let mut busy = BusyMeter::new();
+            let out = receive(mine, cfg, total, warm_n, span, t0, end, sent_at, first_recv + r, stop, &mut busy);
             if out.is_err() { stop.store(true, Relaxed); }
+            cpu.fetch_add(thread_cpu_ns(), Relaxed);
+            (out, busy.finish())
+        })).collect();
+        let tx: Vec<_> = tx_socks.into_iter().enumerate().map(|(k, mine)| sc.spawn(move || {
+            let out = send(mine, k, nsend, cfg, total, warm_n, t0, end, sent_at, stop);
+            if out.is_err() { stop.store(true, Relaxed); }
+            cpu.fetch_add(thread_cpu_ns(), Relaxed);
             out
-        });
-        let tx = tx.join().unwrap();
-        let rx: Vec<_> = rx.into_iter().map(|h| h.join().unwrap()).collect();
-        let (lag, sent, blocked_ns, last_send_ns, window_write) = tx?;
-        let mut recv = Vec::new();
-        for r in rx { recv.push(r?); }
-        Ok((lag, sent, blocked_ns, last_send_ns, window_write, recv))
-    })?;
+        })).collect();
+        (tx.into_iter().map(|h| h.join().unwrap()).collect(), rx.into_iter().map(|h| h.join().unwrap()).collect())
+    });
 
+    let recv_busy = rx.iter().map(|(_, busy)| *busy).fold(0.0, f64::max);
+    let (mut sends, mut recvs, mut errs) = (Vec::new(), Vec::new(), Vec::new());
+    for t in tx { match t { Ok(v) => sends.push(v), Err(e) => errs.push(e) } }
+    for (r, _) in rx { match r { Ok(v) => recvs.push(v), Err(e) => errs.push(e) } }
+    // A timeout means a slow server, any other error a broken run: one thread's timeout must not hide another's error.
+    if let Some(k) = errs.iter().position(|e| e.kind() != io::ErrorKind::TimedOut) { return Err(errs.swap_remove(k)); }
+    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy, gen_cpu_ns: gen_cpu_ns.into_inner() })); }
+
+    let (mut lag, mut window_write, mut sent, mut blocked_ns, mut last_send_ns) = (hist(), hist(), 0, 0, 0);
+    for (l, n, blocked, last, w) in sends {
+        lag.add(l).unwrap();
+        window_write.add(w).unwrap();
+        sent += n;
+        blocked_ns += blocked;
+        last_send_ns = last.max(last_send_ns);
+    }
     let (mut corrected, mut uncorrected, mut received, mut measured) = (hist(), hist(), 0, 0);
-    for (c, u, n, m) in recv { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
+    for (c, u, n, m) in recvs { corrected.add(c).unwrap(); uncorrected.add(u).unwrap(); received += n; measured += m; }
     Ok(StepResult { gen_invalid: !lag_ok(&lag, cfg.lag_p99_limit_ns), corrected, uncorrected, lag,
         offered_rate: cfg.rate as f64, achieved_rate: measured as f64 / ((span.1 - span.0) as f64 / 1e9), sent, received, blocked_ns,
-        last_send_ns, window_write })
+        last_send_ns, window_write, gen_cpu_ns: gen_cpu_ns.into_inner(), recv_busy })
 }
 
-type Sent<'a> = &'a [AtomicU64];
-
-/// What the sender hands back: lag, requests sent, blocked ns, last write done (ns after t0), window write times.
+/// What one sender hands back: lag, requests sent, blocked ns, last write done (ns after t0), window write times.
 type SendOut = (Histogram<u64>, u64, u64, u64, Histogram<u64>);
 
 /// Uncorrected latency of the echo of one request, ns: `now` less the time the request was fully written.
@@ -236,10 +354,11 @@ pub fn uncorrected_ns(slot: &AtomicU64, now: u64, t0: Instant, end: Instant, sto
     Ok(Some(now.saturating_sub(at - 1)))
 }
 
+/// Sender `k` of `nsend`; `socks` are its connections `k`, `k + nsend`, and so on.
 #[allow(clippy::too_many_arguments)]
-fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
-        sent_at: Sent, stop: &AtomicBool) -> io::Result<SendOut> {
-    pin(&cfg.cores, 0)?;
+fn send(mut socks: Vec<TcpStream>, k: usize, nsend: usize, cfg: &Config, total: u64, warm_n: u64, t0: Instant, end: Instant,
+        sent_at: &SentAt, stop: &AtomicBool) -> io::Result<SendOut> {
+    pin(&cfg.cores, k)?;
     let mut lag = hist();
     let mut window_write = hist();
     let (mut last_send, mut win_start, mut win_counted) = (0u64, 0u64, false);
@@ -247,20 +366,28 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
     let mut blocks: VecDeque<(u64, u64)> = VecDeque::new(); // (start, end) of each wait for a full socket
     let mut blocked = 0u64; // their total
     let ns = |t: Instant| t.saturating_duration_since(t0).as_nanos() as u64;
-    let mut prev_due = t0;
+    let mut prev_due = None;
+    let mut sent = 0u64; // this sender's requests fully written
     while Instant::now() < t0 { std::hint::spin_loop(); }
-    for i in 0..total {
-        if stop.load(Relaxed) { return Ok((lag, i, blocked, last_send, window_write)); }
+    for i in requests_of(k, nsend, cfg.conns, total) {
+        if stop.load(Relaxed) { return Ok((lag, sent, blocked, last_send, window_write)); }
         let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window));
         loop {
+            if stop.load(Relaxed) { return Ok((lag, sent, blocked, last_send, window_write)); }
             let left = due.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
-            if cfg.cores.is_empty() && left > cfg.spin { std::thread::sleep(left - cfg.spin); } else { std::hint::spin_loop(); }
+            // Whole-gap spin only when the sender has a core of its own (`cores.len() >= 2`).
+            if cfg.cores.len() < 2 && left > cfg.spin {
+                let chunk = (left - cfg.spin).min(Duration::from_millis(10));
+                std::thread::sleep(chunk);
+            } else {
+                std::hint::spin_loop();
+            }
         }
         let reached = Instant::now();
-        // In burst mode a window's requests share one intended time; only the first is judged for lag.
-        let first_of_window = i == 0 || due != prev_due;
-        prev_due = due;
+        // In burst mode a window's requests share one intended time; only this sender's first is judged for lag.
+        let first_of_window = prev_due != Some(due);
+        prev_due = Some(due);
         if first_of_window {
             // The window before this one is complete: from its start to its last request written.
             if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
@@ -269,13 +396,13 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
             if i >= warm_n { record_ns(&mut lag, l); }
         }
         buf[..8].copy_from_slice(&i.to_le_bytes());
-        let s = &mut socks[i as usize % cfg.conns];
+        let s = &mut socks[i as usize % cfg.conns / nsend];
         let mut off = 0;
         while off < buf.len() {
             match s.write(&buf[off..]) {
                 Ok(n) => off += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if stop.load(Relaxed) { return Ok((lag, i, blocked, last_send, window_write)); }
+                    if stop.load(Relaxed) { return Ok((lag, sent, blocked, last_send, window_write)); }
                     if Instant::now() > end { return Err(io::ErrorKind::TimedOut.into()); }
                     let b = Instant::now();
                     poll1(s.as_raw_fd(), libc::POLLOUT, 5);
@@ -288,17 +415,18 @@ fn send(mut socks: Vec<TcpStream>, cfg: &Config, total: u64, warm_n: u64, t0: In
             }
         }
         last_send = t0.elapsed().as_nanos() as u64;
-        sent_at[i as usize].store(last_send + 1, Release);
+        sent_at.slot(i).store(last_send + 1, Release);
+        sent += 1;
     }
     if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
-    Ok((lag, total, blocked, last_send, window_write))
+    Ok((lag, sent, blocked, last_send, window_write))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: u64, span: (u64, u64), t0: Instant, end: Instant,
-           sent_at: Sent, cores: &[usize], k: usize, stop: &AtomicBool)
+           sent_at: &SentAt, k: usize, stop: &AtomicBool, busy: &mut BusyMeter)
            -> io::Result<(Histogram<u64>, Histogram<u64>, u64, u64)> {
-    pin(cores, k)?;
+    pin(&cfg.cores, k)?;
     let (mut corr, mut unc) = (hist(), hist());
     let conns = cfg.conns as u64;
     let mut want: u64 = mine.iter().map(|(c, _)| (total + conns - 1 - *c as u64) / conns).sum();
@@ -307,6 +435,7 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
     let (mut got, mut measured) = (0u64, 0u64);
     let mut seen = vec![0u64; (total as usize).div_ceil(64)]; // one bit per request number
     while want > 0 && Instant::now() < end && !stop.load(Relaxed) {
+        busy.look(t0, t0 + Duration::from_nanos(span.1));
         let mut fds: Vec<libc::pollfd> = mine.iter().map(|(_, s)| libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 10) };
         for (j, (c, s)) in mine.iter_mut().enumerate() {
@@ -334,7 +463,7 @@ fn receive(mut mine: Vec<(usize, TcpStream)>, cfg: &Config, total: u64, warm_n: 
                     if i < warm_n { continue; }
                     if (span.0..=span.1).contains(&now) { measured += 1; }
                     record_ns(&mut corr, now.saturating_sub(intended_offset_ns(i, cfg.rate, cfg.burst_window)));
-                    match uncorrected_ns(&sent_at[i as usize], now, t0, end, stop)? {
+                    match uncorrected_ns(sent_at.slot(i), now, t0, end, stop)? {
                         Some(u) => record_ns(&mut unc, u),
                         None => return Ok((corr, unc, got, measured)),
                     }
