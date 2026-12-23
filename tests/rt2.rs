@@ -32,7 +32,7 @@ fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'st
 }
 
 fn rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::NeverPark, ..Config::default() })
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn waker_cloned_and_woken_after_the_task_finished_is_harmless() {
 }
 
 fn park_rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::Park, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() })
 }
 
 type BWaker = Rc<RefCell<Option<Waker>>>;
@@ -626,7 +626,7 @@ fn panicking_future_drop_in_runtime_drop_still_drops_the_rest() {
 #[test]
 #[cfg_attr(miri, ignore)] // sched_getaffinity / pinning
 fn pin_core_out_of_range_is_an_error() {
-    let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096) });
+    let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096), ..Config::default() });
     assert!(r.is_err(), "pin_core 4096 must be refused");
 }
 

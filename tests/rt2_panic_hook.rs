@@ -18,7 +18,7 @@ fn a_panic_hook_that_enters_the_runtime_during_a_join_handle_misuse_is_safe() {
         let _ = rt2::slab_capacity();
         seen.store(true, std::sync::atomic::Ordering::SeqCst);
     }));
-    let rt = Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None });
+    let rt = Runtime::with_config(Config { idle: Idle::NeverPark, ..Config::default() });
     rt.block_on(async {
         let mut h = rt2::spawn(async { 1u8 });
         assert_eq!((&mut h).await, 1);

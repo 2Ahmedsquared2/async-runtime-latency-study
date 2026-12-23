@@ -1,25 +1,36 @@
-# `rt2`: a thread-per-core executor for spawn and wake
+# `rt2`: a thread-per-core executor for spawn, wake, timers, and sockets
 
-`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). This step covers the core: slab, run queue, wakers, cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers and sockets are later steps; the harness arm refuses `timer1ms` and `echo64` with exit 2 and writes no record.
+`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). The core is a slab, an intrusive run queue, index wakers, a cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers (`sleep`) and TCP (`TcpListener` / `TcpStream`) sit on the same owner loop. The harness arm runs `spawn`, `wake`, `timer1ms`, and `echo64`. `fanout64` and `uneven` still exit 2.
 
-The study workloads that this core is built for are `spawn` (`spawn(async {}).await`) and `wake` (a notifier thread wakes a task through `event_listener`). The design target is the build plan of 2026-12-19: no mutex, no `Vec` per batch, no `Box` per task where the future fits in the slot, no `Rc` join cell, and no `epoll_wait(0)` on the spawn path.
+The study workloads this runtime is built for:
+
+- `spawn`: `spawn(async {}).await`
+- `wake`: a notifier thread wakes a task through `event_listener`
+- `timer1ms`: lateness of `sleep(1 ms)` past `t + d`; an early fire counts as 0 and is flagged
+- `echo64`: client write, server read, server write, client read, both tasks on one thread, kernel TCP
+
+The design target is the build plan of 2026-12-19: no mutex, no `Vec` per batch, no `Box` per task where the future fits in the slot, no `Rc` join cell, and no `epoll_wait(0)` on the spawn path. While the owner spins, a timer fire is an `Instant` compare and a socket wait is a direct non-blocking call.
 
 ## Structure
 
 One `Runtime` owns one core. The thread that calls `block_on` is the owner. Tasks never migrate.
 
 ```
-owner thread                         any other thread
------------                          ----------------
-block_on loop                        waker.wake()
-  pop local FIFO                       pack (id, gen, index)
-  poll task                            inbox.push
-  drain inbox                          ready = true
-  if idle: spin on ready               if parked: eventfd write
-           or park on epoll
+owner thread                          any other thread
+------------                          ----------------
+block_on loop                         waker.wake()
+  drain inbox                           pack (generation, index)
+  fire due timers                       inbox.push
+  poll up to 64 queued tasks            ready = true
+  poll main if it was woken             if parked: eventfd write
+  nothing to run: spin, or park
+  otherwise: look at the sockets
+             every 64 polls
 ```
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park","pin_core":N}`. Unknown keys exit 2. Default idle is `never_park`, as the plan says: the owner spins and loads the ready flag every loop.
+The 64 is what keeps a task that always wakes itself from shutting out timers, sockets and remote wakes.
+
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -51,13 +62,38 @@ On the owner thread, `wake` reads a thread-local "am I the owner of this runtime
 
 A wake from another thread cannot touch the slab: the owner may grow it. The remote path pushes `(generation, index)` to a bounded MPSC inbox and sets one `ready` flag. The owner loads that flag every loop while spinning (a plain load on x86). The inbox is a Vyukov bounded queue: each cell is an `AtomicUsize` sequence and an `UnsafeCell` payload, the same shape as `crossbeam_queue::ArrayQueue`, written here with no extra crate.
 
-When the owner is parked (`idle=park`), the remote wake also writes the eventfd (Linux, through `libc`, already a dependency). The owner waits in `epoll_wait`. `never_park` never enters the kernel on this path.
+When the owner is parked (`idle=park` or `idle=prewake`), the remote wake also writes the eventfd (Linux, through `libc`, already a dependency). The owner waits in `epoll_wait`. `never_park` never enters the kernel on this path.
 
 The park/wake handshake uses `SeqCst` on `parked` and on every operation of the `ready` flag (`set`, `take`, `load`). The owner stores `parked`, then loads `ready`; a producer stores `ready`, then loads `parked`. With both pairs `SeqCst`, at least one side sees the other, so a wake cannot land between the idle check and the wait (the store-buffering case that Release/Acquire alone would allow). The inbox itself uses Release/Acquire on its cell sequence numbers, as `crossbeam_queue::ArrayQueue` does.
 
 ## Slot lifetime and handles
 
 A slot whose index is still linked in the run queue is never freed: a task that wakes itself and finishes in the same poll leaves a stale queue entry, and freeing the slot would cut the queue there. The slot is marked `pending_free` and freed when `pop` hands that entry out. A `JoinHandle` carries a per-runtime unique id: polling it on another runtime panics, dropping it there does nothing. It is `!Send`. `block_on` restores the previous thread-local runtime pointer when it returns, so a nested `block_on` hands back its outer runtime and no pointer outlives the call. Generations are 24 bits: a waker or handle aliases a slot only after 2^24 reuses of that one slot.
+
+## Timers
+
+`rt2::sleep(d)` and `rt2::sleep_until(t)` hold an `Instant` deadline. On Linux, `Instant` is `CLOCK_MONOTONIC`. A TSC clock is not used: it would change the harness and needs approval.
+
+Live timers sit in slots, their deadlines in a binary heap, so arming and firing cost O(log n) and the next deadline is one look at the top. Dropping a `Sleep` frees its slot and leaves the heap entry, which matches no live timer any more; such entries are swept when they outnumber the live ones four to one. That fits timeouts, which are nearly always cancelled. A timer is named by a number that is never reused, so a late cancel cannot hit another timer. A `Sleep` reads the clock again before it returns, so it is never early. The clock is read only while a timer is set.
+
+`idle: park` sets a `CLOCK_MONOTONIC` timerfd to the earliest deadline, if it is not set to that already, and sleeps in `epoll_wait`. `idle: prewake` sleeps until `deadline - prewake_us`, then spins, and serves the sockets while it does.
+
+## Sockets
+
+`TcpListener` and `TcpStream` are non-blocking from the first call. `bind` takes an IP address and a port and refuses a host name, because looking one up would block the core.
+
+The runtime reaches its sockets in one of two ways:
+
+- **Direct**, for a spinning runtime with at most `direct_sockets` of them open. On every idle turn each waiting task makes its call again. There is no epoll between the kernel's receive queue and the task, which is the shortest way for a handful of feeds.
+- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
+
+A spinning runtime starts direct and changes to epoll for good when one socket too many is opened. The cost of direct mode is one failed call for each socket on each turn, which is why it has a limit.
+
+The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
+
+A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
+
+Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
 ## `spawn` and `block_on`
 
@@ -69,11 +105,14 @@ Pinning (`pin_core`) uses `core_affinity`, already a dependency. A failed pin re
 
 ## What this step does not do
 
-Timers (TSC deadline, timer slab) and sockets (poll-mode while spinning, epoll when parked) are the next build steps. Until then the harness arm refuses those workloads. There is no work stealing, no `Send` bound on spawned futures, and no LIFO slot.
+There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring, no TSC deadline, no DNS lookup and no TLS. `fanout64` and `uneven` stay refused.
 
 ## References
 
-- **Glommio executor.** Thread-per-core, `!Send` tasks, local run queue, owner-thread wake without a shared queue. `rt2` follows that shape; it does not use glommio's `Rc` task or its parking reactor in this step.
+- **Glommio executor.** Thread-per-core, `!Send` tasks, local run queue, owner-thread wake without a shared queue. `rt2` follows that shape.
+- **Glommio timer and `spin_before_park`.** Glommio keeps timers on the executor and can spin for a configured window before parking, so a nearby deadline does not pay a full idle-state exit. `rt2`'s `prewake` is that idea with an explicit `prewake_us` guard: park until `deadline - prewake_us`, then spin on `Instant`.
+- **Monoio timerfd driver.** Monoio can drive timers from a `CLOCK_MONOTONIC` timerfd. `rt2` arms the same kind of fd with `TFD_TIMER_ABSTIME` when `idle` is `park` or `prewake`, and still confirms the fire with `Instant::now()`.
+- **Tokio and `mio` readiness.** Edge-triggered registration, cached readiness, clearing it after a short read, and remembering the peer's close apart from it are how Tokio drives epoll; an eventfd registered edge-triggered and never read is `mio`'s waker. The ideas are used, no code was copied (both are MIT).
 - **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO and leaves the LIFO slot for a later spawn-latency pass.
 - **`async-task` header layout.** State, vtable, and the future/output body in one allocation. `rt2` puts that header in a slab slot and drops the reference count: the waker is an index and a generation.
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.
