@@ -64,3 +64,40 @@ fn a_trial_with_other_socket_options_is_refused() {
         assert!(j.is_none() && String::from_utf8_lossy(&o.stderr).contains("TCP_NODELAY is on for every runtime"), "{rt}");
     }
 }
+
+/// The allowed CPUs of every thread of a run that is under way.
+fn masks(rt: &str, knobs: &str) -> Vec<String> {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args([rt, "t2o-steady", "0.05", "1.5", "/dev/null"])
+        .envs([("ARL_KNOBS", knobs), ("ARL_T2O_CPU", "1")])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let v = std::fs::read_dir(format!("/proc/{}/task", c.id()))
+        .unwrap()
+        .filter_map(|t| std::fs::read_to_string(t.unwrap().path().join("status")).ok())
+        .filter_map(|s| s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:").map(|x| x.trim().to_string())))
+        .collect();
+    assert!(c.wait().unwrap().success(), "{rt}");
+    v
+}
+
+#[test]
+fn the_exchange_has_its_cpu_for_itself() {
+    for (rt, knobs) in [("tokio-knob", TOKIO), ("smol", "{}"), ("busypoll", "{}")] {
+        let m = masks(rt, knobs);
+        assert_eq!(m.iter().filter(|x| *x == "1").count(), 1, "{rt}: one exchange thread, alone on CPU 1: {m:?}");
+        let on_it = |l: &str| l.split(',').any(|r| match r.split_once('-') {
+            Some((a, b)) => (a.parse::<usize>().unwrap()..=b.parse().unwrap()).contains(&1),
+            None => r == "1",
+        });
+        assert_eq!(m.iter().filter(|x| on_it(x)).count(), 1, "{rt}: no other thread may use CPU 1: {m:?}");
+    }
+}
+
+#[test]
+fn a_cpu_that_is_not_there_is_refused() {
+    let (o, j) = run("busypoll", "t2o-steady", &[("ARL_T2O_CPU", "900")]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(j.is_none() && String::from_utf8_lossy(&o.stderr).contains("not one that this process may use"));
+}

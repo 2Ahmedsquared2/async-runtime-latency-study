@@ -188,6 +188,14 @@ pub fn record_fields() -> Option<Vec<(&'static str, u64)>> {
     })
 }
 
+/// Keep the runtime's threads off the exchange's CPU, as if the exchange were another machine. Call first in `main`.
+pub fn reserve_cpu(wl: &str) -> Result<(), String> {
+    match exchange_cpu()? {
+        Some(cpu) if burst_of(wl).is_some() => crate::placement::leave_cpu(cpu).map_err(|e| format!("ARL_T2O_CPU: {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// The CPU that the exchange thread runs on: `ARL_T2O_CPU`.
 fn exchange_cpu() -> Result<Option<usize>, String> {
     match std::env::var("ARL_T2O_CPU") {

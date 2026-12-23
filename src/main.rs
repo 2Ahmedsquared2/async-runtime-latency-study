@@ -161,6 +161,7 @@ fn main() {
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
+    async_runtime_latency::t2o::reserve_cpu(wl).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;

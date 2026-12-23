@@ -15,6 +15,16 @@ pub fn notifier_cpus(start: &[usize], runtime: &[usize]) -> Vec<usize> {
 /// Keep the process's cores. Call first in `main`, before any pin and any other thread.
 pub fn remember_start_cpus() { START.get_or_init(current_cpus); }
 
+/// Take `cpu` from the calling thread, and so from every thread that it starts later. Call before any other thread exists.
+pub fn leave_cpu(cpu: usize) -> Result<(), String> {
+    let now = current_cpus();
+    if !now.contains(&cpu) { return Err(format!("CPU {cpu} is not one that this process may use")); }
+    let rest: Vec<usize> = now.into_iter().filter(|&c| c != cpu).collect();
+    if rest.is_empty() { return Err(format!("CPU {cpu} is the only one that this process may use")); }
+    set_cpus(&rest);
+    Ok(())
+}
+
 /// Start the notifier from the runtime's thread and place it with [`notifier_cpus`] before `body` runs.
 pub fn spawn_notifier<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(body: F) -> std::thread::JoinHandle<T> {
     let start = START.get().expect("remember_start_cpus() runs first in main");
