@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """Throughput scorer for T0 and T1 (docs/round3-registration.md, A12 to A14).
 
-Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host, then both together
+Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host, then both together; --runs 20 for a workload registered with 20
        tput_verdict.py --t0 HOST.jsonl                  T0: twin floors and the ladder, no claim
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
 interval, permutation test, Holm within host and workload over every pair printed for it. The pairs are fixed here: each
 final over its base, base over base, and final over final (mini-knob, which has one trial, stands with the finals).
-The twin floor is the largest one on that host and workload; with a base or twin of the trials file absent there is none. A win needs 10 runs a side, Holm p < 0.05, and the low end
-above 1.05 and above the floor, on both hosts, and no capped or generator-limited run on either side: there MST1ms
-is only a lower bound.
+The twin floor is the largest one on that host and workload; with a base or twin of the trials file absent there is none. A win needs all
+registered runs (10 or 20) a side, Holm p < 0.05, and the low end above 1.05 and above the floor, on both hosts, and no capped or
+generator-limited run on either side, dropped ones included: there MST1ms is only a lower bound.
+A record that stands twice, in one file or in two, is refused: it is one run.
 A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
-import argparse, itertools, json, os, random, statistics, sys
+import argparse, itertools, json, os, random, re, statistics, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from round2_verdict import ALPHA, SEED, boot_ci, holm, perm_p
 
-BAR, CPU_RATIO, MIN_TEST, MIN_WIN = 1.05, 1.25, 5, 10
+BAR, CPU_RATIO, MIN_TEST = 1.05, 1.25, 5
 SMALL = 1.20   # A17: a win is small below this, or below twice the distance of the twin floor from 1
-RUNS = {"t0": 5, "t1": 10}   # registered runs of a trial
+RUNS = {"t0": 5, "t1": 10}   # registered runs of a trial; T1 has 20 where its floor asks for them (--runs)
 RUNTIMES = ("tokio", "smol", "monoio", "glommio", "compio")
 CAL_WORKLOADS, CAL_BASES = ("echo64r", "echo4kr"), 4
 TWINS = ("-twin", "-aa")
@@ -28,14 +29,59 @@ FIELDS = ("runtime", "workload", "trial", "mst1ms", "mst_capped", "gen_limited",
 CPU = ("server_cpu_ms", "gen_cpu_ms", "ops_per_cpu_s")
 POINT = ("name", "offered", "achieved", "p50", "p75", "p99", "lost", "valid", *CPU)
 FAILED = ("blocked_ms", "recv_busy")
-STEP = ("offered_rate", "passed", *CPU, *FAILED)
+STEP = ("offered_rate", "achieved_rate", "passed", *CPU, *FAILED)
+FLAGS = ("mst_capped", "gen_limited", "gen_invalid", "passed", "valid")
+NAMES = ("runtime", "workload", "trial", "name")
+UNUSED = ("steps", "points", "dropped")   # lists, and a count that is not read
 LIMITS = {"capped": "mst_capped", "generator-limited": "gen_limited"}   # why MST1ms can be only a lower bound
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
+
+# A14, "Printed beside the numbers".
+CPU_NOTE = """Server CPU ms: the time the server's core was not idle, in steps of 10 ms. The busy columns of /proc/stat are sampled at the clock tick, and an
+evenly spaced load can fall between the ticks."""
+RATE_NOTE = """Achieved rate (99% of the offered rate is needed to pass): short by about the median latency over the measured span, because echoes of the last
+requests arrive after it. That is under 0.04% at 1 ms and 3 s."""
+LAG_NOTE = """Generator-limited: a sender that waited on a full socket has to catch up, which counts as its lag, so a slow server can end a search this way.
+That can only lower a result."""
 
 med = statistics.median
 
 
-def read(path):
+def check(o, keys):
+    """Raise ValueError unless each of the keys holds what the scorer reads there."""
+    missing = [k for k in keys if k not in o]
+    if missing:
+        raise ValueError("missing " + ", ".join(sorted(missing)))
+    for k in keys:
+        x = o[k]
+        if k in UNUSED or k == "blocked_ms" and x is None and o["achieved_rate"] == 0:   # null: the step timed out
+            continue
+        if k in FLAGS:
+            good, want = isinstance(x, bool), "true or false"
+        elif k in NAMES:
+            good, want = isinstance(x, str) and re.fullmatch("[a-z0-9-]+", x), "a name of a-z, 0-9 and -"
+        else:
+            good, want = type(x) in (int, float) and 0 <= x <= sys.float_info.max, "a number of at least 0"
+        if not good:
+            raise ValueError(f"{k} is {json.dumps(x)[:40]}, not {want}")
+
+
+def check_record(r):
+    if not isinstance(r, dict):
+        raise ValueError("not an object")
+    check(r, FIELDS)
+    knobs = r.get("knobs") or {}
+    if not isinstance(knobs, dict) or not isinstance(knobs.get("nodelay", True), bool):
+        raise ValueError("knobs is not an object, or its nodelay is not true or false")
+    for name, keys in (("steps", STEP), ("points", POINT)):
+        if not isinstance(r[name], list) or not all(isinstance(p, dict) for p in r[name]):
+            raise ValueError(f"{name} is not a list of objects")
+        for p in r[name]:
+            check(p, keys if p.get("p99.9") is None else (*keys, "p99.9"))
+
+
+def read(path, seen):
+    """The records of a host file. seen: where each record read so far stands, over all host files."""
     rows = []
     try:
         lines = open(path).read().splitlines()
@@ -46,13 +92,12 @@ def read(path):
             continue
         try:
             r = json.loads(line)
-            missing = [k for k in FIELDS if k not in r]
-            missing += [k for name, keys in (("steps", STEP), ("points", POINT)) for p in r.get(name, []) for k in keys if k not in p]
-            if missing:
-                raise ValueError("missing " + ", ".join(sorted(set(missing))))
-            float(r["mst1ms"])
-        except (ValueError, TypeError, KeyError) as e:
+            check_record(r)
+        except ValueError as e:
             sys.exit(f"error: {path}:{n}: malformed line: {e}")
+        first = seen.setdefault(json.dumps(r, sort_keys=True), f"{path}:{n}")
+        if first != f"{path}:{n}":
+            sys.exit(f"error: {path}:{n}: the same record as {first}; a run counts once, and two hosts share none")
         rows.append(r)
     if not rows:
         sys.exit(f"error: {path}: no records")
@@ -95,7 +140,7 @@ def twin_of(trials, base):
 class Cell:
     """One workload on one host."""
 
-    def __init__(self, workload, rows, want=()):
+    def __init__(self, workload, rows, want=(), runs=RUNS["t1"]):
         self.workload = workload
         self.trials = sorted({r["trial"] for r in rows}, key=place)
         self.runs, self.bad = {t: [] for t in self.trials}, dict.fromkeys(self.trials, 0)
@@ -106,7 +151,9 @@ class Cell:
             else:
                 self.runs[t].append(r)
         self.mst = {t: sorted(float(r["mst1ms"]) for r in rs) for t, rs in self.runs.items()}
-        self.limited = {kind: {t: n for t, rs in self.runs.items() if (n := sum(1 for r in rs if r[field]))}
+        self.need = max(runs, *map(len, self.runs.values()), 0)   # usable runs a side for a win
+        # Dropped runs count here: a run that is both limited and dropped must not leave a better claim than one that is only limited.
+        self.limited = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and r[field]))}
                         for kind, field in LIMITS.items()}
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
@@ -148,14 +195,20 @@ class Cell:
         return out
 
     def cpu(self, trial):
-        """Median server CPU ms at 90% of the trial's own MST, the busiest curve point."""
+        """Median of each CPU figure at 90% of the trial's own MST, the busiest curve point."""
         ps = self.points(trial).get("c90")
-        return med(p["server_cpu_ms"] for p in ps) if ps else None
+        return [med(p[k] for p in ps) if ps else None for k in CPU]
 
     def failed_step(self, trial):
-        """Median over the runs of the FAILED figures at the lowest step that did not pass, or None."""
+        """The FAILED figures as text, medians over the runs at the lowest step that did not pass."""
         low = [min(no, key=lambda s: s["offered_rate"]) for r in self.runs.get(trial, []) if (no := [s for s in r["steps"] if not s["passed"]])]
-        return [med(s[k] for s in low) for k in FAILED] if low else None
+        if not low:
+            return "-", "-"
+        # The blocked time of a step that timed out was not measured: null, in older files 0.
+        known = [s["blocked_ms"] for s in low if s["achieved_rate"] or s["blocked_ms"]]
+        out = len(low) - len(known)
+        blocked = (f"{med(known):,.0f}" if known else "not known") + (f" ({out} of {len(low)} timed out)" if out else "")
+        return blocked, f"{med(s['recv_busy'] for s in low):.2f}"
 
     def step_cpu(self, trial):
         """Median of each CPU figure over the runs, from the highest step each run passed, or None. T0 has no curve points."""
@@ -176,7 +229,8 @@ class Cell:
             c["holm"] = q
         for (a, b), c in out.items():
             if c:
-                c["cpu"] = (self.cpu(a), self.cpu(b))
+                c["c90"] = list(zip(self.cpu(a), self.cpu(b)))
+                c["cpu"] = c["c90"][0]
                 c["limits"] = self.limits(a, b)
                 c["ahead"] = self.ahead(a, b, c)
         return out
@@ -188,7 +242,7 @@ class Cell:
 
     def ahead(self, a, b, c):
         """The trial that clears the bar on this host, or None."""
-        if c["limits"] or self.floor is None or min(c["n"]) < MIN_WIN or c["holm"] >= ALPHA:
+        if c["limits"] or self.floor is None or min(c["n"]) < self.need or c["holm"] >= ALPHA:
             return None
         bar = max(BAR, self.floor)
         return a if c["lo"] > bar else b if 1 / c["hi"] > bar else None
@@ -211,11 +265,16 @@ def scaling(c):
     return max(x, y) > CPU_RATIO * min(x, y) if x and y else None
 
 
-def cells(path, want=()):
+def sides(xs):
+    """One CPU figure of both trials of a pair."""
+    return " / ".join("-" if x is None else f"{x:,.0f}" for x in xs)
+
+
+def cells(rows, want=(), runs=RUNS["t1"]):
     by = {}
-    for r in read(path):
+    for r in rows:
         by.setdefault(r["workload"], []).append(r)
-    return {w: Cell(w, rows, want) for w, rows in sorted(by.items())}
+    return {w: Cell(w, rs, want, runs) for w, rs in sorted(by.items())}
 
 
 def print_runs(c, runs):
@@ -234,7 +293,7 @@ def print_runs(c, runs):
         print(f"| {t} | {len(m)} | {c.bad[t]} | {cell} | {cpu} |")
     print(f"\nDropped runs (generator lag over its limit): {sum(c.bad.values())}")
     count = {t: len(c.runs[t]) + c.bad[t] for t in c.trials} | dict.fromkeys(c.absent, 0)
-    runs = max(runs, *count.values())   # T1 has 20 where its floor asks for them
+    runs = max(runs, *count.values())
     short = [f"{t} {count[t]}" for t in sorted(count, key=place) if count[t] < runs]
     if short:
         print(f"Missing runs ({runs} expected a trial): {', '.join(short)}")
@@ -245,7 +304,10 @@ def print_runs(c, runs):
     for kind, runs in c.limited.items():
         if runs:
             print(f"{kind.capitalize()} runs ({why[kind]}, so MST1ms is only a lower bound): "
-                  + ", ".join(f"{t} {n} of {len(c.runs[t])}" for t, n in runs.items()))
+                  + ", ".join(f"{t} {n} of {count[t]}" for t, n in runs.items()))
+    if c.nagle:
+        print(f"TCP_NODELAY is off in {', '.join(sorted(c.nagle, key=place))}: with an open loop several echoes can be under way on one connection, and the kernel may merge or")
+        print("delay them. A gain of such a trial is a gain of the setup, not of the runtime, and is read with its latency curve.")
 
 
 def print_floor(c):
@@ -283,37 +345,44 @@ def print_points(c):
     if not any(r["points"] for rs in c.runs.values() for r in rs):
         return
     print("\nCurve and ladder, medians over valid runs (latency from the intended send time, us).")
-    print("Lost: requests never echoed, summed over the runs. A latency with lost requests is a lower bound (>=).\n")
-    print("| trial | point | offered ops/s | lost | p50 | p75 | p99 | server CPU ms | generator CPU ms | ops per server CPU s |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print("Lost: requests never echoed, summed over the runs. A latency with lost requests is a lower bound (>=).")
+    print("p99.9: over the runs that recorded it, which takes more than 100,000 samples.\n")
+    print("| trial | point | offered ops/s | lost | p50 | p75 | p99 | p99.9 | server CPU ms | generator CPU ms | ops per server CPU s |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
     for t in c.trials:
         for name, ps in c.points(t).items():
             if ps:
                 f = lambda k: med(p[k] for p in ps)
                 hit = sum(1 for p in ps if p["lost"])
                 lost = f"{sum(p['lost'] for p in ps):,} in {hit} of {len(ps)} runs" if hit else "0"
-                print(f"| {t} | {name} | {f('offered'):,.0f} | {lost} | {' | '.join(latency(ps, k) for k in ('p50', 'p75', 'p99'))} "
+                tail = [p for p in ps if p.get("p99.9") is not None]
+                p999 = (latency(tail, "p99.9") if tail else "-") + (f" ({len(tail)} of {len(ps)} runs)" if 0 < len(tail) < len(ps) else "")
+                print(f"| {t} | {name} | {f('offered'):,.0f} | {lost} | {' | '.join(latency(ps, k) for k in ('p50', 'p75', 'p99'))} | {p999} "
                       f"| {f('server_cpu_ms'):,.0f} | {f('gen_cpu_ms'):,.0f} | {f('ops_per_cpu_s'):,.0f} |")
-    print("\nMST100us, coarse (highest measured point with p99 at most 100 us and nothing lost, not a search):")
+    print("\nMST100us, coarse (highest measured point with p99 at most 100 us and nothing lost, not a search), with the CPU figures of that point:")
     for t in c.trials:
         best = []
         for r in c.runs[t]:
-            ok = [p["offered"] for p in r["points"] if p["valid"] and p["name"] != "burst" and not p["lost"]
+            ok = [p for p in r["points"] if p["valid"] and p["name"] != "burst" and not p["lost"]
                   and p["achieved"] >= 0.99 * p["offered"] and p["p99"] <= 100_000]
-            best.append(max(ok, default=0))
+            best.append(max(ok, key=lambda p: p["offered"], default=None))
         if best:
-            print(f"- {t}: {med(best):,.0f} ops/s" if med(best) else f"- {t}: no point passed")
+            rate, hit = med(p["offered"] if p else 0 for p in best), [p for p in best if p]
+            server, gen, ops = (med(p[k] for p in hit) if hit else 0 for k in CPU)
+            print(f"- {t}: {rate:,.0f} ops/s (server CPU {server:,.0f} ms, generator CPU {gen:,.0f} ms, {ops:,.0f} ops per server CPU s)" if rate
+                  else f"- {t}: no point passed")
 
 
 def print_pairs(c, scores):
     m = sum(1 for r in scores.values() if r)
     print(f"\nPairs, Holm over {m} tests on this host and workload. This is one host; a win needs two.\n")
-    print("| pair | factor | 95% interval | Holm p | server CPU ms at c90 | this host |\n|---|---|---|---|---|---|")
+    print("| pair | factor | 95% interval | Holm p | server CPU ms at c90 | generator CPU ms at c90 | ops per server CPU s at c90 | this host |")
+    print("|---|---|---|---|---|---|---|---|")
     for (a, b), r in scores.items():
         if not r:
-            print(f"| {a} over {b} | - | - | - | - | {unsure([], [c.untested(a, b)])} |")
+            print(f"| {a} over {b} | - | - | - | - | - | - | {unsure([], [c.untested(a, b)])} |")
             continue
-        cpu = " / ".join("-" if x is None else f"{x:,.0f}" for x in r["cpu"])
+        cpu = " | ".join(map(sides, r["c90"]))
         says = f"{r['ahead']} ahead" if r["ahead"] else unsure([r])
         if r["ahead"] and scaling(r):
             says += ", scaling"
@@ -321,12 +390,12 @@ def print_pairs(c, scores):
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
-def report_host(path, want):
-    print(f"# Throughput, host file {path}\n")
+def report_host(path, rows, want, runs):
+    print(f"# Throughput, host file {path}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
-    for w, c in cells(path, want).items():
+    for w, c in cells(rows, want, runs).items():
         print(f"## {w}\n")
-        print_runs(c, RUNS["t1"])
+        print_runs(c, runs)
         print()
         print_floor(c)
         print_null(c)
@@ -346,12 +415,14 @@ def report_both(one, two):
             print("not a result: missing on at least one host.\n")
             continue
         (c0, x), (c1, y) = one[w], two[w]
-        print("| pair | host 0 | host 1 | reading |\n|---|---|---|---|")
+        print("CPU figures at c90: the first trial / the second on host 0; then on host 1.\n")
+        print("| pair | host 0 | host 1 | server CPU ms | generator CPU ms | ops per server CPU s | reading |\n|---|---|---|---|---|---|---|")
         for pair in dict.fromkeys([*x, *y]):
             rs = [x.get(pair), y.get(pair)]
             cols = ["-" if not r else f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" for r in rs]
+            cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
-            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {reading(pair, rs, untested, (c0.floor, c1.floor))}{c0.note(*pair) or c1.note(*pair)} |")
+            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {reading(pair, rs, untested, (c0.floor, c1.floor))}{c0.note(*pair) or c1.note(*pair)} |")
         print()
 
 
@@ -373,9 +444,9 @@ def reading(pair, rs, untested, floors):
     return f"{who}: {kind}, {format_factor(min(factors), low)}"
 
 
-def report_t0(path, want):
-    print(f"# T0, host file {path}: floors and ladder, no claim\n")
-    for w, c in cells(path, want).items():
+def report_t0(path, rows, want):
+    print(f"# T0, host file {path}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    for w, c in cells(rows, want).items():
         print(f"## {w}\n")
         print_runs(c, RUNS["t0"])
         print()
@@ -393,17 +464,21 @@ def report_t0(path, want):
             continue
         low = min((med(c.mst[f"{r}-base"]), r) for r in RUNTIMES)
         rates = [round(low[0] * q) for q in (.25, .5, .75, .9)]
+        if min(rates) <= 0:
+            print(f"\nNo ladder: {low[1]}-base has a median of {low[0]:,.0f} ops/s, so a rate of the ladder would be 0.\n")
+            continue
         print(f"\nLadder, 25, 50, 75 and 90% of the lowest base ({low[1]}-base, {low[0]:,.0f} ops/s):")
         print(f"{w}|{','.join(map(str, rates))}\n")
 
 
-def report_cal(path):
+def report_cal(path, rows):
     """A14, point 6: on both workloads the null server and at least four of the five bases are neither capped nor generator-limited,
     and have an MST1ms above 0."""
-    print(f"# Calibration, host file {path}: no claim, sets nothing\n")
+    print(f"# Calibration, host file {path}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
     print("Blocked ms (time the senders waited on a full socket) and receiver busy (0 to 1) are at the lowest step that did not pass. After such")
-    print("a wait the senders catch up, which counts as their lag: with much blocked time a generator-limited run may be a slow server.\n")
-    by, passed = cells(path), True
+    print("a wait the senders catch up, which counts as their lag: with much blocked time a generator-limited run may be a slow server.")
+    print("The blocked time of a step that timed out is not known, and no median counts it.\n")
+    by, passed = cells(rows), True
     for w in CAL_WORKLOADS:
         c = by.get(w) or Cell(w, [])
         bases = [f"{r}-base" for r in RUNTIMES]
@@ -415,8 +490,7 @@ def report_cal(path):
         for t in ["null", *itertools.chain(*zip(bases, twins))]:
             mst = f"{med(c.mst[t]):,.0f}" if c.mst.get(t) else "-"
             cpu = " | ".join(f"{x:,.0f}" for x in (c.step_cpu(t) if t in c.runs else None) or []) or "- | - | -"
-            low = c.failed_step(t)
-            print(f"| {t} | {mst} | {cpu} | {why[t] or 'ok'} | " + (f"{low[0]:,.0f} | {low[1]:.2f} |" if low else "- | - |"))
+            print(f"| {t} | {mst} | {cpu} | {why[t] or 'ok'} | {' | '.join(c.failed_step(t))} |")
         bad = [f"{b}: {why[b]}" for b in bases if why[b]]
         fails = [f"null: {why['null']}"] if why["null"] else []
         if len(bases) - len(bad) < CAL_BASES:
@@ -433,23 +507,28 @@ def main():
     mode.add_argument("--t0", action="store_true")
     mode.add_argument("--cal", action="store_true")
     ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials)")
+    ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.cal:
-        if len(a.hosts) > 1:
-            ap.error("the calibration is one host file")
-        report_cal(a.hosts[0])
-        return
-    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "t1.trials"))
-    if a.t0:
-        for path in a.hosts:
-            report_t0(path, want)
-        return
-    if len(a.hosts) > 2:
+    if a.runs and (a.t0 or a.cal):
+        ap.error("--runs is for T1")
+    if a.cal and len(a.hosts) > 1:
+        ap.error("the calibration is one host file")
+    if not a.t0 and len(a.hosts) > 2:
         ap.error("give one or two host files")
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
-        ap.error("the two host files are the same file")
-    done = [report_host(p, want) for p in a.hosts]
+        ap.error("the host files are the same file")
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
+    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "t1.trials"))
+    seen = {}
+    hosts = [(p, read(p, seen)) for p in a.hosts]
+    if a.cal:
+        report_cal(*hosts[0])
+        return
+    if a.t0:
+        for path, rows in hosts:
+            report_t0(path, rows, want)
+        return
+    done = [report_host(path, rows, want, a.runs or RUNS["t1"]) for path, rows in hosts]
     if len(done) == 2:
         report_both(*done)
 
