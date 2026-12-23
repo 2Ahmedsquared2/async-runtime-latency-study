@@ -46,7 +46,7 @@ upload() {
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
-# Per-trial upload: knob_sweep.sh calls this after each trial so a lost host loses at most one trial.
+# Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial so a lost host loses at most one trial.
 # partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
 # Keys are trials/<label>/<trial>/<workload>/rep<n>.json; runs up to 2026-12-14 have trials/results/round<N>/<label>/...
 # An empty .err is not sent, so a good trial still costs two uploads.
@@ -57,7 +57,7 @@ for x in "$d/rep$r.json" "$d/rep$r.err"; do
   [ -s "$x" ] && "$PUT" "$x" "trials/${x#*results/$ROUND_DIR/}" || true
 done
 # a failed tar is not sent: the good partial.tgz from the trial before stays
-cd /opt/b && tar czf /tmp/partial.tgz results/$ROUND_DIR/{index.csv,status.txt,env.txt} results/$ROUND_DIR/order-*.txt &&
+cd /opt/b && tar czf /tmp/partial.tgz $(ls results/$ROUND_DIR/{index.csv,status.txt,env.txt} results/$ROUND_DIR/order-*.txt 2>/dev/null) &&   # tput has no index.csv
   "$PUT" /tmp/partial.tgz partial.tgz || true
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload

@@ -48,6 +48,8 @@ s = open(sys.argv[1]).read().strip()
 if "\n" in s or not isinstance(json.loads(s), dict): sys.exit(1)
 print(s)' "$d/rep$r.json" >> "$host" 2>/dev/null; then rc=1 why=" (not one line of json)"; fi
   [ "$rc" = 0 ] || echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt
+  # between two runs, so nothing is sent during a measurement; a failed upload never stops the runs
+  [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$d" "$r" < /dev/null || echo "trial hook failed for $d rep$r" >&2
 done < "$order"
 [ -s "$host" ] || { echo "round2: every run failed, see $out/status.txt" >&2; exit 1; }
 [ "$TPUT_STAGE" = cal ] || exit 0

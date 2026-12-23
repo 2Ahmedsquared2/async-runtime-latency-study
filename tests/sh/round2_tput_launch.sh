@@ -212,6 +212,10 @@ t "host: a run whose settings cannot be exported does not start and is a failed 
 printf 'a|fake|tokio|bad-name=1\n' > "$H/configs/throughput/t0.trials"; host t0 "" ""
 t "host: when every run failed the host fails too" eval '[ $rc = 1 ] && [ ! -s "$J" ] && grep -q "every run failed" "$Q/err"'
 cp "$Q/t0.keep" "$H/configs/throughput/t0.trials"
+printf '#!/bin/sh\ncat > /dev/null; echo "$1 $2 $(wc -c < "$1/rep$2.json" | tr -d " ")" >> hooks; exit 1\n' > "$H/bin/hook"; chmod +x "$H/bin/hook"
+rm -f "$H/hooks"; export TRIAL_HOOK=$H/bin/hook; host t0 "" ""; unset TRIAL_HOOK
+t "host: each run is handed to the upload hook when its record is there, and a failed upload stops nothing" eval '[ $rc = 0 ] && [ "$(wc -l < "$J")" -eq 3 ] &&
+  [ "$(sort "$H/hooks" | tr "\n" ";")" = "results/throughput/a/echo64r 1 8;results/throughput/b/echo64r 1 8;results/throughput/c/echo64r 1 8;" ]'
 host t0 124 late
 t "host: a run over the limit is named with the reason, and the loop goes on" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "FAILED a/echo64r/rep1 (stopped after 90s)" ] && [ "$(wc -l < "$J")" -eq 2 ]'
 host t1 137 late
