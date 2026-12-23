@@ -22,7 +22,7 @@
 #      cmp registers HOSTS 3 and BUDGET_USD 20, and needs configs/comparison/aa.trials (the A/A twins, written beside the trials file) as well.
 #      ROUND=tput: TPUT_STAGE=t0|t1 and WORKLOADS one of echo64r, echo4kr. Trials configs/throughput/t0.trials or t1.trials. Registered: c7i.4xlarge,
 #      HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1). Run ids art2-rtput-. plan: 40 s per mst run (t0, cal), 86 s per full run (t1). t1 needs a line for
-#      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
+#      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=rounds (A23): rounds.trials, RUNS 20, BUDGET_USD 10, else as t0. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -54,7 +54,7 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
-  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle) n=20 b=10 ;; cal) n=1 h=1 b=0.55 ;; esac
+  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; cal) n=1 h=1 b=0.55 ;; esac
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -250,12 +250,12 @@ next_registered() { local f
 # ROUND=tput: TPUT_STAGE t0|t1, WORKLOADS one of echo64r echo4kr; t1 needs a ladder line for that workload. cal takes both workloads at once.
 tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS" != 20 ] || b=20; }   # A17: 20 runs take twice the time
   case ${TPUT_STAGE:-}:${WORKLOADS:-} in
-    nagle:echo64r|nagle:echo4kr) b=10 ;;
+    nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr) b=10 ;;
     t0:echo64r|t0:echo4kr|t1:echo64r|t1:echo4kr) ;;
     cal:"echo64r echo4kr") h=1 b=0.55 ;;
-    t0:*|t1:*|nagle:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r or echo4kr" >&2; exit 1 ;;
+    t0:*|t1:*|nagle:*|rounds:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r or echo4kr" >&2; exit 1 ;;
     cal:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not \"echo64r echo4kr\", which cal needs" >&2; exit 1 ;;
-    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1 or nagle" >&2; exit 1 ;; esac
+    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle or rounds" >&2; exit 1 ;; esac
   # not DEVIATION lines: no line on the registration page starts another number of hosts or lifts the cap
   [ "$HOSTS" = $h ] || { echo "REFUSED: ROUND=tput: HOSTS=$HOSTS is not the registered $h" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=tput: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }
@@ -275,7 +275,8 @@ tput_ladder() { local line rates=""
 tput_estimate() { awk -F'|' -v k="$RUNS" -v s="$(($2*$(wc -w <<<"$WORKLOADS")))" '$1=="" || /^#/ {next} {n++} END{printf "%d %d\n", n, n*k*s}' "$1"; }
 # ROUND=tput, before the first aws call: files of GIT_SHA, and every DEVIATION line on the registration page.
 tput_registered() { local f line page=docs/round3-registration.md
-  [ "$TPUT_STAGE" != nagle ] || grep -q '^## Amendment A20:' $page || { echo "REFUSED: $page has no Amendment A20, which TPUT_STAGE=nagle needs" >&2; exit 1; }
+  local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; esac
+  [ -z "$a" ] || grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which TPUT_STAGE=$TPUT_STAGE needs" >&2; exit 1; }
   for f in "$TRIALS" configs/throughput/ladder scripts/round2_tput_run.sh scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh $page; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done

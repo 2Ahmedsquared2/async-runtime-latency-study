@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -1117,3 +1117,53 @@ def test_the_p99_beside_a_gain_with_lost_requests_or_no_figure(tmp_path):
     assert "p99 at burst-common no figure, smol-base 50.0 us: HIGHER" in line(change=timed_out("smol-nagle", "burst-common", 20))
     gone = line(change=lambda r, i: r["points"].pop() if r["trial"] == "smol-base" else None)
     assert "smol-nagle: win" in gone and "p99 at burst-common 50.0 us, smol-base not measured: cannot say" in gone, gone
+
+
+# ---- A23: stage rounds ----
+ROUNDS = {**{f"{r}-{k}": 1.0 for r in ("tokio", "smol", "monoio", "glommio", "compio") for k in ("base", "twin")},
+          **dict.fromkeys(("tokio-ct", "tokio-workers4", "tokio-ei255", "tokio-gqi127", "smol-threads4", "monoio-legacy", "monoio-sqpoll", "monoio-defer", "monoio-entries4096",
+                           "glommio-preempt1ms", "glommio-spin10", "glommio-spin32", "compio-ei1", "compio-ei512", "compio-ei153"), 1.0),
+          "tokio-ct": 1.3, "compio-ei1": 0.5}
+
+
+def rounds_file(tmp_path, name, factors=ROUNDS, change=lambda r, i: None):
+    """As T0 records: the search and no curve."""
+    return nagle_file(tmp_path, name, factors, change=lambda r, i: (r.update(points=[], knobs={}), change(r, i)))
+
+
+def test_rounds_pairs_are_those_of_the_trials_file_each_over_its_own_base(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1]
+    lines = [ln.split("|")[0] for ln in open(os.path.join(ROOT, "configs", "throughput", "rounds.trials")) if ln[0] not in "#\n"]
+    want = [(t, t.split("-")[0] + "-base") for t in lines if not t.endswith(("-base", "-twin"))]
+    assert len(want) == 15 and sorted(re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)) == sorted(want), both
+    assert "Holm over 15 tests" in o.stdout and "Missing runs" not in o.stdout
+    assert "tokio-ct: win, 1.3" in pair_line(both, "tokio-ct", "tokio-base")
+    assert "compio-base: win, 2.0" in pair_line(both, "compio-ei1", "compio-base")   # the setting is slower
+    assert "could not tell" in pair_line(both, "glommio-spin10", "glommio-base")
+
+
+def test_rounds_prints_nothing_that_needs_a_curve_and_reads_cpu_at_the_best_step(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    for no in ("Curve and ladder", "TCP segments", "Are echoes merged", "burst-common", "c90", "Null server", "not compared"):
+        assert no not in o, no
+    assert "CPU figures at the highest step passed" in o
+    # over 1.25 times the server CPU is scaling here too
+    more = lambda r, i: [s.update(server_cpu_ms=2 * s["server_cpu_ms"]) for s in r["steps"]] if r["trial"] == "tokio-ct" else None
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=more), rounds_file(tmp_path, "h1.jsonl", change=more), "--rounds").stdout
+    assert "scaling, not a speed-up" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def test_rounds_needs_20_runs_and_every_twin(tmp_path):
+    short = lambda r, i: r.update(gen_invalid=r["trial"] == "tokio-ct" and i == 0)
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=short), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+    fewer = {t: f for t, f in ROUNDS.items() if t != "glommio-twin"}
+    o = run(rounds_file(tmp_path, "h0.jsonl", fewer), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def test_rounds_takes_no_other_number_of_runs(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), "--rounds", "--runs", "10")
+    assert o.returncode == 2 and "--runs is for T1" in o.stderr

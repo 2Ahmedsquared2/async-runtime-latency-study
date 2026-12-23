@@ -4,6 +4,7 @@
 Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host, then both together; --runs 20 for a workload registered with 20
        tput_verdict.py --t0 HOST.jsonl                  T0: twin floors and the ladder, no claim
        tput_verdict.py --nagle HOST.jsonl [OTHER_HOST.jsonl]    A20: TCP_NODELAY off on three runtimes, its own trials and pairs, 20 runs
+       tput_verdict.py --rounds HOST.jsonl [OTHER_HOST.jsonl]   A23: settings of the latency rounds, each over its own base, 20 runs
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
@@ -44,6 +45,10 @@ OWN_NAGLE = tuple((f"{r}-nagle", f"{r}-base") for r in ("smol", "tokio", "glommi
 NAGLE_PAIRS = (*OWN_NAGLE, ("smol-pin", "smol-base"), ("smol-final", "smol-base"), ("smol-final", "smol-nagle"), ("smol-final", "smol-pin"),
                *itertools.combinations((a for a, _ in OWN_NAGLE), 2))
 NAGLE_RUNS = 20
+# A23, point 3: every setting over its own base, and nothing else.
+ROUNDS_PAIRS = tuple((f"{r}-{t}", f"{r}-base") for r, ts in (("tokio", ("ct", "workers4", "ei255", "gqi127")), ("smol", ("threads4",)),
+                     ("monoio", ("legacy", "sqpoll", "defer", "entries4096")), ("glommio", ("preempt1ms", "spin10", "spin32")), ("compio", ("ei1", "ei512", "ei153"))) for t in ts)
+ROUNDS_RUNS = 20
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
@@ -190,6 +195,8 @@ class Cell:
 
     def __init__(self, workload, rows, want=(), runs=RUNS["t1"], fixed=()):
         self.workload, self.fixed = workload, fixed   # fixed: the registered pairs of a stage that names them one by one
+        self.curve = fixed != ROUNDS_PAIRS   # A23 searches the highest rate only: no curve, no bursts, no segments
+        self.cpu_at = "c90" if self.curve else "the highest step passed"
         self.trials = sorted({r["trial"] for r in rows}, key=place)
         self.runs, self.bad = {t: [] for t in self.trials}, dict.fromkeys(self.trials, 0)
         for r in rows:
@@ -244,7 +251,9 @@ class Cell:
         return out
 
     def cpu(self, trial):
-        """Median of each CPU figure at 90% of the trial's own MST, the busiest curve point."""
+        """Median of each CPU figure at 90% of the trial's own MST, the busiest curve point. Without a curve, step_cpu()."""
+        if not self.curve:
+            return (self.step_cpu(trial) if trial in self.runs else None) or [None] * len(CPU)
         ps = self.points(trial).get("c90")
         return [med(p[k] for p in ps) if ps else None for k in CPU]
 
@@ -511,7 +520,7 @@ def print_merging(c0, c1):
 def print_pairs(c, scores):
     m = sum(1 for r in scores.values() if r)
     print(f"\nPairs, Holm over {m} tests on this host and workload. This is one host; a win needs two.\n")
-    print("| pair | factor | 95% interval | Holm p | server CPU ms at c90 | generator CPU ms at c90 | ops per server CPU s at c90 | this host |")
+    print(f"| pair | factor | 95% interval | Holm p | server CPU ms at {c.cpu_at} | generator CPU ms at {c.cpu_at} | ops per server CPU s at {c.cpu_at} | this host |")
     print("|---|---|---|---|---|---|---|---|")
     for (a, b), r in scores.items():
         if not r:
@@ -522,7 +531,7 @@ def print_pairs(c, scores):
         if r["ahead"] and scaling(r):
             says += ", scaling"
         says += c.note(a, b)
-        if c.fixed and r["ahead"]:
+        if c.fixed and c.curve and r["ahead"]:
             says += "; " + c.burst_p99(r["ahead"], b if r["ahead"] == a else a)
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
@@ -541,10 +550,10 @@ def report_host(path, rows, want, runs, fixed=()):
         print_runs(c, runs)
         print()
         print_floor(c)
-        if not c.fixed:   # A20 has no null server
+        if not c.fixed:   # A20 and A23 have no null server
             print_null(c)
         print_points(c)
-        if c.fixed:
+        if c.fixed and c.curve:
             print_segments(c)
         scores = c.score()
         print_pairs(c, scores)
@@ -561,7 +570,7 @@ def report_both(one, two):
             print("not a result: missing on at least one host.\n")
             continue
         (c0, x), (c1, y) = one[w], two[w]
-        print("CPU figures at c90: the first trial / the second on host 0; then on host 1.\n")
+        print(f"CPU figures at {c0.cpu_at}: the first trial / the second on host 0; then on host 1.\n")
         print("| pair | host 0 | host 1 | server CPU ms | generator CPU ms | ops per server CPU s | reading |\n|---|---|---|---|---|---|---|")
         for pair in dict.fromkeys([*x, *y]):
             rs = [x.get(pair), y.get(pair)]
@@ -569,12 +578,12 @@ def report_both(one, two):
             cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
             says = reading(pair, rs, untested, (c0.floor, c1.floor)) + (c0.note(*pair) or c1.note(*pair))
-            if c0.fixed and (who := winner(rs)):
+            if c0.fixed and c0.curve and (who := winner(rs)):
                 other = pair[1] if who == pair[0] else pair[0]
                 says += "".join(f"; host {i}: {c.burst_p99(who, other)}" for i, c in enumerate((c0, c1)))
             print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {says} |")
         print()
-        if c0.fixed:
+        if c0.fixed and c0.curve:
             print_merging(c0, c1)
 
 
@@ -669,10 +678,11 @@ def main():
     mode.add_argument("--t0", action="store_true")
     mode.add_argument("--cal", action="store_true")
     mode.add_argument("--nagle", action="store_true")
-    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials)")
+    mode.add_argument("--rounds", action="store_true")
+    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials, with --rounds rounds.trials)")
     ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.runs and (a.t0 or a.cal or a.nagle):
+    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds):
         ap.error("--runs is for T1")
     if a.cal and len(a.hosts) > 1:
         ap.error("the calibration is one host file")
@@ -681,7 +691,7 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "t1.trials"))
+    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
     if a.cal:
@@ -691,7 +701,7 @@ def main():
         for path, rows in hosts:
             report_t0(path, rows, want)
         return
-    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (a.runs or RUNS["t1"], ())
+    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (a.runs or RUNS["t1"], ())
     done = [report_host(path, rows, want, runs, fixed) for path, rows in hosts]
     if len(done) == 2:
         report_both(*done)
