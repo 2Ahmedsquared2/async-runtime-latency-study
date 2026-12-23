@@ -224,6 +224,7 @@ fn nodelay_of_the_trial_is_on_the_servers_sockets() {
     if cores().is_none() { return; }
     let mut rts = vec![("tokio", r#""flavor":"multi_thread","#), ("smol", ""), ("null", ""), ("monoio", ""), ("glommio", ""), ("compio", "")];
     if cfg!(feature = "mini-knob") { rts.push(("mini-knob", "")); }
+    if cfg!(feature = "rt2") { rts.push(("rt2", "")); }
     for (rt, more) in rts {
         for want in [true, false] {
             let (found, err) = trial(rt, &format!("{{{more}\"nodelay\":{want}}}"), &[], server_nodelay);

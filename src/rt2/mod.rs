@@ -55,11 +55,14 @@ pub struct Config {
     /// `NeverPark` only: with at most this many sockets open, a waiting task's call is simply made again on
     /// every idle turn. One socket more and the runtime uses epoll from then on.
     pub direct_sockets: usize,
+    /// Read ahead, and let answers to requests that arrived together leave together: see [`TcpStream`]. Off by
+    /// default. The study's other servers write once per message, so a run with this on is a setup of its own.
+    pub batch_io: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, batch_io: false }
     }
 }
 
@@ -74,20 +77,32 @@ pub(crate) struct Local {
     pub timers: timer::Timers,
     /// Shared with every socket, which must be able to leave it when it is dropped after or outside `block_on`.
     pub io: Rc<net::Io>,
+    /// Nesting depth of children run inline from `JoinHandle::poll`.
+    pub inline_depth: u32,
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<*mut Local>> = const { RefCell::new(None) };
+    /// Null outside `block_on`. A `Cell` of a raw pointer: no borrow flag, no destructor.
+    static CURRENT: Cell<*mut Local> = const { Cell::new(ptr::null_mut()) };
     static IS_OWNER: Cell<bool> = const { Cell::new(false) };
     static OWNER_ID: Cell<u8> = const { Cell::new(0) };
 }
 
+#[inline]
 pub(crate) fn local_ptr() -> *mut Local {
-    CURRENT.with(|c| c.borrow().expect("rt2: not inside Runtime::block_on"))
+    let p = CURRENT.with(Cell::get);
+    assert!(!p.is_null(), "rt2: not inside Runtime::block_on");
+    p
 }
 
+#[inline]
 pub(crate) fn local_ptr_if_present() -> Option<*mut Local> {
-    CURRENT.with(|c| *c.borrow())
+    let p = CURRENT.with(Cell::get);
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
 }
 
 /// Run `f` with exclusive access to `Local`. Callers must not poll a future
@@ -234,7 +249,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
-        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, epoll));
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.batch_io, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -245,6 +260,7 @@ impl Runtime {
                 poll_main: false,
                 timers: timer::Timers::new(),
                 io,
+                inline_depth: 0,
             }),
             shared,
             parks: Cell::new(0),
@@ -271,23 +287,23 @@ impl Runtime {
         // nested `block_on` hands back its outer runtime and nothing keeps a
         // pointer to a `Runtime` that may move afterwards.
         struct Reset {
-            current: Option<*mut Local>,
+            current: *mut Local,
             is_owner: bool,
             owner_id: u8,
         }
         impl Drop for Reset {
             fn drop(&mut self) {
-                CURRENT.with(|c| *c.borrow_mut() = self.current);
+                CURRENT.with(|c| c.set(self.current));
                 IS_OWNER.with(|o| o.set(self.is_owner));
                 OWNER_ID.with(|o| o.set(self.owner_id));
             }
         }
         let _reset = Reset {
-            current: CURRENT.with(|c| *c.borrow()),
+            current: CURRENT.with(Cell::get),
             is_owner: IS_OWNER.with(Cell::get),
             owner_id: OWNER_ID.with(Cell::get),
         };
-        CURRENT.with(|c| *c.borrow_mut() = Some(local_ptr));
+        CURRENT.with(|c| c.set(local_ptr));
         let runtime_id = with_local(|l| l.runtime_id);
         IS_OWNER.with(|o| o.set(true));
         OWNER_ID.with(|o| o.set(runtime_id));
@@ -307,11 +323,14 @@ impl Runtime {
             while polled < POLLS_PER_TURN {
                 let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
                 poll_slot(index, runtime_id);
+                io.end_of_poll();
                 polled += 1;
             }
             if with_local(|l| std::mem::take(&mut l.poll_main)) {
                 let mut cx = Context::from_waker(&main_waker);
-                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                let done = f.as_mut().poll(&mut cx);
+                io.end_of_poll();
+                if let Poll::Ready(v) = done {
                     return v;
                 }
                 polled += 1;
@@ -435,7 +454,7 @@ impl Drop for Runtime {
         // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
         // from the `RefMut` would alias it.
         let local_ptr: *mut Local = &mut *local;
-        let prev = CURRENT.with(|c| c.borrow_mut().replace(local_ptr));
+        let prev = CURRENT.with(|c| c.replace(local_ptr));
         // The owner flags must name this runtime too, or a teardown `Drop` that wakes a task of an
         // enclosing runtime takes the owner path into this runtime's slab and the wake is lost.
         let prev_is_owner = IS_OWNER.with(|o| o.replace(true));
@@ -456,7 +475,7 @@ impl Drop for Runtime {
                 }
             }
         }
-        CURRENT.with(|c| *c.borrow_mut() = prev);
+        CURRENT.with(|c| c.set(prev));
         IS_OWNER.with(|o| o.set(prev_is_owner));
         OWNER_ID.with(|o| o.set(prev_owner_id));
         // Remote wakers are done with `Shared` when this returns, so its eventfd may close with it.
@@ -567,18 +586,44 @@ fn notify_parker(shared: &Shared) {
 }
 
 /// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
+///
+/// `fresh` is a one-entry cache of the queue's tail: the task `spawn` just
+/// added. It counts as queued (its `queued` flag is set, so `Slab::release`
+/// marks it `pending_free` rather than freeing it) and keeps its FIFO place
+/// (any later push moves it into the list first), but its spawner can claim it
+/// back in O(1) with [`LocalQueue::take_fresh`] and run it inline when it
+/// awaits the handle.
 pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
+    fresh: u32,
 }
 
 impl LocalQueue {
     pub(crate) fn new() -> Self {
-        LocalQueue { head: NIL, tail: NIL }
+        LocalQueue { head: NIL, tail: NIL, fresh: NIL }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.head == NIL
+        self.head == NIL && self.fresh == NIL
+    }
+
+    /// Append an already-flagged slot to the list.
+    fn link(&mut self, slab: &mut Slab, index: u32) {
+        if self.tail == NIL {
+            self.head = index;
+        } else {
+            slab.get_mut(self.tail).next = index;
+        }
+        self.tail = index;
+    }
+
+    fn flush_fresh(&mut self, slab: &mut Slab) {
+        if self.fresh != NIL {
+            let f = self.fresh;
+            self.fresh = NIL;
+            self.link(slab, f);
+        }
     }
 
     /// Push `index` unless it is already queued. Owner thread only: plain writes.
@@ -591,20 +636,43 @@ impl LocalQueue {
             slot.queued = true;
             slot.next = NIL;
         }
-        if self.tail == NIL {
-            self.head = index;
-            self.tail = index;
-        } else {
-            slab.get_mut(self.tail).next = index;
-            self.tail = index;
+        self.flush_fresh(slab);
+        self.link(slab, index);
+    }
+
+    /// Queue a task `spawn` just wrote, as the claimable `fresh` tail.
+    pub(crate) fn push_fresh(&mut self, slab: &mut Slab, index: u32) {
+        {
+            let slot = slab.get_mut(index);
+            slot.queued = true;
+            slot.next = NIL;
         }
+        self.flush_fresh(slab);
+        self.fresh = index;
+    }
+
+    /// Claim `index` back from the `fresh` place. True means it is no longer
+    /// queued and the caller must poll it or push it again.
+    pub(crate) fn take_fresh(&mut self, slab: &mut Slab, index: u32) -> bool {
+        if self.fresh != index {
+            return false;
+        }
+        self.fresh = NIL;
+        slab.get_mut(index).queued = false;
+        true
     }
 
     /// Pop the oldest index and clear its queued flag *before* the caller polls,
     /// so a wake that races with the poll can re-queue the slot.
     pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
         if self.head == NIL {
-            return None;
+            let index = self.fresh;
+            if index == NIL {
+                return None;
+            }
+            self.fresh = NIL;
+            slab.get_mut(index).queued = false;
+            return Some(index);
         }
         let index = self.head;
         let next = slab.get(index).next;
@@ -828,6 +896,7 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 let n = val.as_u64().ok_or_else(|| "direct_sockets must be a non-negative integer".to_string())?;
                 cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
             }
+            "batch_io" => cfg.batch_io = val.as_bool().ok_or_else(|| "batch_io must be true or false".to_string())?,
             other => return Err(format!("unsupported setting {other}")),
         }
     }

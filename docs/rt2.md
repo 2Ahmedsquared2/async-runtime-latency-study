@@ -1,6 +1,6 @@
 # `rt2`: a thread-per-core executor for spawn, wake, timers, and sockets
 
-`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). The core is a slab, an intrusive run queue, index wakers, a cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers (`sleep`) and TCP (`TcpListener` / `TcpStream`) sit on the same owner loop. The harness arm runs `spawn`, `wake`, `timer1ms`, and `echo64`. `fanout64` and `uneven` still exit 2.
+`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). The core is a slab, an intrusive run queue, index wakers, a cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers (`sleep`) and TCP (`TcpListener` / `TcpStream`) sit on the same owner loop. The latency harness runs `spawn`, `wake`, `timer1ms`, and `echo64` on it, and the throughput harness `echo64r` and `echo4kr`. `fanout64` and `uneven` still exit 2.
 
 The study workloads this runtime is built for:
 
@@ -30,7 +30,7 @@ block_on loop                         waker.wake()
 
 The 64 is what keeps a task that always wakes itself from shutting out timers, sockets and remote wakes.
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"batch_io":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -46,7 +46,7 @@ Dropping the runtime drops every unfinished future or unread output exactly once
 
 The ready queue is an intrusive FIFO of slot indices. The `next` link lives in the slot. Push and pop are plain writes on the owner thread: no lock, no allocation, no atomic. A `queued` flag stops a double enqueue. The flag is cleared *before* the poll, so a wake that lands during the poll can re-queue the slot (the same lost-wakeup rule as `src/tpc.rs`).
 
-Tokio's current-thread scheduler keeps a LIFO slot for the task that was just woken, plus a local FIFO. `rt2` uses only the FIFO. The spawn workload is one child and one joiner; a LIFO slot is a later knob if spawn lands above the plan's 45 ns floor. The child always goes through the run queue: `spawn` does not poll it, and `JoinHandle` does not poll it either.
+The task that `spawn` just added is remembered as `fresh`. If its spawner awaits the handle before anything else is queued, the child runs right there, inside `JoinHandle::poll`, instead of going through the queue. It keeps its place in the order otherwise. Chains of such children are limited to 64 deep, after which they are queued, so recursion does not use up the stack.
 
 ## Wakers
 
@@ -91,13 +91,27 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
+A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+
+### `batch_io`
+
+Off by default. With it on, a stream reads ahead (32 KB) and holds a small write back while it still has unread input in hand. Requests that arrived together are then read with one call and answered with one call. Three rules keep this from costing latency:
+
+- a write with no input left in hand goes out at once, so a single message is never held;
+- what is held goes out at the latest when the task's poll ends, and there is no timer;
+- at most 64 KB are held, and a write that finds no room waits for the socket.
+
+This is not Nagle's algorithm: it needs no acknowledgement from the peer, and `TCP_NODELAY` can stay on. The price is that `write_all` may return before the kernel has the bytes. A failure then shows up in the next call, `flush` waits until they are out, and a dropped stream still sends what it accepted.
+
+The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has `batch_io` off, and a run with it on is a setup of its own, like a run with `TCP_NODELAY` off.
+
 A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 
 Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
 ## `spawn` and `block_on`
 
-`spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes.
+`spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output, and runs the child on the spot if it is still `fresh`. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes.
 
 `block_on` pins the caller future, polls it as the main task, and runs the loop until that future is ready. Unfinished spawned tasks stay in the slab until the runtime is dropped.
 
@@ -113,6 +127,6 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **Glommio timer and `spin_before_park`.** Glommio keeps timers on the executor and can spin for a configured window before parking, so a nearby deadline does not pay a full idle-state exit. `rt2`'s `prewake` is that idea with an explicit `prewake_us` guard: park until `deadline - prewake_us`, then spin on `Instant`.
 - **Monoio timerfd driver.** Monoio can drive timers from a `CLOCK_MONOTONIC` timerfd. `rt2` arms the same kind of fd with `TFD_TIMER_ABSTIME` when `idle` is `park` or `prewake`, and still confirms the fire with `Instant::now()`.
 - **Tokio and `mio` readiness.** Edge-triggered registration, cached readiness, clearing it after a short read, and remembering the peer's close apart from it are how Tokio drives epoll; an eventfd registered edge-triggered and never read is `mio`'s waker. The ideas are used, no code was copied (both are MIT).
-- **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO and leaves the LIFO slot for a later spawn-latency pass.
+- **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO, and `fresh` in place of the LIFO slot: it never changes the order in which tasks run unless the spawner is waiting for the child. The limit of 128 calls per poll is Tokio's cooperative budget.
 - **`async-task` header layout.** State, vtable, and the future/output body in one allocation. `rt2` puts that header in a slab slot and drops the reference count: the waker is an index and a generation.
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.

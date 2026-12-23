@@ -25,8 +25,17 @@ fn modes() -> Vec<(&'static str, Config)> {
         ("spin, epoll", Config { direct_sockets: 0, ..spin.clone() }),
         ("spin, changes to epoll on the way", Config { direct_sockets: 2, ..spin }),
         ("park", Config { idle: Idle::Park, ..Config::default() }),
+        ("spin, direct, batching", Config { direct_sockets: 1024, batch_io: true, ..Config::default() }),
+        ("spin, epoll, batching", Config { direct_sockets: 0, batch_io: true, ..Config::default() }),
+        ("park, batching", Config { idle: Idle::Park, batch_io: true, ..Config::default() }),
         ("prewake", Config { idle: Idle::Prewake, ..Config::default() }),
     ]
+}
+
+fn batching_modes() -> Vec<(&'static str, Config)> {
+    let v: Vec<_> = modes().into_iter().filter(|(_, c)| c.batch_io).collect();
+    assert_eq!(v.len(), 3);
+    v
 }
 
 /// Run `f` once in every mode, each on a fresh runtime with a time limit.
@@ -278,5 +287,134 @@ fn a_parked_runtime_uses_almost_no_cpu() {
         });
         // One park for each sleep and a few for the connection. A lost edge or a stale timer would spin here.
         assert!((20..80).contains(&r.parks()), "parks = {}", r.parks());
+    });
+}
+
+/// Requests that arrive together, in every mode: each answered once, in order.
+#[test]
+fn requests_that_arrive_together_are_all_answered_in_order() {
+    in_every_mode(20, || async {
+        let (mut client, mut server) = pair().await;
+        rt2::spawn(async move {
+            let mut b = [0u8; 8];
+            while server.read_exact(&mut b).await.is_ok() {
+                server.write_all(&b).await.unwrap();
+            }
+        });
+        // 7 bytes more than a whole number of messages at a time, so that messages are cut at every place.
+        let out: Vec<u8> = (0..50_000u64).flat_map(u64::to_le_bytes).collect();
+        let expect = out.clone();
+        let writer = rt2::spawn(async move {
+            for part in out.chunks(807) {
+                client.write_all(part).await.unwrap();
+            }
+            client
+        });
+        let mut client = writer.await;
+        let mut back = vec![0u8; expect.len()];
+        client.read_exact(&mut back).await.unwrap();
+        assert!(back == expect);
+    });
+}
+
+/// Write without reading until the kernel takes no more; returns how many bytes the stream accepted.
+/// The byte that stays unread in the stream's read-ahead is what makes it hold writes back.
+async fn fill(server: &mut TcpStream) -> usize {
+    server.read_exact(&mut [0u8; 1]).await.unwrap();
+    assert_eq!(server.buffered(), 1);
+    let chunk = [7u8; 1000];
+    let mut accepted = 0;
+    std::future::poll_fn(|cx| loop {
+        match server.poll_write(cx, &chunk) {
+            std::task::Poll::Ready(n) => accepted += n.unwrap(),
+            std::task::Poll::Pending => return std::task::Poll::Ready(()),
+        }
+    })
+    .await;
+    accepted
+}
+
+async fn read_to_end(client: &mut TcpStream) -> usize {
+    let mut b = vec![0u8; 100_000];
+    let mut n = 0;
+    loop {
+        match client.read(&mut b).await.unwrap() {
+            0 => return n,
+            k => n += k,
+        }
+    }
+}
+
+#[test]
+fn bytes_a_stream_accepted_arrive_after_it_is_dropped() {
+    for (_, cfg) in batching_modes() {
+        with_timeout(10, move || {
+            Runtime::with_config(cfg).block_on(async {
+                let (mut client, mut server) = pair().await;
+                client.write_all(b"xy").await.unwrap();
+                rt2::sleep(Duration::from_millis(1)).await;
+                let accepted = fill(&mut server).await;
+                drop(server);
+                assert_eq!(read_to_end(&mut client).await, accepted);
+            });
+        });
+    }
+}
+
+#[test]
+fn shutdown_waits_for_the_bytes_that_are_held() {
+    for (_, cfg) in batching_modes() {
+        with_timeout(10, move || {
+            Runtime::with_config(cfg).block_on(async {
+                let (mut client, mut server) = pair().await;
+                client.write_all(b"xy").await.unwrap();
+                rt2::sleep(Duration::from_millis(1)).await;
+                let accepted = fill(&mut server).await;
+                server.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(read_to_end(&mut client).await, accepted);
+                server.flush().await.unwrap();
+            });
+        });
+    }
+}
+
+#[test]
+fn a_held_write_leaves_when_the_poll_ends() {
+    // The task holds an answer because input is left, then waits for something else than the socket.
+    in_every_mode(5, || async {
+        let (mut client, mut server) = pair().await;
+        client.write_all(b"xy").await.unwrap();
+        rt2::sleep(Duration::from_millis(1)).await;
+        let t = rt2::spawn(async move {
+            server.read_exact(&mut [0u8; 1]).await.unwrap();
+            server.write_all(b"X").await.unwrap();
+            rt2::sleep(Duration::from_secs(60)).await;
+        });
+        client.read_exact(&mut [0u8; 1]).await.unwrap();
+        drop(t);
+    });
+}
+
+#[test]
+fn a_task_with_endless_input_lets_the_others_run() {
+    in_every_mode(10, || async {
+        let (mut client, mut server) = pair().await;
+        client.write_all(&[1u8; 30_000]).await.unwrap();
+        rt2::sleep(Duration::from_millis(2)).await;
+        let turns = Rc::new(Cell::new(0u32));
+        let t = turns.clone();
+        let other = rt2::spawn(async move {
+            loop {
+                t.set(t.get() + 1);
+                rt2::yield_now().await;
+            }
+        });
+        let before = turns.get();
+        for _ in 0..30_000 {
+            server.read_exact(&mut [0u8; 1]).await.unwrap();
+        }
+        let ran = turns.get() - before;
+        assert!(ran >= 100, "the other task ran {ran} times during 30,000 reads");
+        drop(other);
     });
 }

@@ -36,6 +36,9 @@ fn runtimes() -> Vec<&'static str> {
     if cfg!(feature = "mini-knob") {
         v.push("mini-knob");
     }
+    if cfg!(feature = "rt2") {
+        v.push("rt2");
+    }
     v
 }
 
@@ -160,6 +163,33 @@ fn every_server_writes_once_per_message_when_several_wait() {
         let h = start(rt, 64, test_core());
         assert_eq!(common::segments_for_eight_messages(h.addr), 8, "{rt}: segments for 8 messages");
     }
+}
+
+/// `batch_io` is the setting that breaks the rule above on purpose, so it must do so visibly and only when asked for.
+#[cfg(all(target_os = "linux", feature = "rt2"))]
+#[test]
+fn rt2_answers_waiting_messages_together_only_with_batch_io() {
+    let _g = serial();
+    for (batch, want) in [(false, 8), (true, 1)] {
+        let mut s = spec("rt2", 64, test_core());
+        s.knobs.insert("batch_io".into(), json!(batch));
+        let h = start_server(&s).unwrap();
+        assert_eq!(common::segments_for_eight_messages(h.addr), want, "batch_io {batch}");
+    }
+}
+
+#[cfg(feature = "rt2")]
+#[test]
+fn rt2_echo_round_trips_64_connections_at_64_and_4096_bytes() {
+    round_trip("rt2", 64);
+    round_trip("rt2", 4096);
+}
+
+#[cfg(not(feature = "rt2"))]
+#[test]
+fn rt2_without_its_feature_is_not_built() {
+    let _g = serial();
+    assert!(matches!(start_server(&spec("rt2", 64, None)), Err(StartError::NotBuilt)));
 }
 
 #[test]
