@@ -951,12 +951,30 @@ def test_merging_is_shown_only_when_both_hosts_have_fewer_segments(tmp_path):
     assert merging(o, "smol-nagle over smol-base", "ladder4").endswith("| not shown |"), o
 
 
+def test_merging_in_bursts_is_a_second_reading_beside_the_one_at_the_ladder_rates(tmp_path):
+    """A21. The rule is the same, and neither reading changes the other."""
+    only = lambda points: lambda t, p: 1.5 if t == "smol-nagle" and p in points else 2.0
+    files = lambda segs0, segs1: run(nagle_file(tmp_path, "h0.jsonl", segs=segs0), nagle_file(tmp_path, "h1.jsonl", segs=segs1), "--nagle").stdout
+    pair, ladder, burst = "smol-nagle over smol-base", ("ladder1", "ladder2", "ladder3", "ladder4"), ("burst-common",)
+    o = files(only(burst), only(burst))
+    assert merging(o, pair, "burst-common").endswith("| shown in bursts: fewer segments on both hosts |"), o
+    assert all(merging(o, pair, n).endswith("| not shown |") for n in ladder), o
+    assert merging(o, "tokio-nagle over tokio-base", "burst-common").endswith("| not shown in bursts |"), o
+    assert o.index("Are echoes merged?") < o.index("Are echoes merged in bursts?") and "says nothing about steady load" in o, o
+    o = files(only(ladder), only(ladder))
+    assert merging(o, pair, "burst-common").endswith("| not shown in bursts |") and merging(o, pair, "ladder4").endswith("| shown: fewer segments on both hosts |"), o
+    o = files(only(burst), only(()))   # one host is not enough
+    assert merging(o, pair, "burst-common").endswith("| not shown in bursts |"), o
+    o = files(only(("c90", "burst")), only(("c90", "burst")))   # there the loads differ, so neither point gets a reading
+    assert "shown: fewer" not in o and "shown in bursts: fewer" not in o, o
+
+
 def test_points_without_counts_are_not_read_as_zero(tmp_path):
     def none(r, i):
         for p in r["points"]:
             p.update(data_segs=None, all_segs=None)
     o = run(nagle_file(tmp_path, "h0.jsonl", change=none), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
-    assert merging(o, "smol-nagle over smol-base", "ladder1").endswith("| not tested |") and "not counted" in o, o
+    assert merging(o, "smol-nagle over smol-base", "ladder1").endswith("| not tested |") and merging(o, "smol-nagle over smol-base", "burst-common").endswith("| not tested |") and "not counted" in o, o
 
 
 def test_the_common_burst_is_no_mst100us_point(tmp_path):

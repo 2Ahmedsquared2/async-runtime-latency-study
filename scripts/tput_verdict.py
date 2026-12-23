@@ -459,19 +459,23 @@ def print_segments(c):
 
 
 def print_merging(c0, c1):
-    """A20, point 6: at one ladder rate, the interval of the trial wholly under that of its base, on both hosts."""
+    """The interval of the trial wholly under that of its base, on both hosts, where both have the same load: A20, point 6, and for the bursts A21."""
+    def table(points, where):
+        print("| pair | point | host 0 | host 1 | reading |\n|---|---|---|---|---|")
+        for a, b in OWN_NAGLE:
+            for name in points:
+                both = [(c.spread(a, name), c.spread(b, name)) for c in (c0, c1)]
+                cols = [" / ".join(f"{s[0]:.3f} ({s[1]:.3f} to {s[2]:.3f})" if s else "not counted" for s in pair) for pair in both]
+                if not all(x and y for x, y in both):
+                    says = "not tested"
+                else:
+                    says = f"shown{where}: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else f"not shown{where}"
+                print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {says} |")
+        print()
     print("Are echoes merged? Data segments per echo at the ladder rates, with TCP_NODELAY off / its base.\n")
-    print("| pair | point | host 0 | host 1 | reading |\n|---|---|---|---|---|")
-    for a, b in OWN_NAGLE:
-        for name in LADDER:
-            both = [(c.spread(a, name), c.spread(b, name)) for c in (c0, c1)]
-            cols = [" / ".join(f"{s[0]:.3f} ({s[1]:.3f} to {s[2]:.3f})" if s else "not counted" for s in pair) for pair in both]
-            if not all(x and y for x, y in both):
-                says = "not tested"
-            else:
-                says = "shown: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else "not shown"
-            print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {says} |")
-    print()
+    table(LADDER, "")
+    print("Are echoes merged in bursts? A second reading (A21), at the burst that is the same for every trial. It does not replace the one above and says nothing about steady load.\n")
+    table(("burst-common",), " in bursts")
 
 
 def print_pairs(c, scores):
