@@ -3,7 +3,7 @@
 
 RUN      results/<round dir>/<run id>, after `round2_launch.sh collect` and round2_all.sh (it needs unpacked/ and report/)
 CHECKOUT a git checkout on a branch whose name starts with results-
-Written: CHECKOUT/results/<round dir>/<run id>/ with host-<i>/phase<n>/, report/, hosts_launched, NOTE.md and SHA256SUMS.
+Written: CHECKOUT/results/<round dir>/<run id>/ with host-<i>/phase<n>/, report/ (and report-aa/), hosts_launched, NOTE.md and SHA256SUMS.
 
 Every file is read once into memory, checked (name and contents), and only then are those same bytes written. A finding names the file,
 the line and the kind, never the value. The kinds are in RULES. No archive is opened and none is published: the tarballs stay behind, and
@@ -40,6 +40,7 @@ KEEP = re.compile(r"(index\.csv|(status|env|tune)\.txt|order-[^/]*\.txt|[^/]+/[^
 KEEP_PARTIAL = re.compile(r"(DONE|STARTED|trials/(.+/)?rep\d+\.(json|err))", re.DOTALL)
 MOST_FINDINGS = 40
 NO_REPLY = "@users.noreply.github.com"
+GROWING = ("index.csv", "status.txt")   # the runner adds lines to them, so the next phase has the earlier lines and then its own
 SHORTEST = 4   # characters of a private value; a shorter one is in every histogram
 
 
@@ -212,10 +213,12 @@ class Run:
         self.files: dict[str, bytes] = {}
         self.links: list[str] = []
         self.left_out = 0
+        self.repeated: list[tuple[str, str, int]] = []   # an earlier phase that stays behind, the one that holds it, its number of files
         self.missing: dict[str, list[str]] = {}   # host -> what is not there
         self.hosts = self.launched()
         self.phases = self.unpacked()
-        self.take("report", "report", lambda name: not Path(name).name.startswith("."))
+        for folder in ("report", "report-aa"):   # the second: the A/A verdicts of the comparison
+            self.take(folder, folder, lambda name: not Path(name).name.startswith("."))
         if not any(name.startswith("report/") for name in [*self.files, *self.links]):
             raise Refused("no report/ in the run folder: run scripts/round2_all.sh on it first")
         self.partial_hosts()
@@ -275,6 +278,27 @@ class Run:
                         raise Refused(f"{host}/{phase} has no {name}")
         return {h: p for h, p in phases.items() if p}
 
+    def leave_out_repeated(self) -> None:
+        """Takes out every phase but the last one of each host, or refuses: the last one has to hold each of its files. Call it after the
+        files were checked, since a message names one."""
+        if not any(len(phases) > 1 for phases in self.phases.values()):
+            raise Refused("--leave-out-repeated-phases was given, and every host has one phase")
+        for host, phases in self.phases.items():
+            last = phases[-1]
+            for phase in phases[:-1]:
+                names = [name for name in self.files if name.startswith(f"{host}/{phase}/")]
+                for name in names:
+                    rest = name.removeprefix(f"{host}/{phase}/")
+                    old, new = self.files[name], self.files.get(f"{host}/{last}/{rest}")
+                    grown = rest in GROWING and new is not None and new.startswith(old) and (not old or old.endswith(b"\n"))
+                    if new != old and not grown:
+                        raise Refused(f"{name} is not repeated in {last}, so {phase} cannot be left out")
+                self.repeated.append((f"{host}/{phase}", f"{host}/{last}", len(names)))
+                self.left_out += len(names)
+                for name in names:
+                    del self.files[name]
+            self.phases[host] = [last]
+
     def partial_hosts(self) -> None:
         for partial in sorted(self.names(r"partial-host-\d+", self.folder)):
             host = partial.removeprefix("partial-")
@@ -308,10 +332,19 @@ class Run:
         hosts = f"{self.hosts} host{'s' if self.hosts > 1 else ''}, exploratory"
         name = self.round.replace("round", "Round ") if self.round != "comparison" else "Comparison between runtimes"
         gone = "".join(f"- INCOMPLETE RUN: {h} ({'no ' + ', '.join(p) if p else 'only a partial upload'})\n" for h, p in sorted(self.missing.items()))
+        gone_phases = "".join(f"- Phase left out: {phase} ({n} files). {last} has each of them: byte for byte, or, for index.csv and status.txt, as its first lines\n"
+                              for phase, last, n in self.repeated)
+        rows = "The last phase repeats the rows of the one before it." if not self.repeated else "Only the last phase of each host is here, since it repeats the earlier one."
+        made = "`report/` was made from them by `scripts/round2_all.sh`.\n"
+        if any(f.startswith("report-aa/") for f in self.files):
+            made += "`report-aa/` was made in the same way, with the A/A contrasts of `configs/comparison/aa.trials`.\n"
+        if self.repeated:
+            made += ("The report was made before the repeated phases were left out. So `index_sha256` in `report/PERCENTILES.md`, a checksum of all the\n"
+                     "`index.csv` files that were read, is not the one of the files here. A repeated row is counted once, so no other value depends on it.\n")
         return (f"# {name}, run {self.id}: {hosts}\n\n{gone}- Commit that was measured: {self.commit()}\n- Hosts launched: {self.hosts}\n"
-                f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n\n"
+                f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n{gone_phases}\n"
                 "`host-<i>/phase<n>/` has the raw files of each host: one JSON file per run, `index.csv`, the order of the runs, and the state\n"
-                "of the host. The last phase repeats the rows of the one before it. `report/` was made from them by `scripts/round2_all.sh`.\n"
+                f"of the host. {rows} {made}"
                 "Left out: the tarballs these files came in, and empty `.err` files. Every file is here byte for byte as it was collected;\n"
                 "`shasum -a 256 -c SHA256SUMS`, run in this folder, checks that.\n")
 
@@ -447,10 +480,15 @@ def publish(args: argparse.Namespace) -> None:
                       + ". Collect the run again, or give --incomplete")
     if args.incomplete and not run.missing:
         raise Refused("--incomplete was given, and no host or phase is missing")
+    if args.leave_out_repeated_phases and args.incomplete:
+        raise Refused("--leave-out-repeated-phases does not go with --incomplete: only a whole run can leave a phase out")
     base = f"results/{run.round}/{run.id}"
     files = {**run.files, "NOTE.md": b""}
     found = [f"{shown(name, rules)}: a link or a special file" for name in run.links] + findings({base: b""}, rules) + findings(files, rules)
     if not found:   # the note reads index.csv and env.txt, which are known to be text now
+        if args.leave_out_repeated_phases:   # what stays behind was checked too
+            run.leave_out_repeated()
+            files = {**run.files, "NOTE.md": b""}
         files["NOTE.md"] = run.note(checked).encode("utf-8", "replace")
         found = findings({"NOTE.md": files["NOTE.md"]}, rules)
     if found:
@@ -481,6 +519,8 @@ def main() -> int:
     p.add_argument("--private-values", type=Path, required=True, metavar="FILE",
                    help="your own private values, one per line, in a file outside every repository that only you can read (chmod 600)")
     p.add_argument("--incomplete", action="store_true", help="publish a run with a missing host or phase, and say so in NOTE.md")
+    p.add_argument("--leave-out-repeated-phases", action="store_true",
+                   help="publish only the last phase of each host; refused unless that one holds every file of the earlier ones. NOTE.md says so")
     try:
         publish(p.parse_args())
     except Refused as e:

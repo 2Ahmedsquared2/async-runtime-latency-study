@@ -20,3 +20,9 @@ results/article2/
 /results/comparison/*/
 /results/screening-next/*/
 !/results/round2/report/
+# the published comparison run is tracked; what `collect` and round2_all.sh leave beside the published files is not
+!/results/comparison/art2-rcmp-1797662893-4931/
+/results/comparison/*/unpacked/
+/results/comparison/*/partial-host-*/
+/results/comparison/*/host-*/*
+!/results/comparison/*/host-*/phase*/
