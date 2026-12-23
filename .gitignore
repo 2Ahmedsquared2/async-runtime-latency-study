@@ -43,5 +43,25 @@ results/article2/
 !/results/comparison/*/host-*/phase*/env.txt
 !/results/comparison/*/host-*/phase*/tune.txt
 !/results/comparison/*/host-*/phase*/order-*.txt
-!/results/comparison/*/host-*/phase*/*/*/*/rep*.json
-!/results/comparison/*/host-*/phase*/*/*/*/rep*.err
+!/results/comparison/*/host-*/phase*/*/*/*/rep[0-9]*.json
+!/results/comparison/*/host-*/phase*/*/*/*/rep[0-9]*.err
+# a collected throughput run is committed by hand (docs/publishing-results.md), so only the names that are published are let in
+/results/throughput/*
+!/results/throughput/art2-rtput-*/
+/results/throughput/*/*
+!/results/throughput/*/SHA256SUMS
+!/results/throughput/*/hosts_launched
+!/results/throughput/*/*.md
+!/results/throughput/*/report/
+/results/throughput/*/report/*
+!/results/throughput/*/report/*.md
+!/results/throughput/*/figures/
+/results/throughput/*/figures/*
+!/results/throughput/*/figures/c1[0-2]-*.svg
+!/results/throughput/*/figures/c1[0-2]-*.png
+!/results/throughput/*/host-*/
+/results/throughput/*/host-*/*
+!/results/throughput/*/host-*/host-*.jsonl
+!/results/throughput/*/host-*/env.txt
+!/results/throughput/*/host-*/status.txt
+!/results/throughput/*/host-*/order-tput-*.txt

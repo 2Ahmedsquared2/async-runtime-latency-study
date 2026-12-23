@@ -118,9 +118,34 @@ the same rules first:
 scripts/publish_results.sh --check <file>... --state .round2/<run id>.state --private-values <file>
 ```
 
-It writes nothing. Give `--state` once for each run that the files were made from. A PNG cannot be read, so it passes only when the SVG of the same figure is given too
-(`tput_figures.py --format svg` on the same report), and when the PNG holds nothing but its picture and the name of the program that drew it.
-Only a person can see that the two show the same.
+It writes nothing, and it prints the names of the files that it checked. `--check` can be given more than once, `--private-values` only once.
+
+- **State files.** Give `--state` once for each run that the files were made from. A run id that stands in a file, its name or its folder needs the state file of that
+  run, or the check refuses. It prints the runs whose bucket names were compared, and the files that name no run: for those only you can tell that the state files are the right ones.
+- **Folders.** Run it on the files where they will be committed. In a git checkout the path from its top folder is checked like the file name. For a file outside a
+  checkout only the name is checked, and the output says so.
+- **A PNG** cannot be read, so it passes only when the SVG of the same figure is given too (`tput_figures.py --format svg` on the same report), and when the PNG holds
+  nothing but its pixels, its size and the name of the program that drew it: no other text, also not in a header, in a checksum or behind the pixels. Only a person can
+  see that the two show the same.
+- **An SVG** with a picture, a file, HTML or an entity definition in it is refused, here and in a `report/` folder, because no rule can read what is inside.
+
+**One exception: the histograms of a throughput host file.** They are base64, and base64 holds every short run of capital letters by chance: one host file of T1
+was refused for 20 characters in a histogram that have the shape of an AWS key. So in a file named `host-<i>.jsonl`, the fields `histogram` and `uncorrected_histogram` of a point (`points[]`) are read
+as histograms and not as text. The rule for keys is not changed, and it holds everywhere else.
+
+- The text has to be exactly what the harness writes: strict base64, the one header that `hist()` in `src/workloads.rs` gives, the right length, counts within the range, and nothing behind them. The
+  counts are written again, and that has to give the same text.
+- It has to fit its record: p50, p75, p99 and p99.9, or the uncorrected p99, are those of the histogram, and it holds no more echoes than the step had, where the record has that number.
+- A file with a histogram that fails any of this is refused. An empty field, as a step that timed out has, passes.
+- Its decoded bytes are searched for the private values, the bucket name and every pattern but five: IP addresses (v4 and v6), email addresses, `user@host` and bare 12-digit numbers. Those are so short
+  that counts give them by chance (`b@d` is 49, 32 and 50 echoes); every T1 host file has some.
+- The same text in another field, or once more in the line, is read as text like the rest.
+
+It takes about a minute for a host file of T1.
+
+`.gitignore` lets `git add` take only these of `results/throughput/<run id>/`: `*.md`, `hosts_launched`, `SHA256SUMS`, `report/*.md`, `figures/c10-` to `c12-` as SVG or PNG,
+and in `host-<i>/` the host file `host-<i>.jsonl`, `env.txt`, `status.txt` and `order-tput-*.txt`. The archives, logs, `.state` files and `unpacked/` that `collect` leaves there
+stay out. Never use `git add -f` on them.
 
 A throughput report names each host file from its run folder on, and not by its full path. A report that was made before that has the full
 path, with a user name: score the run again, and do not commit the old one.

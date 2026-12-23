@@ -12,7 +12,8 @@ in the --private-values file. After the commit, what git has is compared with wh
 docs/publishing-results.md says how to use it and what to do after a refusal.
 
 With --check FILE... instead of RUN and CHECKOUT, it applies the same rules to files that are committed by hand (the CPU table, figures, a
-throughput run) and writes nothing. A PNG passes only beside its SVG, which holds the same text and is read in its place."""
+throughput run) and writes nothing. A PNG passes only beside its SVG, which holds the same text and is read in its place. Every run that the
+files name needs its state file."""
 from __future__ import annotations
 
 import argparse
@@ -22,13 +23,17 @@ import hashlib
 import html
 import io
 import ipaddress
+import json
+import math
 import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.parse
+import zlib
 from collections import Counter
 from collections.abc import Callable
 from functools import lru_cache
@@ -173,6 +178,120 @@ def shown(name: str, rules: list[tuple[str, Callable[[str], bool]]]) -> str:
     return path.encode("ascii", "backslashreplace").decode().replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
 
 
+# What an SVG can hold that no rule reads: a picture or a file inside it, a page of HTML, or text put together from pieces.
+SVG_TAGS = re.compile(r"<\s*([\w.-]+:)?(image|feimage|foreignobject)(?![\w.-])|<!ENTITY", re.IGNORECASE)
+SVG_DATA = re.compile(r"data:[a-z0-9.+-]+/|;base64,", re.IGNORECASE)
+
+
+def svg_hides(text: str) -> bool:
+    return SVG_TAGS.search(text) is not None or any(SVG_DATA.search(re.sub(r"\s+", "", v)) for v in views(text))
+
+
+# The histograms of a throughput host file. Base64 holds every short run of capital letters by chance, so these two fields of a point are
+# read as what they are and not as text (docs/publishing-results.md). Everything else in the file is read as text.
+HOST_FILE = re.compile(r"(.*/)?host-\d+\.jsonl", re.ASCII | re.DOTALL)
+HISTOGRAMS = {"histogram": {"p50": .5, "p75": .75, "p99": .99}, "uncorrected_histogram": {"uncorrected_p99": .99}}   # and the figures that the record has from each
+HIST_COOKIE = 0x1c849313   # HdrHistogram V2
+HIST_HEAD = struct.pack(">IIQQd", 0, 3, 1, 60 * 10 ** 9, 1.0)   # hist() in src/workloads.rs: no offset, 3 digits, 1 ns to 60 s, and a ratio of 1
+HIST_SUB, HIST_PLACES = 2048, 27 * 1024   # places in the first bucket, and in all of them, for that range
+HIST_MOST = 1 << 40   # echoes; a step has under 10 million
+# Shapes of a few characters, which the counts of a histogram have by chance: "b@d" is 49, 32 and 50 echoes. They are not looked for in its bytes.
+IN_COUNTS = ("host address", "IPv6 address", "email address", "user and host name", "12-digit number")
+
+
+def zigzag(n: int) -> bytes:
+    n, out = 2 * n if n >= 0 else -2 * n - 1, bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes([*out, n])
+
+
+def histogram(text: object) -> tuple[bytes, dict[int, int]] | None:
+    """(its bytes, {place: count}) when the text is exactly what the harness writes for some counts, else None. There is one spelling of each
+    histogram: the counts that were read are written again, and that has to give the same text."""
+    if not isinstance(text, str):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except ValueError:
+        return None
+    counts, place, at, start = {}, 0, 40, struct.pack(">II", HIST_COOKIE, max(len(raw) - 40, 0)) + HIST_HEAD
+    if raw[:40] != start:
+        return None
+    while at < len(raw):
+        n = shift = 0
+        while True:
+            if at == len(raw) or shift > 42:
+                return None
+            n, shift, at = n | (raw[at] & 127) << shift, shift + 7, at + 1
+            if raw[at - 1] < 128:
+                break
+        n = -(n + 1) // 2 if n & 1 else n // 2   # below 0: that many places with no count
+        if n > 0:
+            counts[place] = n
+        place += -n if n < 0 else 1
+        if place > HIST_PLACES or n > HIST_MOST:
+            return None
+    again, last = bytearray(start), -1
+    for place, n in counts.items():
+        if gap := place - last - 1:
+            again += zigzag(-gap if gap > 1 else 0)
+        again += zigzag(n)
+        last = place
+    if not counts:
+        again += b"\0"   # the harness writes the first place always
+    return (raw, counts) if bytes(again) == raw and base64.b64encode(raw).decode() == text else None
+
+
+def fits(point: dict, field: str, counts: dict[int, int]) -> bool:
+    """The record's own figures agree with the histogram: its percentiles, and no more in it than the echoes of the step."""
+    total = sum(counts.values())
+
+    def at_share(share: float) -> int:   # as value_at_quantile in the hdrhistogram crate: the highest value that counts as equal
+        seen, need = 0, max(1, math.ceil(share * total))
+        for place, n in counts.items():
+            seen += n
+            if seen >= need:
+                half = HIST_SUB // 2
+                bucket, pos = (0, place) if place < HIST_SUB else (place // half - 1, place % half + half)
+                return ((pos + 1) << bucket) - 1
+        return 0
+    if any(type(point.get(name)) is not int or point[name] != at_share(share) for name, share in HISTOGRAMS[field].items()):
+        return False
+    if field == "histogram" and point.get("p99.9") != (at_share(.999) if total > 100_000 else None):
+        return False
+    return point.get("echoes") is None or type(point["echoes"]) is int and total <= point["echoes"]
+
+
+def without_histograms(line: str, rules: list[tuple[str, Callable[[str], bool]]]) -> tuple[str, list[str]]:
+    """The line of a host file without its histograms, and what is wrong with them. One is taken out only where it stands as a histogram: when the
+    same text is in the line once more, all of them stay in and are read as text."""
+    try:
+        points = json.loads(line)["points"]
+        points = [p for p in points if isinstance(p, dict)] if isinstance(points, list) else []
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return line, []
+    good: Counter[str] = Counter()
+    wrong: dict[str, None] = {}
+    for point in points:
+        for field in HISTOGRAMS:
+            text = point.get(field, "")
+            if text == "":   # a step that timed out has none
+                continue
+            read = histogram(text)
+            if read is None or not fits(point, field, read[1]):
+                wrong["a point whose histogram is not the histogram that the harness writes for it"] = None
+                continue
+            seen = f"{read[0].decode('latin-1')}\n{read[0].decode('utf-8', 'replace')}"
+            wrong |= dict.fromkeys(f"{kind} in the bytes of a histogram" for kind in kinds(seen, [rule for rule in rules if rule[0] not in IN_COUNTS]))
+            good[text] += 1
+    for text, times in good.items():
+        if line.count(f'"{text}"') == times:
+            line = line.replace(f'"{text}"', '""')
+    return line, list(wrong)
+
+
 def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], bool]]]) -> list[str]:
     found, strict = [], [*rules, BARE_ID]
     for name, data in sorted(files.items()):
@@ -187,8 +306,14 @@ def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], boo
         if "\0" in text:
             found.append(f"{path}: not plain UTF-8 text, so it cannot be checked")
             continue
+        if name.lower().endswith(".svg") and svg_hides(text):
+            found.append(f"{path}: an SVG with a picture, a file or an entity in it, which cannot be read")
         first: dict[str, int] = {}
         for number, line in enumerate(text.split("\n"), 1):
+            if HOST_FILE.fullmatch(name):
+                line, wrong = without_histograms(line, rules)
+                for kind in wrong:
+                    first.setdefault(kind, number)
             for kind in kinds(line, rules if name.endswith(WITH_COUNTS) else strict):
                 first.setdefault(kind, number)
         found += [f"{path}:{number}: {kind}" for kind, number in first.items()]
@@ -356,8 +481,11 @@ def checksums(files: dict[str, bytes]) -> bytes:
     return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())).encode()
 
 
-def bucket_name(state: Path, run_id: str | None) -> str:
-    """From the state file that round2_launch.sh wrote. It is never run, and no message holds a value of it."""
+RUN_ID = re.compile(r"(?<![A-Za-z0-9])art2-(?:r[1-5]|rcmp|cmp|rnext|rtput)-[0-9]{1,11}-[0-9]{1,11}(?![0-9])")   # as `launch` makes it. Not a private value
+
+
+def bucket_name(state: Path, run_id: str | None = None) -> tuple[str, str]:
+    """(run id, bucket name) from the state file that round2_launch.sh wrote. It is never run, and no message holds its bucket name."""
     if not state.is_file():
         raise Refused("the state file is not there")
     found = dict(re.findall(r"^([A-Z_]+)=(.*)$", state.read_text("utf-8"), re.MULTILINE))
@@ -366,7 +494,9 @@ def bucket_name(state: Path, run_id: str | None) -> str:
     name = found.get("RESULTS_BUCKET", "").strip("'\" \r")
     if not re.fullmatch(r"[a-z0-9.-]{3,63}", name):
         raise Refused("the state file has no RESULTS_BUCKET that can be compared")
-    return name
+    if not RUN_ID.fullmatch(found.get("RUN_ID", "")):
+        raise Refused("the state file has no RUN_ID of the form that launch writes")
+    return found["RUN_ID"], name
 
 
 class Checkout:
@@ -468,11 +598,17 @@ class Checkout:
         return wrong
 
 
+def only_one(given: list[Path]) -> Path:
+    if len(given) > 1:
+        raise Refused("give --private-values once: the values of a second file would not be compared")
+    return given[0]
+
+
 def publish(args: argparse.Namespace) -> None:
-    rules = [*RULES, *private_rules(args.private_values)]
+    rules = [*RULES, *private_rules(only_one(args.private_values))]
     run = Run(args.run.resolve())
     if args.state:
-        rules.append(value_rule("bucket name", bucket_name(args.state, run.id)))
+        rules.append(value_rule("bucket name", bucket_name(args.state, run.id)[1]))
         checked = "compared with every file, not found"
     elif args.no_bucket_check and (reason := " ".join(args.no_bucket_check.split())):
         checked = f"NOT compared with the files. Reason given: {reason}"
@@ -487,7 +623,7 @@ def publish(args: argparse.Namespace) -> None:
         raise Refused("--leave-out-repeated-phases does not go with --incomplete: only a whole run can leave a phase out")
     base = f"results/{run.round}/{run.id}"
     files = {**run.files, "NOTE.md": b""}
-    found = [f"{shown(name, rules)}: a link or a special file" for name in run.links] + findings({base: b""}, rules) + findings(files, rules)
+    found = [f"{shown(name, [*rules, BARE_ID])}: a link or a special file" for name in run.links] + findings({base: b""}, rules) + findings(files, rules)
     if not found:   # the note reads index.csv and env.txt, which are known to be text now
         if args.leave_out_repeated_phases:   # what stays behind was checked too
             run.leave_out_repeated()
@@ -512,65 +648,114 @@ def publish(args: argparse.Namespace) -> None:
     print(f"Then a person, and nobody else, runs:\n  {at} push origin {shlex.quote(dest.branch)}:{shlex.quote(dest.branch)}")
 
 
-PNG_START, PNG_CHUNKS = b"\x89PNG\r\n\x1a\n", (b"IHDR", b"pHYs", b"IDAT", b"IEND")
+PNG_START = b"\x89PNG\r\n\x1a\n"
+DREW_IT = re.compile(rb"Software\0Matplotlib version\d{1,2}\.\d{1,3}\.\d{1,3}, https://matplotlib\.org/")
+MOST_PIXELS = 400_000_000   # bytes; a figure here has about 10 million
+CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}   # by color type. A picture with a palette has one more chunk, and matplotlib writes none
 
 
 def png_problem(data: bytes) -> str | None:
-    """A picture may hold its pixels and the name of the program that drew it, and no other text."""
+    """A picture may hold its pixels, its size and the name of the program that drew it, and no other byte: not in a header, in a checksum,
+    or behind the pixels. What the pixels show, only a person can see."""
     if not data.startswith(PNG_START):
         return "not a PNG"
-    at = len(PNG_START)
-    while at < len(data):
+    at, seen, pixels = len(PNG_START), [], []
+    while not seen or seen[-1] != b"IEND":
         size, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
-        body = data[at + 8:at + 8 + size]
+        body, crc = data[at + 8:at + 8 + size], data[at + 8 + size:at + 12 + size]
         at += size + 12
         if at > len(data):
             return "a PNG that is cut off"
-        if kind == b"tEXt" and re.fullmatch(rb"Software\0Matplotlib version[0-9.]+, https://matplotlib\.org/", body):
-            continue
-        if kind not in PNG_CHUNKS:
+        if zlib.crc32(kind + body) != int.from_bytes(crc, "big"):
+            return "a PNG with a wrong checksum"
+        fits = {b"IHDR": size == 13 and not seen, b"tEXt": DREW_IT.fullmatch(body), b"IDAT": True, b"IEND": size == 0,
+                b"pHYs": size == 9 and body[:4] == body[4:8] and body[8] == 1}   # the same number of pixels a meter both ways
+        if not fits.get(kind) or (kind in seen and kind != b"IDAT") or (not seen and kind != b"IHDR"):
             return "a PNG with more in it than a picture"
-        if kind == b"IEND":
-            return None if at == len(data) else "a PNG with more behind its end"
-    return "a PNG that is cut off"
+        seen.append(kind)
+        if kind == b"IHDR":
+            wide, high, (depth, color, *rest) = int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big"), body[8:]
+            if not wide or not high or depth != 8 or color not in CHANNELS or any(rest):
+                return "a PNG of a form that matplotlib does not write"
+            row = 1 + wide * CHANNELS[color]   # one byte for the filter, then the pixels
+        elif kind == b"IDAT":
+            pixels.append(body)
+    if at != len(data):
+        return "a PNG with more behind its end"
+    if row * high > MOST_PIXELS:
+        return "a PNG too large to be read"
+    unpack = zlib.decompressobj()
+    try:
+        raw = unpack.decompress(b"".join(pixels), row * high + 1)
+    except zlib.error:
+        return "a PNG whose pixels cannot be unpacked"
+    if len(raw) != row * high or not unpack.eof or unpack.unused_data or max(raw[::row]) > 4:   # there are five filters
+        return "a PNG with more or less in it than its pixels"
+    return None
+
+
+def place(path: Path) -> tuple[str, bool]:
+    """The name of a file that is given by hand: its path in the git checkout it is in, as git would have it, and whether it is in one."""
+    folder = path.parent.resolve()
+    for top in (folder, *folder.parents):
+        if os.path.lexists(top / ".git"):
+            return (folder / path.name).relative_to(top).as_posix(), True
+    return path.name, False
 
 
 def check(args: argparse.Namespace) -> None:
-    rules = [*RULES, *private_rules(args.private_values)]
-    for state in args.state or []:
-        rules.append(value_rule("bucket name", bucket_name(state, None)))
-    if not args.state and not " ".join((args.no_bucket_check or "").split()):
+    rules = [*RULES, *private_rules(only_one(args.private_values))]
+    states = [bucket_name(state) for state in args.state or []]
+    rules += [value_rule("bucket name", bucket) for _, bucket in states]
+    if not states and not " ".join((args.no_bucket_check or "").split()):
         raise Refused("give --state <file>, or --no-bucket-check with a reason")
+    strict = [*rules, BARE_ID]
     files: dict[str, bytes] = {}
-    found = []
+    found, loose, runs = [], [], {}   # loose: files in no checkout; runs: the run ids that each file names
     given = {path.name for path in args.files}
+    if len(given) < len(args.files):
+        raise Refused("two of the files have the same name: check them one at a time")
     for path in args.files:
+        name, inside = place(path)
+        if not inside:
+            loose.append(name)
         if path.is_symlink() or not path.is_file():
-            found.append(f"{shown(path.name, rules)}: a link or a special file, or not there")
-        elif path.name in files:
-            raise Refused("two of the files have the same name: check them one at a time")
-        elif path.suffix == ".png":
-            files[path.name] = b""   # its name is checked with the others
-            if problem := png_problem(path.read_bytes()):
-                found.append(f"{shown(path.name, rules)}: {problem}")
+            files[name] = b""   # its name is checked with the others
+            found.append(f"{shown(name, strict)}: a link or a special file, or not there")
+            continue
+        data = path.read_bytes()
+        files[name] = b"" if path.suffix == ".png" else data
+        runs[name] = set(RUN_ID.findall(f"{path.parent.resolve()}/{path.name}\n{files[name].decode('utf-8', 'replace')}"))
+        if path.suffix == ".png":
+            if problem := png_problem(data):
+                found.append(f"{shown(name, strict)}: {problem}")
             if path.with_suffix(".svg").name not in given:
-                found.append(f"{shown(path.name, rules)}: a picture cannot be read, so give the SVG of the same figure too")
-        else:
-            files[path.name] = path.read_bytes()
+                found.append(f"{shown(name, strict)}: a picture cannot be read, so give the SVG of the same figure too")
     found += findings(files, rules)
+    if states:
+        for run in sorted(set().union(*runs.values()) - {run for run, _ in states}):
+            names = [shown(name, strict) for name in sorted(runs) if run in runs[name]]
+            found.append(f"{names[0]}{f' and {len(names) - 1} more' if len(names) > 1 else ''}: names {run}, so give --state with the state file of that run too")
     if found:
         more = [f"and {len(found) - MOST_FINDINGS} more"] if len(found) > MOST_FINDINGS else []
         raise Refused("\n  ".join([f"{len(found)} finding(s), the values are not shown:", *found[:MOST_FINDINGS], *more]))
-    print(f"{len(args.files)} file(s) checked, nothing found. " + ("" if args.state else "NOT compared with the bucket name. ") + "Nothing was written.")
+    listed = lambda names: "".join(f"\n  {name}" for name in names)
+    print(f"{len(args.files)} file(s) checked, nothing found. " + ("" if states else "NOT compared with the bucket name. ") + f"Nothing was written.{listed(sorted(files))}")
+    if states:
+        print(f"Each was compared with the bucket name of: {', '.join(sorted({run for run, _ in states}))}")
+        if unknown := sorted(name for name in runs if not runs[name] and not name.endswith(".png")):   # a PNG has its SVG beside it
+            print(f"These name no run, so only you can tell that they were made from the runs above:{listed(unknown)}")
+    if loose:
+        print(f"These are in no git checkout, so only their names were checked and not their folders. Check them again where they are committed:{listed(sorted(loose))}")
 
 
 def check_main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="publish_results.sh", allow_abbrev=False)
-    p.add_argument("--check", dest="files", nargs="+", type=Path, required=True, metavar="FILE")
+    p.add_argument("--check", dest="files", nargs="+", action="extend", type=Path, required=True, metavar="FILE")
     bucket = p.add_mutually_exclusive_group()
     bucket.add_argument("--state", type=Path, action="append", help="state file of a run the files were made from; once for each run")
     bucket.add_argument("--no-bucket-check", metavar="REASON")
-    p.add_argument("--private-values", type=Path, required=True, metavar="FILE")
+    p.add_argument("--private-values", type=Path, action="append", required=True, metavar="FILE")
     try:
         check(p.parse_args(argv))
     except Refused as e:
@@ -591,7 +776,7 @@ def main() -> int:
     bucket = p.add_mutually_exclusive_group()
     bucket.add_argument("--state", type=Path, help="state file of the run (.round2/<run id>.state), for the bucket name")
     bucket.add_argument("--no-bucket-check", metavar="REASON", help="go on without the bucket name; the reason goes into NOTE.md")
-    p.add_argument("--private-values", type=Path, required=True, metavar="FILE",
+    p.add_argument("--private-values", type=Path, action="append", required=True, metavar="FILE",
                    help="your own private values, one per line, in a file outside every repository that only you can read (chmod 600)")
     p.add_argument("--incomplete", action="store_true", help="publish a run with a missing host or phase, and say so in NOTE.md")
     p.add_argument("--leave-out-repeated-phases", action="store_true",
