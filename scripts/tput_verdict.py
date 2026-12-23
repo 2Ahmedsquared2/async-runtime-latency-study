@@ -36,6 +36,7 @@ NAMES = ("runtime", "workload", "trial", "name")
 UNUSED = ("steps", "points", "dropped")   # lists, and a count that is not read
 LIMITS = {"capped": "mst_capped", "generator-limited": "gen_limited"}   # why MST1ms can be only a lower bound
 LAG_LIMIT = 50_000   # ns, A12
+SHARES = ("c25", "c50", "c75", "c90", "burst")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
 # A14, "Printed beside the numbers".
@@ -82,10 +83,15 @@ def check_record(r):
             check(p, dict.fromkeys((*keys, *(k for k in OPTIONAL if p.get(k) is not None))))
 
 
+def usable(r):
+    """The points of a run. Those at a share of its MST1ms say nothing when that is 0: the binary ran them at 1 request a second."""
+    return [p for p in r["points"] if r["mst1ms"] or p["name"] not in SHARES]
+
+
 def server_behind(s, offered, achieved):
-    """A18: the senders were late in this step because the server did not read. False when a figure is missing or not known."""
+    """A18: the senders were late in this step because the server did not read. False when a figure is missing or not known; a wall time of 0 is not known."""
     lag, blocked, busy, server, wall = (s.get(k) for k in ("lag_p99", "blocked_ms", "recv_busy", "server_cpu_ms", "wall_ms"))
-    if None in (lag, blocked, busy, server, wall):
+    if None in (lag, blocked, busy, server, wall) or not wall:
         return False
     return lag > LAG_LIMIT and achieved < 0.99 * offered and blocked * 1e6 >= lag and busy <= 0.80 and server >= 0.95 * wall
 
@@ -124,7 +130,7 @@ def read(path, seen):
         first = seen.setdefault(json.dumps(r, sort_keys=True), f"{path}:{n}")
         if first != f"{path}:{n}":
             sys.exit(f"error: {path}:{n}: the same record as {first}; a run counts once, and two hosts share none")
-        r["a18"] = reread(r)
+        r["a18"], r["line"] = reread(r), n
         rows.append(r)
     if not rows:
         sys.exit(f"error: {path}: no records")
@@ -182,7 +188,7 @@ class Cell:
         # Dropped runs count here: a run that is both limited and dropped must not leave a better claim than one that is only limited.
         self.limited = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and r[field]))}
                         for kind, field in LIMITS.items()}
-        self.a18 = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and kind in r["a18"]))} for kind in ("limit", "point")}
+        self.a18 = {kind: {t: ns for t in self.trials if (ns := [r["line"] for r in rows if r["trial"] == t and kind in r["a18"]])} for kind in ("limit", "point")}
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
@@ -218,7 +224,7 @@ class Cell:
         """{point name: valid points}, in the order the run recorded them."""
         out = {}
         for r in self.runs[trial]:
-            for p in r["points"]:
+            for p in usable(r):
                 out.setdefault(p["name"], []).extend([p] if p["valid"] else [])
         return out
 
@@ -308,7 +314,8 @@ def cells(rows, want=(), runs=RUNS["t1"]):
 def print_a18(c):
     for kind, text in (("limit", "MST1ms is measured and not a lower bound"), ("point", "a late curve or ladder point is kept with its latency")):
         if c.a18[kind]:
-            print(f"Runs where the server and not the generator was the limit (A18, so {text}): " + ", ".join(f"{t} {n}" for t, n in c.a18[kind].items()))
+            print(f"Runs where the server and not the generator was the limit (A18, so {text}): " + ", ".join(
+                f"{t} {len(ns)} (line{'s' * (len(ns) > 1)} {', '.join(map(str, ns))})" for t, ns in c.a18[kind].items()) + ". Lines of the host file.")
 
 
 def print_runs(c, runs):
@@ -381,7 +388,11 @@ def print_points(c):
         return
     print("\nCurve and ladder, medians over valid runs (latency from the intended send time, us).")
     print("Lost: requests never echoed, summed over the runs. A latency with lost requests is a lower bound (>=).")
-    print("p99.9: over the runs that recorded it, which takes more than 100,000 samples.\n")
+    print("p99.9: over the runs that recorded it, which takes more than 100,000 samples.")
+    none = [f"{t} in {n} of {len(rs)} runs" for t, rs in c.runs.items() if (n := sum(1 for r in rs if len(usable(r)) < len(r["points"])))]
+    if none:
+        print(f"Left out, because no rate passed in the run: the points c25 to c90 and burst of {', '.join(none)}")
+    print()
     print("| trial | point | offered ops/s | lost | p50 | p75 | p99 | p99.9 | server CPU ms | generator CPU ms | ops per server CPU s |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
     for t in c.trials:
@@ -398,7 +409,7 @@ def print_points(c):
     for t in c.trials:
         best = []
         for r in c.runs[t]:
-            ok = [p for p in r["points"] if p["valid"] and p["name"] != "burst" and not p["lost"]
+            ok = [p for p in usable(r) if p["valid"] and p["name"] != "burst" and not p["lost"]
                   and p["achieved"] >= 0.99 * p["offered"] and p["p99"] <= 100_000]
             best.append(max(ok, key=lambda p: p["offered"], default=None))
         if best:
@@ -492,6 +503,10 @@ def report_t0(path, rows, want):
         gone = [r for r in RUNTIMES if not c.mst.get(f"{r}-base")]
         if gone:
             print(f"\nNo ladder: no usable base runs for {', '.join(gone)}.\n")
+            continue
+        short = [f"{r}-base {n}" for r in RUNTIMES if (n := len(c.mst[f"{r}-base"])) < RUNS["t0"]]
+        if short:   # A17, point 3; the missing runs may be the slow ones
+            print(f"\nNo ladder: it needs {RUNS['t0']} usable runs of each base ({', '.join(short)}).\n")
             continue
         unsafe = c.limits(*(f"{r}-base" for r in RUNTIMES))
         if unsafe:
