@@ -1,7 +1,7 @@
 """scripts/reproduce_tables.sh scores a published comparison run again and compares the tables with the published ones. The run is made up,
 goes through round2_all.sh and publish_results.sh as a real one does, and no measured number is in here. The scripts run in a copy of
 scripts/ and configs/, with a shorter trials file, to keep the test short."""
-import csv, glob, os, shutil, subprocess, sys, tempfile, unittest
+import csv, glob, json, os, shutil, subprocess, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import round3_path_test as r3
 from publish_results_test import BUCKET, NOREPLY, PRIVATE, files, git, write
@@ -88,6 +88,17 @@ class Reproduce(unittest.TestCase):
         for r in rows[1:]: r[8] = str(int(r[8]) * 2) if r[2] == "smol-final" else r[8]
         with open(f, "w", newline="") as fh: csv.writer(fh, lineterminator="\n").writerows(rows)
         self.sums(); self.fails("report/VERDICTS.md")
+
+    def test_the_cpu_table_is_made_from_the_json_files_and_compared(self):
+        self.take("short"); p = self.reproduce(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("No CPU table is published for this run", p.stdout)
+        for f in glob.glob(self.run + "/host-*/phase*/aws-*/*/*/rep*.json"):   # the made-up run files have no CPU time
+            with open(f) as fh: r = json.load(fh)
+            with open(f, "w") as fh: json.dump({**r, "cpu_ms": 1500, "count": 1000, "p99": 9}, fh)
+        self.sums(); table = os.path.join(self.copy, "results/tables", ID + "-cpu.csv"); os.makedirs(os.path.dirname(table), exist_ok=True); self.addCleanup(os.remove, table)
+        with open(table, "w") as fh: subprocess.run([sys.executable, os.path.join(self.copy, "scripts/latency_tables.py"), "cpu", self.run], stdout=fh, check=True)
+        p = self.reproduce(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn(f"byte for byte: results/tables/{ID}-cpu.csv", p.stdout)
+        with open(table) as fh: text = fh.read()
+        self.assertIn(",1500", text); write(table, text.replace(",1500", ",1501", 1)); self.fails("-cpu.csv differs")
 
     def test_a_report_that_is_not_there_or_that_is_one_too_many_is_found(self):
         self.take("short"); shutil.rmtree(os.path.join(self.run, "report-aa")); self.sums(); self.fails("report-aa")

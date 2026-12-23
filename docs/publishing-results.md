@@ -97,11 +97,23 @@ One value is not compared when `NOTE.md` says that a phase was left out: `index_
 the `index.csv` files that were read, and the published report read those of the repeated phases too. Identical rows count once, so the
 tables do not depend on it. The script prints both values. When no phase was left out, that line has to be the same as well.
 
-- `host-<i>/phase<n>/index.csv`: one row per run, with its p50, p99 and p99.9 in nanoseconds. The tables are made from these files alone.
+- `host-<i>/phase<n>/index.csv`: one row per run, with its p50, p99 and p99.9 in nanoseconds. The tables of the reports are made from these files alone.
 - `host-<i>/phase<n>/<label>/<trial>/<workload>/rep<k>.json`: the result file of one run, with its histogram. `label` is the pass
-  (`aws-unpinned`, `aws-pinned`), `trial` a line of `configs/comparison/trials`. The script checks its checksum and does not decode it.
+  (`aws-unpinned`, `aws-pinned`), `trial` a line of `configs/comparison/trials`. The CPU table is made from these files.
 - `order-<label>-seed<n>.txt`: the order in which the runs were made. `env.txt`: commit, compiler and kernel. `tune.txt`: the state of the
   host before the pinned pass. `status.txt`: failed runs, if any, and how the pass ended.
 - `report/PERCENTILES.md`, `report/p99-host-<i>.svg`: percentiles per cell and host. `report/VERDICTS.md`: the planned contrasts.
 - `report-aa/VERDICTS.md`: the contrasts of `configs/comparison/aa.trials`, a setup against its own copy.
 - `hosts_launched`: the number of hosts. `NOTE.md`: what was published and what was left out. `SHA256SUMS`: a checksum of every other file.
+
+**The CPU table.** `results/tables/<run id>-cpu.csv`, when it is published with the run, has the CPU time, the operation count and the CPU time per operation beside every cell, made
+by `scripts/latency_tables.py cpu` from the JSON files. `reproduce_tables.sh` makes it again too, or says that the run has none.
+
+## Base and final percentiles
+`results/tables/base-final-percentiles.md` has p50, p75 and p99 of each runtime's base and final, from the search runs that
+`configs/tables/base-final` names. It is descriptive: the comparison run is the source of latency claims. The raw files of the search runs are not
+in this repository. Whoever has them makes the table again with the folders that hold them:
+
+```
+scripts/reproduce_tables.sh --percentiles <folder with the run folders>...
+```

@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
-# Score a published comparison run again, from the index.csv files that are in its folder, and compare with the report beside them.
-# Usage: scripts/reproduce_tables.sh results/comparison/<run id>      (needs python3 and shasum; about 3 minutes; the folder is only read)
+# Make the published latency tables again and compare them with the published ones. The folders are only read.
+# Usage: scripts/reproduce_tables.sh results/comparison/<run id>      (needs python3 and shasum; about 3 minutes)
+#        scripts/reproduce_tables.sh --percentiles ROOT...            (needs python3; a few seconds)
+# The first scores a published comparison run again, from the index.csv files that are in its folder:
 # 1. shasum checks every file against SHA256SUMS.
 # 2. round2_analysis.py and round2_verdict.py write report/ and report-aa/ to a temporary folder, with the arguments of round2_all.sh.
 # 3. diff compares both folders with the published ones, byte for byte: tables, verdicts and charts.
 # One value may differ, and only when NOTE.md says that a phase was left out: index_sha256 in report/PERCENTILES.md. It is a checksum of
 # all the index.csv files that were read, and the published report read those of the phases left out too. The script says when that is so.
-# The JSON file of each run is covered by step 1 only: the tables are made from index.csv.
-# Exit status: 0 the same, 1 a difference, 64 not a published comparison run.
+# 4. latency_tables.py cpu makes the CPU table from the JSON file of each run, compared with results/tables/<run id>-cpu.csv. The script says so
+#    when there is no such table. The other tables are made from index.csv.
+# The second makes results/tables/base-final-percentiles.md again. Its raw files are not in this repository: each ROOT holds folders of the
+# search runs that configs/tables/base-final names.
+# Exit status: 0 the same, 1 a difference, 64 not a published comparison run, or a search run that is not there.
 set -euo pipefail
-usage() { echo "error: $1" >&2; echo "usage: scripts/reproduce_tables.sh results/comparison/<run id>" >&2; exit 64; }
+usage() { echo "error: $1" >&2; echo "usage: scripts/reproduce_tables.sh results/comparison/<run id> | --percentiles ROOT..." >&2; exit 64; }
+if [ "${1:-}" = --percentiles ]; then
+  shift; [ $# -gt 0 ] || usage "--percentiles needs a folder with the search runs"
+  py=$(cd "$(dirname "$0")" && pwd)/latency_tables.py; table=$(dirname "$py")/../results/tables/base-final-percentiles.md
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/reproduce.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+  python3 "$py" percentiles "$@" > "$tmp/new" || exit $?
+  diff "$table" "$tmp/new" >&2 || { echo "NOT THE SAME: results/tables/base-final-percentiles.md (< published, > made here)" >&2; exit 1; }
+  echo "REPRODUCED: results/tables/base-final-percentiles.md, byte for byte"; exit 0
+fi
 [ $# = 1 ] || usage "one run folder is needed"
 [ -d "$1" ] || usage "not a folder: $1"
 run=$(cd "$1" && pwd); cd "$(dirname "$0")/.."
@@ -38,7 +51,14 @@ if ! cmp -s "$old/report/PERCENTILES.md" "$new/report/PERCENTILES.md" && grep -q
   for d in "$old" "$new"; do sed 's/index_sha256=[0-9a-f]*/index_sha256=(not compared)/' "$d/report/PERCENTILES.md" > "$tmp/p"; mv "$tmp/p" "$d/report/PERCENTILES.md"; done
 fi
 (cd "$tmp" && diff -r old new) > "$tmp/diff" || { head -40 "$tmp/diff" >&2; fail "the scored tables differ from the published ones (< published, > scored here)"; }
+cpu=results/tables/$(basename "$run")-cpu.csv; cpu_says="No CPU table is published for this run ($cpu), so none was compared."
+if [ -f "$cpu" ]; then
+  python3 scripts/latency_tables.py cpu "$run" > "$tmp/cpu" || fail "the CPU table could not be made"
+  diff "$cpu" "$tmp/cpu" > "$tmp/diff" || { head -40 "$tmp/diff" >&2; fail "$cpu differs (< published, > made here)"; }
+  cpu_says="The same, byte for byte: $cpu"
+fi
 echo "REPRODUCED: the difference is empty${excused:+, apart from the one value named below}. Compared byte for byte:"
 (cd "$new" && find . -type f | sed 's|^\./|  |' | sort)
+echo "$cpu_says"
 [ -z "$excused" ] || printf '%s\n' "Except one value, index_sha256 in report/PERCENTILES.md, which was not compared ($excused)." \
   "It is a checksum of the index.csv files that were read. The published report read those of the phases that NOTE.md names as left out too."
