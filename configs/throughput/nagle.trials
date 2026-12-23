@@ -1,0 +1,13 @@
+# Throughput stage nagle (A20): TCP_NODELAY off on three runtimes. name|binary|runtime|ENV=VAL;ENV2=VAL2
+# smol has each of its final's two settings alone and both. Bases, twins and smol-final are the lines of t1.trials.
+smol-base|target/release/async-runtime-latency|smol|
+smol-twin|target/release/async-runtime-latency|smol|
+smol-nagle|target/release/async-runtime-latency|smol|ARL_KNOBS={"nodelay":false}
+smol-pin|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3}
+smol-final|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-nagle|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","nodelay":false}
+glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-twin|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-nagle|target/release/async-runtime-latency|glommio|ARL_KNOBS={"nodelay":false}

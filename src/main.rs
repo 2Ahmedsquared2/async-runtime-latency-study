@@ -543,9 +543,9 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 15] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+    const KNOWN: [&str; 16] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
         "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS",
-        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TRIAL"];
+        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
         if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }

@@ -3,6 +3,7 @@
 
 Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host, then both together; --runs 20 for a workload registered with 20
        tput_verdict.py --t0 HOST.jsonl                  T0: twin floors and the ladder, no claim
+       tput_verdict.py --nagle HOST.jsonl [OTHER_HOST.jsonl]    A20: TCP_NODELAY off on three runtimes, its own trials and pairs, 20 runs
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
@@ -30,13 +31,20 @@ CPU = ("server_cpu_ms", "gen_cpu_ms", "ops_per_cpu_s")
 POINT = ("name", "offered", "achieved", "p50", "p75", "p99", "lost", "valid", *CPU)
 FAILED = ("blocked_ms", "recv_busy")
 STEP = ("offered_rate", "achieved_rate", "passed", *CPU, *FAILED)
-OPTIONAL = ("p99.9", "lag_p99", "blocked_ms", "recv_busy", "wall_ms")   # may be null, or absent in older files
+OPTIONAL = ("p99.9", "lag_p99", "blocked_ms", "recv_busy", "wall_ms", "echoes", "data_segs", "all_segs")   # may be null, or absent in older files
 FLAGS = ("mst_capped", "gen_limited", "gen_invalid", "passed", "valid")
 NAMES = ("runtime", "workload", "trial", "name")
 UNUSED = ("steps", "points", "dropped")   # lists, and a count that is not read
 LIMITS = {"capped": "mst_capped", "generator-limited": "gen_limited"}   # why MST1ms can be only a lower bound
 LAG_LIMIT = 50_000   # ns, A12
 SHARES = ("c25", "c50", "c75", "c90", "burst")
+BURSTS = ("burst", "burst-common")
+# A20, points 3 and 6. "-nagle" is a base with TCP_NODELAY off.
+OWN_NAGLE = tuple((f"{r}-nagle", f"{r}-base") for r in ("smol", "tokio", "glommio"))
+NAGLE_PAIRS = (*OWN_NAGLE, ("smol-pin", "smol-base"), ("smol-final", "smol-base"), ("smol-final", "smol-nagle"), ("smol-final", "smol-pin"),
+               *itertools.combinations((a for a, _ in OWN_NAGLE), 2))
+NAGLE_RUNS = 20
+LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
 # A14, "Printed beside the numbers".
@@ -160,6 +168,13 @@ def compare(a, b, key):
     return {"ratio": med(a) / med(b), "lo": lo, "hi": hi, "p": p, "n": (len(a), len(b))}
 
 
+def interval(m, key):
+    """95% bootstrap interval of the median."""
+    rng = random.Random(f"{SEED}|{key}")
+    b = sorted(med(rng.choices(m, k=len(m))) for _ in range(4000))
+    return b[100], b[3899]
+
+
 def place(trial):
     """Sort key: runtimes in the order of RUNTIMES, then KINDS, the rest by name. Each host has its own run order, so file order names no pair."""
     head, _, kind = trial.partition("-")
@@ -173,8 +188,8 @@ def twin_of(trials, base):
 class Cell:
     """One workload on one host."""
 
-    def __init__(self, workload, rows, want=(), runs=RUNS["t1"]):
-        self.workload = workload
+    def __init__(self, workload, rows, want=(), runs=RUNS["t1"], fixed=()):
+        self.workload, self.fixed = workload, fixed   # fixed: the registered pairs of a stage that names them one by one
         self.trials = sorted({r["trial"] for r in rows}, key=place)
         self.runs, self.bad = {t: [] for t in self.trials}, dict.fromkeys(self.trials, 0)
         for r in rows:
@@ -249,7 +264,18 @@ class Cell:
         best = [max(ok, key=lambda s: s["offered_rate"]) for r in self.runs[trial] if (ok := [s for s in r["steps"] if s["passed"]])]
         return [med(s[k] for s in best) for k in CPU] if best else None
 
+    def segments(self, trial, point):
+        """Data segments per echo of the host in that step (A20, point 6), one figure a run that recorded them."""
+        return [p["data_segs"] / p["echoes"] for p in (self.points(trial).get(point, []) if trial in self.runs else []) if p.get("data_segs") is not None and p.get("echoes")]
+
+    def spread(self, trial, point):
+        """(median, low, high) of segments(), or None with too few runs."""
+        m = self.segments(trial, point)
+        return (med(m), *interval(m, f"{self.workload}|{trial}|{point}|segments")) if len(m) >= MIN_TEST else None
+
     def pairs(self):
+        if self.fixed:
+            return list(self.fixed)
         finals = [t for t in self.trials if t.endswith("-final") or t == "mini-knob"]
         own = [(f, f[:-6] + "-base") for f in finals if f[:-6] + "-base" in self.trials]
         return own + list(itertools.combinations(self.bases, 2)) + list(itertools.combinations(finals, 2))
@@ -257,7 +283,7 @@ class Cell:
     def score(self):
         out = {}
         for a, b in self.pairs():
-            out[a, b] = compare(self.mst[a], self.mst[b], f"{self.workload}|{a}|{b}")
+            out[a, b] = compare(self.mst.get(a, []), self.mst.get(b, []), f"{self.workload}|{a}|{b}")
         tested = [c for c in out.values() if c]
         for c, q in zip(tested, holm([c["p"] for c in tested])):
             c["holm"] = q
@@ -304,11 +330,11 @@ def sides(xs):
     return " / ".join("-" if x is None else f"{x:,.0f}" for x in xs)
 
 
-def cells(rows, want=(), runs=RUNS["t1"]):
+def cells(rows, want=(), runs=RUNS["t1"], fixed=()):
     by = {}
     for r in rows:
         by.setdefault(r["workload"], []).append(r)
-    return {w: Cell(w, rs, want, runs) for w, rs in sorted(by.items())}
+    return {w: Cell(w, rs, want, runs, fixed) for w, rs in sorted(by.items())}
 
 
 def print_a18(c):
@@ -325,9 +351,8 @@ def print_runs(c, runs):
     for t in c.trials:
         m = c.mst[t]
         if m:
-            rng = random.Random(f"{SEED}|{c.workload}|{t}")
-            b = sorted(med(rng.choices(m, k=len(m))) for _ in range(4000))
-            cell = f"{med(m):,.0f} | {b[100]:,.0f} to {b[3899]:,.0f}"
+            lo, hi = interval(m, f"{c.workload}|{t}")
+            cell = f"{med(m):,.0f} | {lo:,.0f} to {hi:,.0f}"
         else:
             cell = "- | -"
         cpu = " | ".join(f"{x:,.0f}" for x in c.step_cpu(t) or []) or "- | - | -"
@@ -409,7 +434,7 @@ def print_points(c):
     for t in c.trials:
         best = []
         for r in c.runs[t]:
-            ok = [p for p in usable(r) if p["valid"] and p["name"] != "burst" and not p["lost"]
+            ok = [p for p in usable(r) if p["valid"] and p["name"] not in BURSTS and not p["lost"]
                   and p["achieved"] >= 0.99 * p["offered"] and p["p99"] <= 100_000]
             best.append(max(ok, key=lambda p: p["offered"], default=None))
         if best:
@@ -417,6 +442,40 @@ def print_points(c):
             server, gen, ops = (med(p[k] for p in hit) if hit else 0 for k in CPU)
             print(f"- {t}: {rate:,.0f} ops/s (server CPU {server:,.0f} ms, generator CPU {gen:,.0f} ms, {ops:,.0f} ops per server CPU s)" if rate
                   else f"- {t}: no point passed")
+
+
+def print_segments(c):
+    print("\nTCP segments of the whole host per echo, medians over valid runs (A20, point 6). Data: segments with new data; a request and an echo of one segment")
+    print("each make 2. All: also those that only acknowledge. At c90 and burst the trials have different loads.\n")
+    print("| trial | point | runs | offered ops/s | data per echo | 95% interval | all per echo |\n|---|---|---|---|---|---|---|")
+    for t in c.trials:
+        pts = c.points(t)
+        for name in (*LADDER, "c90", *BURSTS):
+            s, ps = c.spread(t, name), [p for p in pts.get(name, []) if p.get("all_segs") is not None and p.get("echoes")]
+            if s and ps:
+                print(f"| {t} | {name} | {len(ps)} | {med(p['offered'] for p in ps):,.0f} | {s[0]:.3f} | {s[1]:.3f} to {s[2]:.3f} | {med(p['all_segs'] / p['echoes'] for p in ps):.3f} |")
+            else:
+                print(f"| {t} | {name} | {len(ps)} | - | not counted | - | - |")
+
+
+def print_merging(c0, c1):
+    """The interval of the trial wholly under that of its base, on both hosts, where both have the same load: A20, point 6, and for the bursts A21."""
+    def table(points, where):
+        print("| pair | point | host 0 | host 1 | reading |\n|---|---|---|---|---|")
+        for a, b in OWN_NAGLE:
+            for name in points:
+                both = [(c.spread(a, name), c.spread(b, name)) for c in (c0, c1)]
+                cols = [" / ".join(f"{s[0]:.3f} ({s[1]:.3f} to {s[2]:.3f})" if s else "not counted" for s in pair) for pair in both]
+                if not all(x and y for x, y in both):
+                    says = "not tested"
+                else:
+                    says = f"shown{where}: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else f"not shown{where}"
+                print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {says} |")
+        print()
+    print("Are echoes merged? Data segments per echo at the ladder rates, with TCP_NODELAY off / its base.\n")
+    table(LADDER, "")
+    print("Are echoes merged in bursts? A second reading (A21), at the burst that is the same for every trial. It does not replace the one above and says nothing about steady load.\n")
+    table(("burst-common",), " in bursts")
 
 
 def print_pairs(c, scores):
@@ -436,16 +495,19 @@ def print_pairs(c, scores):
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
-def report_host(path, rows, want, runs):
+def report_host(path, rows, want, runs, fixed=()):
     print(f"# Throughput, host file {path}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
-    for w, c in cells(rows, want, runs).items():
+    for w, c in cells(rows, want, runs, fixed).items():
         print(f"## {w}\n")
         print_runs(c, runs)
         print()
         print_floor(c)
-        print_null(c)
+        if not c.fixed:   # A20 has no null server
+            print_null(c)
         print_points(c)
+        if c.fixed:
+            print_segments(c)
         scores = c.score()
         print_pairs(c, scores)
         out[w] = c, scores
@@ -470,6 +532,8 @@ def report_both(one, two):
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
             print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {reading(pair, rs, untested, (c0.floor, c1.floor))}{c0.note(*pair) or c1.note(*pair)} |")
         print()
+        if c0.fixed:
+            print_merging(c0, c1)
 
 
 def reading(pair, rs, untested, floors):
@@ -557,10 +621,11 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--t0", action="store_true")
     mode.add_argument("--cal", action="store_true")
-    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials)")
+    mode.add_argument("--nagle", action="store_true")
+    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials)")
     ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.runs and (a.t0 or a.cal):
+    if a.runs and (a.t0 or a.cal or a.nagle):
         ap.error("--runs is for T1")
     if a.cal and len(a.hosts) > 1:
         ap.error("the calibration is one host file")
@@ -569,7 +634,7 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "t1.trials"))
+    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
     if a.cal:
@@ -579,7 +644,8 @@ def main():
         for path, rows in hosts:
             report_t0(path, rows, want)
         return
-    done = [report_host(path, rows, want, a.runs or RUNS["t1"]) for path, rows in hosts]
+    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (a.runs or RUNS["t1"], ())
+    done = [report_host(path, rows, want, runs, fixed) for path, rows in hosts]
     if len(done) == 2:
         report_both(*done)
 
