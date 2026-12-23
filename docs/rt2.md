@@ -30,7 +30,7 @@ block_on loop                         waker.wake()
 
 The 64 is what keeps a task that always wakes itself from shutting out timers, sockets and remote wakes.
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"batch_io":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false,"batch_io":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -85,7 +85,7 @@ Live timers sit in slots, their deadlines in a binary heap, so arming and firing
 The runtime reaches its sockets in one of two ways:
 
 - **Direct**, for a spinning runtime with at most `direct_sockets` of them open. On every idle turn each waiting task makes its call again. There is no epoll between the kernel's receive queue and the task, which is the shortest way for a handful of feeds.
-- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
+- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. A read that was filled exactly asks nothing more either: with `TCP_INQ` (Linux 4.18) the kernel tells with each read how much is left. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
 
 A spinning runtime starts direct and changes to epoll for good when one socket too many is opened. The cost of direct mode is one failed call for each socket on each turn, which is why it has a limit.
 
@@ -93,9 +93,11 @@ The peer's close can come in the same event as its last bytes. It is remembered 
 
 A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
-### `batch_io`
+### `read_ahead` and `batch_io`
 
-Off by default. With it on, a stream reads ahead (32 KB) and holds a small write back while it still has unread input in hand. Requests that arrived together are then read with one call and answered with one call. Three rules keep this from costing latency:
+Both are off by default. With `read_ahead`, a stream takes what the socket holds with one call, up to 32 KB, and serves the next reads from that. Every write still goes out by itself.
+
+`batch_io` does the same, and the stream also holds a small write back while it still has unread input in hand. Requests that arrived together are then answered with one call as well. Three rules keep this from costing latency:
 
 - a write with no input left in hand goes out at once, so a single message is never held;
 - what is held goes out at the latest when the task's poll ends, and there is no timer;
@@ -103,7 +105,7 @@ Off by default. With it on, a stream reads ahead (32 KB) and holds a small write
 
 This is not Nagle's algorithm: it needs no acknowledgement from the peer, and `TCP_NODELAY` can stay on. The price is that `write_all` may return before the kernel has the bytes. A failure then shows up in the next call, `flush` waits until they are out, and a dropped stream still sends what it accepted.
 
-The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has `batch_io` off, and a run with it on is a setup of its own, like a run with `TCP_NODELAY` off.
+The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has both off, and a run with one of them on is a setup of its own, like a run with `TCP_NODELAY` off.
 
 A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 

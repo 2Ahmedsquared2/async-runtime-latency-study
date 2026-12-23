@@ -11,8 +11,9 @@
 //!
 //! A spinning runtime starts direct and changes to epoll, for good, when one socket too many is opened.
 //!
-//! With `Config::batch_io` a stream reads ahead, and holds a small write back only while it still has unread
-//! input in hand: the answers to requests that arrived together leave together. A write with no more input
+//! With `Config::read_ahead` a stream reads what the socket holds into a buffer of its own, up to 32 KB at a time.
+//!
+//! With `Config::batch_io` it does that too, and holds a small write back only while it still has unread input in hand: the answers to requests that arrived together leave together. A write with no more input
 //! waiting goes out at once, and nothing is held past the end of the task's poll. There is no timer in this
 //! and it does not depend on `TCP_NODELAY`.
 
@@ -166,6 +167,7 @@ pub(crate) struct Io {
     waiting: Cell<usize>,
     /// `Inner::dirty` is not empty. Read after every task poll, so it must cost nothing.
     has_dirty: Cell<bool>,
+    read_ahead: bool,
     batch: bool,
     /// Socket calls the running task may still complete before it yields.
     pub(crate) calls_left: Cell<u32>,
@@ -220,13 +222,14 @@ fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
 }
 
 impl Io {
-    pub(crate) fn new(uid: u64, direct_max: usize, batch: bool, epoll: Option<OwnedFd>) -> Self {
+    pub(crate) fn new(uid: u64, direct_max: usize, read_ahead: bool, batch: bool, epoll: Option<OwnedFd>) -> Self {
         Io {
             uid,
             direct_max,
             inner: RefCell::new(Inner { sources: Vec::new(), free: Vec::new(), live: 0, epoll, dirty: Vec::new(), stuck: 0 }),
             waiting: Cell::new(0),
             has_dirty: Cell::new(false),
+            read_ahead: read_ahead || batch,
             batch,
             calls_left: Cell::new(CALLS_PER_POLL),
             scratch: Cell::new(Vec::new()),
@@ -758,7 +761,7 @@ impl TcpStream {
                 return Poll::Ready(Err(e));
             }
             let sock = self.inner.as_ref().expect("only drop takes the socket");
-            if !self.reg.io.batch || b.len() >= READ_AHEAD || b.is_empty() {
+            if !self.reg.io.read_ahead || b.len() >= READ_AHEAD || b.is_empty() {
                 return Self::poll_socket_read(&self.reg, sock, cx, b);
             }
             if self.ahead.is_empty() {
@@ -781,7 +784,7 @@ impl TcpStream {
     }
 
     pub fn poll_write(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        let more_input = self.buffered() > 0;
+        let more_input = self.reg.io.batch && self.buffered() > 0;
         let held = self.reg.held();
         if held == 0 && (!more_input || b.len() >= HOLD_MAX) {
             if let Some(e) = self.reg.take_error() {

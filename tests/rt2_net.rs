@@ -25,6 +25,8 @@ fn modes() -> Vec<(&'static str, Config)> {
         ("spin, epoll", Config { direct_sockets: 0, ..spin.clone() }),
         ("spin, changes to epoll on the way", Config { direct_sockets: 2, ..spin }),
         ("park", Config { idle: Idle::Park, ..Config::default() }),
+        ("spin, reading ahead", Config { read_ahead: true, ..Config::default() }),
+        ("park, reading ahead", Config { idle: Idle::Park, read_ahead: true, ..Config::default() }),
         ("spin, direct, batching", Config { direct_sockets: 1024, batch_io: true, ..Config::default() }),
         ("spin, epoll, batching", Config { direct_sockets: 0, batch_io: true, ..Config::default() }),
         ("park, batching", Config { idle: Idle::Park, batch_io: true, ..Config::default() }),

@@ -55,6 +55,8 @@ pub struct Config {
     /// `NeverPark` only: with at most this many sockets open, a waiting task's call is simply made again on
     /// every idle turn. One socket more and the runtime uses epoll from then on.
     pub direct_sockets: usize,
+    /// Read what a socket holds with one call, whatever size the task asks for. Off by default. Writes stay one each.
+    pub read_ahead: bool,
     /// Read ahead, and let answers to requests that arrived together leave together: see [`TcpStream`]. Off by
     /// default. The study's other servers write once per message, so a run with this on is a setup of its own.
     pub batch_io: bool,
@@ -62,7 +64,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, batch_io: false }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: false, batch_io: false }
     }
 }
 
@@ -249,7 +251,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
-        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.batch_io, epoll));
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, cfg.batch_io, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -896,6 +898,7 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 let n = val.as_u64().ok_or_else(|| "direct_sockets must be a non-negative integer".to_string())?;
                 cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
             }
+            "read_ahead" => cfg.read_ahead = val.as_bool().ok_or_else(|| "read_ahead must be true or false".to_string())?,
             "batch_io" => cfg.batch_io = val.as_bool().ok_or_else(|| "batch_io must be true or false".to_string())?,
             other => return Err(format!("unsupported setting {other}")),
         }
