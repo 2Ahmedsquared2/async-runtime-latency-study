@@ -1,0 +1,106 @@
+# Load-generator mutants. A Linux check applies each one to src/loadgen.rs (sed, one match)
+# and cargo test --test loadgen must fail the named test. Patterns are unique in that file.
+# An "in:" line names another file and test for the mutants after it.
+#
+# M1 the schedule moves after a late send
+# fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+# M2 burst window not floored to the window start
+# fails: burst_mode_releases_each_window_at_its_start
+# M3 lag rule inverted
+# fails: lag_check_rule
+# M4 corrected latency taken from the actual send
+# fails: server_stall_shows_in_corrected_p99_and_a_closed_loop_client_misses_it
+# M5 sender lag never recorded
+# fails: lag_check_rule
+# M6 the record's corrected histogram is the uncorrected one
+# fails: record_carries_v2_histograms_and_the_achieved_rate
+# M7 last_send_ns not updated after the first request
+# fails: blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag
+# M8 window_write mid-loop records 0
+# fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+# M8b windows never counted
+# fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+# M8c last window write time not recorded
+# fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+# M9 uncorrected_ns does not take the clock again after the wait
+# fails: uncorrected_latency_waits_for_the_send_time_and_takes_the_clock_again
+# M10 every burst request is judged for lag
+# fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+#
+# Added in B1b:
+# M11 remove the seen duplicate check
+# fails: a_dropped_request_and_a_duplicated_echo_are_an_error_not_a_clean_step
+if seen[w] & bit != 0 { return Err(bad("duplicate sequence number")); }
+if false { return Err(bad("duplicate sequence number")); }
+#
+# M12 remove the wrong-connection check
+# fails: an_echo_on_the_wrong_connection_is_an_error
+if i % conns != *c as u64 { return Err(bad("echo on the wrong connection")); }
+if false { return Err(bad("echo on the wrong connection")); }
+#
+# M13 restore a cumulative blocked subtraction at the lag_ns call site in send
+# fails: blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag
+let l = lag_ns(ns(due), ns(reached), &mut blocks); // also trims `blocks` during warm-up
+let l = ns(reached).saturating_sub(ns(due)).saturating_sub(blocked); // also trims `blocks` during warm-up
+#
+# Added with A14 (several senders, receiver load):
+# M14 every sender walks all requests
+# fails: the_senders_together_walk_every_request_once_and_in_order
+        .flat_map(move |round| (s..conns).step_by(senders).map(move |c| round * conns as u64 + c as u64))
+        .flat_map(move |round| (0..conns).step_by(1 + 0 * (s + senders)).map(move |c| round * conns as u64 + c as u64))
+#
+# M15 the last, partial round of connections is not sent
+# fails: the_senders_together_walk_every_request_once_and_in_order
+    (0..total.div_ceil(conns as u64))
+    (0..total / conns as u64)
+#
+# M16 three cores or more still get one sender
+# fails: generator_cores_are_split_into_senders_and_receivers
+    let senders = cores / 2;
+    let senders = 1;
+#
+# M17 send times in request order: several senders write the same cache line
+# fails: two_connections_never_share_a_cache_line_of_send_times
+        &self.lines[c * self.lines_per_conn + k / 16].0[k % 16]
+        { let _ = (c, k); &self.lines[i as usize / 16].0[i as usize % 16] }
+#
+# M18 each sender counts its own requests on the schedule, so three senders finish in a third of the time
+# fails: one_and_three_senders_send_the_same_requests_in_the_same_order_exactly_once
+        let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window));
+        let due = t0 + Duration::from_nanos(intended_offset_ns(sent, cfg.rate, cfg.burst_window));
+#
+# M19 the lag of one sender only is kept
+# fails: the_merged_lag_has_one_sample_per_measured_request_or_per_sender_and_window
+        lag.add(l).unwrap();
+        lag = l;
+#
+# M20 the window write times of one sender only are kept
+# fails: the_merged_lag_has_one_sample_per_measured_request_or_per_sender_and_window
+        window_write.add(w).unwrap();
+        window_write = w;
+#
+# M21 the blocked time of one sender only is kept
+# fails: blocked_time_of_every_sender_is_counted
+        blocked_ns += blocked;
+        blocked_ns = blocked.max(blocked_ns);
+#
+# M22 receiver load from the wall clock: waiting in poll counts as busy
+# fails: receiver_load_counts_work_and_not_waiting_in_poll
+        let cpu = thread_cpu_ns() - self.from.1;
+        let cpu = self.from.0.elapsed().as_nanos() as u64;
+#
+# M23 the receiver-load window does not end with the schedule: the drain dilutes it
+# fails: receiver_load_counts_work_and_not_waiting_in_poll
+        if now >= sched_end { self.share = Some(self.read()); }
+        let _ = sched_end;
+#
+# M24 the least busy receiver is reported
+# fails: receiver_load_counts_work_and_not_waiting_in_poll
+    let recv_busy = rx.iter().map(|(_, busy)| *busy).fold(0.0, f64::max);
+    let recv_busy = rx.iter().map(|(_, busy)| *busy).fold(1.0, f64::min);
+#
+# M25 a step that times out loses the receiver load
+# fails: a_step_that_times_out_still_reports_receiver_load
+    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy })); }
+    if !errs.is_empty() { return Err(errs.remove(0)); }
+#
