@@ -1237,6 +1237,6 @@ def test_rt2_makes_no_claim_without_a_twin_or_with_a_base_missing(tmp_path):
     for gone in ("rt2-twin", "tokio-twin", "compio-base"):
         f = {t: 1.0 for t in rt2_trials() if t != gone} | {"rt2-base": 1.3}
         change = lambda r, i: r.update(points=[p for p in r["points"] if p["name"] != "burst-common"])
-        hosts = [nagle_file(tmp_path, f"{gone}{h}.jsonl", f, change=change) for h in (0, 1)]
+        hosts = [nagle_file(tmp_path, f"h{h}-{gone}.jsonl", f, change=change) for h in (0, 1)]
         o = run(*hosts, "--rt2").stdout
         assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), gone

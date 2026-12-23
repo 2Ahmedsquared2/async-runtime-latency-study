@@ -43,12 +43,12 @@ def host_trials(stage):
     order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", smol, "smol-awake", "glommio-base", "glommio-final",
              "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-park", "busypoll")
     cpu = f"ARL_T2O_CPU={EXCHANGE_CPU}" if stage == "t2o" else ""
-    return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order]
+    return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order if (t, stage) != ("compio-awake", "t2o")]
 
 
 def host_pairs(stage):
     tuned = [f"{r}-final" if (r, stage) != ("smol", "t2o") else "smol-pin" for r in FIVE]
-    awake = [f"{r}-awake" for r in ("tokio", "smol", "glommio", "compio")]
+    awake = [f"{r}-awake" for r in ("tokio", "smol", "glommio", "compio") if (r, stage) != ("compio", "t2o")]
     return ([("rt2-base", x) for x in (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))]
             + [("rt2-park", x) for x in ("tokio-worker", *tuned, "rt2-base")])
 
@@ -83,6 +83,7 @@ def files(stage):
             "monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only."]
     if stage == "t2o":
         head.append(f"TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU {EXCHANGE_CPU} for itself.")
+        head.append("compio has no always-awake trial here: with the harness's task it could not keep up with the ticks (A22, point 2).")
     trials = host_trials(stage)
     twins = [t for t in trials if t[0] in ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")]
     return {f"configs/rt2/{stage}.trials": text(head, trials, host_pairs(stage)),

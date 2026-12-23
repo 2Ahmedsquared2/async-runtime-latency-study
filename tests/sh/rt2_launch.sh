@@ -15,7 +15,7 @@ run() { local verb=$1; shift; rc=0; : > "$Q/aws.log"; env STATE_DIR="$Q/state" "
 refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q '^PLAN' "$Q/out"; }
 fits() { [ $(( $(sed -n 's/.* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out") + 1800 )) -lt $(( $(sed -n 's/.* max_run_min=\([0-9]*\)$/\1/p' "$Q/out") * 60 )) ]; }
 
-# 20 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 38400 s;  20 x 20 x 2 x 2 x 11 s = 17600 s
+# 20 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 38400 s;  19 x 20 x 2 x 2 x 11 s = 16720 s
 run plan ROUND=rt2 RT2_STAGE=latency
 t "plan latency: 3 hosts, 15 runs, both passes, \$15, no deviation, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q DEVIATION "$Q/err" &&
   grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.15 total .* runs/cell=15\$" "$Q/out" &&
@@ -23,7 +23,7 @@ t "plan latency: 3 hosts, 15 runs, both passes, \$15, no deviation, no aws call"
 t "plan latency: half an hour is left for the builds and the reboot" fits
 run plan ROUND=rt2 RT2_STAGE=t2o
 t "plan t2o: 3 hosts, 20 runs, both passes, \$8, no deviation" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "cap=.8 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/rt2/t2o.trials trials=20 workloads=\"t2o-steady t2o-burst\" reps=20 phases=2 est_s_per_host=17600 est_cost_usd=5.24 " "$Q/out"'
+  grep -q "trials_file=configs/rt2/t2o.trials trials=19 workloads=\"t2o-steady t2o-burst\" reps=20 phases=2 est_s_per_host=16720 est_cost_usd=4.97 " "$Q/out"'
 t "plan t2o: half an hour is left for the builds and the reboot" fits
 for wl in echo64r echo4kr; do
   run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
@@ -47,7 +47,7 @@ finals() { grep -E '^(tokio|smol|glommio|monoio|compio)-(base|final)\|' "$1" | s
 t "latency: defaults and tuned setups are the lines of the comparison" eval '[ "$(finals configs/rt2/latency.trials)" = "$(finals configs/comparison/trials)" ]'
 t "throughput: defaults and tuned setups are lines of T1" eval '[ -z "$(finals configs/throughput/rt2.trials | grep -vxFf configs/throughput/t1.trials)" ]'
 t "t2o: the exchange has its own CPU in every trial, and no trial turns TCP_NODELAY off" eval '
-  [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 20 ] && ! grep -Eq "NODELAY=0|nodelay" configs/rt2/t2o.trials'
+  [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 19 ] && ! grep -Eq "NODELAY=0|nodelay" configs/rt2/t2o.trials'
 
 # ---- the host, and the state of a run ----
 for s in latency t2o; do
@@ -90,7 +90,7 @@ t "report: rt2 asleep and awake have the same made-up numbers, so that pair is a
 t "report: the A/A pairs are apart from the others" eval 'grep -q "| tokio-aa | tokio-base |" "$Q/run/report-aa/VERDICTS.md" && ! grep -q "tokio-aa" "$V"'
 t "CPU table: every trial says who keeps a core awake, and the cores used" eval '
   grep -q "^| rt2-base | always: the runtime itself, its default | 20 | .* | 1.00 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" && grep -q "^| tokio-final | never: .* | 0.25 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" &&
-  [ "$(grep -c "^| .* | 20 | " "$Q/run/report/RT2.md")" = 240 ]'
+  [ "$(grep -c "^| .* | 20 | " "$Q/run/report/RT2.md")" = 228 ]'
 t "CPU table: a trial whose exchange was late has no result" eval '[ "$(grep -c "NO RESULT" "$Q/run/report/RT2.md")" = 12 ] && [ "$(grep "^| smol-pin" "$Q/run/report/RT2.md" | grep -c "12.0: NO RESULT |\$")" = 12 ]'
 sed '/^# awake: busypoll/d' configs/rt2/t2o.trials > "$Q/silent.trials"
 t "CPU table: a trial that does not say it is refused" eval '! python3 scripts/rt2_table.py "$Q"/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv --trials "$Q/silent.trials" >/dev/null 2>"$Q/err" && grep -q "no awake line for busypoll" "$Q/err"'

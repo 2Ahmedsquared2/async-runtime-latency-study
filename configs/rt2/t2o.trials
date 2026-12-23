@@ -1,6 +1,7 @@
 # Amendment A22, stage t2o: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
 # monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only.
 # TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU 2 for itself.
+# compio has no always-awake trial here: with the harness's task it could not keep up with the ticks (A22, point 2).
 # awake: tokio-base|never: sleeps when it has nothing to do
 # awake: tokio-aa|never: sleeps when it has nothing to do
 # awake: tokio-final|never: sleeps when it has nothing to do
@@ -16,7 +17,6 @@
 # awake: monoio-final|never: sleeps when it has nothing to do
 # awake: compio-base|never: sleeps when it has nothing to do
 # awake: compio-final|never: sleeps when it has nothing to do
-# awake: compio-awake|always: a task of the harness that never lets the thread sleep
 # awake: rt2-base|always: the runtime itself, its default
 # awake: rt2-aa|always: the runtime itself, its default
 # awake: rt2-park|never: sleeps when it has nothing to do
@@ -36,7 +36,6 @@ monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={};ARL_T2
 monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true};ARL_T2O_CPU=2
 compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={};ARL_T2O_CPU=2
 compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3};ARL_T2O_CPU=2
-compio-awake|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"spinner_us":"forever"};ARL_T2O_CPU=2
 rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
 rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
 rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3};ARL_T2O_CPU=2
@@ -44,7 +43,6 @@ busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3};
 # contrast: rt2-base|tokio-awake
 # contrast: rt2-base|smol-awake
 # contrast: rt2-base|glommio-awake
-# contrast: rt2-base|compio-awake
 # contrast: rt2-base|tokio-worker
 # contrast: rt2-base|tokio-final
 # contrast: rt2-base|smol-pin
