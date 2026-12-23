@@ -1,0 +1,2 @@
+# T1 ladder: one line a workload, workload|rate,rate,rate,rate (25, 50, 75 and 90% of the lowest T0 base MST1ms).
+# Written after T0 is read. ROUND=tput TPUT_STAGE=t1 is refused while a workload has no line here.

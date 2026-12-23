@@ -1,0 +1,8 @@
+# The trials of the T1 fixtures: tokio and smol only. The twins there have the older name -aa, which counts as -twin.
+tokio-base|b|tokio|
+tokio-twin|b|tokio|
+tokio-final|b|tokio|
+smol-base|b|smol|
+smol-twin|b|smol|
+smol-final|b|smol|
+null|b|null|
