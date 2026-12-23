@@ -3,11 +3,12 @@
 # siblings stay idle. Its own file because EC2 takes at most 16384 bytes of user data. Called by round2_user_data.sh, which sets
 # ROUND_DIR, TRIALS_FILE, HOST_INDEX, TPUT_STAGE, WORKLOADS, RUNS and SEED. TPUT_STAGE=cal runs both workloads and then the knob tests.
 # Time of a run at most: mst 2 s of probe, 12 steps of 3.5 s, and 2 s of drain on the 8 of them that can fail = 60 s, limit 90 s;
-# full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s.
+# full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s. TPUT_STAGE=nagle (A20) is full with one more point, the burst at
+# the second ladder rate = 132 s.
 set -euo pipefail
-ladder=""; rates=""
-case ${TPUT_STAGE:-} in t0|cal) mode=mst lim=90 ;; t1) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0 or t1" >&2; exit 64 ;; esac
-case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+ladder=""; rates=""; burst=""
+case ${TPUT_STAGE:-} in t0|cal) mode=mst lim=90 ;; t1|nagle) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1 or nagle" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
 eval "$(scripts/round2_pick_cpus.sh)"
 gen=""
 IFS=, read -ra pins <<< "$PIN"
@@ -22,6 +23,7 @@ if [ "$mode" = full ]; then
   done < configs/throughput/ladder
   [[ "$rates" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || { echo "round2: configs/throughput/ladder has no line for $WORKLOADS" >&2; exit 64; }
   ladder=$rates
+  [ "$TPUT_STAGE" != nagle ] || IFS=, read -r _ burst _ <<< "$rates"
 fi
 mkdir -p results/$ROUND_DIR
 # Every repeat runs each trial once, in an order shuffled from one seeded stream, as scripts/knob_sweep.sh does: a host
@@ -40,6 +42,7 @@ while IFS='|' read -r name bin rt envs wl r; do
   ( IFS=';'; for kv in $envs; do [ -z "$kv" ] || export "$kv" || exit 64; done
       export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen ARL_TPUT_MODE=$mode ARL_TRIAL=$name
       [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
+      [ -z "$burst" ] || export ARL_TPUT_BURST=$burst
       exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ) > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
   why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
   # one bad line in the host file would stop the scorer, so only one line that is a JSON object goes in

@@ -850,3 +850,84 @@ A9 outcome, 2026-12-19, run art2-rnext-1797649657-38177 (written after the A9 nu
   aws-tokio-r3 or aws-smol-r3 as the only pass. The finals scores come from the reports without index.csv, so they are rounded to three digits.
 - The three finals are written by `write-final` into configs/screening-next/finals.md. The passes file is left as it was: the launcher
   refuses a file with no pass, and nothing in it is to be run again.
+
+## Amendment A20: TCP_NODELAY off on three runtimes (2026-12-23, written after T1 was read, before the code for it and before any run of it)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed was told that such a test was planned, and has not read or reviewed this page yet.
+
+**Why, and what it cannot do.** T1 found `smol-final` ahead of `smol-base` on both workloads (2.43 and 1.59 times, the lower host of each). It is the only T1 trial with
+TCP_NODELAY off, and it also sets `pin_core`. T1 does not show which setting gives the gain, whether other runtimes gain from it too, or whether the kernel really merges the
+echoes, as A17 point 2 supposes. This round is planned because of that result, so it is exploratory. It changes no verdict of T1, no final and no rule, whatever it shows. Its
+numbers are compared only with each other, never with those of T1.
+
+**Questions.** (1) Does TCP_NODELAY off alone raise the highest rate with p99 at most 1 ms, on smol, tokio and glommio? (2) Are there fewer TCP segments per echo when it is off?
+(3) What does it cost when the load comes in bursts, at one rate for all?
+
+1. **Trials**, eleven, stage `nagle`:
+
+| trial | settings |
+|---|---|
+| `smol-base`, `smol-twin` | none, as in T1 |
+| `smol-nagle` | `"nodelay":false` |
+| `smol-pin` | `"pin_core":3` |
+| `smol-final` | both, as in T1 |
+| `tokio-base`, `tokio-twin` | `"flavor":"multi_thread"`, as in T1 |
+| `tokio-nagle` | the same and `"nodelay":false` |
+| `glommio-base`, `glommio-twin` | none, as in T1 |
+| `glommio-nagle` | `"nodelay":false` |
+
+   tokio and glommio were taken because their bases had the highest rates on `echo64r` in T1. monoio and compio are left out to keep the cost down, so nothing is said about them.
+2. **Runs.** `echo64r` and `echo4kr`, one launch each, two hosts a launch, 20 runs a trial on both workloads. Host type, server core, generator, search, curve and ladder rates as in T1.
+3. **Pairs**, ten, Holm within host and workload: each `-nagle` over its base (3); `smol-pin` and `smol-final` over `smol-base`; `smol-final` over `smol-nagle` and over
+   `smol-pin`; and the three `-nagle` trials against each other.
+4. **Rule for a win**, as in T1: 20 usable runs a side, Holm p under 0.05, and the low end above 1.05 and above the twin floor, on both hosts. The floor is this round's own, from its three
+   twins. A14, A17 and A18 hold. Every trial with TCP_NODELAY off is shown with its latency curve and burst points.
+5. **Burst at one rate.** T1's burst point is at 50% of each trial's own maximum, so faster trials got a harder burst. Each run gets one more point after the ladder, `burst-common`: the
+   second ladder rate (137,073 and 97,750 requests per second), released in groups every 10 ms, for every trial. Medians are printed, no test is made. T1's burst point stays.
+6. **Segments.** Before and after each step the kernel's counters are read: TCP segments sent that carry new data (`TCPOrigDataSent`), and all segments sent (`OutSegs`), each divided
+   by the echoes of the step, warm-up included.
+   - The counters are for the whole host, so requests and echoes are both in them. One segment for each request and one for each echo gives 2 data segments per echo. A few segments
+     of other programs are in it too, for every trial alike.
+   - Read at the four ladder rates, where a trial and its base have the same load. The figure is the median over the runs with its 95% bootstrap interval. **Merging counts as shown** at a rate when
+     the interval of the `-nagle` trial lies wholly under that of its base on both hosts. At 90% of a trial's own maximum and at the bursts the figure is printed, but the loads can differ,
+     so it shows nothing by itself.
+   - Fewer segments beside a higher rate fit the explanation. They do not prove that merging is the only cause.
+7. **What each outcome would mean**, said before the data. "Gains" is a win of the `-nagle` trial over its base by point 4, on that workload.
+
+| outcome | what may be said |
+|---|---|
+| all three gain | The setting raises throughput for each of the three runtimes tested. T1's gain is then no sign that smol is the faster runtime |
+| only smol gains | The setting helps smol's server in this study, and the test could not tell for the other two. Why it differs is not answered here |
+| none gains | The setting alone does not explain T1's result. If `smol-final` still wins here, the two settings are needed together; if it does not, T1's result was not repeated, and both are shown |
+| another mix | Each runtime is reported as it is, with no general sentence about the setting |
+
+   - "Could not tell" is not "no effect".
+   - If `smol-pin` wins over `smol-base`, the pin has a part in the gain, and that is said. It is not expected: the server already runs on core 3 in every trial.
+   - A runtime is called faster than another with the setting off only if the pair of their `-nagle` trials is a win.
+   - A higher p99 at `burst-common` is named beside every gain. If the workloads disagree, each is reported alone.
+8. **Money.** The limit is $10 a launch, $20 for both. The estimate, at 92 s a run and $0.714 an hour for each host, is about $16 for both. It is inside the rule that Ahmed gave on 2026-12-23: no question for a run under $50, and
+   $300 for the whole article.
+9. **Commit.** The code comes after this page, in its own reviewed pull request: the stage, the trials file, the two counters, the extra burst point and the pairs. The send and receive loops of the generator and the
+   steps of the search do not change. The launched commit is tagged `launch/tput-nagle` and compared with `main`, as in A19.
+
+## Amendment A21: a second reading of the segments, in bursts (2026-12-23, written after the code of A20 was tried on a laptop, before any run of it on a benchmark host)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed has not reviewed it.
+
+**What prompted it.** The code was tried on `echo64r` in a Linux container on a laptop, with ladder rates of 20,000 to 72,000 requests per second. Those figures were read before this note was written:
+
+| data segments per echo, TCP_NODELAY off | four ladder rates | 90% of its own maximum | `burst-common` |
+|---|---|---|---|
+| smol | 2.00 | 1.48 | 1.69 |
+| glommio | 2.00 | 2.00 | 1.57 |
+
+With the setting on, both had 2.00 at every one of these points. One earlier run each of smol and tokio, without
+`burst-common`, had 1.19 and 1.41 in the burst at half of their own maximum. These are single runs on a laptop that was doing other work, so this is no result. It shows that A20 point 6 could say "not shown" at every
+ladder rate while the kernel does merge echoes near the limit and in bursts. In A20 the figure at `burst-common` was printed without a reading.
+
+1. **The reading at the ladder rates (A20, point 6) stays exactly as it is.** It is printed first, also when it says "not shown".
+2. **Second reading, "merging shown in bursts".** The same rule at `burst-common`, where every trial has the same load: the 95% interval of the `-nagle` trial lies wholly under that of its base, on both hosts. It has
+   its own table and its own name. It never replaces the reading at the ladder rates, and it says nothing about steady load.
+3. **No reading at 90%** of a trial's own maximum, or at T1's burst point. The figures there stay printed without a verdict, because the loads differ.
+4. **What it means for the explanation**, said before the data. If merging shows only in bursts, and the printed figures fall near the limit, then the gain in the highest rate can come from merging, but equal
+   steady loads below the limit do not show it. That sentence is then used, and not "merging was shown". If neither reading shows it, this round does not support merging as the explanation.
+
+Trials, runs, pairs, the rule for a win, the outcomes of A20 point 7 and the money stay as they are.

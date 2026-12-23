@@ -54,6 +54,43 @@ for wl in echo64r echo4kr; do
     [ ! -s "$Q/aws.log" ]'
 done
 
+# ---- nagle (A20): eleven trials x 20 runs x 92 s = 20240 s; 2 hosts x 5.622 h x $0.714 = $8.03; 20 runs and $10 are its own registered numbers ----
+for wl in echo64r echo4kr; do
+  run plan ROUND=tput TPUT_STAGE=nagle WORKLOADS=$wl
+  t "plan nagle $wl: 11 trials, 20 runs, 92 s a run, 2 hosts, \$10, no deviation, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+    grep -q "^PLAN .* type=c7i.4xlarge hosts=2 .* cap=\$10 total .* runs/cell=20\$" "$Q/out" &&
+    grep -q "trials_file=configs/throughput/nagle.trials trials=11 workloads=\"$wl\" reps=20 phases=1 est_s_per_host=20240 est_cost_usd=8.03 .* max_run_min=378\$" "$Q/out"'
+done
+run plan ROUND=tput TPUT_STAGE=nagle WORKLOADS="echo64r echo4kr"
+t "plan nagle: both workloads in one launch are refused" refused
+run plan ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo64r BUDGET_USD=10.01
+t "plan nagle: more than 10 dollars are refused" eval 'refused && grep -q "above the registered 10" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo64r HOSTS=3
+t "plan nagle: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo64r RUNS=10
+t "plan nagle: RUNS=10 is named a deviation from 20" eval 'grep -qxF "DEVIATION from the registration, round tput: RUNS=10 (registered: 20)" "$Q/err"'
+echo '# no line yet' > "$Q/no-ladder"; cp "$R/configs/throughput/ladder" "$Q/ladder"; cp "$Q/no-ladder" "$R/configs/throughput/ladder"
+rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo64r bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+t "plan nagle: refused without a ladder line" eval 'refused && grep -q "ladder" "$Q/err"'
+cp "$Q/ladder" "$R/configs/throughput/ladder"
+grep -Ev '^(#|$)' configs/throughput/nagle.trials > "$Q/nagle" || true
+cat > "$Q/want" <<'N'
+smol-base|BIN|smol|
+smol-twin|BIN|smol|
+smol-nagle|BIN|smol|ARL_KNOBS={"nodelay":false}
+smol-pin|BIN|smol|ARL_KNOBS={"pin_core":3}
+smol-final|BIN|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+tokio-base|BIN|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|BIN|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-nagle|BIN|tokio|ARL_KNOBS={"flavor":"multi_thread","nodelay":false}
+glommio-base|BIN|glommio|ARL_KNOBS={}
+glommio-twin|BIN|glommio|ARL_KNOBS={}
+glommio-nagle|BIN|glommio|ARL_KNOBS={"nodelay":false}
+N
+sed -i.bak 's#BIN#target/release/async-runtime-latency#' "$Q/want"
+t "nagle.trials: the eleven trials of A20 with their settings" cmp -s "$Q/want" "$Q/nagle"
+t "nagle.trials: a trial that T1 has too is the same line there" eval '[ "$(grep -cxFf configs/throughput/t1.trials "$Q/nagle")" = 7 ]'
+
 # ---- refusals: another instance type, another workload, another stage, unregistered words ----
 run plan ROUND=tput TPUT_STAGE=t0 WORKLOADS=echo64r INSTANCE_TYPE=c7i.2xlarge
 t "plan tput: another instance type is refused" eval 'refused && grep -q "INSTANCE_TYPE=c7i.2xlarge is not the registered c7i.4xlarge" "$Q/err"'
@@ -187,22 +224,25 @@ t "host: a failed run is named in status.txt and left out of host-0.jsonl" eval 
 cat > "$H/bin/timeout" <<'F'
 #!/bin/sh
 echo "$*" >> limits
+echo "$ARL_TPUT_MODE ${ARL_TPUT_LADDER:-none} ${ARL_TPUT_BURST-none}" >> stage
 [ "$ARL_TRIAL" != a ] || [ ! -s late ] || exit "$(cat late)"
 [ "$1 $2 $3" = "--foreground -k 5" ] || exit 99
 shift 4; exec "$@"
 F
 chmod +x "$H/bin/timeout"
-printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"
+printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/nagle.trials"
 cat > "$H/bin/fake" <<'F'
 #!/bin/sh
 case "$ARL_TRIAL:$(cat say 2>/dev/null)" in b:empty) ;; b:text) echo "no json" ;; b:two) echo '{"x":1}'; echo '{"x":2}' ;; b:cut) printf '{"x":' ;; b:number) echo 7 ;; *) echo '{"x":1}' ;; esac
 F
-host() { rm -rf "$H/results" "$H/limits" "$H/late" "$H/say"; [ -z "$2" ] || echo "$2" > "$H/$3"
+host() { rm -rf "$H/results" "$H/limits" "$H/stage" "$H/late" "$H/say"; [ -z "$2" ] || echo "$2" > "$H/$3"
   rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=$1 WORKLOADS=echo64r RUNS=1 SEED=1 \
     TRIALS_FILE=configs/throughput/$1.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?; S=$H/results/throughput/status.txt; J=$H/results/throughput/host-0.jsonl; }
-for c in t0:90 t1:180; do
+for c in t0:90 t1:180 nagle:180; do
   host ${c%:*} "" ""
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
+  case $c in t0*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
+  t "host ${c%:*}: mode, ladder and common burst are '$want'" eval '[ "$(sort -u "$H/stage")" = "$want" ]'
 done
 cp "$H/configs/throughput/t0.trials" "$Q/t0.keep"
 printf 'a|fake|tokio|bad-name=1\nc|fake|null|\n' > "$H/configs/throughput/t0.trials"; host t0 "" ""
@@ -274,6 +314,16 @@ URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
 g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
+# A20 has to be on the page of the launched commit
+nag() { rm -f "$Q"/ud-*; rc=0; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo4kr AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b \
+  CONFIRM_LAUNCH=yes GIT_SHA="$(g rev-parse HEAD)" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+nag
+t "launch nagle: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
+  [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS\"")" = "nagle echo4kr 20" ]'
+sed -i.bak 's/^## Amendment A20:/## A20:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; g commit -qam "no A20"; g push -q origin HEAD:refs/heads/main
+nag
+t "launch nagle: refused while the page has no A20" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A20" "$Q/err"'
+cp docs/round3-registration.md "$R/docs/"; g commit -qam "A20"; g push -q origin HEAD:refs/heads/main
 seed() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\${SEED:-none}\""; }
 for c in :1/2 40:40/41; do
   rm -f "$Q"/ud-*; rc=0
