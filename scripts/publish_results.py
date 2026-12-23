@@ -23,10 +23,13 @@ import hashlib
 import html
 import io
 import ipaddress
+import json
+import math
 import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.parse
@@ -184,6 +187,111 @@ def svg_hides(text: str) -> bool:
     return SVG_TAGS.search(text) is not None or any(SVG_DATA.search(re.sub(r"\s+", "", v)) for v in views(text))
 
 
+# The histograms of a throughput host file. Base64 holds every short run of capital letters by chance, so these two fields of a point are
+# read as what they are and not as text (docs/publishing-results.md). Everything else in the file is read as text.
+HOST_FILE = re.compile(r"(.*/)?host-\d+\.jsonl", re.ASCII | re.DOTALL)
+HISTOGRAMS = {"histogram": {"p50": .5, "p75": .75, "p99": .99}, "uncorrected_histogram": {"uncorrected_p99": .99}}   # and the figures that the record has from each
+HIST_COOKIE = 0x1c849313   # HdrHistogram V2
+HIST_HEAD = struct.pack(">IIQQd", 0, 3, 1, 60 * 10 ** 9, 1.0)   # hist() in src/workloads.rs: no offset, 3 digits, 1 ns to 60 s, and a ratio of 1
+HIST_SUB, HIST_PLACES = 2048, 27 * 1024   # places in the first bucket, and in all of them, for that range
+HIST_MOST = 1 << 40   # echoes; a step has under 10 million
+# Shapes of a few characters, which the counts of a histogram have by chance: "b@d" is 49, 32 and 50 echoes. They are not looked for in its bytes.
+IN_COUNTS = ("host address", "IPv6 address", "email address", "user and host name", "12-digit number")
+
+
+def zigzag(n: int) -> bytes:
+    n, out = 2 * n if n >= 0 else -2 * n - 1, bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes([*out, n])
+
+
+def histogram(text: object) -> tuple[bytes, dict[int, int]] | None:
+    """(its bytes, {place: count}) when the text is exactly what the harness writes for some counts, else None. There is one spelling of each
+    histogram: the counts that were read are written again, and that has to give the same text."""
+    if not isinstance(text, str):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except ValueError:
+        return None
+    counts, place, at, start = {}, 0, 40, struct.pack(">II", HIST_COOKIE, max(len(raw) - 40, 0)) + HIST_HEAD
+    if raw[:40] != start:
+        return None
+    while at < len(raw):
+        n = shift = 0
+        while True:
+            if at == len(raw) or shift > 42:
+                return None
+            n, shift, at = n | (raw[at] & 127) << shift, shift + 7, at + 1
+            if raw[at - 1] < 128:
+                break
+        n = -(n + 1) // 2 if n & 1 else n // 2   # below 0: that many places with no count
+        if n > 0:
+            counts[place] = n
+        place += -n if n < 0 else 1
+        if place > HIST_PLACES or n > HIST_MOST:
+            return None
+    again, last = bytearray(start), -1
+    for place, n in counts.items():
+        if gap := place - last - 1:
+            again += zigzag(-gap if gap > 1 else 0)
+        again += zigzag(n)
+        last = place
+    if not counts:
+        again += b"\0"   # the harness writes the first place always
+    return (raw, counts) if bytes(again) == raw and base64.b64encode(raw).decode() == text else None
+
+
+def fits(point: dict, field: str, counts: dict[int, int]) -> bool:
+    """The record's own figures agree with the histogram: its percentiles, and no more in it than the echoes of the step."""
+    total = sum(counts.values())
+
+    def at_share(share: float) -> int:   # as value_at_quantile in the hdrhistogram crate: the highest value that counts as equal
+        seen, need = 0, max(1, math.ceil(share * total))
+        for place, n in counts.items():
+            seen += n
+            if seen >= need:
+                half = HIST_SUB // 2
+                bucket, pos = (0, place) if place < HIST_SUB else (place // half - 1, place % half + half)
+                return ((pos + 1) << bucket) - 1
+        return 0
+    if any(type(point.get(name)) is not int or point[name] != at_share(share) for name, share in HISTOGRAMS[field].items()):
+        return False
+    if field == "histogram" and point.get("p99.9") != (at_share(.999) if total > 100_000 else None):
+        return False
+    return point.get("echoes") is None or type(point["echoes"]) is int and total <= point["echoes"]
+
+
+def without_histograms(line: str, rules: list[tuple[str, Callable[[str], bool]]]) -> tuple[str, list[str]]:
+    """The line of a host file without its histograms, and what is wrong with them. One is taken out only where it stands as a histogram: when the
+    same text is in the line once more, all of them stay in and are read as text."""
+    try:
+        points = json.loads(line)["points"]
+        points = [p for p in points if isinstance(p, dict)] if isinstance(points, list) else []
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return line, []
+    good: Counter[str] = Counter()
+    wrong: dict[str, None] = {}
+    for point in points:
+        for field in HISTOGRAMS:
+            text = point.get(field, "")
+            if text == "":   # a step that timed out has none
+                continue
+            read = histogram(text)
+            if read is None or not fits(point, field, read[1]):
+                wrong["a point whose histogram is not the histogram that the harness writes for it"] = None
+                continue
+            seen = f"{read[0].decode('latin-1')}\n{read[0].decode('utf-8', 'replace')}"
+            wrong |= dict.fromkeys(f"{kind} in the bytes of a histogram" for kind in kinds(seen, [rule for rule in rules if rule[0] not in IN_COUNTS]))
+            good[text] += 1
+    for text, times in good.items():
+        if line.count(f'"{text}"') == times:
+            line = line.replace(f'"{text}"', '""')
+    return line, list(wrong)
+
+
 def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], bool]]]) -> list[str]:
     found, strict = [], [*rules, BARE_ID]
     for name, data in sorted(files.items()):
@@ -202,6 +310,10 @@ def findings(files: dict[str, bytes], rules: list[tuple[str, Callable[[str], boo
             found.append(f"{path}: an SVG with a picture, a file or an entity in it, which cannot be read")
         first: dict[str, int] = {}
         for number, line in enumerate(text.split("\n"), 1):
+            if HOST_FILE.fullmatch(name):
+                line, wrong = without_histograms(line, rules)
+                for kind in wrong:
+                    first.setdefault(kind, number)
             for kind in kinds(line, rules if name.endswith(WITH_COUNTS) else strict):
                 first.setdefault(kind, number)
         found += [f"{path}:{number}: {kind}" for kind, number in first.items()]

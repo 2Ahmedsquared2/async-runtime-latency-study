@@ -129,6 +129,20 @@ It writes nothing, and it prints the names of the files that it checked. `--chec
   see that the two show the same.
 - **An SVG** with a picture, a file, HTML or an entity definition in it is refused, here and in a `report/` folder, because no rule can read what is inside.
 
+**One exception: the histograms of a throughput host file.** They are base64, and base64 holds every short run of capital letters by chance: one host file of T1
+was refused for 20 characters in a histogram that have the shape of an AWS key. So in a file named `host-<i>.jsonl`, the fields `histogram` and `uncorrected_histogram` of a point (`points[]`) are read
+as histograms and not as text. The rule for keys is not changed, and it holds everywhere else.
+
+- The text has to be exactly what the harness writes: strict base64, the one header that `hist()` in `src/workloads.rs` gives, the right length, counts within the range, and nothing behind them. The
+  counts are written again, and that has to give the same text.
+- It has to fit its record: p50, p75, p99 and p99.9, or the uncorrected p99, are those of the histogram, and it holds no more echoes than the step had, where the record has that number.
+- A file with a histogram that fails any of this is refused. An empty field, as a step that timed out has, passes.
+- Its decoded bytes are searched for the private values, the bucket name and every pattern but five: IP addresses (v4 and v6), email addresses, `user@host` and bare 12-digit numbers. Those are so short
+  that counts give them by chance (`b@d` is 49, 32 and 50 echoes); every T1 host file has some.
+- The same text in another field, or once more in the line, is read as text like the rest.
+
+It takes about a minute for a host file of T1.
+
 `.gitignore` lets `git add` take only these of `results/throughput/<run id>/`: `*.md`, `hosts_launched`, `SHA256SUMS`, `report/*.md`, `figures/c10-` to `c12-` as SVG or PNG,
 and in `host-<i>/` the host file `host-<i>.jsonl`, `env.txt`, `status.txt` and `order-tput-*.txt`. The archives, logs, `.state` files and `unpacked/` that `collect` leaves there
 stay out. Never use `git add -f` on them.

@@ -1,12 +1,13 @@
 """scripts/publish_results.sh copies a collected run to a results branch, or refuses before it writes anything.
 Every run folder, and every private value planted in one, is made up. The values are put together from pieces, so that none of them
 stands in this file. No real collected run is read."""
-import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile, zlib
+import base64, gzip, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import round1_report_test as collected
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import latency_tables
 import publish_results as script
 OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
@@ -724,6 +725,78 @@ class Check(Case):
         self.assertNotIn("name no run", self.check({"b.csv": "x\n"}).stdout)
         p = self.check({"c10.svg": f"<svg>{self.id}</svg>\n", "c10.png": self.png()}, folder=os.path.join(self.d, "figures")); self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("name no run", p.stdout)   # the SVG speaks for its PNG
+
+
+
+class Histograms(Case):
+    """A host file of a throughput run holds HdrHistograms in base64, and any capital letters can stand in those by chance. All counts are made up."""
+    KEY = re.compile(r"(?<![A-Z0-9])A[KS]IA[A-Z0-9]{16}(?![A-Z0-9])")
+    HIT = [2, 2, 6609, 6669, 2, 68, 4232, 26, 47, -5384, 3839, 2420, -59, 1783, 18, 1809, -313, 1]   # its base64 holds a run that has the shape of a key
+
+    def varint(self, n):
+        n, out = 2 * n if n >= 0 else -2 * n - 1, b""
+        while n > 127: n, out = n >> 7, out + bytes([n & 127 | 128])
+        return out + bytes([n])
+
+    def pack(self, body, head=(0, 3, 1, 60 * 10 ** 9, 1.0), size=None): return struct.pack(">IIIIQQd", 0x1c849313, len(body) if size is None else size, *head) + body
+
+    def hist(self, runs): return base64.b64encode(self.pack(b"".join(map(self.varint, runs)))).decode()
+
+    def point(self, text, **other):
+        """A point whose percentiles are read from the histogram by another script."""
+        counts = latency_tables.histogram(text); p50, p75, p99 = (latency_tables.at_share(counts, q) for q in (.5, .75, .99)); n = sum(c for _, c in counts)
+        return {"name": "c50", "p50": p50, "p75": p75, "p99": p99, "p99.9": latency_tables.at_share(counts, .999) if n > 100_000 else None, "uncorrected_p99": p99,
+                "histogram": text, "uncorrected_histogram": text, **other}
+
+    def host(self, *points, name="host-0.jsonl", **other): return self.check_text(name, json.dumps({"trial": "smol-base", "points": points, **other}) + "\n")
+
+    def check_text(self, name, text):
+        path = os.path.join(self.d, "by-hand", self.id, name); write(path, text)
+        return subprocess.run(["bash", SCRIPT, "--check", path, "--state", self.state, "--private-values", self.values], capture_output=True, text=True)
+
+    def says_no(self, p, *says, secret=None):
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertNotIn("Traceback", p.stderr)
+        for w in says: self.assertIn(w, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), (p.stdout + p.stderr).lower())
+
+    def test_a_histogram_that_holds_a_key_by_chance_passes(self):
+        text = self.hist(self.HIT); self.assertRegex(text, self.KEY)
+        for points in ([self.point(text)], [self.point(text), self.point(self.hist([0, 5, -3, 7]))], [self.point(text, echoes=40_000)], [self.point(text), self.point(text, histogram="", uncorrected_histogram="")]):
+            p = self.host(*points); self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_the_same_text_anywhere_else_is_refused(self):
+        text = self.hist(self.HIT); good = self.point(text); key = self.KEY.search(text)[0]
+        self.says_no(self.host(good, note=text), "host-0.jsonl:1: AWS access key", secret=key)
+        self.says_no(self.host(good, steps=[{"histogram": text}]), "AWS access key"); self.says_no(self.host(good, histogram=text), "AWS access key")
+        self.says_no(self.host({**good, "other": text}), "AWS access key"); self.says_no(self.host({**good, "name": key}), "AWS access key", secret=key)
+        self.says_no(self.host({**good, "in": {"histogram": text}}), "AWS access key")
+        for name in ("t1.md", "x.jsonl", "host-0.json", "host-0.csv"): self.says_no(self.host(good, name=name), "AWS access key")
+        line = json.dumps({"points": [good]}); twice = line.replace('"histogram": ', f'"histogram": "{key}", "histogram": ', 1); self.assertNotEqual(line, twice)
+        self.says_no(self.check_text("host-0.jsonl", twice + "\n"), "AWS access key", secret=key)   # a reader of JSON takes the second one
+
+    def test_a_text_there_that_is_no_histogram_is_refused(self):
+        text = self.hist(self.HIT); good = self.point(text); key = ACCESS_KEYS[0]; raw = base64.b64decode(text); body = raw[40:]
+        b64 = lambda data: base64.b64encode(data).decode()
+        for what, bad in {"a key": key, "words": "made up", "a number": 5, "a list": [key], "null": None, "a key behind it": text + key, "a key before it": key + text, "bytes behind it": b64(raw + key.encode()),
+                          "a space in it": text[:8] + " " + text[8:], "no padding": text.rstrip("=") if text.endswith("=") else text + "=", "cut off": b64(raw[:-1]), "only a header": b64(self.pack(b"")),
+                          "a wrong length": b64(self.pack(body, size=len(body) + 1)), "another cookie": b64(b"\0" + raw[1:]), "another top value": b64(self.pack(body, (0, 3, 1, 10 ** 9, 1.0))),
+                          "an offset": b64(self.pack(body, (7, 3, 1, 60 * 10 ** 9, 1.0))), "other digits": b64(self.pack(body, (0, 2, 1, 60 * 10 ** 9, 1.0))), "another ratio": b64(self.pack(body, (0, 3, 1, 60 * 10 ** 9, 0.0))),
+                          "a count written longer": b64(self.pack(b"\x84\0" + body[1:])), "two runs of zeros": self.hist([5, -3, -4, 5]), "a run of one zero": self.hist([5, -1, 5]), "zeros one by one": self.hist([5, 0, 0, 5]),
+                          "zeros at the end": self.hist([5, -9]), "more places than it has": self.hist([5, -30_000, 5]), "a huge count": self.hist([1 << 60])}.items():
+            for field in ("histogram", "uncorrected_histogram"):
+                with self.subTest(what, field=field): self.says_no(self.host({**good, field: bad}), "host-0.jsonl:1: ", "not the histogram", secret=key)
+
+    def test_a_histogram_that_does_not_fit_its_record_is_refused(self):
+        good = self.point(self.hist(self.HIT))
+        for change in ({"p50": good["p50"] + 1}, {"p75": 1}, {"p99": 1}, {"p99.9": 1}, {"uncorrected_p99": 1}, {"echoes": 5}, {"p50": None}):
+            with self.subTest(change): self.says_no(self.host({**good, **change}), "not the histogram")
+
+    def test_the_bytes_of_a_histogram_are_scanned(self):
+        """A private value written as counts: each letter is one count, or a run of zeros."""
+        secret = "hidden-role"; write(self.values, secret + "\n"); os.chmod(self.values, 0o600)
+        for before in ([5], [5, 5], [5, 5, 5]):
+            text = self.hist([*before, *(-(b + 1) // 2 if b & 1 else b // 2 for b in secret.encode()), 5]); self.assertIn(secret.encode(), base64.b64decode(text))
+            self.says_no(self.host(self.point(text)), "private value", secret=secret)
 
 
 if __name__ == "__main__": unittest.main()
