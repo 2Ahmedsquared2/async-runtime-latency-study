@@ -17,8 +17,8 @@ fits() { [ $(( $(sed -n 's/.* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out") + 180
 
 # 20 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 38400 s;  19 x 20 x 2 x 2 x 11 s = 16720 s
 run plan ROUND=rt2 RT2_STAGE=latency
-t "plan latency: 3 hosts, 15 runs, both passes, \$15, no deviation, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q DEVIATION "$Q/err" &&
-  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.15 total .* runs/cell=15\$" "$Q/out" &&
+t "plan latency: 3 hosts, 15 runs, both passes, \$16, no deviation, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q DEVIATION "$Q/err" &&
+  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.16 total .* runs/cell=15\$" "$Q/out" &&
   grep -q "trials_file=configs/rt2/latency.trials trials=20 workloads=\"spawn wake timer1ms echo64\" reps=15 phases=2 est_s_per_host=38400 est_cost_usd=11.42 " "$Q/out"'
 t "plan latency: half an hour is left for the builds and the reboot" fits
 run plan ROUND=rt2 RT2_STAGE=t2o
@@ -31,7 +31,7 @@ for wl in echo64r echo4kr; do
     grep -q "trials_file=configs/throughput/rt2.trials trials=15 .* est_s_per_host=25800 est_cost_usd=10.23 " "$Q/out"'
   t "plan throughput $wl: half an hour is left for the build" fits
 done
-t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(15+8+2*12.5<50)}"'
+t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16+8+2*12.5<50)}"'
 for st in '' tput Latency; do run plan ROUND=rt2 RT2_STAGE="$st"; t "plan rt2: RT2_STAGE='$st' is refused" refused; done
 run plan ROUND=rt2 RT2_STAGE=t2o HOSTS=4; t "plan rt2: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=t2o BUDGET_USD=8.01; t "plan t2o: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
