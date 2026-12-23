@@ -852,7 +852,7 @@ A9 outcome, 2026-12-19, run art2-rnext-1797649657-38177 (written after the A9 nu
   refuses a file with no pass, and nothing in it is to be run again.
 
 ## Amendment A20: TCP_NODELAY off on three runtimes (2026-12-23, written after T1 was read, before the code for it and before any run of it)
-Chosen by the project lead agent and the coordinating agent on 2026-12-23, while Ahmed was away. He has not read or reviewed it yet.
+Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed was told that such a test was planned, and has not read or reviewed this page yet.
 
 **Why, and what it cannot do.** T1 found `smol-final` ahead of `smol-base` on both workloads (2.43 and 1.59 times, the lower host of each). It is the only T1 trial with
 TCP_NODELAY off, and it also sets `pin_core`. T1 does not show which setting gives the gain, whether other runtimes gain from it too, or whether the kernel really merges the
