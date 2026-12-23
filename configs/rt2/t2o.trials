@@ -1,0 +1,65 @@
+# Amendment A22, stage t2o: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
+# monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only.
+# TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU 2 for itself.
+# awake: tokio-base|never: sleeps when it has nothing to do
+# awake: tokio-aa|never: sleeps when it has nothing to do
+# awake: tokio-final|never: sleeps when it has nothing to do
+# awake: tokio-worker|never: sleeps when it has nothing to do
+# awake: tokio-awake|always: a task of the harness that never lets the thread sleep
+# awake: smol-base|never: sleeps when it has nothing to do
+# awake: smol-pin|never: sleeps when it has nothing to do
+# awake: smol-awake|always: a task of the harness that never lets the thread sleep
+# awake: glommio-base|never: sleeps when it has nothing to do
+# awake: glommio-final|at times: the runtime itself, 7 us before it sleeps
+# awake: glommio-awake|always: the runtime itself, a setting (it spins for 1 s before it sleeps)
+# awake: monoio-base|never: sleeps when it has nothing to do
+# awake: monoio-final|never: sleeps when it has nothing to do
+# awake: compio-base|never: sleeps when it has nothing to do
+# awake: compio-final|never: sleeps when it has nothing to do
+# awake: compio-awake|always: a task of the harness that never lets the thread sleep
+# awake: rt2-base|always: the runtime itself, its default
+# awake: rt2-aa|always: the runtime itself, its default
+# awake: rt2-park|never: sleeps when it has nothing to do
+# awake: busypoll|always: a plain loop, no runtime
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_T2O_CPU=2
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_T2O_CPU=2
+tokio-final|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1};ARL_T2O_CPU=2
+tokio-worker|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true};ARL_T2O_CPU=2
+tokio-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever"};ARL_T2O_CPU=2
+smol-base|target/release/async-runtime-latency|smol|ARL_T2O_CPU=2
+smol-pin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_T2O_CPU=2
+smol-awake|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"spinner_us":"forever"};ARL_T2O_CPU=2
+glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={};ARL_T2O_CPU=2
+glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7};ARL_T2O_CPU=2
+glommio-awake|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000};ARL_T2O_CPU=2
+monoio-base|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={};ARL_T2O_CPU=2
+monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true};ARL_T2O_CPU=2
+compio-base|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={};ARL_T2O_CPU=2
+compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3};ARL_T2O_CPU=2
+compio-awake|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"spinner_us":"forever"};ARL_T2O_CPU=2
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3};ARL_T2O_CPU=2
+busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+# contrast: rt2-base|tokio-awake
+# contrast: rt2-base|smol-awake
+# contrast: rt2-base|glommio-awake
+# contrast: rt2-base|compio-awake
+# contrast: rt2-base|tokio-worker
+# contrast: rt2-base|tokio-final
+# contrast: rt2-base|smol-pin
+# contrast: rt2-base|glommio-final
+# contrast: rt2-base|monoio-final
+# contrast: rt2-base|compio-final
+# contrast: rt2-base|tokio-base
+# contrast: rt2-base|smol-base
+# contrast: rt2-base|glommio-base
+# contrast: rt2-base|monoio-base
+# contrast: rt2-base|compio-base
+# contrast: rt2-park|tokio-worker
+# contrast: rt2-park|tokio-final
+# contrast: rt2-park|smol-pin
+# contrast: rt2-park|glommio-final
+# contrast: rt2-park|monoio-final
+# contrast: rt2-park|compio-final
+# contrast: rt2-park|rt2-base

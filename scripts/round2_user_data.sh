@@ -16,8 +16,9 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 MARK=/var/lib/round2.phase1.done
@@ -135,8 +136,8 @@ if [ ! -f "$MARK" ]; then
   git checkout "$GIT_SHA"
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
-  # tput: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
-  if [ "$ROUND" = tput ]; then cargo build --release --locked --features mini-knob,rt2
+  # tput and rt2: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
+  if [ "$ROUND" = tput ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
     cargo build --release --locked --features mimalloc --target-dir target/mm-build

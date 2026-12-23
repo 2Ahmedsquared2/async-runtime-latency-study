@@ -171,7 +171,8 @@ def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     only = opt(a, "--only-labels", None); only = set(only.split()) if only else None   # ROUND=next: one pass's label, its own trials file
-    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits", "--a7"}
+    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits", "--a7", "--a22"}
+    if "--a22" in a: A7_TWIN.update(one="rt2", two="tokio")   # A22: the same columns, floors from its own two twins
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
@@ -203,7 +204,7 @@ def main(a):
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
-    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n) if "--a7" in a else {}
+    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n) if {"--a7", "--a22"} & set(a) else {}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *ext.values())
@@ -235,6 +236,7 @@ def a7_groups(lines):
     for l in map(str.strip, lines):
         if not l or l.startswith("#"): continue
         f = l.split("|"); rt = f[0].partition("-")[0]
+        if A7_TWIN["one"] == "rt2": out[f[0]] = "one" if rt == "rt2" else "two"; continue
         out[f[0]] = "one" if rt in A7_ONE or (rt == "tokio" and "current_thread" in "|".join(f[3:])) else "two"
     return out
 

@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--rounds", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--rt2", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -1203,3 +1203,40 @@ def test_rounds_needs_20_runs_and_every_twin(tmp_path):
 def test_rounds_takes_no_other_number_of_runs(tmp_path):
     o = run(rounds_file(tmp_path, "h0.jsonl"), "--rounds", "--runs", "10")
     assert o.returncode == 2 and "--runs is for T1" in o.stderr
+
+
+# ---- A22: stage rt2 ----
+def rt2_trials():
+    return [ln.split("|")[0] for ln in open(os.path.join(ROOT, "configs", "throughput", "rt2.trials")) if ln[0] not in "#\n"]
+
+
+def rt2_file(tmp_path, name, factors=(), change=lambda r, i: None):
+    """As T1 records: with the curve, without the burst of A20."""
+    f = {**dict.fromkeys(rt2_trials(), 1.0), **dict(factors)}
+    return nagle_file(tmp_path, name, f, change=lambda r, i: (r.update(points=[p for p in r["points"] if p["name"] != "burst-common"]), change(r, i)))
+
+
+def test_rt2_pairs_and_a_floor_from_its_two_twins(tmp_path):
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-batch": 3.0, "smol-final": 1.6}
+    o = run(rt2_file(tmp_path, "h0.jsonl", fast), rt2_file(tmp_path, "h1.jsonl", fast), "--rt2")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1]
+    pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
+    assert len(pairs) == len(set(pairs)) == 17 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
+    assert "Holm over 17 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
+    assert re.findall(r"Twin floor, (\S+) over", o.stdout) == ["tokio-twin", "rt2-twin"] * 2
+    assert "rt2-base: win, 1.3" in pair_line(both, "rt2-base", "glommio-awake")
+    assert "smol-final: " in pair_line(both, "rt2-base", "smol-final")   # a loss is printed as the other one's win
+    assert "could not tell" in pair_line(both, "rt2-park", "tokio-base")
+    assert "Curve and ladder" in o.stdout
+    for no in ("TCP segments", "Are echoes merged", "burst-common", "Null server"):
+        assert no not in o.stdout, no
+
+
+def test_rt2_makes_no_claim_without_a_twin_or_with_a_base_missing(tmp_path):
+    for gone in ("rt2-twin", "tokio-twin", "compio-base"):
+        f = {t: 1.0 for t in rt2_trials() if t != gone} | {"rt2-base": 1.3}
+        change = lambda r, i: r.update(points=[p for p in r["points"] if p["name"] != "burst-common"])
+        hosts = [nagle_file(tmp_path, f"{gone}{h}.jsonl", f, change=change) for h in (0, 1)]
+        o = run(*hosts, "--rt2").stdout
+        assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), gone

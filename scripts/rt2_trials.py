@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""The trials files of Amendment A22 (docs/round3-registration.md): rt2 beside tokio, smol, monoio, glommio and compio.
+
+Usage: rt2_trials.py make                            writes configs/rt2/{latency,t2o}.trials, their -aa.trials and configs/throughput/rt2.trials
+       rt2_trials.py check latency|t2o|tput [FILE]   exit 1 unless FILE, and the -aa file beside it, are what make writes
+
+The defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here."""
+import os, sys
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+BIN = "target/release/async-runtime-latency"
+FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
+EXCHANGE_CPU = 2   # not CPU 3, where the pinned trials run, and not the core that the host keeps for itself
+NEVER = "never: sleeps when it has nothing to do"
+TASK = "always: a task of the harness that never lets the thread sleep"
+SELF = "always: the runtime itself, its default"
+AWAKE = {"tokio-awake": TASK, "smol-awake": TASK, "compio-awake": TASK, "rt2-base": SELF, "rt2-aa": SELF, "rt2-twin": SELF,
+         "glommio-awake": "always: the runtime itself, a setting (it spins for 1 s before it sleeps)",
+         "glommio-final": "at times: the runtime itself, 7 us before it sleeps", "busypoll": "always: a plain loop, no runtime"}
+
+
+def measured(path):
+    """{trial: [runtime, settings]} of a trials file that has been measured."""
+    with open(os.path.join(ROOT, path)) as f:
+        rows = [l.rstrip("\n").split("|") for l in f if l.strip() and not l.startswith("#")]
+    return {r[0]: r[2:4] for r in rows}
+
+
+def host_trials(stage):
+    """[(trial, runtime, settings)] of the latency stage or of tick to order."""
+    m = measured("configs/comparison/trials")
+    smol = "smol-final" if stage == "latency" else "smol-pin"
+    pin = m["smol-final"][1] if stage == "latency" else m["smol-final"][1].replace(";ARL_SMOL_NODELAY=0", "")
+    m["smol-pin"] = ["smol", pin]
+    worker = m["tokio-final"][1][:-1] + ',"driven":true}'
+    m |= {"tokio-aa": m["tokio-base"], "tokio-worker": ["tokio-knob", worker], "tokio-awake": ["tokio-knob", worker[:-1] + ',"spinner_us":"forever"}'],
+          "smol-awake": ["smol", pin + ';ARL_KNOBS={"spinner_us":"forever"}'],
+          "glommio-awake": ["glommio-knob", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}'],
+          "compio-awake": ["compio-knob", m["compio-final"][1][:-1] + ',"spinner_us":"forever"}'],
+          "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
+          "busypoll": ["busypoll", 'ARL_KNOBS={"pin_core":3}']}
+    m["rt2-aa"] = m["rt2-base"]
+    order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", smol, "smol-awake", "glommio-base", "glommio-final",
+             "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-park", "busypoll")
+    cpu = f"ARL_T2O_CPU={EXCHANGE_CPU}" if stage == "t2o" else ""
+    return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order]
+
+
+def host_pairs(stage):
+    tuned = [f"{r}-final" if (r, stage) != ("smol", "t2o") else "smol-pin" for r in FIVE]
+    awake = [f"{r}-awake" for r in ("tokio", "smol", "glommio", "compio")]
+    return ([("rt2-base", x) for x in (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))]
+            + [("rt2-park", x) for x in ("tokio-worker", *tuned, "rt2-base")])
+
+
+def tput_trials():
+    m = measured("configs/throughput/t1.trials")
+    m |= {"glommio-awake": ["glommio", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}'],
+          "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
+          "rt2-batch": ["rt2", 'ARL_KNOBS={"batch_io":true,"pin_core":3}']}
+    m["rt2-twin"] = m["rt2-base"]
+    order = ("tokio-base", "tokio-twin", "smol-base", "smol-final", "monoio-base", "monoio-final", "glommio-base", "glommio-final", "glommio-awake",
+             "compio-base", "compio-final", "rt2-base", "rt2-twin", "rt2-park", "rt2-batch")
+    return [(t, *m[t]) for t in order]
+
+
+def text(head, trials, pairs, awake=True):
+    out = [f"# {l}" for l in head]
+    out += [f"# awake: {t}|{AWAKE.get(t, NEVER)}" for t, _, _ in trials] if awake else []
+    out += [f"{t}|{BIN}|{rt}|{env}" for t, rt, env in trials]
+    return "\n".join(out + [f"# contrast: {a}|{b}" for a, b in pairs]) + "\n"
+
+
+def files(stage):
+    """{path: text} of one stage."""
+    built = "One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py."
+    if stage == "tput":
+        head = [f"Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. {built}",
+                "tokio-final is not here: on one core it is tokio-base (A13, point 5).",
+                "rt2-batch groups replies, which no other trial does, so it is a labelled trial of its own. The pairs are in scripts/tput_verdict.py."]
+        return {"configs/throughput/rt2.trials": text(head, tput_trials(), ())}
+    head = [f"Amendment A22, stage {stage}: name|binary|runtime|ENV=VAL;ENV2=VAL2. {built}",
+            "monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only."]
+    if stage == "t2o":
+        head.append(f"TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU {EXCHANGE_CPU} for itself.")
+    trials = host_trials(stage)
+    twins = [t for t in trials if t[0] in ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")]
+    return {f"configs/rt2/{stage}.trials": text(head, trials, host_pairs(stage)),
+            f"configs/rt2/{stage}-aa.trials": text([f"Amendment A22, stage {stage}: the two A/A pairs, scored apart from the others."], twins,
+                                                   [("tokio-aa", "tokio-base"), ("rt2-aa", "rt2-base")], awake=False)}
+
+
+def main(a):
+    if a == ["make"]:
+        for stage in ("latency", "t2o", "tput"):
+            for path, s in files(stage).items():
+                path = os.path.join(ROOT, path)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(s)
+        return 0
+    if len(a) not in (2, 3) or a[0] != "check" or a[1] not in ("latency", "t2o", "tput"):
+        sys.exit(__doc__)
+    want = files(a[1])
+    first = a[2] if len(a) == 3 else os.path.join(ROOT, next(iter(want)))
+    for i, (path, s) in enumerate(want.items()):
+        at = first if i == 0 else os.path.join(os.path.dirname(first), os.path.basename(path))
+        try:
+            with open(at) as f:
+                same = f.read() == s
+        except OSError as e:
+            sys.exit(f"error: {at}: {e.strerror}")
+        if not same:
+            sys.exit(f"error: {at} is not what rt2_trials.py make writes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
