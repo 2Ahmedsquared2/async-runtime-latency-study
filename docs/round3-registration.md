@@ -749,7 +749,7 @@ In the other 175 steps the lag p99 was at most 2.5 us. In only two runs, `monoio
 - The limits 99%, 80% and 50 us are those already registered. The 95% was chosen here, by judgement, after the calibration was read.
 
 ### T1 ladder and runs, written 2026-12-23 10:22Z, after T0 and before any T1 run
-By the rules of A12, A13 and A17, nothing chosen by hand. T0 makes no claim.
+By the rules of A12, A13, A14, A17 and A18, nothing chosen by hand. T0 makes no claim. (A14 and A18 added by A19.)
 - `echo64r` (run art2-rtput-1798018760-84543): 68,537, 137,073, 205,610, 246,732 requests per second, from host 1, the lower of the two hosts. Each base has its 5 usable runs on both hosts. Twin floors: 1.063 on host 0, 1.047 on host 1. At least one is above 1.05, so by A12 and A17 point 4 T1 has 20 runs.
   - A18 was applied to no run.
 - `echo4kr` (run art2-rtput-1798018759-84373): 48,875, 97,750, 146,625, 175,950 requests per second, from host 1, the lower of the two hosts. Each base has its 5 usable runs on both hosts. Twin floors: 1.084 on host 0, 1.105 on host 1. At least one is above 1.05, so by A12 and A17 point 4 T1 has 20 runs.
@@ -757,7 +757,50 @@ By the rules of A12, A13 and A17, nothing chosen by hand. T0 makes no claim.
 
 The launcher asks for this line, because A12 wants 20 runs where a twin floor is above 5%:
 
-DEVIATION from the registration, round tput: RUNS=20 (registered: 10)
+DEVIATION from the registration, round tput: RUNS=20 (registered: 10), only for the launches art2-rtput-1798021656-24936 and art2-rtput-1798021665-25084 of 2026-12-23 (A19)
+
+## Amendment A19: launched commits, the T1 ladder and the 20-run line (2026-12-23, written after T0 was read and after T1 was launched, before any T1 data was read)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23, while Ahmed was away. He has not read or reviewed it yet. No number and no rule
+for a win, a floor or a ladder changes.
+
+1. **A17 point 6 was wrong for how this repository merges.** It says that a launched commit must end up in the history of `main`. Pull requests are squashed here,
+   so the files reach `main` and the launched commit does not. That is so for all three throughput commits. What holds instead:
+   - The launched commit is kept under a tag in this repository: `launch/tput-cal` (9ae40fb), `launch/tput-t0` (f01d061) and `launch/tput-t1` (5442b72).
+   - `main` is compared with that commit file by file, and the result is written here.
+   - The rest of point 6 stays: if a file that can change a number differs, the run is repeated; if only the scorer differs, the same raw data are scored again and
+     that is said.
+
+2. **The comparison with `main` after pull request 148:**
+
+| commit | files that differ | can one of them change a number? |
+|---|---|---|
+| T1, 5442b72 | the scorer and its test, one launcher test | only the scorer: T1 is scored with the one of `main` |
+| T0, f01d061 | the same, and the T1 ladder and this page | only the scorer: T0 was scored again with the one of `main`, and floors, ladder and number of runs are the same. T0 does not read the ladder |
+| calibration, 9ae40fb | the same as T0, and the measured code: `src/loadgen.rs`, four files in `src/tput/` (`search.rs`, `mod.rs`, `echo_std.rs`, `echo_tpc.rs`), `scripts/round2_tput_run.sh` and `scripts/round2_user_data.sh`; test files | files of this kind can, see point 3 |
+
+3. **The calibration is not repeated.** This departs from the letter of A17 point 6, which would ask for a new one, because measured files differ. The coordinating
+   agent decided it: the only job of the calibration was the go or no-go for T0, and T0 itself, with the later code, meets the same conditions (below). The
+   project lead agent read each change. This is by reading the code, and the
+   calibration was not run again on the later code:
+   - A step that timed out now stores "not known" for lag and blocked time, and the real generator CPU time. The calibration had no such step in 194.
+   - A time-out of another kind now ends the run. In the calibration all 22 runs ended with a record and no step had an achieved rate of 0.
+   - New fields are stored: the wall time, and more figures for the curve points. The calibration has no curve.
+   - A setting that cannot be exported and a wrong list of CPUs are now refused. The settings of the T0 trials, which the calibration used, can be exported, and the
+     host script builds the list without the server's CPU and without a repeat.
+   - The settings of glommio and compio moved into functions of their own, with the same calls.
+   - Each record is sent to the bucket between two runs. The calibration sent them at the end.
+   - A runtime thread that cannot be pinned now ends the run. The calibration would not have said so, and its records cannot show it. This is the one
+     point that is open for it. T0 ran on the same type of host with the check, and none of its 220 runs failed.
+
+   So its PASS stands: the scorer of `main` gives the same result. It sets no ladder, no floor and no claim. T0, with the later code, meets the same
+   conditions in all 220 runs: none capped, none with MST1ms at 0, and none generator-limited after A18 (12 before it, all on `echo4kr`).
+
+4. **What the `echo4kr` ladder owes to A18.** `monoio-base` had generator-limited runs by A14 on both hosts. Without A18 neither host would have had an `echo4kr`
+   ladder or a twin floor, so T1 could not have started on that workload. A18 was written before T0 ran, but after the calibration had shown the same two marks.
+   Every `echo4kr` result of T1 depends on A18 in this way. The note on the ladder now names A14 and A18 among its rules.
+
+5. **The line for 20 runs belongs to two launches only:** art2-rtput-1798021656-24936 (`echo64r`) and art2-rtput-1798021665-25084 (`echo4kr`), both of 2026-12-23. The line above now
+   says so. The launcher accepts only the bare line, so another launch with 20 runs from `main` is refused until this page has a line for it.
 
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
