@@ -748,6 +748,17 @@ In the other 175 steps the lag p99 was at most 2.5 us. In only two runs, `monoio
 - A stall of the generator shorter than about 5% of a step can still pass as a slow server. It would make that run's MST1ms too low, for any runtime alike.
 - The limits 99%, 80% and 50 us are those already registered. The 95% was chosen here, by judgement, after the calibration was read.
 
+### T1 ladder and runs, written 2026-12-23 10:22Z, after T0 and before any T1 run
+By the rules of A12, A13 and A17, nothing chosen by hand. T0 makes no claim.
+- `echo64r` (run art2-rtput-1798018760-84543): 68,537, 137,073, 205,610, 246,732 requests per second, from host 1, the lower of the two hosts. Each base has its 5 usable runs on both hosts. Twin floors: 1.063 on host 0, 1.047 on host 1. At least one is above 1.05, so by A12 and A17 point 4 T1 has 20 runs.
+  - A18 was applied to no run.
+- `echo4kr` (run art2-rtput-1798018759-84373): 48,875, 97,750, 146,625, 175,950 requests per second, from host 1, the lower of the two hosts. Each base has its 5 usable runs on both hosts. Twin floors: 1.084 on host 0, 1.105 on host 1. At least one is above 1.05, so by A12 and A17 point 4 T1 has 20 runs.
+  - A18 was applied to 12 runs. On host 0: `compio-base` repeat 2, `monoio-base` repeats 1, 2, 3, 5, `monoio-twin` repeat 3, `null` repeat 3; on host 1: `compio-twin` repeat 2, `monoio-base` repeats 1, 2, 3, `monoio-twin` repeat 5. Without A18 these would be generator-limited, and one such base or twin leaves a host without a twin floor.
+
+The launcher asks for this line, because A12 wants 20 runs where a twin floor is above 5%:
+
+DEVIATION from the registration, round tput: RUNS=20 (registered: 10)
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
