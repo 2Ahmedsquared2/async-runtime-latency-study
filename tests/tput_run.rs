@@ -300,3 +300,46 @@ fn only_a_saturated_server_is_busy_for_95_percent_of_the_wall_time() {
     assert!(full >= 0.95, "saturated server: {full}");
     assert!(still < 0.95, "sender standing still: {still}");
 }
+
+/// Reads what is there, waits, and answers it with one write: about 16 echoes a write at the rate below.
+fn merging_echo() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut b = vec![0u8; 64 * 1024];
+                while let Ok(k @ 1..) = s.read(&mut b) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if s.write_all(&b[..k]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A20, point 6, on the real counters: one segment for each request and one for each echo make 2, and echoes that share a
+/// segment bring it down.
+#[test]
+fn data_segments_per_echo_are_2_and_fewer_when_echoes_share_one() {
+    let _g = serial();
+    let Some((server, gen)) = cores() else { return };
+    let per_echo = |addr: SocketAddr| {
+        let o = observe_step(addr, &ask(50_000.0), 64, &gen, server).unwrap();
+        let s = o.segments.expect("Linux has the counters");
+        assert!(s.all >= s.data, "{s:?}");
+        s.data as f64 / o.ops as f64
+    };
+    for rt in ["tokio", "smol", "glommio"] {
+        let mut knobs = Knobs::new();
+        if rt == "tokio" { knobs.insert("flavor".into(), "multi_thread".into()); }
+        let h = start_server(&ServerSpec { runtime: rt.into(), msg_bytes: 64, core: Some(server), knobs }).unwrap();
+        let n = per_echo(h.addr);
+        assert!((1.95..2.05).contains(&n), "{rt}: {n}");
+    }
+    let n = per_echo(merging_echo());
+    assert!((1.0..1.3).contains(&n), "merged: {n}");
+}

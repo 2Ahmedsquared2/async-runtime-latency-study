@@ -1,6 +1,6 @@
 //! MST search against a simulated queue: no socket. wrk2-style corrected latency.
 use async_runtime_latency::loadgen::{StepResult, StepTimedOut};
-use async_runtime_latency::tput::search::{obs_of, search, step_config, timed_out_obs, try_search, Mode, StepAsk, StepObs};
+use async_runtime_latency::tput::search::{add_common_burst, kernel_counter, obs_of, search, step_config, timed_out_obs, try_search, Mode, Segments, StepAsk, StepObs};
 use async_runtime_latency::workloads::hist;
 use async_runtime_latency::tput::{Phase, SearchOutcome};
 use std::time::Duration;
@@ -29,6 +29,7 @@ fn pass_obs(rate: f64) -> StepObs {
         wall_ms: 3_600,
         histogram: "HIST".into(),
         uncorrected_histogram: "RAW".into(),
+        segments: Some(Segments { data: 180_000, all: 200_000 }),
     }
 }
 
@@ -384,4 +385,55 @@ fn a_time_out_keeps_what_is_known_of_the_step() {
     assert_eq!((o.recv_busy, o.gen_cpu_ms, o.server_cpu_ms), (0.97, 41, 29), "a busy receiver can be the cause");
     assert_eq!((o.achieved, o.lost, o.ops, o.corrected_p99, o.valid), (0.0, 3_500, 0, u64::MAX, true));
     assert_eq!((o.lag_p99, o.blocked_ms, o.wall_ms), (None, None, 31));
+}
+
+/// A20, point 5: one more point after the search, at a given rate, in groups every 10 ms. The search itself does not know of it.
+#[test]
+fn the_common_burst_is_one_more_point_and_changes_nothing_else() {
+    let mut out = search(Mode::Full, &[1_000, 2_000, 3_000, 4_000], PROBE, queue(CAPACITY));
+    let before = out.clone();
+    let mut asked = Vec::new();
+    add_common_burst(&mut out, 2_000, |ask| {
+        asked.push(ask.clone());
+        Ok::<_, ()>(pass_obs(ask.rate))
+    })
+    .unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].rate, asked[0].burst_window), (2_000.0, Some(Duration::from_millis(10))));
+    // The warm-up and the measured time of T1's own burst point.
+    assert_eq!((asked[0].warmup, asked[0].measure), (Duration::from_millis(500), Duration::from_secs(4)));
+    let last = out.points.pop().unwrap();
+    assert_eq!((last.name.as_str(), last.offered, last.valid), ("burst-common", 2_000.0, true));
+    assert_eq!(out, before);
+}
+
+#[test]
+fn a_late_common_burst_drops_the_run_as_every_other_point_does() {
+    let mut out = search(Mode::Full, &[1_000, 2_000, 3_000, 4_000], PROBE, queue(CAPACITY));
+    add_common_burst(&mut out, 2_000, |ask| {
+        let mut o = pass_obs(ask.rate);
+        o.lag_p99 = Some(50_001);
+        Ok::<_, ()>(o)
+    })
+    .unwrap();
+    assert_eq!((out.dropped, out.gen_invalid), (1, true));
+}
+
+/// A20, point 6: the raw counts and the echoes they are divided by are stored with every point.
+#[test]
+fn a_point_holds_its_echoes_and_segments() {
+    let out = search(Mode::Full, &[1_000, 2_000, 3_000, 4_000], PROBE, queue(CAPACITY));
+    for p in &out.points {
+        assert_eq!((p.echoes, p.data_segs, p.all_segs), (Some(90_000), Some(180_000), Some(200_000)), "{}", p.name);
+    }
+}
+
+#[test]
+fn a_kernel_counter_is_found_by_its_name_and_not_by_its_place() {
+    let text = "Ip: Forwarding OutSegs\nIp: 1 7\nTcp: MaxConn InSegs OutSegs\nTcp: -1 10 42\n";
+    assert_eq!(kernel_counter(text, "Tcp", "OutSegs"), Some(42));
+    assert_eq!(kernel_counter(text, "Ip", "OutSegs"), Some(7));
+    assert_eq!(kernel_counter(text, "Tcp", "MaxConn"), None, "-1 is not a count");
+    assert_eq!(kernel_counter(text, "Tcp", "Segs"), None);
+    assert_eq!(kernel_counter("Tcp: OutSegs\n", "Tcp", "OutSegs"), None);
 }

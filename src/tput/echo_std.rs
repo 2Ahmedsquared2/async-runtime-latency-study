@@ -683,7 +683,15 @@ mod tests {
     #[test]
     fn a_runtime_thread_that_cannot_be_pinned_is_an_error() {
         let (tx, rx) = mpsc::channel::<()>();
-        let t = std::thread::Builder::new().name("tokio-test".into()).spawn(move || rx.recv()).unwrap();
+        let (up, is_up) = mpsc::channel::<()>();
+        let t = std::thread::Builder::new()
+            .name("tokio-test".into())
+            .spawn(move || {
+                let _ = up.send(());
+                rx.recv()
+            })
+            .unwrap();
+        is_up.recv().unwrap();   // a thread takes its name itself when it starts, and is found by it
         // CPU 1023 fits the mask and does not exist, so the kernel refuses it.
         let e = pin_live_runtime_threads(1023).unwrap_err().to_string();
         assert!(e.contains("tokio-test"), "{e}");

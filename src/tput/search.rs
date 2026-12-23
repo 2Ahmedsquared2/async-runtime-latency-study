@@ -59,6 +59,16 @@ pub struct StepObs {
     pub wall_ms: u64,
     pub histogram: String,
     pub uncorrected_histogram: String,
+    pub segments: Option<Segments>,
+}
+
+/// TCP segments the whole host sent during a step (A20, point 6): requests, echoes, and a few of other programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segments {
+    /// Those that carry new data, `TCPOrigDataSent`. One a request and one an echo make 2 per echo.
+    pub data: u64,
+    /// All of them, `OutSegs`: also the ones that only acknowledge.
+    pub all: u64,
 }
 
 const MST_WARM: Duration = Duration::from_millis(500);
@@ -74,6 +84,7 @@ const RANGE_GROWTH: f64 = 1.5;
 /// The first range step and at most four more.
 const RANGE_STEPS: usize = 5;
 const BISECT_STEPS: usize = 7;
+const BURST_WINDOW: Duration = Duration::from_millis(10);
 const CONNS: usize = 64;
 const PROBE_SECS: f64 = 2.0;
 /// A probe socket silent for this long is an error, not a slow server.
@@ -139,6 +150,9 @@ fn point_from(name: &str, ask: &StepAsk, obs: &StepObs) -> TputPoint {
         wall_ms: obs.wall_ms,
         histogram: obs.histogram.clone(),
         uncorrected_histogram: obs.uncorrected_histogram.clone(),
+        echoes: Some(obs.ops),
+        data_segs: obs.segments.map(|s| s.data),
+        all_segs: obs.segments.map(|s| s.all),
     }
 }
 
@@ -270,6 +284,23 @@ where
     })
 }
 
+/// The point `burst-common` (A20, point 5): T1's burst, at a rate that is the same for every trial. It runs after the search.
+pub fn add_common_burst<F, E>(out: &mut SearchOutcome, rate: u64, step: F) -> Result<(), E>
+where
+    F: FnOnce(&StepAsk) -> Result<StepObs, E>,
+{
+    let ask = StepAsk {
+        rate: rate as f64,
+        warmup: MST_WARM,
+        measure: CURVE_MEAS,
+        burst_window: Some(BURST_WINDOW),
+    };
+    let obs = step(&ask)?;
+    mark_invalid(&obs, &mut out.dropped, &mut out.gen_invalid);
+    out.points.push(point_from("burst-common", &ask, &obs));
+    Ok(())
+}
+
 fn hist_b64(h: &hdrhistogram::Histogram<u64>) -> String {
     use hdrhistogram::serialization::Serializer as _;
     let mut buf = Vec::new();
@@ -350,6 +381,25 @@ fn ticks_to_ms(ticks: u64) -> u64 {
     ticks.saturating_mul(1_000) / clk_tck().max(1)
 }
 
+/// A counter of `/proc/net/snmp` or `/proc/net/netstat`: a line of names, then a line of values, both starting with `group:`.
+pub fn kernel_counter(text: &str, group: &str, name: &str) -> Option<u64> {
+    let mut lines = text.lines().filter_map(|l| l.strip_prefix(group)?.strip_prefix(':'));
+    let place = lines.next()?.split_whitespace().position(|n| n == name)?;
+    lines.next()?.split_whitespace().nth(place)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn segments_sent() -> std::io::Result<Segments> {
+    let read = |path: &str, group: &str, name: &str| {
+        kernel_counter(&std::fs::read_to_string(path)?, group, name)
+            .ok_or_else(|| std::io::Error::other(format!("{path} has no {name}")))
+    };
+    Ok(Segments {
+        data: read("/proc/net/netstat", "TcpExt", "TCPOrigDataSent")?,
+        all: read("/proc/net/snmp", "Tcp", "OutSegs")?,
+    })
+}
+
 /// One real step: run it and read the server core's busy time around it.
 pub fn observe_step(
     addr: SocketAddr,
@@ -360,6 +410,9 @@ pub fn observe_step(
 ) -> std::io::Result<StepObs> {
     let cfg = step_config(ask, msg_len, gen_cpus);
 
+    // Outside the time the server's core is read over.
+    #[cfg(target_os = "linux")]
+    let sent0 = segments_sent()?;
     #[cfg(target_os = "linux")]
     let idle0 = core_idle_ticks(server_cpu)?;
     #[cfg(not(target_os = "linux"))]
@@ -373,8 +426,15 @@ pub fn observe_step(
     #[cfg(not(target_os = "linux"))]
     let idle_ms = wall_ms;
     let server_cpu_ms = wall_ms.saturating_sub(idle_ms);
+    #[cfg(target_os = "linux")]
+    let segments = {
+        let sent = segments_sent()?;
+        Some(Segments { data: sent.data.saturating_sub(sent0.data), all: sent.all.saturating_sub(sent0.all) })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let segments = None;
     match ran {
-        Ok(r) => Ok(obs_of(&r, server_cpu_ms, wall_ms)),
+        Ok(r) => Ok(StepObs { segments, ..obs_of(&r, server_cpu_ms, wall_ms) }),
         // The sender was still blocked on a full socket after the drain time: the server is far behind. That is the server's
         // failure, so the step counts as failed; calling it invalid would drop the server's worst runs. A busy receiver can
         // cause it too, so its share is kept. Any other timeout, of a connection for example, is an error and ends the run.
@@ -406,6 +466,7 @@ pub fn obs_of(r: &loadgen::StepResult, server_cpu_ms: u64, wall_ms: u64) -> Step
         wall_ms,
         histogram: hist_b64(&r.corrected),
         uncorrected_histogram: hist_b64(&r.uncorrected),
+        segments: None,
     }
 }
 
@@ -430,6 +491,7 @@ pub fn timed_out_obs(t: &loadgen::StepTimedOut, ask: &StepAsk, server_cpu_ms: u6
         wall_ms,
         histogram: String::new(),
         uncorrected_histogram: String::new(),
+        segments: None,
     }
 }
 
