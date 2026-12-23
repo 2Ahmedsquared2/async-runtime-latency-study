@@ -833,3 +833,50 @@ def test_a_late_curve_point_of_a_slow_server_is_kept_and_a_late_generator_drops_
             continue   # a point that timed out is valid already
         bad = run(rewrite(tmp_path, "bad.jsonl", point(**other))).stdout
         assert "Dropped runs (generator lag over its limit): 0" not in bad and "A18, so" not in bad, other
+
+
+def test_no_ladder_from_fewer_than_five_runs_of_a_base(tmp_path):
+    """A17 point 3: the median of the 5 T0 runs. The slowest runs are the ones most likely to be missing, and that would raise the ladder."""
+    def short(how):
+        left = [1]
+
+        def change(r):
+            if r["trial"] == "tokio-base" and left[0]:
+                left[0] = 0
+                r.update(how)
+        return change
+    o = run(rewrite(tmp_path, "h.jsonl", short({"gen_invalid": True}), "t0.jsonl"), "--t0").stdout
+    assert "No ladder: it needs 5 usable runs of each base (tokio-base 4)." in o and "echo64r|" not in o, o
+    assert "\necho64r|" in run(rewrite(tmp_path, "h.jsonl", short({}), "t0.jsonl"), "--t0").stdout
+
+
+def test_a18_names_the_runs_by_their_line(tmp_path):
+    p = cal_file(tmp_path, late("monoio-base"))
+    lines = [n for n, ln in enumerate(open(p), 1) if json.loads(ln)["trial"] == "monoio-base"]
+    out = cal(p)
+    assert len(lines) == 2 and all(f"monoio-base 1 (line {n})" in out for n in lines), out
+
+
+def test_a18_does_not_take_a_wall_time_of_0(tmp_path):
+    out = cal(cal_file(tmp_path, late("monoio-base", wall_ms=0, server_cpu_ms=0)))
+    assert "A18, so" not in out and "generator-limited" in out, out
+
+
+def test_curve_points_of_a_run_where_no_rate_passed_are_left_out(tmp_path):
+    """Their rate is a share of an MST1ms of 0, so the binary runs them at 1 request a second: fast answers that say nothing."""
+    left = [1]
+
+    def change(r):
+        if r["trial"] == "tokio-base" and left[0]:
+            left[0] = 0
+            r["mst1ms"] = 0
+            for p in r["points"]:
+                p.update(p99=1_000_000_000)
+    o = run(rewrite(tmp_path, "h.jsonl", change)).stdout
+    assert "Left out, because no rate passed in the run: the points c25 to c90 and burst of tokio-base in 1 of 10 runs" in o, o
+    before = run(fixture("t1_host0.jsonl")).stdout
+    row = lambda text, name: [ln for ln in text.splitlines() if ln.startswith(f"| tokio-base | {name} |")]
+    assert row(o, "ladder1") and row(o, "idle")
+    # With every run at 0 there is no such point at all, and MST100us comes from idle and the ladder.
+    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(mst1ms=0) if r["trial"] == "tokio-base" else None)).stdout
+    assert row(before, "c90") and not row(o, "c90") and not row(o, "burst") and row(o, "idle") and row(o, "ladder4"), o
