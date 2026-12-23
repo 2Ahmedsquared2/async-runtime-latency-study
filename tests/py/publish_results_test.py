@@ -327,6 +327,66 @@ class Private(Case):
             with self.subTest(text): self.assertEqual(script.findings({"report/x.md": text.encode()}, script.RULES), [])
 
 
+class Repeated(Case):
+    """--leave-out-repeated-phases: an earlier phase stays behind only when the last one of its host holds all of it."""
+    FLAG = "--leave-out-repeated-phases"
+
+    def setUp(self):
+        super().setUp(); self.make("comparison", 2)
+        for i in (0, 1): self.put(self.at("status.txt", i, 1), "")   # as in a real run: the first pass writes no line when nothing failed
+
+    def test_only_the_last_phase_is_published_and_the_note_says_so(self):
+        p = self.publish(self.FLAG); self.assertEqual(p.returncode, 0, p.stderr); base = os.path.join(self.dest, "results/comparison", self.id); got = files(base)
+        self.assertEqual({f.split("/")[1] for f in got if f.startswith("host-")}, {"phase2"})
+        for i in (0, 1):
+            for f in ("index.csv", "status.txt", "env.txt", "tune.txt", "aws-unpinned/tokio-base/spawn/rep1.json", "aws-pinned/tokio-base/spawn/rep2.json"):
+                with open(os.path.join(base, f"host-{i}/phase2", f), "rb") as a, open(os.path.join(self.run_dir, self.at(f, i, 2)), "rb") as b: self.assertEqual(a.read(), b.read(), f)
+        with open(os.path.join(base, "SHA256SUMS")) as fh: self.assertEqual(sorted(l.split("  ", 1)[1].rstrip("\n") for l in fh), [f for f in got if f != "SHA256SUMS"])
+        with open(os.path.join(base, "NOTE.md")) as fh: note = fh.read()
+        for h in ("host-0", "host-1"): self.assertIn(f"- Phase left out: {h}/phase1 (7 files)", note)   # index, status, env, order, two .json and one .err
+        for w in ("byte for byte", "index_sha256", "Runs per cell: 2"): self.assertIn(w, note)
+        self.assertNotIn("repeats the rows of the one before it", note)
+
+    def test_without_the_option_every_phase_is_published(self):
+        self.assertEqual(self.publish().returncode, 0); base = os.path.join(self.dest, "results/comparison", self.id)
+        self.assertEqual({f.split("/")[1] for f in files(base) if f.startswith("host-")}, {"phase1", "phase2"})
+        with open(os.path.join(base, "NOTE.md")) as fh: self.assertNotIn("left out:", fh.read())
+
+    def test_a_phase_that_the_last_one_does_not_hold_whole_is_refused(self):
+        run = "aws-unpinned/tokio-base/spawn/rep1.json"
+        def gone(f): return lambda: os.remove(os.path.join(self.run_dir, self.at(f, 1, 2)))
+        cases = {"one byte more in a run": (run, lambda: self.add(self.at(run, 1, 1), " ")), "a run is gone": (run, gone(run)),
+                 "a warning differs": ("rep2.err", lambda: self.put(self.at("aws-unpinned/tokio-base/spawn/rep2.err", 1, 1), "another\n")),
+                 "another row": ("index.csv", lambda: self.add(self.at("index.csv", 1, 1), "x\n")), "a cut row": ("index.csv", lambda: self.put(self.at("index.csv", 1, 1), "vers")),
+                 "a line in status.txt": ("status.txt", lambda: self.put(self.at("status.txt", 1, 1), "FAILED made-up\n")),
+                 "env.txt only begins alike": ("env.txt", lambda: self.add(self.at("env.txt", 1, 2), "more\n")), "no order file": ("order-", gone("order-aws-unpinned-seed1.txt"))}
+        for name, (says, change) in cases.items():
+            with self.subTest(name):
+                change(); self.refused("host-1/phase1", says, "phase2", more=[self.FLAG]); self.phase(1, 1); self.phase(1, 2); self.put(self.at("status.txt", 1, 1), "")
+        self.assertEqual(self.publish(self.FLAG).returncode, 0)
+
+    def test_a_run_with_one_phase_or_an_incomplete_one_is_refused(self):
+        self.make("comparison", 2); shutil.rmtree(os.path.join(self.run_dir, "unpacked/host-1/phase2")); os.remove(os.path.join(self.run_dir, "host-1/phase2.tgz"))
+        self.refused(self.FLAG, "--incomplete", more=[self.FLAG, "--incomplete"])
+        shutil.rmtree(self.run_dir); self.make("comparison", 1); self.refused(self.FLAG, "one phase", more=[self.FLAG])
+
+    def test_a_private_value_in_the_phase_that_stays_behind_is_still_refused(self):
+        for n in (1, 2): self.put(self.at("aws-unpinned/tokio-base/spawn/rep1.json", 1, n), json.dumps({"x": BUCKET}))
+        self.refused("host-1/phase1/", "bucket", secret=BUCKET, more=[self.FLAG])
+
+
+class SecondReport(Case):
+    """report-aa/, the A/A verdicts that round2_all.sh writes for the comparison."""
+    def test_it_is_published_when_it_is_there(self):
+        self.make("comparison", 1); self.put("report-aa/VERDICTS.md", "# made-up A/A verdicts\n"); self.assertEqual(self.publish().returncode, 0)
+        base = os.path.join(self.dest, "results/comparison", self.id); self.assertIn("report-aa/VERDICTS.md", files(base))
+        with open(os.path.join(base, "NOTE.md")) as fh: self.assertIn("`report-aa/`", fh.read())
+
+    def test_it_is_checked_like_every_other_file(self):
+        self.make("comparison", 1); self.put("report-aa/VERDICTS.md", f"x\n{DOTS}\n"); self.refused("report-aa/VERDICTS.md:2", "address", secret=DOTS)
+        self.put("report-aa/VERDICTS.md", "x\n"); self.put("report-aa/x.zip", gzip.compress(b"x")); self.refused("report-aa/x.zip", "not plain UTF-8 text")
+
+
 class PrivateValues(Case):
     def rules(self): return script.private_rules(script.Path(self.values))
 
@@ -530,6 +590,45 @@ class Local(Case):
         p = self.publish(env={**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}); self.assertEqual(p.returncode, 0, p.stderr)
         with open(log) as fh: called = set(fh.read().splitlines())
         self.assertIn("git commit", called); self.assertLessEqual(called, {f"git {c}" for c in ("rev-parse", "symbolic-ref", "var", "ls-files", "diff", "add", "commit", "diff-tree", "cat-file")})
+
+
+class Check(Case):
+    """--check: the same rules for files that are committed by hand. It writes nothing."""
+    PNG = b"\x89PNG\r\n\x1a\n"
+
+    def chunk(self, kind, body=b""): return len(body).to_bytes(4, "big") + kind + body + bytes(4)
+
+    def png(self, *more, end=b""):
+        return self.PNG + self.chunk(b"IHDR", bytes(13)) + b"".join(more) + self.chunk(b"IDAT", b"x") + self.chunk(b"IEND") + end
+
+    def check(self, files, *more, state=True):
+        paths = []
+        for name, data in files.items(): write(os.path.join(self.d, "by-hand", name), data); paths.append(os.path.join(self.d, "by-hand", name))
+        return subprocess.run(["bash", SCRIPT, "--check", *paths, *(["--state", self.state] if state else []), "--private-values", self.values, *more], capture_output=True, text=True)
+
+    def test_a_table_a_host_file_and_a_figure_pass(self):
+        soft = self.chunk(b"tEXt", b"Software\0Matplotlib version3.9.2, https://matplotlib.org/")
+        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft)})
+        self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("4 file(s) checked, nothing found", p.stdout); self.assertIn("Nothing was written", p.stdout)
+
+    def test_a_private_value_in_any_of_them_is_refused_and_not_shown(self):
+        for name in ("x-cpu.csv", "host-0.jsonl", "c10.svg", "t1.md"):
+            for secret in (DOTS, BUCKET, PRIVATE[0], ARN, LOGIN):
+                with self.subTest(name=name, secret=secret):
+                    p = self.check({name: f"a\nb {secret} c\n"}); self.assertEqual(p.returncode, 1); self.assertIn(f"{name}:2:", p.stderr)
+                    self.assertNotIn(secret.lower(), (p.stdout + p.stderr).lower())
+        p = self.check({f"{BUCKET}.csv": "x\n"}); self.assertEqual(p.returncode, 1); self.assertNotIn(BUCKET, p.stderr)
+
+    def test_a_picture_is_refused_without_its_svg_or_with_anything_else_in_it(self):
+        svg = {"c10.svg": "<svg/>\n"}
+        for says, files in (("give the SVG", {"c10.png": self.png()}), ("more in it than", {**svg, "c10.png": self.png(self.chunk(b"tEXt", b"Comment\0x"))}),
+                            ("behind its end", {**svg, "c10.png": self.png(end=b"x")}), ("cut off", {**svg, "c10.png": self.png()[:-6]}), ("not a PNG", {**svg, "c10.png": b"x"})):
+            with self.subTest(says): p = self.check(files); self.assertEqual(p.returncode, 1); self.assertIn(says, p.stderr)
+
+    def test_it_needs_the_bucket_name_or_a_reason_and_an_archive_is_refused(self):
+        p = self.check({"a.csv": "x\n"}, state=False); self.assertEqual(p.returncode, 1); self.assertIn("--state", p.stderr)
+        p = self.check({"a.csv": "x\n"}, "--no-bucket-check", "no state file", state=False); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("NOT compared", p.stdout)
+        p = self.check({"a.tgz": gzip.compress(b"x")}); self.assertEqual(p.returncode, 1); self.assertIn("not plain UTF-8", p.stderr)
 
 
 if __name__ == "__main__": unittest.main()
