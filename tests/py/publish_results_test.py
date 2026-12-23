@@ -1,7 +1,7 @@
 """scripts/publish_results.sh copies a collected run to a results branch, or refuses before it writes anything.
 Every run folder, and every private value planted in one, is made up. The values are put together from pieces, so that none of them
 stands in this file. No real collected run is read."""
-import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile
+import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import round1_report_test as collected
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -596,19 +596,26 @@ class Check(Case):
     """--check: the same rules for files that are committed by hand. It writes nothing."""
     PNG = b"\x89PNG\r\n\x1a\n"
 
-    def chunk(self, kind, body=b""): return len(body).to_bytes(4, "big") + kind + body + bytes(4)
+    HEAD = (2).to_bytes(4, "big") + (3).to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])   # 2 by 3 pixels, 8 bits, RGBA: as matplotlib writes it
+    PIXELS = bytes(3 * (1 + 2 * 4))
+    SIZE = (6299).to_bytes(4, "big") * 2 + b"\1"
 
-    def png(self, *more, end=b""):
-        return self.PNG + self.chunk(b"IHDR", bytes(13)) + b"".join(more) + self.chunk(b"IDAT", b"x") + self.chunk(b"IEND") + end
+    def chunk(self, kind, body=b"", crc=None): return len(body).to_bytes(4, "big") + kind + body + (zlib.crc32(kind + body).to_bytes(4, "big") if crc is None else crc)
 
-    def check(self, files, *more, state=True):
-        paths = []
-        for name, data in files.items(): write(os.path.join(self.d, "by-hand", name), data); paths.append(os.path.join(self.d, "by-hand", name))
+    def png(self, *more, end=b"", head=None, pixels=None):
+        data = zlib.compress(self.PIXELS) if pixels is None else pixels
+        return (self.PNG + self.chunk(b"IHDR", self.HEAD if head is None else head) + b"".join(more) + self.chunk(b"IDAT", data[:5]) + self.chunk(b"IDAT", data[5:])
+                + self.chunk(b"IEND") + end)
+
+    def check(self, files, *more, state=True, folder=None):
+        """folder: where the files stand. The other one is in no checkout and has the run id of the state file in its path."""
+        folder, paths = folder or os.path.join(self.d, "by-hand", self.id), []
+        for name, data in files.items(): write(os.path.join(folder, name), data); paths.append(os.path.join(folder, name))
         return subprocess.run(["bash", SCRIPT, "--check", *paths, *(["--state", self.state] if state else []), "--private-values", self.values, *more], capture_output=True, text=True)
 
     def test_a_table_a_host_file_and_a_figure_pass(self):
         soft = self.chunk(b"tEXt", b"Software\0Matplotlib version3.9.2, https://matplotlib.org/")
-        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft)})
+        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft, self.chunk(b"pHYs", self.SIZE))})
         self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("4 file(s) checked, nothing found", p.stdout); self.assertIn("Nothing was written", p.stdout)
 
     def test_a_private_value_in_any_of_them_is_refused_and_not_shown(self):
@@ -629,6 +636,94 @@ class Check(Case):
         p = self.check({"a.csv": "x\n"}, state=False); self.assertEqual(p.returncode, 1); self.assertIn("--state", p.stderr)
         p = self.check({"a.csv": "x\n"}, "--no-bucket-check", "no state file", state=False); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("NOT compared", p.stdout)
         p = self.check({"a.tgz": gzip.compress(b"x")}); self.assertEqual(p.returncode, 1); self.assertIn("not plain UTF-8", p.stderr)
+
+    def says_no(self, p, *says, secret=None):
+        said = p.stdout + p.stderr; self.assertEqual(p.returncode, 1, said); self.assertNotIn("nothing found", said); self.assertNotIn("Traceback", said)
+        for s in says: self.assertIn(s, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), said.lower())
+
+    def test_every_file_of_a_repeated_check_is_checked_and_named(self):
+        one = os.path.join(self.d, "by-hand", self.id, "one.csv"); write(one, f"a\n{BUCKET}\n")
+        for more in (["--check", one], ["--check", one, "--check", one.replace("one.csv", "none.csv")]): self.says_no(self.check({"two.csv": "x\n"}, *more), "one.csv:2: bucket name", secret=BUCKET)
+        write(one, "x\n"); p = self.check({"two.csv": "x\n"}, "--check", one); self.assertEqual(p.returncode, 0, p.stderr)
+        for w in ("2 file(s) checked", "one.csv", "two.csv"): self.assertIn(w, p.stdout)
+
+    def test_a_second_private_values_file_is_refused(self):
+        """argparse takes the last one, and the values of the first would not be compared."""
+        other = os.path.join(self.d, "other"); write(other, "made-up-other\n"); os.chmod(other, 0o600)
+        self.says_no(self.check({"a.csv": f"{PRIVATE[0]}\n"}, "--private-values", other), "--private-values", "once", secret=PRIVATE[0])
+        self.refused("--private-values", "once", more=["--private-values", other])
+
+    def test_it_does_not_run_without_private_values(self):
+        for text in (None, "", " \n\n"):
+            with self.subTest(text):
+                if text is None: self.values = os.path.join(self.d, "not-there")
+                else: self.values = os.path.join(self.d, "blank"); write(self.values, text); os.chmod(self.values, 0o600)
+                self.says_no(self.check({"a.csv": "x\n"}), "the private values file is")
+        p = subprocess.run(["bash", SCRIPT, "--check", self.state, "--state", self.state], capture_output=True, text=True); self.assertEqual(p.returncode, 2); self.assertIn("--private-values", p.stderr)
+
+    def test_the_folders_in_a_checkout_are_checked_like_the_name(self):
+        for secret in (BUCKET, PRIVATE[0], DOTS, INSTANCE, LOGIN, ACCOUNT):
+            with self.subTest(secret): self.says_no(self.check({"a.csv": "x\n"}, folder=os.path.join(self.dest, "results", secret, self.id)), "in the file name", "a.csv", secret=secret)
+        # Behind a link it is the folder that the file is really in.
+        write(os.path.join(self.dest, BUCKET, "a.csv"), "x\n"); link = os.path.join(self.d, "link"); os.symlink(os.path.join(self.dest, BUCKET), link)
+        self.says_no(self.check({"a.csv": "x\n"}, folder=link), "bucket name in the file name", secret=BUCKET)
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.dest, "results/throughput", self.id)); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"results/throughput/{self.id}/a.csv", p.stdout); self.assertNotIn("in no git checkout", p.stdout)
+
+    def test_outside_a_checkout_it_says_that_the_folders_were_not_checked(self):
+        """There the path is the one of this computer, and it is not what is committed."""
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, PRIVATE[0], self.id)); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("in no git checkout", p.stdout); self.assertNotIn(PRIVATE[0], p.stdout + p.stderr)
+
+    def test_a_png_with_text_in_its_headers_or_behind_its_pixels(self):
+        svg, text = {"c10.svg": "<svg/>\n"}, BUCKET.encode()
+        soft = lambda version: self.chunk(b"tEXt", b"Software\0Matplotlib version" + version.encode() + b", https://matplotlib.org/")
+        planted = {"a long IHDR": self.png(head=self.HEAD + text), "text for an IHDR": self.png(head=(text * 2)[:13]), "a second IHDR": self.png(self.chunk(b"IHDR", self.HEAD)),
+                   "a long pHYs": self.png(self.chunk(b"pHYs", self.SIZE + text)), "text for a pHYs": self.png(self.chunk(b"pHYs", text[:8] + b"\1")),
+                   "two pHYs": self.png(self.chunk(b"pHYs", self.SIZE), self.chunk(b"pHYs", self.SIZE)),
+                   "behind the compressed pixels": self.png(pixels=zlib.compress(self.PIXELS) + text), "behind the last row": self.png(pixels=zlib.compress(self.PIXELS + text)),
+                   "in the filter bytes": self.png(pixels=zlib.compress(b"".join(text[i:i + 1] + bytes(8) for i in range(3)))), "no pixels": self.png(pixels=text),
+                   "too few pixels": self.png(pixels=zlib.compress(self.PIXELS[:-1])), "pixels cut off": self.png(pixels=zlib.compress(self.PIXELS)[:-2]),
+                   "in a checksum": self.png(self.chunk(b"IDAT", crc=text[:4])), "in the end": self.png()[:-12] + self.chunk(b"IEND", text),
+                   "an address for a version": self.png(soft(DOTS)), "an account for a version": self.png(soft(ACCOUNT)), "two versions": self.png(soft("3.9.2"), soft("3.9.3"))}
+        self.assertEqual(self.check({**svg, "c10.png": self.png(soft("3.11.2"), self.chunk(b"pHYs", self.SIZE))}).returncode, 0)
+        for what, data in planted.items():
+            with self.subTest(what): self.says_no(self.check({**svg, "c10.png": data}), "c10.png: ", secret=BUCKET)
+
+    def test_an_svg_with_a_picture_or_another_file_in_it(self):
+        inside = base64.b64encode(b"a made-up picture").decode()
+        planted = (f'<image href="data:image/png;base64,{inside}"/>', f'<IMAGE xlink:href="x.png"/>', f'<svg:image href="x.png"/>', f'<a style="fill:url(data:image/png,{inside})"/>',
+                   f'<a href="data&#58;image/png;base64,{inside}"/>', f'<a href="data:\nimage/png;\nbase64,{inside}"/>', "<foreignObject><p>x</p></foreignObject>", '<feImage href="x"/>',
+                   '<!DOCTYPE svg [<!ENTITY a "x">]>')
+        for text in planted:
+            with self.subTest(text): self.says_no(self.check({"c10.svg": f"<svg>\n{text}\n</svg>\n"}), "c10.svg: ", "cannot be read")
+        self.put("report/p99.svg", f"<svg>{planted[0]}</svg>\n"); self.refused("report/p99.svg: ", "cannot be read")
+
+    def test_no_message_shows_a_12_digit_number_from_a_name(self):
+        link = os.path.join(self.d, "by-hand", self.id, f"{ACCOUNT}.csv"); write(os.path.join(self.d, "x"), "x\n"); os.makedirs(os.path.dirname(link)); os.symlink(os.path.join(self.d, "x"), link)
+        self.says_no(self.check({"a.csv": "x\n"}, "--check", link), "12-digit number", "a link", secret=ACCOUNT)
+        self.says_no(self.check({f"{ACCOUNT}.png": self.png()}), "12-digit number", "give the SVG", secret=ACCOUNT)
+        self.says_no(self.check({f"{ACCOUNT}.png": b"x", f"{ACCOUNT}.svg": "<svg/>\n"}), "12-digit number", "not a PNG", secret=ACCOUNT)
+        os.symlink(os.path.join(self.d, "x"), os.path.join(self.run_dir, "report", f"{ACCOUNT}.md")); self.refused("12-digit number", "a link", secret=ACCOUNT)
+
+    def test_the_state_file_has_to_be_of_the_run_that_the_files_name(self):
+        other = "art2-rtput-1700000000-2"
+        self.says_no(self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, "by-hand", other)), other, "--state")           # in the path
+        self.says_no(self.check({f"{other}-cpu.csv": "x\n"}), other, "--state")                                              # in the name
+        for name in ("t1.md", "c10.svg"): self.says_no(self.check({name: f"<svg>\nhost file {other}/host-0\n"}), other, "--state")   # in the text
+        second = os.path.join(self.d, "second.state"); write(second, f"RUN_ID={other}\nRESULTS_BUCKET={BUCKET}-two\n")
+        p = self.check({"t1.md": f"{other}\n"}, "--state", second); self.assertEqual(p.returncode, 0, p.stderr)
+        for w in (self.id, other): self.assertIn(w, p.stdout)
+        self.says_no(self.check({"t1.md": f"{other}\n{BUCKET}-two\n"}, "--state", second), "t1.md:2: bucket name", secret=BUCKET)
+        write(second, f"RUN_ID={ACCOUNT}\nRESULTS_BUCKET={BUCKET}\n"); self.says_no(self.check({"a.csv": "x\n"}, "--state", second), "RUN_ID", secret=ACCOUNT)
+
+    def test_a_file_that_names_no_run_is_named_beside_the_runs_of_the_state_files(self):
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, "elsewhere")); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"compared with the bucket name of: {self.id}", p.stdout); self.assertRegex(p.stdout, r"name no run.*:\n  a\.csv\n")
+        self.assertNotIn("name no run", self.check({"b.csv": "x\n"}).stdout)
+        p = self.check({"c10.svg": f"<svg>{self.id}</svg>\n", "c10.png": self.png()}, folder=os.path.join(self.d, "figures")); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("name no run", p.stdout)   # the SVG speaks for its PNG
 
 
 if __name__ == "__main__": unittest.main()

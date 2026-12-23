@@ -118,9 +118,20 @@ the same rules first:
 scripts/publish_results.sh --check <file>... --state .round2/<run id>.state --private-values <file>
 ```
 
-It writes nothing. Give `--state` once for each run that the files were made from. A PNG cannot be read, so it passes only when the SVG of the same figure is given too
-(`tput_figures.py --format svg` on the same report), and when the PNG holds nothing but its picture and the name of the program that drew it.
-Only a person can see that the two show the same.
+It writes nothing, and it prints the names of the files that it checked. `--check` can be given more than once, `--private-values` only once.
+
+- **State files.** Give `--state` once for each run that the files were made from. A run id that stands in a file, its name or its folder needs the state file of that
+  run, or the check refuses. It prints the runs whose bucket names were compared, and the files that name no run: for those only you can tell that the state files are the right ones.
+- **Folders.** Run it on the files where they will be committed. In a git checkout the path from its top folder is checked like the file name. For a file outside a
+  checkout only the name is checked, and the output says so.
+- **A PNG** cannot be read, so it passes only when the SVG of the same figure is given too (`tput_figures.py --format svg` on the same report), and when the PNG holds
+  nothing but its pixels, its size and the name of the program that drew it: no other text, also not in a header, in a checksum or behind the pixels. Only a person can
+  see that the two show the same.
+- **An SVG** with a picture, a file, HTML or an entity definition in it is refused, here and in a `report/` folder, because no rule can read what is inside.
+
+`.gitignore` lets `git add` take only these of `results/throughput/<run id>/`: `*.md`, `hosts_launched`, `SHA256SUMS`, `report/*.md`, `figures/c10-` to `c12-` as SVG or PNG,
+and in `host-<i>/` the host file `host-<i>.jsonl`, `env.txt`, `status.txt` and `order-tput-*.txt`. The archives, logs, `.state` files and `unpacked/` that `collect` leaves there
+stay out. Never use `git add -f` on them.
 
 A throughput report names each host file from its run folder on, and not by its full path. A report that was made before that has the full
 path, with a user name: score the run again, and do not commit the old one.
