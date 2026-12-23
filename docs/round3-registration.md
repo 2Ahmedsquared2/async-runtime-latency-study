@@ -1002,7 +1002,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 
 | launch | workloads | hosts | passes | trials | runs | limit |
 |---|---|---|---|---|---|---|
-| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 20 | 15 | $15 |
+| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 20 | 15 | $16 |
 | `ROUND=rt2 RT2_STAGE=t2o` | `t2o-steady`, `t2o-burst` (point 3) | 3 x c7i.2xlarge | the same two | 19 | 20 | $8 |
 | `ROUND=tput TPUT_STAGE=rt2`, `echo64r` | as in T1, with its curve and ladder | 2 x c7i.4xlarge | one, as T1 | 15 | 20 | $12.50 |
 | the same, `echo4kr` | as in T1 | 2 x c7i.4xlarge | one | 15 | 20 | $12.50 |
@@ -1054,7 +1054,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 | `rt2` loses, or ties | It is printed in the same table and the same place as a win would be, with the change that could fix it, if one is known. A fix is a new version and needs a new run |
 | the passes disagree | both are reported, and the ordinary pass is the one a reader without a tuned machine would get |
 
-8. **Money.** The limits are $15, $8 and twice $12.50, **$48 for all four**. The launcher's estimates of the measuring time are $11.42, $4.97 and twice $10.23, $36.85 together, with builds and pauses to be added. A launch that fails is not
+8. **Money.** The limits are $16, $8 and twice $12.50, **$49 for all four**. The launcher's estimates of the measuring time are $11.42, $4.97 and twice $10.23, $36.85 together, with builds and pauses to be added. A launch that fails is not
    repeated when that would take the four above $50.
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
    A change to `rt2` after the first launch does not enter this round.
