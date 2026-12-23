@@ -676,6 +676,37 @@ Decided by the project lead agent on 2026-12-22, on Ahmed's instruction to go on
 - **Why.** Rounds B to D and cmp2 are not approved and would cost several times the approved budget. Stopping at the same round for every
   runtime keeps the search equal. Launch 1 had been read when this was written. It cannot favour a runtime, because the rule is the same for all five.
 
+## Amendment A17: small wins, TCP_NODELAY, the ladder and a 20-run budget (2026-12-23, written before any throughput run on a benchmark host)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23, while Ahmed was away. He has not read or reviewed it yet. The only
+throughput numbers seen so far are from trials of the code on a laptop. They are not results and set nothing here.
+
+1. **"A small win is called small" (A12) gets a number.** A win is printed as "small win" when the low end of its 95% interval, on the host
+   where it is lower, is below 1.20 or below `1 + 2 x (twin floor - 1)`, with the larger twin floor of the two hosts. What counts as a win does
+   not change. The word stands beside the measured factor, in the tables and wherever the win is named.
+   - Why 1.20: with 20% more throughput per core, a service on six cores needs five. Below that, few readers would change their runtime or its
+     settings for throughput alone. This is a judgement about use, not a statistical limit.
+   - Why the floor: two identical twins can differ by up to the twin floor. A win that is not at least twice as far from 1 as that is close to
+     the noise. This part decides only when a twin floor is above 1.10.
+   - The low end is used and not the measured factor, because it is what the data supports on both hosts.
+2. **TCP_NODELAY.** smol's final is the only trial with TCP_NODELAY off (A14). The kernel may then merge several echoes into one segment, which
+   is less work per message and can raise throughput while messages wait. So every pair in which one side has it off says so in the
+   scorer's tables, and a gain of smol's final is never shown without its latency curve (p50 and p99 at idle, 25, 50, 75 and 90% and burst) beside that
+   of the trial it is compared with. It is called a gain of the setup, not of the runtime.
+3. **One ladder from two hosts.** A12 takes the ladder from "the lowest base MST1ms among the five runtimes" and does not say how two hosts
+   give one line. Per host: the median of the 5 T0 runs of each base, and the lowest of these five. The ladder uses the lower of the two hosts: 25, 50, 75
+   and 90% of it, rounded to whole requests per second, as `scripts/tput_verdict.py --t0` prints it. If the scorer prints no ladder for one host, the other
+   host's line is used and this is noted. If it prints none for both, T1 does not start on that workload before a new amendment.
+4. **Budget of T1 with 20 runs.** A12 asks for 20 runs when the twin floor of a workload is above 5%, read on T0 (A13); it is enough that one host is above.
+   20 runs take about 8.1 hours of measuring per host, about $11.60 for two, so the $10 of A14 point 8 does not cover them. For exactly 20 runs the launcher's limit
+   is $20. This is inside A12's $30 per launch. With 10 runs it stays $10. The 20 runs still need their own line on this page before T1.
+5. **T1 is approved.** A14 said it was not. On 2026-12-23 Ahmed said that AWS runs with an estimate under $50 need no question, within $300 for the
+   whole article. The coordinating agent reads this as covering T1 of wave 1.
+6. **Launches from a commit that is not merged yet.** On 2026-12-23 Ahmed allowed AWS runs of code that is not on `main` yet. No amendment on this page asks for a
+   merged commit for the throughput rounds; it was a working rule of ours. The commit must be on a branch of this repository, as the
+   launcher checks. It is written into the run list, and it must end up in the history of `main`. If the files that are merged differ from it in anything that can
+   change a number, the run is repeated; if only the scorer differs, the same raw data are scored again and that is said.
+   This page is on `main` before T0 is scored, and the ladder is fixed by point 3 before T1 starts.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
