@@ -18,6 +18,11 @@ fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'st
     rx.recv_timeout(Duration::from_secs(secs)).expect("rt2 timer test timed out")
 }
 
+/// Milliseconds, 100 times as long under Miri, where the code between two sleeps takes tens of milliseconds.
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(if cfg!(miri) { n * 100 } else { n })
+}
+
 fn rt(idle: Idle) -> Runtime {
     Runtime::with_config(Config { idle, ..Config::default() })
 }
@@ -58,15 +63,15 @@ fn several_timers_fire_in_deadline_order() {
     with_timeout(5, || {
         rt(Idle::NeverPark).block_on(async {
             let order = Arc::new(Mutex::new(Vec::new()));
-            let spawn_one = |ms: u64, tag: u8, order: Arc<Mutex<Vec<u8>>>| {
+            let spawn_one = |after: Duration, tag: u8, order: Arc<Mutex<Vec<u8>>>| {
                 rt2::spawn(async move {
-                    rt2::sleep(Duration::from_millis(ms)).await;
+                    rt2::sleep(after).await;
                     order.lock().unwrap().push(tag);
                 })
             };
-            let a = spawn_one(30, 3, order.clone());
-            let b = spawn_one(10, 1, order.clone());
-            let c = spawn_one(20, 2, order.clone());
+            let a = spawn_one(ms(30), 3, order.clone());
+            let b = spawn_one(ms(10), 1, order.clone());
+            let c = spawn_one(ms(20), 2, order.clone());
             a.await;
             b.await;
             c.await;
@@ -163,12 +168,12 @@ fn a_sleep_longer_than_the_clock_can_hold_just_never_ends() {
 fn a_sleep_moved_to_another_runtime_still_fires_there() {
     with_timeout(5, || {
         let wakes = Arc::new(AtomicUsize::new(0));
-        let mut sleep = Box::pin(rt2::sleep(Duration::from_millis(5)));
-        let a = rt(Idle::NeverPark);
+        let (a, b) = (rt(Idle::NeverPark), rt(Idle::NeverPark));
+        let mut sleep = Box::pin(rt2::sleep(ms(5)));
         a.block_on(async { assert!(poll_once(sleep.as_mut(), &wakes).is_pending()) });
         let t = Instant::now();
-        rt(Idle::NeverPark).block_on(sleep);
-        assert!(t.elapsed() < Duration::from_secs(1));
+        b.block_on(sleep);
+        assert!(t.elapsed() < ms(1000));
         drop(a);
     });
 }
