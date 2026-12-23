@@ -35,17 +35,15 @@ for wl in echo64r echo4kr; do
     grep -q "DRY RUN: nothing launched" "$Q/out" && [ ! -s "$Q/aws.log" ]'
 done
 
-# ---- t1 is refused while the ladder has no line for the workload ----
-run plan ROUND=tput TPUT_STAGE=t1 WORKLOADS=echo64r
-t "plan t1: refused while configs/throughput/ladder has no line for echo64r" eval 'refused && grep -Eq "ladder|echo64r" "$Q/err"'
-run plan ROUND=tput TPUT_STAGE=t1 WORKLOADS=echo4kr
-t "plan t1: refused while configs/throughput/ladder has no line for echo4kr" eval 'refused && grep -Eq "ladder|echo4kr" "$Q/err"'
-
-# t1 with a ladder line, in a copy so the committed file stays empty of rates
+# ---- t1 is refused while the ladder has no line for the workload; in a copy, because the committed file has its lines since T0 ----
 R=$Q/repo; mkdir -p "$R"; cp -R scripts configs "$R/"
-mkdir -p "$R/configs/throughput"
-[ -f "$R/configs/throughput/ladder" ] || : > "$R/configs/throughput/ladder"
-printf '%s\n' 'echo64r|1000,2000,3000,4000' 'echo4kr|500,1000,1500,2000' >> "$R/configs/throughput/ladder"
+echo '# no line yet' > "$R/configs/throughput/ladder"
+for wl in echo64r echo4kr; do
+  rc=0; : > "$Q/aws.log"
+  env ROUND=tput TPUT_STAGE=t1 WORKLOADS=$wl bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+  t "plan t1: refused while configs/throughput/ladder has no line for $wl" eval 'refused && grep -q "ladder" "$Q/err"'
+done
+printf '%s\n' 'echo64r|1000,2000,3000,4000' 'echo4kr|500,1000,1500,2000' > "$R/configs/throughput/ladder"
 # t1: 17 trials (t0 plus five finals and mini-knob) x 10 runs x 86 s = 14620 s; 2 hosts x 4.061 h x $0.714 = $5.80
 for wl in echo64r echo4kr; do
   rc=0; : > "$Q/aws.log"
