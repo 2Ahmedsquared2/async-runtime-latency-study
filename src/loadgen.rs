@@ -198,9 +198,10 @@ pub struct StepResult {
     pub gen_invalid: bool,
 }
 
-/// What `run_step` puts in its `TimedOut` error: a step that did not finish still says how busy its receivers were.
+/// What `run_step` puts in its `TimedOut` error: a step that did not finish still says how busy its receivers were and
+/// how much CPU time the generator used. The senders' lag and blocked time are lost with it.
 #[derive(Debug)]
-pub struct StepTimedOut { pub recv_busy: f64 }
+pub struct StepTimedOut { pub recv_busy: f64, pub gen_cpu_ns: u64 }
 
 impl std::fmt::Display for StepTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -314,7 +315,7 @@ pub fn run_step(addr: SocketAddr, cfg: &Config) -> io::Result<StepResult> {
     for (r, _) in rx { match r { Ok(v) => recvs.push(v), Err(e) => errs.push(e) } }
     // A timeout means a slow server, any other error a broken run: one thread's timeout must not hide another's error.
     if let Some(k) = errs.iter().position(|e| e.kind() != io::ErrorKind::TimedOut) { return Err(errs.swap_remove(k)); }
-    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy })); }
+    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy, gen_cpu_ns: gen_cpu_ns.into_inner() })); }
 
     let (mut lag, mut window_write, mut sent, mut blocked_ns, mut last_send_ns) = (hist(), hist(), 0, 0, 0);
     for (l, n, blocked, last, w) in sends {

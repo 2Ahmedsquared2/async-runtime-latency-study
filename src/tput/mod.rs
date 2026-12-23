@@ -138,7 +138,8 @@ pub struct TputStep {
     pub achieved_rate: f64,
     /// Corrected p99: latency from the intended send time, as wrk2.
     pub corrected_p99: u64,
-    pub lag_p99: u64,
+    /// Null for a step that timed out: not known there.
+    pub lag_p99: Option<u64>,
     pub lost: u64,
     pub valid: bool,
     pub passed: bool,
@@ -147,8 +148,8 @@ pub struct TputStep {
     pub gen_cpu_ms: u64,
     pub ops_per_cpu_s: f64,
     /// Time the senders waited on a full socket, summed over them. The catch-up after such a wait counts as sender lag, so a
-    /// `gen_limited` run with a high value here may be the server's doing. 0 for a step that timed out: not known there.
-    pub blocked_ms: u64,
+    /// `gen_limited` run with a high value here may be the server's doing. Null for a step that timed out: not known there.
+    pub blocked_ms: Option<u64>,
     /// Share of the step the busiest receiver thread was on CPU, 0 to 1: see [`crate::loadgen::StepResult::recv_busy`].
     pub recv_busy: f64,
     pub phase: Phase,
@@ -176,7 +177,8 @@ pub struct TputPoint {
     pub p999: Option<u64>,
     /// Uncorrected p99: latency from the actual send, stored beside the corrected figure and never used in a claim.
     pub uncorrected_p99: u64,
-    pub lag_p99: u64,
+    /// Null for a step that timed out, as in [`TputStep`].
+    pub lag_p99: Option<u64>,
     pub valid: bool,
     /// Requests of the whole step that were never echoed. The percentiles cover received echoes only, so above 0 they flatter.
     pub lost: u64,
@@ -376,6 +378,12 @@ fn run_inner(rt: &str, wl: &str) -> Result<(), RunFail> {
         &env_required("ARL_TPUT_GEN_CPUS").map_err(RunFail::Usage)?,
     )
     .map_err(RunFail::Usage)?;
+    let distinct: std::collections::BTreeSet<_> = gen_cpus.iter().collect();
+    if gen_cpus.contains(&server_cpu) || distinct.len() != gen_cpus.len() {
+        return Err(RunFail::Usage(format!(
+            "ARL_TPUT_GEN_CPUS: {gen_cpus:?} repeats a CPU or holds the server's CPU {server_cpu}"
+        )));
+    }
     let mode_raw = env_required("ARL_TPUT_MODE").map_err(RunFail::Usage)?;
     let mode = match mode_raw.as_str() {
         "mst" => search::Mode::Mst,

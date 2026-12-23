@@ -130,6 +130,8 @@ fn a_server_that_does_not_keep_up_fails_the_step_and_does_not_void_the_run() {
     // 1 MB messages fill the sockets in a few sends, then the sender stays blocked past the drain time.
     let o = observe_step(bad_server(false), &a, 1 << 20, &gen, server).unwrap();
     assert!(o.valid && o.lost > 0 && o.corrected_p99 > 1_000_000, "{o:?}");
+    // What is not known is null and not 0; what is known is kept.
+    assert!(o.lag_p99.is_none() && o.blocked_ms.is_none() && o.gen_cpu_ms > 0, "{o:?}");
 }
 
 #[test]
@@ -169,4 +171,98 @@ fn the_main_thread_leaves_the_servers_core() {
     run.wait().unwrap();
     assert_eq!(main, gen[1].to_string(), "the main thread");
     assert_eq!(null, Some(server.to_string()), "the server's thread");
+}
+
+/// Runs the binary as a trial does, for a moment, and hands back what `look` finds in the live process.
+fn trial<T>(rt: &str, knobs: &str, env: &[(&str, &str)], look: impl Fn(u32) -> Option<T>) -> (Option<T>, String) {
+    let (server, gen) = cores().unwrap();
+    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+        .args([rt, "echo64r"])
+        .env("ARL_TPUT_SERVER_CPU", server.to_string())
+        .env("ARL_TPUT_GEN_CPUS", format!("{},{}", gen[0], gen[1]))
+        .env("ARL_TPUT_MODE", "mst")
+        .env("ARL_KNOBS", knobs)
+        .envs(env.iter().copied())
+        .env_remove("ARL_TPUT_LADDER")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1)); // inside the 2 s probe, with 64 connections open
+    let found = look(run.id());
+    let _ = run.kill();
+    let mut err = String::new();
+    run.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    run.wait().unwrap();
+    (found, err)
+}
+
+/// TCP_NODELAY of the server's side of the open connections. The descriptors are copied out of the live process.
+fn server_nodelay(pid: u32) -> Option<Vec<bool>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    assert!(pidfd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    let mut socks = Vec::new();
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+        let n: i32 = e.file_name().to_str()?.parse().ok()?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), n, 0) } as i32;
+        if fd < 0 { continue; }
+        let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        if let (Ok(a), Ok(b)) = (s.local_addr(), s.peer_addr()) { socks.push((a, b, s.nodelay().unwrap())); }
+    }
+    // The server's port is the one that every connection has on one side.
+    let port = socks.iter().map(|s| s.0.port()).find(|p| socks.iter().filter(|s| s.0.port() == *p).count() > 1)?;
+    Some(socks.iter().filter(|s| s.0.port() == port).map(|s| s.2).collect())
+}
+
+/// A final whose settings do not arrive would be measured as its own base. This goes the way of a trial: ARL_KNOBS, binary, socket.
+#[test]
+fn nodelay_of_the_trial_is_on_the_servers_sockets() {
+    let _g = serial();
+    if cores().is_none() { return; }
+    let mut rts = vec![("tokio", r#""flavor":"multi_thread","#), ("smol", ""), ("null", ""), ("monoio", ""), ("glommio", ""), ("compio", "")];
+    if cfg!(feature = "mini-knob") { rts.push(("mini-knob", "")); }
+    for (rt, more) in rts {
+        for want in [true, false] {
+            let (found, err) = trial(rt, &format!("{{{more}\"nodelay\":{want}}}"), &[], server_nodelay);
+            let found = found.unwrap_or_else(|| panic!("{rt}: no server sockets: {err}"));
+            assert!(found.len() >= 60 && found.iter().all(|n| *n == want), "{rt}, nodelay {want}: {found:?}");
+        }
+    }
+    let (found, err) = trial("smol", "", &[("ARL_KNOBS", "{}")], server_nodelay);
+    assert!(found.expect(&err).iter().all(|n| *n), "smol's base has TCP_NODELAY on");
+}
+
+#[test]
+fn worker_threads_of_the_trial_is_the_number_of_workers() {
+    let _g = serial();
+    if cores().is_none() { return; }
+    let workers = |pid: u32| Some(std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten()
+        .filter(|t| std::fs::read_to_string(t.path().join("comm")).unwrap_or_default().starts_with("tokio")).count());
+    for n in [1, 3] {
+        let (found, err) = trial("tokio", &format!(r#"{{"flavor":"multi_thread","worker_threads":{n}}}"#), &[], workers);
+        assert_eq!(found, Some(n), "{err}");
+    }
+}
+
+/// The flags word the kernel accepted, from the preload library that tests/uring_trace.rs uses too.
+#[test]
+fn coop_taskrun_of_the_trial_reaches_the_ring() {
+    let _g = serial();
+    if cores().is_none() { return; }
+    let so = std::env::temp_dir().join(format!("tput_trace-{}.so", std::process::id()));
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/uring_trace/uring_setup_trace.c");
+    if !std::process::Command::new("cc").args(["-shared", "-fPIC", "-O2", "-o"]).arg(&so).arg(src).arg("-ldl").status().is_ok_and(|s| s.success()) {
+        println!("NOT RUN: no C compiler for the preload library");
+        return;
+    }
+    let flags = |knobs: &str| {
+        let (_, err) = trial("monoio", knobs, &[("LD_PRELOAD", so.to_str().unwrap())], |_| Some(()));
+        let line = err.lines().find(|l| l.starts_with("URING_SETUP ") && !l.ends_with("ret=-1")).unwrap_or_else(|| panic!("no ring: {err}")).to_string();
+        u32::from_str_radix(line.split_whitespace().find_map(|w| w.strip_prefix("flags=0x")).unwrap(), 16).unwrap()
+    };
+    const COOP: u32 = 1 << 8;
+    assert_eq!(flags(r#"{"timer":"timerfd","coop_taskrun":true}"#) & COOP, COOP);
+    assert_eq!(flags("{}") & COOP, 0);
 }

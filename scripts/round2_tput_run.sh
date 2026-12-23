@@ -36,7 +36,8 @@ done < "$TRIALS_FILE" | awk -F'|' -v s="${SEED:-1}" 'BEGIN{srand(s)}{print $NF"\
 while IFS='|' read -r name bin rt envs wl r; do
   d=$out/$name/$wl; mkdir -p "$d"
   rc=0
-  ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
+  # || exit: set -e is off on the left of ||, and a run without its settings would be measured as its base
+  ( IFS=';'; for kv in $envs; do [ -z "$kv" ] || export "$kv" || exit 64; done
       export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen ARL_TPUT_MODE=$mode ARL_TRIAL=$name
       [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
       exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ) > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
@@ -48,6 +49,7 @@ if "\n" in s or not isinstance(json.loads(s), dict): sys.exit(1)
 print(s)' "$d/rep$r.json" >> "$host" 2>/dev/null; then rc=1 why=" (not one line of json)"; fi
   [ "$rc" = 0 ] || echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt
 done < "$order"
+[ -s "$host" ] || { echo "round2: every run failed, see $out/status.txt" >&2; exit 1; }
 [ "$TPUT_STAGE" = cal ] || exit 0
 # cal only, after the measuring: this builds the binary again without mini-knob. The outcome is for the reader and does not change the status of
 # the host. No --foreground: at the limit the test processes must stop too, not only cargo.

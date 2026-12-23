@@ -54,16 +54,15 @@ fn pin(core: Option<usize>) -> Result<(), StartError> {
     }
     // Pool threads that outlive a previous runtime (smol, async-io) keep the mask they started
     // with. Re-apply this server's core so every runtime thread stays confined.
-    pin_live_runtime_threads(id);
-    Ok(())
+    pin_live_runtime_threads(id).map_err(StartError::Io)
 }
 
 #[cfg(target_os = "linux")]
-fn pin_live_runtime_threads(core: usize) {
-    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
-        return;
-    };
-    for e in dir.flatten() {
+fn pin_live_runtime_threads(core: usize) -> io::Result<()> {
+    if core >= libc::CPU_SETSIZE as usize {
+        return Err(io::Error::other(format!("no core {core}")));
+    }
+    for e in std::fs::read_dir("/proc/self/task")?.flatten() {
         let tid: i32 = match e.file_name().to_string_lossy().parse() {
             Ok(t) => t,
             Err(_) => continue,
@@ -77,20 +76,25 @@ fn pin_live_runtime_threads(core: usize) {
         if !(name.starts_with("smol-") || name == "async-io" || name.starts_with("tokio-")) {
             continue;
         }
-        if core >= libc::CPU_SETSIZE as usize {
-            continue;
-        }
         // SAFETY: cpu_set_t is a plain bit mask; zero then CPU_SET fills it; tid is a thread of this process.
-        unsafe {
+        let r = unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(core, &mut set);
-            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set)
+        };
+        let e = io::Error::last_os_error();
+        // ESRCH: the thread ended meanwhile. Any other failure would leave a runtime thread on a generator core.
+        if r != 0 && e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(io::Error::other(format!("could not pin the runtime thread {name} to core {core}: {e}")));
         }
     }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_live_runtime_threads(_core: usize) {}
+fn pin_live_runtime_threads(_core: usize) -> io::Result<()> {
+    Ok(())
+}
 
 fn spawn_server(
     name: &str,
@@ -602,4 +606,21 @@ fn start_null_linux(spec: &ServerSpec, nd: bool) -> Result<ServerHandle, StartEr
         }),
         Some(thread),
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runtime_thread_that_cannot_be_pinned_is_an_error() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let t = std::thread::Builder::new().name("tokio-test".into()).spawn(move || rx.recv()).unwrap();
+        // CPU 1023 fits the mask and does not exist, so the kernel refuses it.
+        let e = pin_live_runtime_threads(1023).unwrap_err().to_string();
+        assert!(e.contains("tokio-test"), "{e}");
+        assert!(pin_live_runtime_threads(5_000).is_err(), "a core that does not fit the mask");
+        drop(tx);
+        let _ = t.join();
+    }
 }

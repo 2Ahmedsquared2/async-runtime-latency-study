@@ -45,13 +45,14 @@ pub struct StepObs {
     /// Echoes received over the whole step, the window `server_cpu_ms` covers too.
     pub ops: u64,
     pub uncorrected_p99: u64,
-    pub lag_p99: u64,
+    /// None for a step that timed out: not known there.
+    pub lag_p99: Option<u64>,
     pub lost: u64,
     pub valid: bool,
     pub server_cpu_ms: u64,
     pub gen_cpu_ms: u64,
-    /// Time the senders waited on a full socket, summed over them.
-    pub blocked_ms: u64,
+    /// Time the senders waited on a full socket, summed over them. None for a step that timed out: not known there.
+    pub blocked_ms: Option<u64>,
     /// Share of the step the busiest receiver thread was on CPU, 0 to 1.
     pub recv_busy: f64,
     pub histogram: String,
@@ -81,7 +82,7 @@ fn io_err(e: std::io::Error) -> StartError {
 }
 
 fn lag_valid(obs: &StepObs) -> bool {
-    obs.valid && obs.lag_p99 <= LAG_LIMIT_NS
+    obs.valid && obs.lag_p99.is_none_or(|l| l <= LAG_LIMIT_NS)
 }
 
 /// For a step that did not pass: the generator, and not the server, may be the reason.
@@ -351,13 +352,7 @@ pub fn observe_step(
     gen_cpus: &[usize],
     server_cpu: usize,
 ) -> std::io::Result<StepObs> {
-    let rate = ask.rate.round().max(1.0) as u64;
-    let mut cfg = Config::new(rate, ask.warmup, ask.measure);
-    cfg.conns = CONNS;
-    cfg.msg_len = msg_len;
-    cfg.burst_window = ask.burst_window;
-    cfg.lag_p99_limit_ns = LAG_LIMIT_NS;
-    cfg.cores = gen_cpus.to_vec();
+    let cfg = step_config(ask, msg_len, gen_cpus);
 
     #[cfg(target_os = "linux")]
     let (idle0, clock) = (core_idle_ticks(server_cpu)?, Instant::now());
@@ -373,57 +368,72 @@ pub fn observe_step(
     #[cfg(not(target_os = "linux"))]
     let server_cpu_ms = 0;
     match ran {
-        Ok(r) => {
-            let lost = r.sent.saturating_sub(r.received);
-            let lag_p99 = if r.lag.is_empty() {
-                u64::MAX
-            } else {
-                r.lag.value_at_quantile(0.99)
-            };
-            Ok(StepObs {
-                achieved: r.achieved_rate,
-                corrected_p50: r.corrected.value_at_quantile(0.5),
-                corrected_p75: r.corrected.value_at_quantile(0.75),
-                corrected_p99: r.corrected.value_at_quantile(0.99),
-                corrected_p999: r.corrected.value_at_quantile(0.999),
-                samples: r.corrected.len(),
-                ops: r.received,
-                uncorrected_p99: r.uncorrected.value_at_quantile(0.99),
-                lag_p99,
-                lost,
-                valid: !r.gen_invalid,
-                server_cpu_ms,
-                gen_cpu_ms: r.gen_cpu_ns / 1_000_000,
-                blocked_ms: r.blocked_ns / 1_000_000,
-                recv_busy: r.recv_busy,
-                histogram: hist_b64(&r.corrected),
-                uncorrected_histogram: hist_b64(&r.uncorrected),
-            })
-        }
-        // The sender was still blocked on a full socket after the drain time: the server is far behind.
-        // That is the server's failure, so the step counts as failed; calling it invalid would drop the server's worst runs.
-        // A busy receiver can cause it too, so its share is kept.
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(StepObs {
-            achieved: 0.0,
-            corrected_p50: u64::MAX,
-            corrected_p75: u64::MAX,
-            corrected_p99: u64::MAX,
-            corrected_p999: u64::MAX,
-            samples: 0,
-            ops: 0,
-            uncorrected_p99: u64::MAX,
-            lag_p99: 0,
-            lost: (rate as f64 * (ask.warmup + ask.measure).as_secs_f64()) as u64,
-            valid: true,
-            server_cpu_ms,
-            gen_cpu_ms: 0,
-            blocked_ms: 0,
-            recv_busy: e.get_ref().and_then(|e| e.downcast_ref::<loadgen::StepTimedOut>()).map_or(0.0, |t| t.recv_busy),
-            histogram: String::new(),
-            uncorrected_histogram: String::new(),
-        }),
-        Err(e) => Err(e),
+        Ok(r) => Ok(obs_of(&r, server_cpu_ms)),
+        // The sender was still blocked on a full socket after the drain time: the server is far behind. That is the server's
+        // failure, so the step counts as failed; calling it invalid would drop the server's worst runs. A busy receiver can
+        // cause it too, so its share is kept. Any other timeout, of a connection for example, is an error and ends the run.
+        Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<loadgen::StepTimedOut>()) {
+            Some(t) => Ok(timed_out_obs(t, ask, server_cpu_ms)),
+            None => Err(e),
+        },
     }
+}
+
+/// A finished generator step as the search reads it.
+pub fn obs_of(r: &loadgen::StepResult, server_cpu_ms: u64) -> StepObs {
+    StepObs {
+        achieved: r.achieved_rate,
+        corrected_p50: r.corrected.value_at_quantile(0.5),
+        corrected_p75: r.corrected.value_at_quantile(0.75),
+        corrected_p99: r.corrected.value_at_quantile(0.99),
+        corrected_p999: r.corrected.value_at_quantile(0.999),
+        samples: r.corrected.len(),
+        ops: r.received,
+        uncorrected_p99: r.uncorrected.value_at_quantile(0.99),
+        lag_p99: Some(if r.lag.is_empty() { u64::MAX } else { r.lag.value_at_quantile(0.99) }),
+        lost: r.sent.saturating_sub(r.received),
+        valid: !r.gen_invalid,
+        server_cpu_ms,
+        gen_cpu_ms: r.gen_cpu_ns / 1_000_000,
+        blocked_ms: Some(r.blocked_ns / 1_000_000),
+        recv_busy: r.recv_busy,
+        histogram: hist_b64(&r.corrected),
+        uncorrected_histogram: hist_b64(&r.uncorrected),
+    }
+}
+
+/// A step whose sender did not finish: the server's failure, with only what is known of it.
+pub fn timed_out_obs(t: &loadgen::StepTimedOut, ask: &StepAsk, server_cpu_ms: u64) -> StepObs {
+    StepObs {
+        achieved: 0.0,
+        corrected_p50: u64::MAX,
+        corrected_p75: u64::MAX,
+        corrected_p99: u64::MAX,
+        corrected_p999: u64::MAX,
+        samples: 0,
+        ops: 0,
+        uncorrected_p99: u64::MAX,
+        lag_p99: None,
+        lost: (ask.rate.round().max(1.0) * (ask.warmup + ask.measure).as_secs_f64()) as u64,
+        valid: true,
+        server_cpu_ms,
+        gen_cpu_ms: t.gen_cpu_ns / 1_000_000,
+        blocked_ms: None,
+        recv_busy: t.recv_busy,
+        histogram: String::new(),
+        uncorrected_histogram: String::new(),
+    }
+}
+
+/// The generator's configuration for one step of the search.
+pub fn step_config(ask: &StepAsk, msg_len: usize, gen_cpus: &[usize]) -> Config {
+    let mut cfg = Config::new(ask.rate.round().max(1.0) as u64, ask.warmup, ask.measure);
+    cfg.conns = CONNS;
+    cfg.msg_len = msg_len;
+    cfg.burst_window = ask.burst_window;
+    cfg.lag_p99_limit_ns = LAG_LIMIT_NS;
+    cfg.cores = gen_cpus.to_vec();
+    cfg
 }
 
 /// Run the search against `addr`, whose server echoes `msg_len` bytes per message.

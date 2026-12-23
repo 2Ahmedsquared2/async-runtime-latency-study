@@ -391,6 +391,33 @@ mod linux {
         crate::w2::deactivate_spinner();
     }
 
+    /// The settings of a glommio trial on its builder. A function of its own, so that a test can read them back.
+    fn glommio_builder(k: &Knobs, core: Option<usize>) -> std::io::Result<glommio::LocalExecutorBuilder> {
+        use glommio::{LocalExecutorBuilder, Placement};
+        let place = match (num(k, "pin_core"), core) {
+            (Some(c), _) => Placement::Fixed(c as usize),
+            (None, Some(c)) => Placement::Fixed(c),
+            (None, None) => Placement::Unbound,
+        };
+        let mut b = LocalExecutorBuilder::new(place);
+        if let Some(us) = num(k, "spin_before_park_us") {
+            b = b.spin_before_park(Duration::from_micros(us));
+        }
+        if let Some(d) = num(k, "ring_depth") {
+            if d == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "ring_depth must be above 0"));
+            }
+            b = b.ring_depth(d as usize);
+        }
+        if let Some(kb) = num(k, "io_memory_kb") {
+            b = b.io_memory(kb as usize * 1024);
+        }
+        if let Some(us) = num(k, "preempt_timer_us") {
+            b = b.preempt_timer(Duration::from_micros(us));
+        }
+        Ok(b)
+    }
+
     fn start_glommio(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         let k = spec.knobs.clone();
         check(
@@ -418,32 +445,13 @@ mod linux {
                 let _ = ready.send(Err(std::io::Error::other(e.to_string())));
                 return;
             }
-            use glommio::{LocalExecutorBuilder, Placement};
-            let place = match (num(&k, "pin_core"), core) {
-                (Some(c), _) => Placement::Fixed(c as usize),
-                (None, Some(c)) => Placement::Fixed(c),
-                (None, None) => Placement::Unbound,
-            };
-            let mut b = LocalExecutorBuilder::new(place);
-            if let Some(us) = num(&k, "spin_before_park_us") {
-                b = b.spin_before_park(Duration::from_micros(us));
-            }
-            if let Some(d) = num(&k, "ring_depth") {
-                if d == 0 {
-                    let _ = ready.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "ring_depth must be above 0",
-                    )));
+            let b = match glommio_builder(&k, core) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
                     return;
                 }
-                b = b.ring_depth(d as usize);
-            }
-            if let Some(kb) = num(&k, "io_memory_kb") {
-                b = b.io_memory(kb as usize * 1024);
-            }
-            if let Some(us) = num(&k, "preempt_timer_us") {
-                b = b.preempt_timer(Duration::from_micros(us));
-            }
+            };
             match b.make() {
                 Ok(ex) => {
                     ex.run(glommio_accept_loop(msg_bytes, nd, spinner_us, stop, ready));
@@ -510,6 +518,28 @@ mod linux {
         crate::w2::deactivate_spinner();
     }
 
+    /// The settings of a compio trial on its builder. A function of its own, so that a test can read them back.
+    fn compio_builder(k: &Knobs) -> std::io::Result<compio::runtime::RuntimeBuilder> {
+        let over = |name: &str, v: u64| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{name} {v} exceeds u32"));
+        let mut b = compio::runtime::RuntimeBuilder::new();
+        if let Some(e) = num(k, "event_interval") {
+            b.event_interval(e as usize);
+        }
+        let mut p = compio::driver::ProactorBuilder::new();
+        if let Some(i) = num(k, "sqpoll_idle_ms") {
+            u32::try_from(i).map_err(|_| over("sqpoll_idle_ms", i))?;
+            p.sqpoll_idle(Duration::from_millis(i));
+        }
+        if let Some(e) = num(k, "entries") {
+            p.capacity(u32::try_from(e).map_err(|_| over("entries", e))?);
+        }
+        if let Some(t) = num(k, "thread_pool_limit") {
+            p.thread_pool_limit(t as usize);
+        }
+        b.with_proactor(p);
+        Ok(b)
+    }
+
     fn start_compio(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         let k = spec.knobs.clone();
         check(
@@ -533,39 +563,13 @@ mod linux {
                 let _ = ready.send(Err(std::io::Error::other(e.to_string())));
                 return;
             }
-            let mut b = compio::runtime::RuntimeBuilder::new();
-            if let Some(e) = num(&k, "event_interval") {
-                b.event_interval(e as usize);
-            }
-            let mut p = compio::driver::ProactorBuilder::new();
-            if let Some(i) = num(&k, "sqpoll_idle_ms") {
-                if u32::try_from(i).is_err() {
-                    let _ = ready.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("sqpoll_idle_ms {i} exceeds u32"),
-                    )));
+            let b = match compio_builder(&k) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
                     return;
                 }
-                p.sqpoll_idle(Duration::from_millis(i));
-            }
-            if let Some(e) = num(&k, "entries") {
-                match u32::try_from(e) {
-                    Ok(v) => {
-                        p.capacity(v);
-                    }
-                    Err(_) => {
-                        let _ = ready.send(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("entries {e} exceeds u32"),
-                        )));
-                        return;
-                    }
-                }
-            }
-            if let Some(t) = num(&k, "thread_pool_limit") {
-                p.thread_pool_limit(t as usize);
-            }
-            b.with_proactor(p);
+            };
             match b.build() {
                 Ok(rt) => {
                     rt.block_on(compio_accept_loop(msg_bytes, nd, spinner_us, stop, ready));
@@ -655,6 +659,28 @@ mod linux {
             Err(format!("TCP_NODELAY: {}", std::io::Error::last_os_error()))
         } else {
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn knobs(s: &str) -> Knobs {
+            serde_json::from_str(s).unwrap()
+        }
+
+        // The values are those of the finals in configs/throughput/t1.trials.
+        #[test]
+        fn glommio_and_compio_settings_reach_their_builders() {
+            let g = |k: &str| format!("{:?}", glommio_builder(&knobs(k), Some(3)).unwrap());
+            let set = g(r#"{"pin_core":3,"spin_before_park_us":7}"#);
+            assert!(set.contains("placement: Fixed(3)") && set.contains("spin_before_park: Some(7µs)"), "{set}");
+            assert!(g("{}").contains("spin_before_park: None"));
+            let c = |k: &str| format!("{:?}", compio_builder(&knobs(k)).unwrap());
+            let set = c(r#"{"event_interval":256,"pin_core":3}"#);
+            assert!(set.contains("event_interval: 256"), "{set}");
+            assert!(!c("{}").contains("event_interval: 256"));
         }
     }
 }

@@ -1,5 +1,7 @@
 //! MST search against a simulated queue: no socket. wrk2-style corrected latency.
-use async_runtime_latency::tput::search::{search, try_search, Mode, StepAsk, StepObs};
+use async_runtime_latency::loadgen::{StepResult, StepTimedOut};
+use async_runtime_latency::tput::search::{obs_of, search, step_config, timed_out_obs, try_search, Mode, StepAsk, StepObs};
+use async_runtime_latency::workloads::hist;
 use async_runtime_latency::tput::{Phase, SearchOutcome};
 use std::time::Duration;
 
@@ -17,12 +19,12 @@ fn pass_obs(rate: f64) -> StepObs {
         samples: 50_000,
         ops: 90_000,
         uncorrected_p99: 180_000,
-        lag_p99: 10_000,
+        lag_p99: Some(10_000),
         lost: 0,
         valid: true,
         server_cpu_ms: 3_000,
         gen_cpu_ms: 1_000,
-        blocked_ms: 7,
+        blocked_ms: Some(7),
         recv_busy: 0.3,
         histogram: "HIST".into(),
         uncorrected_histogram: "RAW".into(),
@@ -100,7 +102,7 @@ fn late_above(reach: f64, cap: f64) -> impl FnMut(&StepAsk) -> StepObs {
         let mut o = queue(cap)(ask);
         if ask.rate > reach {
             o.valid = false;
-            o.lag_p99 = 80_000;
+            o.lag_p99 = Some(80_000);
         }
         o
     }
@@ -116,7 +118,7 @@ fn a_sender_that_runs_out_first_marks_the_run_generator_limited() {
     // The lag figure alone is enough.
     let out = search(Mode::Mst, &[], PROBE, |ask| {
         let mut o = pass_obs(ask.rate);
-        o.lag_p99 = if ask.rate > PROBE { 50_001 } else { 50_000 };
+        o.lag_p99 = Some(if ask.rate > PROBE { 50_001 } else { 50_000 });
         o
     });
     assert!(out.gen_limited && out.mst1ms <= PROBE);
@@ -159,7 +161,7 @@ fn a_lag_hiccup_never_raises_the_result() {
                 let mut o = queue(times * PROBE)(ask);
                 if n == k {
                     o.valid = false;
-                    o.lag_p99 = 80_000;
+                    o.lag_p99 = Some(80_000);
                 }
                 n += 1;
                 o
@@ -183,7 +185,7 @@ fn first_step_passes(change: impl Fn(&mut StepObs)) -> bool {
         n += 1;
         o
     });
-    assert_eq!(out.steps[0].blocked_ms, 7, "the blocked time is written down");
+    assert_eq!(out.steps[0].blocked_ms, Some(7), "the blocked time is written down");
     out.steps[0].passed
 }
 
@@ -195,8 +197,8 @@ fn each_pass_rule_decides_on_its_own_at_its_limit() {
     assert!(first_step_passes(|o| o.achieved = 0.99 * offered + 1.0));
     assert!(!first_step_passes(|o| o.achieved = 0.99 * offered - 1.0));
     assert!(!first_step_passes(|o| o.lost = 1));
-    assert!(first_step_passes(|o| o.lag_p99 = 50_000));
-    assert!(!first_step_passes(|o| o.lag_p99 = 50_001));
+    assert!(first_step_passes(|o| o.lag_p99 = Some(50_000)));
+    assert!(!first_step_passes(|o| o.lag_p99 = Some(50_001)));
 }
 
 #[test]
@@ -219,7 +221,7 @@ fn a_failing_step_never_raises_the_lower_bound() {
             && obs.corrected_p99 <= MS
             && obs.lost == 0
             && obs.valid
-            && obs.lag_p99 <= 50_000;
+            && obs.lag_p99.unwrap() <= 50_000;
         if passed {
             lo = lo.max(ask.rate);
         }
@@ -248,7 +250,7 @@ fn an_invalid_curve_or_ladder_point_drops_the_run() {
             if ask.measure == Duration::from_secs(4) {
                 if n == bad {
                     o.valid = false;
-                    o.lag_p99 = 80_000;
+                    o.lag_p99 = Some(80_000);
                 }
                 n += 1;
             }
@@ -277,8 +279,10 @@ fn mst_mode_runs_no_curve() {
 fn full_mode_walks_the_curve_and_the_ladder() {
     let ladder = [10_000, 20_000, 30_000, 40_000];
     let mut names = Vec::new();
+    let mut warmups = Vec::new();
     let out = search(Mode::Full, &ladder, PROBE, |ask| {
         names.push((ask.rate, ask.measure, ask.burst_window));
+        warmups.push(ask.warmup);
         let mut o = queue(CAPACITY)(ask);
         o.samples = if ask.rate >= 30_000.0 { 120_000 } else { 4_000 };
         o
@@ -307,6 +311,74 @@ fn full_mode_walks_the_curve_and_the_ladder() {
     // One range step and 7 bisection steps of 3 s, plus 10 curve points of 4 s.
     assert_eq!(names.iter().filter(|(_, m, _)| *m == Duration::from_secs(3)).count(), 8);
     assert_eq!(names.iter().filter(|(_, m, _)| *m == Duration::from_secs(4)).count(), 10);
-    let burst_ask = names.iter().find(|(_, m, b)| *m == Duration::from_secs(4) && b.is_some());
-    assert_eq!(burst_ask.unwrap().2, Some(Duration::from_millis(10)));
+    // A12: the whole list after the search, in order: idle, 25, 50, 75 and 90% of the run's own MST1ms, the burst, the ladder.
+    let (m, s4) = (out.mst1ms, Duration::from_secs(4));
+    let mut want: Vec<_> = [1_000.0, 0.25 * m, 0.5 * m, 0.75 * m, 0.9 * m].iter().map(|r| (*r, s4, None)).collect();
+    want.push((0.5 * m, s4, Some(Duration::from_millis(10))));
+    want.extend(ladder.iter().map(|r| (*r as f64, s4, None)));
+    assert_eq!(names[8..], want[..]);
+    assert!(warmups.iter().all(|w| *w == Duration::from_millis(500)), "{warmups:?}");
+    let offered: Vec<f64> = out.points.iter().map(|p| p.offered).collect();
+    assert_eq!(offered, want.iter().map(|w| w.0).collect::<Vec<_>>(), "each point stores the rate it asked for");
+}
+
+#[test]
+fn a_step_that_timed_out_has_no_lag_and_is_the_servers_failure() {
+    let out = search(Mode::Mst, &[], PROBE, |ask| {
+        let mut o = queue(CAPACITY)(ask);
+        if ask.rate > CAPACITY {
+            (o.achieved, o.lost, o.lag_p99, o.blocked_ms) = (0.0, 1, None, None);
+        }
+        o
+    });
+    let s = serde_json::to_value(&out.steps[0]).unwrap();
+    assert!(s["lag_p99"].is_null() && s["blocked_ms"].is_null() && s["valid"] == true && s["passed"] == false, "{s}");
+    assert!(!out.gen_limited && out.mst1ms > 0.97 * CAPACITY);
+}
+
+/// Every figure of a generator step is another number here, so a mix-up or a constant shows.
+#[test]
+fn a_generator_step_is_read_figure_by_figure() {
+    let h = |values: &[u64]| {
+        let mut h = hist();
+        for v in values { h.record(*v).unwrap(); }
+        h
+    };
+    // 1,000 samples each: 50, 75, 99 and 99.9% fall on different values.
+    let ranks = |k: u64| -> Vec<u64> { (1..=1_000u64).map(|i| k * if i <= 500 { 1 } else if i <= 750 { 2 } else if i <= 990 { 3 } else if i <= 999 { 4 } else { 5 }).collect() };
+    let mut r = StepResult {
+        corrected: h(&ranks(1_000)), uncorrected: h(&ranks(100)), lag: h(&ranks(10)), offered_rate: 9.0, achieved_rate: 8.5, sent: 1_300, received: 1_200,
+        blocked_ns: 17_000_000, last_send_ns: 1, window_write: hist(), gen_cpu_ns: 23_000_000, recv_busy: 0.61, gen_invalid: false,
+    };
+    let near = |a: u64, b: u64| assert!(a.abs_diff(b) <= b / 500 + 1, "{a} is not {b}");
+    let o = obs_of(&r, 29);
+    near(o.corrected_p50, 1_000);
+    near(o.corrected_p75, 2_000);
+    near(o.corrected_p99, 3_000);
+    near(o.corrected_p999, 4_000);
+    near(o.uncorrected_p99, 300);
+    near(o.lag_p99.unwrap(), 30);
+    assert_eq!((o.achieved, o.samples, o.ops, o.lost, o.valid), (8.5, 1_000, 1_200, 100, true));
+    assert_eq!((o.server_cpu_ms, o.gen_cpu_ms, o.blocked_ms, o.recv_busy), (29, 23, Some(17), 0.61));
+    assert!(!o.histogram.is_empty() && o.histogram != o.uncorrected_histogram);
+    (r.gen_invalid, r.lag) = (true, hist());
+    let o = obs_of(&r, 29);
+    assert_eq!((o.valid, o.lag_p99), (false, Some(u64::MAX)), "a step without lag samples is not valid");
+}
+
+#[test]
+fn the_generator_gets_the_step_that_was_asked_for() {
+    let ask = StepAsk { rate: 1234.6, warmup: Duration::from_millis(500), measure: Duration::from_secs(4), burst_window: Some(Duration::from_millis(10)) };
+    let c = step_config(&ask, 4096, &[5, 6, 7]);
+    assert_eq!((c.rate, c.warmup, c.measure, c.burst_window), (1235, ask.warmup, ask.measure, ask.burst_window));
+    assert_eq!((c.conns, c.msg_len, c.lag_p99_limit_ns, c.cores), (64, 4096, 50_000, vec![5, 6, 7]));
+}
+
+#[test]
+fn a_time_out_keeps_what_is_known_of_the_step() {
+    let ask = StepAsk { rate: 1_000.0, warmup: Duration::from_millis(500), measure: Duration::from_secs(3), burst_window: None };
+    let o = timed_out_obs(&StepTimedOut { recv_busy: 0.97, gen_cpu_ns: 41_000_000 }, &ask, 29);
+    assert_eq!((o.recv_busy, o.gen_cpu_ms, o.server_cpu_ms), (0.97, 41, 29), "a busy receiver can be the cause");
+    assert_eq!((o.achieved, o.lost, o.ops, o.corrected_p99, o.valid), (0.0, 3_500, 0, u64::MAX, true));
+    assert_eq!((o.lag_p99, o.blocked_ms), (None, None));
 }

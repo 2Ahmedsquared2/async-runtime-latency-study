@@ -168,13 +168,16 @@ sysfs() { local c; for ((c=0; c<$2; c++)); do mkdir -p "$1/cpu$c/topology"; echo
 sysfs "$H/sys" 16; sysfs "$H/sys8" 8; export SYSFS_CPU=$H/sys
 t "c7i.4xlarge: one thread of each core but the housekeeping one" eval '[ "$(scripts/round2_pick_cpus.sh | grep ^PIN)" = PIN=1,2,3,4,5,6,7 ]'
 printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$H/bin/taskset"
-printf '#!/bin/sh\ncat > /dev/null\necho "$ARL_TRIAL" >> calls\n[ "$ARL_TRIAL" != b ] || [ "$(grep -c "^b$" calls)" != 2 ] || exit 1\necho "{\\"trial\\":\\"$ARL_TRIAL\\",\\"cpus\\":\\"$ARL_TPUT_GEN_CPUS\\"}"\n' > "$H/bin/fake"
+printf '#!/bin/sh\ncat > /dev/null\necho "$ARL_TRIAL" >> calls; echo "$ARL_TRIAL ${ARL_KNOBS-none}" >> knobs\n[ "$ARL_TRIAL" != b ] || [ "$(grep -c "^b$" calls)" != 2 ] || exit 1\necho "{\\"trial\\":\\"$ARL_TRIAL\\",\\"cpus\\":\\"$ARL_TPUT_GEN_CPUS\\"}"\n' > "$H/bin/fake"
 printf '#!/bin/sh\nshift 4\nexec "$@"\n' > "$H/bin/timeout"   # macOS has none
 chmod +x "$H/bin/taskset" "$H/bin/fake" "$H/bin/timeout"
 printf '# trials\na|fake|tokio|ARL_KNOBS={"x":1}\nb|fake|smol|\nc|fake|null|\n' > "$H/configs/throughput/t0.trials"
 rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=t0 WORKLOADS=echo64r RUNS=4 SEED=1 \
   TRIALS_FILE=configs/throughput/t0.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?
 t "host: 4 repeats of 3 trials are 12 runs" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/calls")" -eq 12 ]'
+t "host: ARL_KNOBS of a trial is in the environment of its own runs only" eval '[ "$(sort "$H/knobs" | uniq -c | awk "{\$1=\$1; print}")" = "4 a {\"x\":1}
+4 b none
+4 c none" ]'
 t "host: every repeat runs each trial once before any trial runs again" eval '
   [ "$(awk "{b=int((NR-1)/3); if (seen[b,\$1]++) bad=1} END{print bad+0}" "$H/calls")" = 0 ]'
 t "host: the order file is what ran" eval 'cut -d"|" -f1 "$H/results/throughput/order-tput-seed1.txt" | cmp -s - "$H/calls"'
@@ -203,6 +206,12 @@ for c in t0:90 t1:180; do
   host ${c%:*} "" ""
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
 done
+cp "$H/configs/throughput/t0.trials" "$Q/t0.keep"
+printf 'a|fake|tokio|bad-name=1\nc|fake|null|\n' > "$H/configs/throughput/t0.trials"; host t0 "" ""
+t "host: a run whose settings cannot be exported does not start and is a failed run" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "FAILED a/echo64r/rep1" ] && [ "$(wc -l < "$J")" -eq 1 ] && [ "$(wc -l < "$H/limits")" -eq 1 ]'
+printf 'a|fake|tokio|bad-name=1\n' > "$H/configs/throughput/t0.trials"; host t0 "" ""
+t "host: when every run failed the host fails too" eval '[ $rc = 1 ] && [ ! -s "$J" ] && grep -q "every run failed" "$Q/err"'
+cp "$Q/t0.keep" "$H/configs/throughput/t0.trials"
 host t0 124 late
 t "host: a run over the limit is named with the reason, and the loop goes on" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "FAILED a/echo64r/rep1 (stopped after 90s)" ] && [ "$(wc -l < "$J")" -eq 2 ]'
 host t1 137 late
