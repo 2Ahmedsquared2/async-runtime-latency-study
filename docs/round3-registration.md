@@ -707,6 +707,47 @@ throughput numbers seen so far are from trials of the code on a laptop. They are
    change a number, the run is repeated; if only the scorer differs, the same raw data are scored again and that is said.
    This page is on `main` before T0 is scored, and the ladder is fixed by point 3 before T1 starts.
 
+## Amendment A18: late senders when the server is the limit (2026-12-23, written after the calibration was read, before any T0 data)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23, while Ahmed was away. He has not read or reviewed it yet. A14 announced
+it: "If blocking decides runs there, the lag rule is amended before T0." It did, for two runs of the calibration (run art2-rtput-1798016387-19453).
+
+**The rule.** A step with lag p99 over 50 us is the server's failure, and not beyond the generator's reach, when all four hold:
+1. the achieved rate is under 99% of the offered rate;
+2. the senders' blocked time in the step, added over the senders, is at least as long as the lag p99;
+3. no receiver was busy for more than 80% of the step;
+4. the server's core was busy for at least 95% of the wall time over which its CPU time was read.
+
+If one of them fails, or a figure is missing or not known, A14 point 2 stays as it is.
+
+**Why.** A socket is full only when the other side does not read. The sender then has to catch up, and that lateness is not the generator's own. It is the
+thought of A14 point 7 (a). Condition 4 is there for the opposite case: a sender that stands still for its own reason and then sends everything
+at once also fills the sockets, but then the server had nothing to do in the meantime.
+
+**What changes.**
+- In the search only the mark `gen_limited` changes, from a lower bound to a measured limit. Such a step did not pass before either, so the search takes the
+  same way and no MST1ms changes. But a run without the mark can now support a twin floor, a ladder and a win, which it could not before.
+- On the curve and ladder points of T1 the point is kept with its latency, and the run is not dropped for it. Dropping it would hide a server's worst
+  runs. The latency is counted from the intended send time, so the time the sender waited is inside it.
+- The scorer applies the rule from the stored figures and says for which runs it did. The records keep the raw marks.
+
+**What the calibration showed.** 194 steps. 19 had a lag p99 over 50 us, all on `echo4kr`, and none of them passed. All 19 meet conditions 1 to 3:
+
+| runtime | steps | achieved, % of offered | lag p99, ms | blocked, s | busiest receiver | server CPU, s |
+|---|---|---|---|---|---|---|
+| compio | 7 | 64.7 to 90.0 | 8.7 to 120.0 | 3.0 to 11.9 | 0.44 to 0.47 | 3.8 to 5.0 |
+| glommio | 1 | 82.9 | 133.2 | 7.6 | 0.32 | 4.1 |
+| monoio | 6 | 71.5 to 90.7 | 7.5 to 90.4 | 2.4 to 10.5 | 0.41 to 0.49 | 3.8 to 4.6 |
+| null | 5 | 58.0 to 90.4 | 8.5 to 164.6 | 2.6 to 13.3 | 0.44 to 0.48 | 3.8 to 5.5 |
+
+In the other 175 steps the lag p99 was at most 2.5 us. In only two runs, `monoio-base` and `monoio-twin` on `echo4kr`, was such a step the lowest that did not pass.
+
+**What stays open, said before the data.**
+- Condition 4 could not be checked exactly on these 19 steps, because the wall time was not stored then. A step sends for 3.5 s, and the server's core
+  was busy for longer than that in all 19. The calibration has no wall time, so the rule does not apply to it: its two runs keep their
+  mark. Its own PASS does not depend on them.
+- A stall of the generator shorter than about 5% of a step can still pass as a slow server. It would make that run's MST1ms too low, for any runtime alike.
+- The limits 99%, 80% and 50 us are those already registered. The 95% was chosen here, by judgement, after the calibration was read.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
