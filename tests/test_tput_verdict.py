@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -986,3 +986,220 @@ def test_the_common_burst_is_no_mst100us_point(tmp_path):
 def test_nagle_takes_no_runs_option():
     o = run(fixture("t1_host0.jsonl"), "--nagle", "--runs", "10")
     assert o.returncode == 2 and "--runs is for T1" in o.stderr, o.stderr
+
+
+def both_files(tmp_path, factors=NAGLE, **how):
+    return run(nagle_file(tmp_path, "h0.jsonl", factors, **how), nagle_file(tmp_path, "h1.jsonl", factors, **how), "--nagle").stdout
+
+
+def claim(text, a, b):
+    """The line of a pair in the table over both hosts."""
+    return pair_line(text.split("# Both hosts")[1].split("Are echoes merged?")[0], a, b)
+
+
+def timed_out(trial, point, runs):
+    """That point of the first runs of a trial as the binary records it when the step timed out: nothing achieved, all lost, no counts."""
+    def change(r, i):
+        for p in r["points"]:
+            if r["trial"] == trial and p["name"] == point and i < runs:
+                p.update(achieved=0, lost=1000, p50=2 ** 64 - 1, p75=2 ** 64 - 1, p99=2 ** 64 - 1, blocked_ms=None, lag_p99=None, echoes=0, data_segs=None, all_segs=None)
+    return change
+
+
+def test_the_merging_tables_say_how_many_runs_have_a_count(tmp_path):
+    pair = "smol-nagle over smol-base"
+    o = both_files(tmp_path)
+    for point in ("ladder4", "burst-common"):
+        assert "| 20 of 20 / 20 of 20; 20 of 20 / 20 of 20 |" in merging(o, pair, point), o
+    assert "timed out" not in o and "fewer runs than" not in o, o
+    # The rule for "shown" stays (A20, point 6), so 5 runs are enough for it, and the line says that it rests on 5 and why.
+    for trial, cells in (("smol-base", "20 of 20 / 5 of 20 (15 timed out)"), ("smol-nagle", "5 of 20 (15 timed out) / 20 of 20")):
+        for point, word in (("ladder4", "shown"), ("burst-common", "shown in bursts")):
+            o = both_files(tmp_path, change=timed_out(trial, point, 15))
+            ln = merging(o, pair, point)
+            assert f"| {cells}; {cells} |" in ln and ln.endswith(f"| {word}: fewer segments on both hosts, on fewer runs than the 20 registered |"), ln
+            assert "the runs where the server was furthest behind are not in these medians" in o, o
+            assert "of 20 (" not in merging(o, pair, "ladder1") and "fewer runs than" not in merging(o, pair, "ladder1"), o
+    ln = merging(both_files(tmp_path, change=timed_out("tokio-base", "ladder4", 1)), "tokio-nagle over tokio-base", "ladder4")
+    assert "19 of 20 (1 timed out)" in ln and ln.endswith("| not shown, on fewer runs than the 20 registered |"), ln
+
+
+def test_a_missing_count_has_the_reason_that_the_records_give(tmp_path):
+    """Only a step that timed out is called that; one host short is said for that host."""
+    def change(r, i):
+        if r["trial"] == "smol-base" and i < 3:
+            r["gen_invalid"] = True
+        if r["trial"] == "smol-base" and i == 3:
+            next(p for p in r["points"] if p["name"] == "ladder4").update(data_segs=None, all_segs=None)
+        if r["trial"] == "smol-base" and i in (4, 5):
+            timed_out("smol-base", "ladder4", 20)(r, i)
+    o = run(nagle_file(tmp_path, "h0.jsonl", change=change), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    assert "| 20 of 20 / 14 of 20 (2 timed out, 3 dropped, 1 without a count); 20 of 20 / 20 of 20 |" in merging(o, "smol-nagle over smol-base", "ladder4"), o
+    fewer = {t: f for t, f in NAGLE.items() if t != "smol-nagle"}
+    o = run(nagle_file(tmp_path, "h0.jsonl", fewer), nagle_file(tmp_path, "h1.jsonl"), "--nagle").stdout
+    ln = merging(o, "smol-nagle over smol-base", "ladder4")
+    assert "| 0 of 20 (20 with no record) / 20 of 20; 20 of 20 / 20 of 20 |" in ln and ln.endswith("| not tested |"), ln
+
+
+def test_segments_need_five_runs_with_a_count(tmp_path):
+    pair = "smol-nagle over smol-base"
+    for point in ("ladder4", "burst-common"):
+        ln = merging(both_files(tmp_path, change=timed_out("smol-nagle", point, 16)), pair, point)
+        assert "4 of 20 (16 timed out)" in ln and ln.endswith("| not tested |"), ln
+
+
+def test_merging_compares_the_intervals_and_not_the_medians(tmp_path):
+    """On both hosts the median of the trial is the lower one, and its interval reaches into that of its base."""
+    def change(r, i):
+        for p in r["points"]:
+            if r["trial"] in ("smol-nagle", "smol-base"):
+                p["data_segs"] = (1960 if r["trial"] == "smol-nagle" else 2000) + 20 * (i - 10)
+    o = both_files(tmp_path, change=change)
+    for point, says in (("ladder4", "| not shown |"), ("burst-common", "| not shown in bursts |")):
+        ln = merging(o, "smol-nagle over smol-base", point)
+        spreads = [tuple(map(float, x)) for x in re.findall(r"([\d.]+) \(([\d.]+) to ([\d.]+)\)", ln)]
+        assert len(spreads) == 4, ln
+        for (low, _, end), (high, start, _) in (spreads[:2], spreads[2:]):
+            assert low < high and end > start, ln   # the case is the one named above
+        assert ln.endswith(says), ln
+
+
+def test_nagle_with_19_runs_of_every_trial_has_no_win(tmp_path):
+    """A launch cut short for all trials alike: no trial has more runs than another, so only the registered number shows it."""
+    assert "smol-nagle: win" in claim(both_files(tmp_path), "smol-nagle", "smol-base")
+    o = both_files(tmp_path, change=lambda r, i: r.update(gen_invalid=i == 0))
+    assert "win" not in claim(o, "smol-nagle", "smol-base") and "could not tell" in claim(o, "smol-nagle", "smol-base"), o
+
+
+def test_a_win_needs_the_low_end_above_5_percent(tmp_path):
+    for factor, says in ((1.03, "could not tell"), (1.08, "smol-nagle: small win")):
+        o = both_files(tmp_path, NAGLE | {"smol-nagle": factor})
+        floors = [float(x) for x in re.findall(r"^Floor used: ([\d.]+)$", o, re.M)]
+        assert len(floors) == 2 and max(floors) < 1.02, o   # so the floor does not decide here
+        assert says in claim(o, "smol-nagle", "smol-base"), o
+
+
+def test_a_win_needs_the_low_end_above_the_twin_floor(tmp_path):
+    for twin, says in ((1.15, "could not tell"), (1.0, "smol-nagle: small win")):   # the floor of the noisiest runtime counts for all
+        o = both_files(tmp_path, NAGLE | {"smol-nagle": 1.10, "tokio-twin": twin})
+        assert says in claim(o, "smol-nagle", "smol-base"), o
+
+
+def burst_p99(us, lost=()):
+    def change(r, i):
+        r["points"][-1].update(p99=round(us.get(r["trial"], 50) * 1000), lost=7 if r["trial"] in lost else 0)
+    return change
+
+
+def test_the_p99_at_the_common_burst_stands_beside_every_gain(tmp_path):
+    """A20, point 7: a higher one is named."""
+    o = both_files(tmp_path, change=burst_p99({"smol-nagle": 210}))
+    text = "p99 at burst-common 210.0 us, smol-base 50.0 us: HIGHER"
+    ln = claim(o, "smol-nagle", "smol-base")
+    assert "smol-nagle: win" in ln and f"; host 0: {text}; host 1: {text} |" in ln, ln
+    for host in o.split("# Both hosts")[0].split("# Throughput, host file")[1:]:
+        assert f"smol-nagle ahead; TCP_NODELAY is off in smol-nagle only, see its latency curve; {text} |" in pair_line(host[host.index("Pairs, Holm"):], "smol-nagle", "smol-base"), host
+    # Every gain has it, and one that is not higher says so. Where the second of a pair gains, the figures are named from its side.
+    assert claim(o, "smol-final", "smol-pin").count("p99 at burst-common 50.0 us, smol-pin 50.0 us: not higher") == 2, o
+    o = both_files(tmp_path, NAGLE | {"smol-nagle": 1.0, "glommio-nagle": 2.4}, change=burst_p99({"glommio-nagle": 80}))
+    assert claim(o, "smol-nagle", "glommio-nagle").count("p99 at burst-common 80.0 us, smol-nagle 50.0 us: HIGHER") == 2, o
+    # No gain, nothing to stand beside.
+    assert "could not tell" in claim(o, "smol-pin", "smol-base") and "p99" not in claim(o, "smol-pin", "smol-base"), o
+
+
+def test_the_p99_beside_a_gain_with_lost_requests_or_no_figure(tmp_path):
+    """With requests lost the p99 is a lower bound: enough to say that the gainer's is higher, not that it is not."""
+    line = lambda **how: claim(both_files(tmp_path, **how), "smol-nagle", "smol-base")
+    assert ">= 210.0 us, smol-base 50.0 us: HIGHER" in line(change=burst_p99({"smol-nagle": 210}, ["smol-nagle"]))
+    assert ">= 40.0 us, smol-base 50.0 us: cannot say" in line(change=burst_p99({"smol-nagle": 40}, ["smol-nagle"]))
+    assert "210.0 us, smol-base >= 50.0 us: cannot say" in line(change=burst_p99({"smol-nagle": 210}, ["smol-base"]))
+    assert "40.0 us, smol-base >= 50.0 us: not higher" in line(change=burst_p99({"smol-nagle": 40}, ["smol-base"]))
+    assert "p99 at burst-common no figure, smol-base 50.0 us: HIGHER" in line(change=timed_out("smol-nagle", "burst-common", 20))
+    gone = line(change=lambda r, i: r["points"].pop() if r["trial"] == "smol-base" else None)
+    assert "smol-nagle: win" in gone and "p99 at burst-common 50.0 us, smol-base not measured: cannot say" in gone, gone
+
+
+def test_the_p99_beside_a_gain_says_how_many_runs_it_rests_on(tmp_path):
+    """Only where they are fewer than the 20 registered, for each trial by itself."""
+    def without(trial, runs):
+        return lambda r, i: r["points"].pop() if r["trial"] == trial and i < runs else None
+    line = lambda **how: claim(both_files(tmp_path, **how), "smol-nagle", "smol-base")
+    assert "p99 at burst-common 50.0 us (2 of 20 runs), smol-base 50.0 us: not higher" in line(change=without("smol-nagle", 18))
+    assert "p99 at burst-common 50.0 us, smol-base 50.0 us (19 of 20 runs): not higher" in line(change=without("smol-base", 1))
+    assert "of 20 runs" not in line()
+    # A run whose step timed out has a point, with every request lost: it counts.
+    assert "of 20 runs" not in line(change=timed_out("smol-nagle", "burst-common", 3))
+
+
+def test_the_registered_number_of_runs_is_not_the_largest_count_of_a_trial(tmp_path):
+    """One record too many of smol-pin changes no text about the other trials."""
+    def extra(name, **how):
+        path = nagle_file(tmp_path, name, **how)
+        more = next(r for ln in open(path).read().splitlines() if (r := json.loads(ln))["trial"] == "smol-pin")
+        more["mst1ms"] += 1   # a run of its own: the same record twice is refused
+        with open(path, "a") as f:
+            f.write(json.dumps(more) + "\n")
+        return path
+    o = run(extra("h0.jsonl"), extra("h1.jsonl"), "--nagle").stdout
+    ln = merging(o, "smol-nagle over smol-base", "ladder4")
+    assert "| 20 of 20 / 20 of 20; 20 of 20 / 20 of 20 |" in ln and ln.endswith("| shown: fewer segments on both hosts |"), ln
+    assert "of 21 runs" not in o and "21 registered" not in o, o
+    short = timed_out("smol-base", "ladder4", 1)
+    o = run(extra("h0.jsonl", change=short), extra("h1.jsonl", change=short), "--nagle").stdout
+    assert merging(o, "smol-nagle over smol-base", "ladder4").endswith("on fewer runs than the 20 registered |"), o
+
+
+def test_the_joint_report_has_the_p99_of_each_host(tmp_path):
+    files = [nagle_file(tmp_path, f"h{h}.jsonl", change=burst_p99({"smol-nagle": us})) for h, us in ((0, 210), (1, 40))]
+    ln = claim(run(*files, "--nagle").stdout, "smol-nagle", "smol-base")
+    assert "; host 0: p99 at burst-common 210.0 us, smol-base 50.0 us: HIGHER; host 1: p99 at burst-common 40.0 us, smol-base 50.0 us: not higher |" in ln, ln
+
+
+# ---- A23: stage rounds ----
+ROUNDS = {**{f"{r}-{k}": 1.0 for r in ("tokio", "smol", "monoio", "glommio", "compio") for k in ("base", "twin")},
+          **dict.fromkeys(("tokio-ct", "tokio-workers4", "tokio-ei255", "tokio-gqi127", "smol-threads4", "monoio-legacy", "monoio-sqpoll", "monoio-defer", "monoio-entries4096",
+                           "glommio-preempt1ms", "glommio-spin10", "glommio-spin32", "compio-ei1", "compio-ei512", "compio-ei153"), 1.0),
+          "tokio-ct": 1.3, "compio-ei1": 0.5}
+
+
+def rounds_file(tmp_path, name, factors=ROUNDS, change=lambda r, i: None):
+    """As T0 records: the search and no curve."""
+    return nagle_file(tmp_path, name, factors, change=lambda r, i: (r.update(points=[], knobs={}), change(r, i)))
+
+
+def test_rounds_pairs_are_those_of_the_trials_file_each_over_its_own_base(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1]
+    lines = [ln.split("|")[0] for ln in open(os.path.join(ROOT, "configs", "throughput", "rounds.trials")) if ln[0] not in "#\n"]
+    want = [(t, t.split("-")[0] + "-base") for t in lines if not t.endswith(("-base", "-twin"))]
+    assert len(want) == 15 and sorted(re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)) == sorted(want), both
+    assert "Holm over 15 tests" in o.stdout and "Missing runs" not in o.stdout
+    assert "tokio-ct: win, 1.3" in pair_line(both, "tokio-ct", "tokio-base")
+    assert "compio-base: win, 2.0" in pair_line(both, "compio-ei1", "compio-base")   # the setting is slower
+    assert "could not tell" in pair_line(both, "glommio-spin10", "glommio-base")
+
+
+def test_rounds_prints_nothing_that_needs_a_curve_and_reads_cpu_at_the_best_step(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    for no in ("Curve and ladder", "TCP segments", "Are echoes merged", "burst-common", "c90", "Null server", "not compared"):
+        assert no not in o, no
+    assert "CPU figures at the highest step passed" in o
+    # over 1.25 times the server CPU is scaling here too
+    more = lambda r, i: [s.update(server_cpu_ms=2 * s["server_cpu_ms"]) for s in r["steps"]] if r["trial"] == "tokio-ct" else None
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=more), rounds_file(tmp_path, "h1.jsonl", change=more), "--rounds").stdout
+    assert "scaling, not a speed-up" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def test_rounds_needs_20_runs_and_every_twin(tmp_path):
+    short = lambda r, i: r.update(gen_invalid=r["trial"] == "tokio-ct" and i == 0)
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=short), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+    fewer = {t: f for t, f in ROUNDS.items() if t != "glommio-twin"}
+    o = run(rounds_file(tmp_path, "h0.jsonl", fewer), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def test_rounds_takes_no_other_number_of_runs(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), "--rounds", "--runs", "10")
+    assert o.returncode == 2 and "--runs is for T1" in o.stderr

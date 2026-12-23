@@ -4,11 +4,11 @@
 # ROUND_DIR, TRIALS_FILE, HOST_INDEX, TPUT_STAGE, WORKLOADS, RUNS and SEED. TPUT_STAGE=cal runs both workloads and then the knob tests.
 # Time of a run at most: mst 2 s of probe, 12 steps of 3.5 s, and 2 s of drain on the 8 of them that can fail = 60 s, limit 90 s;
 # full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s. TPUT_STAGE=nagle (A20) is full with one more point, the burst at
-# the second ladder rate = 132 s.
+# the second ladder rate = 132 s. TPUT_STAGE=rounds (A23) is mst, as t0.
 set -euo pipefail
 ladder=""; rates=""; burst=""
-case ${TPUT_STAGE:-} in t0|cal) mode=mst lim=90 ;; t1|nagle) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1 or nagle" >&2; exit 64 ;; esac
-case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+case ${TPUT_STAGE:-} in t0|cal|rounds) mode=mst lim=90 ;; t1|nagle) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle or rounds" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
 eval "$(scripts/round2_pick_cpus.sh)"
 gen=""
 IFS=, read -ra pins <<< "$PIN"

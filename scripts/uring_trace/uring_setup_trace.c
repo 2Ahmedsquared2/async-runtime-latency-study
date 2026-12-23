@@ -2,7 +2,7 @@
 // The io-uring crate (no direct-syscall feature) calls libc::syscall, so this sees monoio's and compio's rings.
 // Fault injection (tests only): URING_FAULT_SETUP=<errno> / URING_FAULT_REGISTER=<errno> make that
 // syscall fail with that errno without entering the kernel.
-// Output: one line per setup on stderr: "URING_SETUP flags=0x.. sq_thread_idle=.. ret=..".
+// Output: one line per setup on stderr: "URING_SETUP flags=0x.. sq_thread_idle=.. sq_entries=.. ret=..".
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -22,7 +22,7 @@ long syscall(long n, ...) {
     long r = real(n, a[0], a[1], a[2], a[3], a[4], a[5]);
     if (n == SYS_io_uring_setup) {
         struct io_uring_params *p = (struct io_uring_params *)a[1];
-        fprintf(stderr, "URING_SETUP flags=0x%x sq_thread_idle=%u ret=%ld\n", p->flags, p->sq_thread_idle, r);
+        fprintf(stderr, "URING_SETUP flags=0x%x sq_thread_idle=%u sq_entries=%u ret=%ld\n", p->flags, p->sq_thread_idle, p->sq_entries, r);
     }
     return r;
 }
