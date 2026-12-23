@@ -16,6 +16,7 @@ pub mod replay;
 #[cfg(feature = "rt2")]
 pub mod rt2;
 pub mod tpc;
+pub mod tput;
 pub mod tuned_config;
 pub mod tuned_rt;
 pub mod uring_fixed;

@@ -1,0 +1,312 @@
+//! MST search against a simulated queue: no socket. wrk2-style corrected latency.
+use async_runtime_latency::tput::search::{search, try_search, Mode, StepAsk, StepObs};
+use async_runtime_latency::tput::{Phase, SearchOutcome};
+use std::time::Duration;
+
+const MS: u64 = 1_000_000;
+const CAPACITY: f64 = 100_000.0;
+const PROBE: f64 = 110_000.0; // closed-loop seed; the first range step is 1.2 * probe
+
+fn pass_obs(rate: f64) -> StepObs {
+    StepObs {
+        achieved: rate,
+        corrected_p50: 20_000,
+        corrected_p75: 30_000,
+        corrected_p99: 200_000,
+        corrected_p999: 400_000,
+        samples: 50_000,
+        ops: 90_000,
+        uncorrected_p99: 180_000,
+        lag_p99: 10_000,
+        lost: 0,
+        valid: true,
+        server_cpu_ms: 3_000,
+        gen_cpu_ms: 1_000,
+        blocked_ms: 7,
+        recv_busy: 0.3,
+        histogram: "HIST".into(),
+        uncorrected_histogram: "RAW".into(),
+    }
+}
+
+/// Offered at or below `cap` is served in full with p99 under 1 ms; above it the queue
+/// saturates: achieved sticks at `cap` and corrected p99 goes over 1 ms.
+fn queue(cap: f64) -> impl FnMut(&StepAsk) -> StepObs {
+    move |ask| {
+        if ask.rate <= cap {
+            pass_obs(ask.rate)
+        } else {
+            let mut o = pass_obs(cap);
+            o.corrected_p99 = 5 * MS;
+            o
+        }
+    }
+}
+
+#[test]
+fn simulated_queue_capacity_is_found_within_two_percent() {
+    let out = search(Mode::Mst, &[], PROBE, queue(CAPACITY));
+    assert_eq!(out.closed_ops_s, PROBE);
+    assert!(
+        (out.mst1ms - CAPACITY).abs() / CAPACITY <= 0.02,
+        "mst {} vs capacity {CAPACITY}",
+        out.mst1ms
+    );
+    assert_eq!(phases(&out), (1, 7), "A14: one range step that fails, then the 7-step bisection");
+    assert!(out.points.is_empty(), "mst mode runs no curve");
+    assert_eq!(out.dropped, 0);
+    assert!(!out.gen_invalid);
+    assert!(!out.mst_capped);
+}
+
+#[test]
+fn a_search_where_every_step_passes_says_so() {
+    // The server is faster than the last range step: what the search returns is the end of its range.
+    let out = search(Mode::Mst, &[], PROBE, queue(10.0 * PROBE));
+    assert!(out.steps.iter().all(|s| s.passed));
+    assert!(out.mst_capped);
+    assert!(!out.gen_limited);
+    assert_eq!(phases(&out), (5, 0), "nothing to bisect");
+    for (s, times) in out.steps.iter().zip([1.2, 1.8, 2.7, 4.05, 6.075]) {
+        assert!((s.offered_rate / PROBE - times).abs() < 1e-9, "{} times the probe", s.offered_rate / PROBE);
+    }
+    assert_eq!(out.mst1ms, out.steps[4].offered_rate);
+}
+
+/// Range steps and bisection steps; the range steps come first.
+fn phases(out: &SearchOutcome) -> (usize, usize) {
+    let range = out.steps.iter().take_while(|s| s.phase == Phase::Range).count();
+    assert!(out.steps[range..].iter().all(|s| s.phase == Phase::Bisect));
+    (range, out.steps.len() - range)
+}
+
+#[test]
+fn a_capacity_from_half_to_five_times_the_probe_is_found_within_two_percent() {
+    for (times, range) in [(0.5, 1), (1.1, 1), (2.0, 3), (5.0, 5)] {
+        let out = search(Mode::Mst, &[], PROBE, queue(times * PROBE));
+        assert!((out.mst1ms / PROBE / times - 1.0).abs() <= 0.02, "capacity {times} probes, found {}", out.mst1ms / PROBE);
+        assert_eq!(phases(&out), (range, 7), "capacity {times} probes");
+        assert!(!out.mst_capped && !out.gen_limited);
+        // Seven halvings of the gap between the last range step that passed (or 0) and the first that did not.
+        let top = out.steps[range - 1].offered_rate;
+        let bottom = if range > 1 { out.steps[range - 2].offered_rate } else { 0.0 };
+        assert!(times * PROBE - out.mst1ms <= (top - bottom) / 128.0 + 1e-6);
+    }
+}
+
+/// A generator that is late above `reach`, in front of a server that takes `cap`.
+fn late_above(reach: f64, cap: f64) -> impl FnMut(&StepAsk) -> StepObs {
+    move |ask| {
+        let mut o = queue(cap)(ask);
+        if ask.rate > reach {
+            o.valid = false;
+            o.lag_p99 = 80_000;
+        }
+        o
+    }
+}
+
+#[test]
+fn a_sender_that_runs_out_first_marks_the_run_generator_limited() {
+    let out = search(Mode::Mst, &[], PROBE, late_above(1.5 * PROBE, 3.0 * PROBE));
+    assert!(out.gen_limited && !out.mst_capped);
+    assert!((out.mst1ms / PROBE / 1.5 - 1.0).abs() <= 0.02, "a lower bound at the generator's reach: {}", out.mst1ms / PROBE);
+    assert_eq!((out.dropped, out.gen_invalid), (0, false), "A14: a search step does not void the run");
+    assert!(out.steps.iter().all(|s| s.valid == s.passed), "the late steps are still written down as invalid");
+    // The lag figure alone is enough.
+    let out = search(Mode::Mst, &[], PROBE, |ask| {
+        let mut o = pass_obs(ask.rate);
+        o.lag_p99 = if ask.rate > PROBE { 50_001 } else { 50_000 };
+        o
+    });
+    assert!(out.gen_limited && out.mst1ms <= PROBE);
+}
+
+#[test]
+fn a_receiver_that_runs_out_first_marks_the_run_generator_limited() {
+    let busy_above = |cap: f64, busy: f64| move |ask: &StepAsk| {
+        let mut o = queue(cap)(ask);
+        o.recv_busy = if ask.rate > 1.5 * PROBE { busy } else { 0.5 };
+        o
+    };
+    let out = search(Mode::Mst, &[], PROBE, busy_above(3.0 * PROBE, 0.81));
+    assert!(out.gen_limited && !out.mst_capped);
+    assert!((out.mst1ms / PROBE / 3.0 - 1.0).abs() <= 0.02, "A14 point 5: a step that meets the rules passes, however busy the receiver: {}", out.mst1ms / PROBE);
+    assert_eq!((out.dropped, out.gen_invalid), (0, false));
+    assert!(out.steps.iter().all(|s| s.valid), "valid is about lag only");
+    assert!(out.steps.iter().any(|s| s.passed && s.recv_busy == 0.81));
+    // At exactly 80% the receiver is not the limit.
+    let out = search(Mode::Mst, &[], PROBE, busy_above(3.0 * PROBE, 0.80));
+    assert!(!out.gen_limited && (out.mst1ms / PROBE / 3.0 - 1.0).abs() <= 0.02);
+}
+
+#[test]
+fn an_invalid_high_step_above_valid_failures_is_not_generator_limited() {
+    let out = search(Mode::Mst, &[], PROBE, late_above(1.1 * PROBE, 0.5 * PROBE));
+    assert!(!out.steps[0].valid, "the first step is past the generator's reach");
+    assert!(!out.gen_limited, "the lowest rate that did not pass is the server's own failure");
+    assert_eq!((out.dropped, out.gen_invalid), (0, false));
+    assert!((out.mst1ms / PROBE / 0.5 - 1.0).abs() <= 0.02);
+}
+
+#[test]
+fn a_lag_hiccup_never_raises_the_result() {
+    for times in [0.5, 1.1, 2.0, 5.0, 10.0] {
+        let clean = search(Mode::Mst, &[], PROBE, queue(times * PROBE));
+        for k in 0..clean.steps.len() {
+            let mut n = 0;
+            let out = search(Mode::Mst, &[], PROBE, |ask| {
+                let mut o = queue(times * PROBE)(ask);
+                if n == k {
+                    o.valid = false;
+                    o.lag_p99 = 80_000;
+                }
+                n += 1;
+                o
+            });
+            assert!(out.mst1ms <= clean.mst1ms, "capacity {times}, hiccup at step {k}: {} above {}", out.mst1ms, clean.mst1ms);
+            assert!(!out.steps[k].passed && !out.mst_capped);
+            // Where the hiccup did lower the result, the run says that it is a lower bound.
+            assert!(out.mst1ms == clean.mst1ms || out.gen_limited, "capacity {times}, hiccup at step {k}");
+        }
+    }
+}
+
+/// Whether a step with this observation passes: the first step gets it, all others pass.
+fn first_step_passes(change: impl Fn(&mut StepObs)) -> bool {
+    let mut n = 0;
+    let out = search(Mode::Mst, &[], PROBE, |ask| {
+        let mut o = pass_obs(ask.rate);
+        if n == 0 {
+            change(&mut o);
+        }
+        n += 1;
+        o
+    });
+    assert_eq!(out.steps[0].blocked_ms, 7, "the blocked time is written down");
+    out.steps[0].passed
+}
+
+#[test]
+fn each_pass_rule_decides_on_its_own_at_its_limit() {
+    let offered = 1.2 * PROBE;
+    assert!(first_step_passes(|o| o.corrected_p99 = MS));
+    assert!(!first_step_passes(|o| o.corrected_p99 = MS + 1));
+    assert!(first_step_passes(|o| o.achieved = 0.99 * offered + 1.0));
+    assert!(!first_step_passes(|o| o.achieved = 0.99 * offered - 1.0));
+    assert!(!first_step_passes(|o| o.lost = 1));
+    assert!(first_step_passes(|o| o.lag_p99 = 50_000));
+    assert!(!first_step_passes(|o| o.lag_p99 = 50_001));
+}
+
+#[test]
+fn a_step_error_ends_the_search() {
+    let mut n = 0;
+    let out = try_search(Mode::Full, &[1, 2, 3, 4], PROBE, |ask| {
+        n += 1;
+        if n == 3 { Err("connection reset") } else { Ok(queue(CAPACITY)(ask)) }
+    });
+    assert_eq!(out.unwrap_err(), "connection reset");
+    assert_eq!(n, 3, "no step runs after an error");
+}
+
+#[test]
+fn a_failing_step_never_raises_the_lower_bound() {
+    let mut lo = 0.0f64;
+    let out = search(Mode::Mst, &[], PROBE, |ask| {
+        let obs = queue(CAPACITY)(ask);
+        let passed = obs.achieved >= 0.99 * ask.rate
+            && obs.corrected_p99 <= MS
+            && obs.lost == 0
+            && obs.valid
+            && obs.lag_p99 <= 50_000;
+        if passed {
+            lo = lo.max(ask.rate);
+        }
+        obs
+    });
+    for s in &out.steps {
+        if !s.passed {
+            assert!(
+                out.mst1ms < s.offered_rate,
+                "fail at {} raised or kept MST at {}",
+                s.offered_rate,
+                out.mst1ms
+            );
+        }
+    }
+    assert!(out.mst1ms <= lo + 1e-6, "MST {} above last pass {lo}", out.mst1ms);
+}
+
+#[test]
+fn an_invalid_curve_or_ladder_point_drops_the_run() {
+    let ladder = [10_000, 20_000, 30_000, 40_000];
+    for bad in 0..10 {
+        let mut n = 0;
+        let out = search(Mode::Full, &ladder, PROBE, |ask| {
+            let mut o = queue(CAPACITY)(ask);
+            if ask.measure == Duration::from_secs(4) {
+                if n == bad {
+                    o.valid = false;
+                    o.lag_p99 = 80_000;
+                }
+                n += 1;
+            }
+            o
+        });
+        assert_eq!((out.dropped, out.gen_invalid), (1, true), "point {bad}");
+        assert!(!out.points[bad].valid);
+        assert!(!out.gen_limited, "that is about the search");
+    }
+}
+
+#[test]
+fn mst_mode_runs_no_curve() {
+    let mut curve_asks = 0u32;
+    let out = search(Mode::Mst, &[1, 2, 3, 4], PROBE, |ask| {
+        if ask.measure == Duration::from_secs(4) {
+            curve_asks += 1;
+        }
+        queue(CAPACITY)(ask)
+    });
+    assert_eq!(curve_asks, 0);
+    assert!(out.points.is_empty());
+}
+
+#[test]
+fn full_mode_walks_the_curve_and_the_ladder() {
+    let ladder = [10_000, 20_000, 30_000, 40_000];
+    let mut names = Vec::new();
+    let out = search(Mode::Full, &ladder, PROBE, |ask| {
+        names.push((ask.rate, ask.measure, ask.burst_window));
+        let mut o = queue(CAPACITY)(ask);
+        o.samples = if ask.rate >= 30_000.0 { 120_000 } else { 4_000 };
+        o
+    });
+    assert_eq!(phases(&out), (1, 7));
+    let point_names: Vec<&str> = out.points.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        point_names,
+        ["idle", "c25", "c50", "c75", "c90", "burst", "ladder1", "ladder2", "ladder3", "ladder4"]
+    );
+    let idle = &out.points[0];
+    assert_eq!(idle.offered, 1_000.0);
+    assert!(idle.p999.is_none(), "p99.9 only above 100,000 samples");
+    let burst = out.points.iter().find(|p| p.name == "burst").unwrap();
+    assert!((burst.offered - 0.5 * out.mst1ms).abs() < 1.0);
+    assert!(out.points.iter().any(|p| p.p999.is_some()), "p99.9 above 100,000 samples");
+    for p in &out.points {
+        // 90,000 echoes over 3,000 ms of server CPU, both over the whole step.
+        assert_eq!(p.ops_per_cpu_s, 30_000.0);
+        assert_eq!(p.histogram, "HIST");
+        assert_eq!(p.uncorrected_histogram, "RAW");
+    }
+    for s in &out.steps {
+        assert_eq!((s.server_cpu_ms, s.gen_cpu_ms, s.ops_per_cpu_s), (3_000, 1_000, 30_000.0));
+    }
+    // One range step and 7 bisection steps of 3 s, plus 10 curve points of 4 s.
+    assert_eq!(names.iter().filter(|(_, m, _)| *m == Duration::from_secs(3)).count(), 8);
+    assert_eq!(names.iter().filter(|(_, m, _)| *m == Duration::from_secs(4)).count(), 10);
+    let burst_ask = names.iter().find(|(_, m, b)| *m == Duration::from_secs(4) && b.is_some());
+    assert_eq!(burst_ask.unwrap().2, Some(Duration::from_millis(10)));
+}

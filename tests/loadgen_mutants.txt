@@ -104,3 +104,65 @@ let l = ns(reached).saturating_sub(ns(due)).saturating_sub(blocked); // also tri
     if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy })); }
     if !errs.is_empty() { return Err(errs.remove(0)); }
 #
+# The next ones apply to the search.
+# in: src/tput/search.rs, --test tput_search
+#
+# M26 the range stops after one step, as before A14
+# fails: a_capacity_from_half_to_five_times_the_probe_is_found_within_two_percent
+const RANGE_STEPS: usize = 5;
+const RANGE_STEPS: usize = 1;
+#
+# M27 the bisection starts at 0 and not at the highest range step that passed
+# fails: a_capacity_from_half_to_five_times_the_probe_is_found_within_two_percent
+        lo = rate;
+        lo = if top.is_none() && rate > 6.0 * closed_ops_s { rate } else { 0.0 };
+#
+# M28 late senders no longer mark the run
+# fails: a_sender_that_runs_out_first_marks_the_run_generator_limited
+    !lag_valid(obs) || obs.recv_busy > RECV_BUSY_LIMIT
+    obs.recv_busy > RECV_BUSY_LIMIT
+#
+# M29 a busy receiver is not looked at
+# fails: a_receiver_that_runs_out_first_marks_the_run_generator_limited
+    !lag_valid(obs) || obs.recv_busy > RECV_BUSY_LIMIT
+    !lag_valid(obs)
+#
+# M34 a busy receiver alone fails a step that meets the rules
+# fails: a_receiver_that_runs_out_first_marks_the_run_generator_limited
+    lag_valid(obs)
+    !gen_short(obs)
+#
+# M30 any step past the generator's reach marks the run, not only the lowest that did not pass
+# fails: an_invalid_high_step_above_valid_failures_is_not_generator_limited
+            *gen_limited = gen_short(&obs);
+            *gen_limited |= gen_short(&obs);
+#
+# M31 a late step counts as passed: a hiccup raises the result
+# fails: a_lag_hiccup_never_raises_the_result
+        let passed = step_passed(&ask, &obs);
+        let passed = step_passed(&ask, &obs) || !lag_valid(&obs);
+#
+# M32 a late curve or ladder point no longer drops the run
+# fails: an_invalid_curve_or_ladder_point_drops_the_run
+        *dropped += 1;
+        *dropped += 0;
+#
+# M33 a run whose range steps all passed is not marked capped
+# fails: a_search_where_every_step_passes_says_so
+    let mst_capped = top.is_none();
+    let mst_capped = false;
+#
+# M35 a step that lost requests passes
+# fails: each_pass_rule_decides_on_its_own_at_its_limit
+        && obs.lost == 0
+        && obs.lost < u64::MAX
+#
+# M36 the achieved rate is not looked at
+# fails: each_pass_rule_decides_on_its_own_at_its_limit
+        && obs.achieved >= 0.99 * ask.rate
+        && (obs.achieved >= 0.99 * ask.rate || ask.rate > 0.0)
+#
+# M37 the p99 limit is twice as high
+# fails: each_pass_rule_decides_on_its_own_at_its_limit
+const P99_LIMIT_NS: u64 = 1_000_000;
+const P99_LIMIT_NS: u64 = 2_000_000;
