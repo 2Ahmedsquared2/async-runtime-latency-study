@@ -1119,6 +1119,42 @@ def test_the_p99_beside_a_gain_with_lost_requests_or_no_figure(tmp_path):
     assert "smol-nagle: win" in gone and "p99 at burst-common 50.0 us, smol-base not measured: cannot say" in gone, gone
 
 
+def test_the_p99_beside_a_gain_says_how_many_runs_it_rests_on(tmp_path):
+    """Only where they are fewer than the 20 registered, for each trial by itself."""
+    def without(trial, runs):
+        return lambda r, i: r["points"].pop() if r["trial"] == trial and i < runs else None
+    line = lambda **how: claim(both_files(tmp_path, **how), "smol-nagle", "smol-base")
+    assert "p99 at burst-common 50.0 us (2 of 20 runs), smol-base 50.0 us: not higher" in line(change=without("smol-nagle", 18))
+    assert "p99 at burst-common 50.0 us, smol-base 50.0 us (19 of 20 runs): not higher" in line(change=without("smol-base", 1))
+    assert "of 20 runs" not in line()
+    # A run whose step timed out has a point, with every request lost: it counts.
+    assert "of 20 runs" not in line(change=timed_out("smol-nagle", "burst-common", 3))
+
+
+def test_the_registered_number_of_runs_is_not_the_largest_count_of_a_trial(tmp_path):
+    """One record too many of smol-pin changes no text about the other trials."""
+    def extra(name, **how):
+        path = nagle_file(tmp_path, name, **how)
+        more = next(r for ln in open(path).read().splitlines() if (r := json.loads(ln))["trial"] == "smol-pin")
+        more["mst1ms"] += 1   # a run of its own: the same record twice is refused
+        with open(path, "a") as f:
+            f.write(json.dumps(more) + "\n")
+        return path
+    o = run(extra("h0.jsonl"), extra("h1.jsonl"), "--nagle").stdout
+    ln = merging(o, "smol-nagle over smol-base", "ladder4")
+    assert "| 20 of 20 / 20 of 20; 20 of 20 / 20 of 20 |" in ln and ln.endswith("| shown: fewer segments on both hosts |"), ln
+    assert "of 21 runs" not in o and "21 registered" not in o, o
+    short = timed_out("smol-base", "ladder4", 1)
+    o = run(extra("h0.jsonl", change=short), extra("h1.jsonl", change=short), "--nagle").stdout
+    assert merging(o, "smol-nagle over smol-base", "ladder4").endswith("on fewer runs than the 20 registered |"), o
+
+
+def test_the_joint_report_has_the_p99_of_each_host(tmp_path):
+    files = [nagle_file(tmp_path, f"h{h}.jsonl", change=burst_p99({"smol-nagle": us})) for h, us in ((0, 210), (1, 40))]
+    ln = claim(run(*files, "--nagle").stdout, "smol-nagle", "smol-base")
+    assert "; host 0: p99 at burst-common 210.0 us, smol-base 50.0 us: HIGHER; host 1: p99 at burst-common 40.0 us, smol-base 50.0 us: not higher |" in ln, ln
+
+
 # ---- A23: stage rounds ----
 ROUNDS = {**{f"{r}-{k}": 1.0 for r in ("tokio", "smol", "monoio", "glommio", "compio") for k in ("base", "twin")},
           **dict.fromkeys(("tokio-ct", "tokio-workers4", "tokio-ei255", "tokio-gqi127", "smol-threads4", "monoio-legacy", "monoio-sqpoll", "monoio-defer", "monoio-entries4096",

@@ -206,6 +206,7 @@ class Cell:
             else:
                 self.runs[t].append(r)
         self.mst = {t: sorted(float(r["mst1ms"]) for r in rs) for t, rs in self.runs.items()}
+        self.registered = runs
         self.need = max(runs, *map(len, self.runs.values()), 0)   # usable runs a side for a win
         # Dropped runs count here: a run that is both limited and dropped must not leave a better claim than one that is only limited.
         self.limited = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and r[field]))}
@@ -287,12 +288,13 @@ class Cell:
         n, rs = len(self.segments(trial, point)), self.runs.get(trial, [])
         late = sum(1 for p in (self.points(trial).get(point, []) if rs else []) if not p["achieved"] and p.get("data_segs") is None)
         dropped = self.bad.get(trial, 0)
-        why = {"timed out": late, "dropped": dropped, "without a count": len(rs) - n - late, "with no record": self.need - len(rs) - dropped}
+        why = {"timed out": late, "dropped": dropped, "without a count": len(rs) - n - late, "with no record": self.registered - len(rs) - dropped}
         short = ", ".join(f"{k} {text}" for text, k in why.items() if k > 0)
-        return f"{n} of {self.need}" + (f" ({short})" if short else "")
+        return f"{n} of {self.registered}" + (f" ({short})" if short else "")
 
     def burst_p99(self, who, other):
-        """A20, point 7: the p99 at burst-common of the trial that gains, beside that of the other one. Medians as printed in the curve table, no test."""
+        """A20, point 7: the p99 at burst-common of the trial that gains, beside that of the other one. Medians as printed in the curve table, no test.
+        The number of runs behind a figure is named when it is under the registered one."""
         a, b = (self.points(t).get("burst-common") for t in (who, other))
         x, y = (latency(ps, "p99") if ps else "not measured" for ps in (a, b))
         # (lowest value it can have, whether it can be higher). Lost requests make a median a lower bound; "no figure" is above any latency.
@@ -303,7 +305,8 @@ class Cell:
             (u, u_open), (v, v_open) = value(x), value(y)
             says = "cannot say" if (v_open if u > v else u_open) else "HIGHER" if u > v else "not higher"
         unit = lambda s: s if s in ("no figure", "not measured") else f"{s} us"
-        return f"p99 at burst-common {unit(x)}, {other} {unit(y)}: {says}"
+        few = lambda ps: f" ({len(ps)} of {self.registered} runs)" if ps and len(ps) < self.registered else ""
+        return f"p99 at burst-common {unit(x)}{few(a)}, {other} {unit(y)}{few(b)}: {says}"
 
     def pairs(self):
         if self.fixed:
@@ -503,8 +506,8 @@ def print_merging(c0, c1):
                     says = "not tested"
                 else:
                     says = f"shown{where}: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else f"not shown{where}"
-                    if any(len(c.segments(t, name)) < c.need for c in (c0, c1) for t in (a, b)):
-                        says += f", on fewer runs than the {max(c0.need, c1.need)} registered"
+                    if any(len(c.segments(t, name)) < c.registered for c in (c0, c1) for t in (a, b)):
+                        says += f", on fewer runs than the {c0.registered} registered"
                 runs = "; ".join(f"{c.counted(a, name)} / {c.counted(b, name)}" for c in (c0, c1))
                 late = late or "timed out" in runs
                 print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {runs} | {says} |")
