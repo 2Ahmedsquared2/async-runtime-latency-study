@@ -590,6 +590,92 @@ is latency, throughput is a secondary section, and the parts cut here are the on
 Kept as A12 wrote them: 10 runs in T1, the 7-step search, the step lengths, the 1 ms bound, the twins, both hosts, the generator lag rule
 and the null-server headroom rule. The budget stays inside A12's ($30 per launch, $100 in all).
 
+## Amendment A14: the throughput search and its generator, changed before T0 (2026-12-22, written before any throughput run on a benchmark host)
+Why: the finished code was tried on a laptop (Docker, arm64), once per T0 trial and a few times with a wider range. Those numbers are not
+results and are used nowhere. They showed that T0 as written would mostly measure the load generator:
+- The search ended at 1.2 times the closed-loop probe (a number of the plan, never registered in A12). 11 of 12 usable runs passed all
+  seven steps, so their MST1ms was only a lower bound.
+- With a range of 4 times the probe, each of the 8 runs looked at had a step whose generator lag was over 50 us, and A12 drops such a run.
+- The null server was not near twice the runtimes. It makes the same kernel calls per message as they do, so on one core it may never be.
+
+What changes, for T0 and T1 of wave 1. Everything A12 and A13 say that is not named here stays: the workloads, 64 connections, the 7-step
+bisection, the step lengths, the 1 ms bound, the 99% and nothing-lost rules, the 50 us lag limit, the twins, 5 and 10 runs, both hosts, the
+tests, the 1.05 bar and the twin floor.
+
+1. **Search range.** The first step offers 1.2 times the probe. While a step passes, the next offers 1.5 times more, at most four times.
+   The first step that does not pass is the top of the range and the highest that passed (or 0) is the bottom; the seven steps then bisect
+   between them. If all of these first steps pass, the run is marked capped, as before.
+2. **A step beyond the generator's reach ends the range, it does not void the run.** In the search, a step with lag p99 over 50 us counts as
+   not passed. If the lowest rate that did not pass is such a step, the run is marked `gen_limited`: its MST1ms is a lower bound. A capped or
+   generator-limited run is printed and counted and can support no win, no twin floor and no ladder. On the curve and the ladder points of T1
+   an invalid step still drops the run, as in A12.
+3. **More generator threads.** The connections are split between several sender threads, each on its own core and each keeping the same fixed
+   schedule for its own connections; the receivers get the remaining generator cores. The lag rule reads the lag of all senders together.
+4. **Host.** c7i.4xlarge instead of c7i.2xlarge for T0 and T1: 8 physical cores, one for housekeeping, one for the server, six for the
+   generator (three senders, three receivers), one hyperthread per core. The server still has one core.
+5. **The null server no longer voids a workload.** A12 used "at least twice the fastest runtime" to show that the generator is not the limit.
+   Each run now shows it directly, at the lowest rate that did not pass: the senders were on time (point 2), and no receiver thread was busy for more
+   than 80% of the step. A run where a receiver was busier is marked `gen_limited` too. The null server still runs and its MST1ms is printed
+   beside the others, as what a loop with no runtime reaches on that core. It reads and writes one message at a time, as the runtimes do.
+6. **Calibration first, `TPUT_STAGE=cal`.** One c7i.4xlarge host, one run of each T0 trial on both workloads. It passes when, on both
+   workloads, the null server's run and at least four of the five runtimes' base runs are neither capped nor generator-limited, and have an
+   MST1ms above 0 (at 0 no rate passed, so nothing was measured). If it does not
+   pass, T0 is not launched and this file is changed first. Its numbers are printed, make no claim and set nothing: not the ladder, not the floor.
+7. **Two readings of A12.** (a) A step in which the sender was still blocked on a full socket when
+   the drain time ended is a failed step, not an invalid one: the server was behind, and dropping the run would hide a server's worst runs.
+   (b) A pair with a capped or generator-limited run on either side reads "could not tell"; the rest of the workload stands.
+
+8. **Budget per launch**, checked by the launcher: $0.55 for the calibration, $1.50 for each T0 launch, $10 for T1 as before.
+
+Ahmed approved the calibration and T0 on 2026-12-22. T1 is not approved. Points 5 and 7 were proposed by the project lead agent and accepted by the coordinating
+agent on 2026-12-22, on Ahmed's instruction to go on without waiting while he was away. He has not read or reviewed them yet. The reasons:
+- Point 5: A12's factor of two was a stand-in for "the generator is not the limit". The null server makes the same kernel calls per message as the
+  runtimes, so on one core it can miss that factor with a perfect generator. Lag and receiver load look at the generator itself.
+- Point 7 (a): the other reading would drop exactly the runs in which a server did worst.
+- Point 7 (b): a lower bound says nothing false about the other pairs. For the twin floor the strict reading stays (see below), because a floor
+  without the excluded pair could be too low, and that could create a win.
+If Ahmed rules otherwise after T0, the ruling and its date are added here, and the T0 numbers are reported under both rules.
+
+Printed beside the numbers and said before the data:
+- Server CPU time is the time the server's core was not idle, in steps of 10 ms, because the
+busy columns of /proc/stat are sampled at the clock tick and an evenly spaced load can fall between the ticks.
+- The achieved rate is short by
+about the median latency over the measured span (echoes of the last requests arrive after it): under 0.04% at 1 ms and 3 s.
+- A sender that waited on a full socket has to catch up afterwards, and the catch-up counts as lag (A12). So a slow server can end a search as
+  `gen_limited`. That can only lower a result, never raise it. Each step records how long the senders were blocked, and the calibration prints it at the
+  lowest step that did not pass. If blocking decides runs there, the lag rule is amended before T0.
+- One capped or generator-limited run of any base or twin leaves that workload without a twin floor on that host, and so without a claim there.
+- smol's final sets TCP_NODELAY off. With an open loop several echoes can be under way on one connection, so the kernel may merge or delay them,
+  which could not happen in the closed-loop echo64 it was chosen on. It is the registered final and stays.
+
+## Amendment A15: a round 4 for tokio and smol, decided by Ahmed on 2026-12-22, written after the comparison was read
+Ahmed wants the same number of search rounds for every runtime. monoio, compio and glommio had four. tokio and smol had three: A9 planned a
+round 4 for both, and its rule S4 then gave no trial, because the best setup of each holds nothing that has a neighbour.
+
+- **What was known.** The comparison (run art2-rcmp-1797662893-4931) and A10 launch 1, which tested tokio and smol, had both been read when
+  this was written. So round 4 is exploratory. It makes no claim, changes no final of the comparison and is never merged with its data. A better setup
+  found here could only enter a new comparison with its own registration.
+- **Trials, by one rule for both.** The runtime's base; its best setup of round 3; and that best setup plus each of the other two settings
+  that round 3 tested, one at a time. That is every pair of the best with a round-3 candidate, so nothing is picked by hand.
+  - tokio: `tokio-base`, `tokio-workers1`, workers1 with `thread_keep_alive_ms` 100, workers1 with `global_queue_interval` 127.
+  - smol: `smol-base`, `smol-pin3-nodelayoff`, that with `ARL_SMOL_RCVBUF` 16384, that with `ARL_SMOL_SNDBUF` 16384.
+- **Run.** As the A9 rounds: one ROUND=next launch, 2 c7i.2xlarge hosts, 10 runs, spawn wake timer1ms echo64, TRIAL_GRACE_S=15, one unpinned
+  phase, contrasts against the runtime's base in the same run, scored with the functions of scripts/finetune_trials.py. CPU time is printed
+  beside every contrast.
+- **What is still not equal, and is printed with the rounds.** The number of trials per round differs, because the runtimes have different
+  settings. Some search rounds were unpinned only. The comparison measured every final both ways.
+- **Said before the data.** None of the four added settings moved its runtime beyond the A/A floor in round 1, so no gain is expected.
+
+## Amendment A16: A10 pauses after round A (2026-12-22, written after A10 launch 1 was read and before launch 2 runs)
+Decided by the project lead agent on 2026-12-22, on Ahmed's instruction to go on without waiting while he was away. He has not read or reviewed it yet.
+- **What changes.** A10 pauses when launch 2 (compio, monoio, glommio) is done. Every runtime has then had round A, and no runtime has had more. Rounds B
+  to D and cmp2 are not run for now. They stay registered as written and start again only when Ahmed says so.
+- **The article does not wait for cmp2.** That was a default set on Ahmed's behalf (A10), not his decision.
+- **What A10 may say.** Nothing more than before: round A is exploratory, one lever at a time on two hosts. It makes no claim, changes no final, and no
+  runtime is called tuned to its limit because of it. The latency claims come from cmp alone.
+- **Why.** Rounds B to D and cmp2 are not approved and would cost several times the approved budget. Stopping at the same round for every
+  runtime keeps the search equal. Launch 1 had been read when this was written. It cannot favour a runtime, because the rule is the same for all five.
+
 ## Commands (after the yes for each; the aws agent sets region, profile and bucket)
 The trials file and the decisions list of a round are written by a script, then committed and pushed, then launched:
 
