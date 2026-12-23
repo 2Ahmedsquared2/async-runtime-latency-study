@@ -27,6 +27,10 @@ compio = { version = "0.13", features = ["time"] }
 libc = "0.2"
 io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
+# For the feature `rt2-net` only. All three were in Cargo.lock before, through tokio-tungstenite.
+httparse = { version = "1", optional = true }
+sha1 = { version = "0.10", optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 # Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
@@ -45,3 +49,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 mimalloc = ["dep:mimalloc"]
 mini-knob = []
 rt2 = []
+# TLS, WebSocket and HTTPS on top of `rt2`. Apart from it, so that the measured `rt2` binary stays as it is.
+rt2-net = ["rt2", "dep:httparse", "dep:sha1", "dep:webpki-roots"]

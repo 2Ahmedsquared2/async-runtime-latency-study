@@ -151,6 +151,7 @@ dependencies = [
  "glommio",
  "hdrhistogram",
  "hmac",
+ "httparse",
  "io-uring 0.6.4",
  "libc",
  "mimalloc",
@@ -158,10 +159,12 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "smol",
  "tokio",
  "tokio-tungstenite",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

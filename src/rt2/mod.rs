@@ -1,8 +1,20 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
+#[cfg(feature = "rt2-net")]
+mod backoff;
+mod channel;
+mod combine;
+mod dns;
+#[cfg(feature = "rt2-net")]
+pub mod http;
 mod net;
+mod shutdown;
 mod task;
 mod timer;
+#[cfg(feature = "rt2-net")]
+pub mod tls;
+#[cfg(feature = "rt2-net")]
+pub mod ws;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
@@ -17,7 +29,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
+#[cfg(feature = "rt2-net")]
+pub use backoff::Backoff;
+pub use channel::{channel, Receiver, Sender, TrySendError};
+pub use combine::{join, join_all, select, timeout, timeout_at, Either, Elapsed};
+pub use dns::{connect_host, on_helper_thread, resolve};
 pub use net::{TcpListener, TcpStream};
+pub use shutdown::{Shutdown, Wait};
 pub use task::{spawn, JoinHandle};
 pub use timer::{sleep, sleep_until, Sleep};
 
@@ -216,6 +234,8 @@ impl Runtime {
             if !known {
                 return Err(format!("core {core} is not in this process's CPU set; refusing to run"));
             }
+            #[cfg(target_os = "linux")]
+            dns::affinity::remember();
             if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
                 return Err(format!("pinning to core {core} failed; refusing to run"));
             }

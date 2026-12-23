@@ -47,6 +47,9 @@ step cargo test --release --locked --features mini-knob --target-dir target/mini
 # rt2 is behind its own feature too; without these steps the gate never compiles or runs src/rt2.
 step cargo clippy --release --all-targets --locked --features rt2 --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2 --target-dir target/rt2
+# TLS, WebSocket and HTTPS on top of rt2. Only what the feature adds is run: the rest ran in the step before.
+step cargo clippy --release --all-targets --locked --features rt2-net --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2-net --target-dir target/rt2 --lib --test 'rt2*'
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -55,7 +58,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=12
+EXPECTED=14
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1

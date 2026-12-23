@@ -119,9 +119,29 @@ Wakers are cloned, woken and dropped only while no state of the runtime is borro
 
 Pinning (`pin_core`) uses `core_affinity`, already a dependency. A failed pin refuses to run: `Runtime::try_with_config` returns an error (the harness arm prints it and exits 2); `with_config` panics.
 
+## Around the loop
+
+What a program needs besides tasks, timers and sockets. None of this adds a dependency.
+
+- `timeout`, `timeout_at`, `select`, `join`, `join_all`. A future that loses is dropped before the caller goes on; to keep it, lend it (`select(&mut a, b)`). `select` always asks its first future first.
+- `channel(capacity)`: bounded, from any thread into the runtime. `try_send` never blocks and gives the value back when the channel is full. The values go through `crossbeam_queue::ArrayQueue`; a mutex guards only the receiver's waker, and only when the receiver has to wait.
+- `Shutdown`: one stop signal for the program, given from any thread or by SIGINT and SIGTERM (`Shutdown::on_signals`). Tasks wait for it next to their work and end in their own way; the main future joins them with a time limit.
+- `resolve`, `connect_host`, `on_helper_thread`: a host name is looked up on a helper thread, because `getaddrinfo` blocks. A new thread inherits the CPU set of its parent, which for a pinned runtime is the one hot core, so helpers are moved to the other CPUs that the process started with. `connect_host` tries the addresses one after the other, each with a time limit; there is no race between IPv4 and IPv6.
+
+## Network clients (feature `rt2-net`)
+
+A feature of its own on top of `rt2`, so that the measured `rt2` binary stays as it is. `httparse`, `sha1` and `webpki-roots` become direct dependencies; all three were in `Cargo.lock` before.
+
+- **TLS** (`rt2::tls`): `rustls` with `ring`, TLS 1.2 and 1.3. The certificate is always checked, against Mozilla's roots or against roots that the caller gives. There is no switch to turn that off. `rustls` 0.23.48 marks its `ring` provider as deprecated because it has no post-quantum key exchange.
+- **HTTP** (`rt2::http`): one `GET` on a connection of its own, for a snapshot next to a stream. Bodies with a length, in chunks, or until the end of the stream. Limits for size and time. No redirects, no compression, no reuse of connections.
+- **WebSocket** (`rt2::ws`): RFC 6455 as a client, without extensions, so without compression. Pings are answered, fragments are joined, sizes are limited before a payload is read, UTF-8 is checked, and closing is a handshake with a time limit. Every future can be dropped at any point without losing a byte, so `next` works inside `select` and `timeout`.
+- **Coming back** (`ws::Reconnector`, `Backoff`): waits double up to a limit, half of each is random. They start small again only after a connection that lived for 30 s. A `Retry-After` of the server is followed, up to 5 minutes.
+
+A TLS handshake runs on the runtime's thread, so while one connection comes back the others wait for its signature checks. How long that takes has not been measured.
+
 ## What this step does not do
 
-There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring, no TSC deadline, no DNS lookup and no TLS. `fanout64` and `uneven` stay refused.
+There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring and no TSC deadline. A task cannot be aborted from outside: it waits for `Shutdown` next to its work, or it is dropped with the runtime. `fanout64` and `uneven` stay refused.
 
 ## References
 
@@ -132,3 +152,6 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO, and `fresh` in place of the LIFO slot: it never changes the order in which tasks run unless the spawner is waiting for the child. The limit of 128 calls per poll is Tokio's cooperative budget.
 - **`async-task` header layout.** State, vtable, and the future/output body in one allocation. `rt2` puts that header in a slab slot and drops the reference count: the waker is an index and a generation.
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.
+- **`tungstenite` and `fastwebsockets`.** One state machine that reads, answers pings and flushes in the same call, limits for message and backlog (tungstenite); a message that came in one frame is a view of the read buffer (fastwebsockets). Written from RFC 6455, no code copied (MIT or Apache-2.0, and Apache-2.0).
+- **`tokio-rustls`.** The shape of driving `rustls` with non-blocking calls that report `WouldBlock`. No code copied (MIT or Apache-2.0).
+- **NautilusTrader.** The waits start over only after a connection has proved stable. The idea only: its code is LGPL-3.0, and none of it is here.
