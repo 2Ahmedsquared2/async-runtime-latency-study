@@ -38,6 +38,10 @@ class Ignore(unittest.TestCase):
             raw = [f"{run}/{f}" for f in ("art2-rtput-1700000000-1.state", "bench.log", "results.tgz", "x.zip", "host-0/phase1.tgz", "host-0/partial.tgz", "host-0/DONE", "host-0/STARTED",
                    "host-0/bench.log", "host-0/x.state", "host-0/trials/smol-base/echo64r/rep1.json", "partial-host-1/DONE", "unpacked/host-0/phase1/results/throughput/host-0.jsonl",
                    "unpacked/host-0/results/throughput/host-0.jsonl", "report/bench.log", "report/x.state", "report/x.tgz", "figures/x.log", "figures/x.state", "figures/deep/c10.svg", "host-0/host-0.jsonl.gz")]
+            # a folder whose name fits the rule of a file
+            raw += [f"{run}/{f}" for f in ("x.md/a.state", "SHA256SUMS2/a.log", "hosts_launched.d/a.log", "report/x.md/a.tgz", "figures/c10-x.svg/a.log", "host-0/host-a.jsonl/b.tgz", "host-0/order-tput-x.txt/a.log")]
+            raw += [f"{top}/art2-rtput-1-2/NOTE.md/a.state", f"{top}/art2-rtput-1-2/hosts_launched/a.log", f"{top}/art2-rtput-1-2/host-0/env.txt/a.log", "elsewhere/x.state"]
+            raw += [f"results/comparison/art2-rcmp-1797662893-4931/{f}" for f in ("NOTE.md/a.state", "report/VERDICTS.md/a.log", "report/p99-host-0.svg/a.tgz", "host-0/phase1/env.txt/a.log")]
             raw += [f"{top}/bench.log", f"{top}/x.state", f"{top}/x.tgz", f"{top}/renamed/host-0/phase1.tgz", f"{top}/renamed/x.state"]
             kept = [f"{run}/{f}" for f in ("NOTE.md", "SHA256SUMS", "hosts_launched", "t1-echo64r.md", "nagle-echo4kr.md", "report/t1-echo64r.md", "host-0/host-0.jsonl", "host-1/host-1.jsonl",
                     "host-0/env.txt", "host-0/status.txt", "host-0/order-tput-seed1.txt", "figures/c10-echo64r-host-0.svg", "figures/c10-echo64r-host-0.png", "figures/c11-echo4kr.svg")]
