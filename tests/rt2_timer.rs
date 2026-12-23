@@ -36,6 +36,7 @@ fn poll_once<F: Future>(fut: Pin<&mut F>, wakes: &Arc<AtomicUsize>) -> Poll<F::O
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // timerfd, and too slow
 fn sleep_is_never_early_over_1000_sleeps() {
     for idle in [Idle::NeverPark, Idle::Park, Idle::Prewake] {
         with_timeout(30, move || {
@@ -90,6 +91,7 @@ fn dropping_a_sleep_cancels_it_and_does_not_wake() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // timerfd
 fn prewake_parks_at_least_once_for_a_sleep_longer_than_prewake_us() {
     with_timeout(5, || {
         let r = Runtime::with_config(Config { idle: Idle::Prewake, ..Config::default() });
@@ -144,6 +146,7 @@ fn prewake_us_out_of_range_is_refused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // timerfd
 fn a_sleep_longer_than_the_clock_can_hold_just_never_ends() {
     with_timeout(5, || {
         rt(Idle::Park).block_on(async {
