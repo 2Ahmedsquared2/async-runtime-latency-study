@@ -1,7 +1,7 @@
 """scripts/screening_next_score.py: a collected ROUND=next run (host-<i>/phase1.tgz) is scored per pass label, each label with its own
 trials file and workloads from the passes file: the verdicts (round2_verdict.py) and the p50, p99, p99.9 and mean table (screening_next_summary.py).
 Also round2_verdict.py --only-labels, which keeps the other labels' rows out of one label's table."""
-import io, os, shutil, subprocess, sys, tarfile, csv
+import io, json, os, shutil, subprocess, sys, tarfile, csv
 sys.path.insert(0, os.path.dirname(__file__))
 from round2_verdict_test import H, runs, write, SCRIPT as VERDICT
 
@@ -128,3 +128,64 @@ def test_an_index_line_without_a_comma_stops_with_a_plain_error(tmp_path):
         ti = tarfile.TarInfo(name); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
     o = score(run, make_root(str(tmp_path / "root")), out)
     assert o.returncode != 0 and "Traceback" not in o.stderr and "index.csv" in o.stderr
+
+
+# CPU time beside every contrast (A10 "Costs printed with every win", A15): OUT/<label>/CPU.md, read from the raw run files.
+def with_raw(d, cpu):
+    """make_run, with the raw file of every run in the tarball. cpu(host, trial, workload, rep) -> the fields of that run's JSON, or None for no file."""
+    make_run(d)
+    for h in (0, 1):
+        tgz = os.path.join(d, f"host-{h}", "phase1.tgz"); name = "results/screening-next/index.csv"
+        with tarfile.open(tgz) as t: index = t.extractfile(name).read()
+        with tarfile.open(tgz, "w:gz") as t:
+            files = {name: index}
+            for row in index_rows(h):
+                body = cpu(h, row[2], row[4], row[5])
+                if body is not None: files[f"results/screening-next/{row[1]}/{row[2]}/{row[4]}/rep{row[5]}.json"] = json.dumps(body).encode()
+            for n, b in files.items():
+                ti = tarfile.TarInfo(n); ti.size = len(b); t.addfile(ti, io.BytesIO(b))
+
+
+def cpu_cells(text, host, knob, workload):
+    part = text.split(f"## host-{host}\n")[1].split("\n## ")[0]
+    row = [l for l in part.splitlines() if f"| {knob} | " in l and f" | {workload} | " in l]
+    assert len(row) == 1, row
+    return [c.strip() for c in row[0].strip("|").split("|")]
+
+
+def scored_cpu(tmp_path, cpu, label="aws-glommio-r2"):
+    run, out = str(tmp_path / "run"), str(tmp_path / "out"); os.mkdir(run); with_raw(run, cpu)
+    o = score(run, make_root(str(tmp_path / "root")), out)
+    assert o.returncode == 0, o.stderr
+    return open(f"{out}/{label}/CPU.md").read(), open(f"{out}/{label}/VERDICTS.md").read()
+
+
+def test_cpu_time_and_operations_stand_beside_every_contrast(tmp_path):
+    # host-0, pin3: reps 1 to 6 use 210 to 260 ms for 4000 operations; every other run 100 ms for 1000. host-1 uses ten times as much.
+    def cpu(h, t, w, r): return {"cpu_ms": (200 + 10 * r if t == "glommio-pin3" else 100) * (10 if h else 1), "count": 4000 if t == "glommio-pin3" else 1000}
+    c, verdicts = scored_cpu(tmp_path, cpu)
+    assert cpu_cells(c, 0, "glommio-pin3", "wake")[9:] == ["235.0", "100.0", "2.350", "4000", "1000"]        # medians, not means of hosts
+    assert cpu_cells(c, 1, "glommio-pin3", "wake")[9:] == ["2350.0", "1000.0", "2.350", "4000", "1000"]
+    assert cpu_cells(c, 0, "glommio-spin10", "echo64")[9:] == ["100.0", "100.0", "1.000", "1000", "1000"]
+    rows = lambda text: [l for l in text.splitlines() if l.startswith("| aws-")]
+    assert len(rows(verdicts)) == 32 and [" | ".join(l.split(" | ")[:9]) for l in rows(c)] == [l[:-2] for l in rows(verdicts)]    # every contrast, same order, same numbers
+
+
+def test_a_run_without_cpu_ms_reads_not_recorded_and_never_0(tmp_path):
+    def cpu(h, t, w, r):
+        if t == "glommio-pin3" and w == "wake" and r == 2: return {"count": 7}                        # one run of six has no field
+        if t == "glommio-pin3" and w == "spawn": return {"cpu_ms": 0, "count": 7}                      # 0 is the binary's "never charged"
+        if t == "glommio-pin3" and w == "echo64": return None                                         # no raw file
+        if t == "glommio-pin3" and w == "timer1ms": return {"cpu_ms": True, "count": "7"}             # not numbers
+        if t == "glommio-pin3": return {"cpu_ms": 100, "count": 7}
+        return {"cpu_ms": 100, "count": 1000}
+    c, _ = scored_cpu(tmp_path, cpu)
+    assert cpu_cells(c, 0, "glommio-pin3", "wake")[9:] == ["not recorded (1 of 6 runs)", "100.0", "-", "7", "1000"]
+    assert cpu_cells(c, 0, "glommio-pin3", "spawn")[9:] == ["not recorded", "100.0", "-", "7", "1000"]
+    for w in ("echo64", "timer1ms"): assert cpu_cells(c, 0, "glommio-pin3", w)[9:] == ["not recorded", "100.0", "-", "not recorded", "1000"], w
+
+
+def test_the_cpu_page_changes_no_verdict_and_no_summary(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"; a.mkdir(); b.mkdir()
+    _, low = scored_cpu(a, lambda h, t, w, r: {"cpu_ms": 1, "count": 1}); _, high = scored_cpu(b, lambda h, t, w, r: {"cpu_ms": 9000 + r, "count": 5})
+    assert low == high and "cpu" not in low.lower()

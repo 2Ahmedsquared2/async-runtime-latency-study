@@ -1,0 +1,12 @@
+# smol round 4 under A15 (docs/round3-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Round 3's best is smol-pin3-nodelayoff = ARL_SMOL_PIN_CORE=3 with ARL_SMOL_NODELAY=0 (score 0.846, configs/screening-next/finals.md). A15's rule:
+# the base, that best, and the best plus each of the other two settings of round 3 (smol-r3.trials), one at a time: RCVBUF 16384, SNDBUF 16384.
+# Exploratory: written after the comparison was read, so it makes no claim and changes no final of it.
+# Run with the pass aws-smol-r4 of configs/screening-next/passes, one pass, TRIAL_GRACE_S=15.
+smol-base|target/release/async-runtime-latency|smol|
+smol-pin3-nodelayoff|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
+smol-pin3-nodelayoff-rcvbuf16k|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_RCVBUF=16384
+smol-pin3-nodelayoff-sndbuf16k|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_SNDBUF=16384
+# contrast: smol-pin3-nodelayoff|smol-base
+# contrast: smol-pin3-nodelayoff-rcvbuf16k|smol-base
+# contrast: smol-pin3-nodelayoff-sndbuf16k|smol-base

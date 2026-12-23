@@ -149,15 +149,17 @@ def test_smol_levers_keep_the_final_s_pin_and_nodelay():
 
 def test_launches_are_split_in_two_commits_by_passes_file_history():
     """Launch 1 (tokio, smol) is one commit, launch 2 (compio, monoio, glommio) the next. The active lines are one launch's; the other's are kept in the
-    header, launch 1 as `# launch 1 (<sha>): <line>` once launch 2 is active, where <sha> is the commit that launch 1 is run from."""
+    header, launch 1 as `# launch 1 (<sha>): <line>` once launch 2 is active, where <sha> is the commit that launch 1 is run from.
+    A15's two passes (tests/a15_trials_test.py) run in the same launch as launch 2."""
     L1 = {"aws-tokio-a10a", "aws-tokio-a10a-timer", "aws-smol-a10a", "aws-smol-a10a-timer"}
     L2 = {"aws-compio-a10a", "aws-monoio-a10a", "aws-monoio-a10a-spin", "aws-glommio-a10a", "aws-glommio-a10a-spin"}
+    R4 = {"aws-tokio-r4", "aws-smol-r4"}
     text = open(os.path.join(NEXT, "passes")).read()
     active = {l.split("|")[0] for l in text.splitlines() if l.startswith("aws-")}
     held1 = {m[2].split("|")[0] for m in re.finditer(r"^# launch 1 \((\w+)\): (aws-.*)$", text, re.M)}
     held2 = {m[1].split("|")[0] for m in re.finditer(r"^# launch 2: (aws-.*)$", text, re.M)}
     assert "A10 Round A" in text
-    assert (active, held2) == (L1, L2) or (active, held1) == (L2, L1), (active, held1, held2)
+    assert (active, held2) == (L1, L2) or (active, held1) == (L2 | R4, L1), (active, held1, held2)
 
 
 def _git(*a):
