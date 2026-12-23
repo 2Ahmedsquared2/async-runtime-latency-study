@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# ROUND=tput on the host: pinned one-core runs. Server CPU 3; generator on the six other physical cores from round2_pick_cpus.sh;
+# siblings stay idle. Its own file because EC2 takes at most 16384 bytes of user data. Called by round2_user_data.sh, which sets
+# ROUND_DIR, TRIALS_FILE, HOST_INDEX, TPUT_STAGE, WORKLOADS, RUNS and SEED. TPUT_STAGE=cal runs both workloads and then the knob tests.
+# Time of a run at most: mst 2 s of probe, 12 steps of 3.5 s, and 2 s of drain on the 8 of them that can fail = 60 s, limit 90 s;
+# full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s.
+set -euo pipefail
+ladder=""; rates=""
+case ${TPUT_STAGE:-} in t0|cal) mode=mst lim=90 ;; t1) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0 or t1" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+eval "$(scripts/round2_pick_cpus.sh)"
+gen=""
+IFS=, read -ra pins <<< "$PIN"
+for c in "${pins[@]}"; do [ "$c" = 3 ] && continue; gen="${gen:+$gen,}$c"; done
+[ "$(awk -F, '{print NF}' <<< "$gen")" = 6 ] || { echo "round2: need six generator CPUs beside server CPU 3, PIN=$PIN" >&2; exit 64; }
+if [ "$mode" = full ]; then
+  [ -f configs/throughput/ladder ] || { echo "round2: configs/throughput/ladder is not there" >&2; exit 64; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*) continue ;; esac
+    [ "${line%%|*}" = "$WORKLOADS" ] || continue
+    rates=${line#*|}; break
+  done < configs/throughput/ladder
+  [[ "$rates" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || { echo "round2: configs/throughput/ladder has no line for $WORKLOADS" >&2; exit 64; }
+  ladder=$rates
+fi
+mkdir -p results/$ROUND_DIR
+# Every repeat runs each trial once, in an order shuffled from one seeded stream, as scripts/knob_sweep.sh does: a host
+# that drifts then moves all trials alike, not one trial's whole block.
+out=results/$ROUND_DIR; host=$out/host-$HOST_INDEX.jsonl
+order=$out/order-tput-seed${SEED:-1}.txt
+while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
+  case $name in ''|'#'*) continue ;; esac
+  for wl in $WORKLOADS; do for r in $(seq 1 "${RUNS:-10}"); do echo "$name|$bin|$rt|$envs|$wl|$r"; done; done
+done < "$TRIALS_FILE" | awk -F'|' -v s="${SEED:-1}" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3- > "$order"
+: > "$host"   # one line a good run: the input of scripts/tput_verdict.py
+while IFS='|' read -r name bin rt envs wl r; do
+  d=$out/$name/$wl; mkdir -p "$d"
+  rc=0
+  ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
+      export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen ARL_TPUT_MODE=$mode ARL_TRIAL=$name
+      [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
+      exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ) > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
+  why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
+  # one bad line in the host file would stop the scorer, so only one line that is a JSON object goes in
+  if [ "$rc" = 0 ] && ! python3 -c 'import json,sys
+s = open(sys.argv[1]).read().strip()
+if "\n" in s or not isinstance(json.loads(s), dict): sys.exit(1)
+print(s)' "$d/rep$r.json" >> "$host" 2>/dev/null; then rc=1 why=" (not one line of json)"; fi
+  [ "$rc" = 0 ] || echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt
+done < "$order"
+[ "$TPUT_STAGE" = cal ] || exit 0
+# cal only, after the measuring: this builds the binary again without mini-knob. The outcome is for the reader and does not change the status of
+# the host. No --foreground: at the limit the test processes must stop too, not only cargo.
+# 480 s, so that a slow build here does not take a good calibration past the host's 40 minute deadline.
+rc=0; timeout -k 5 480 cargo test --release --locked --test w2_knobs > $out/w2_knobs.txt 2>&1 < /dev/null || rc=$?
+echo "exit=$rc" >> $out/w2_knobs.txt

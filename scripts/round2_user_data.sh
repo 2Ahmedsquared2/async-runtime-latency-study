@@ -17,6 +17,7 @@ case $ROUND in
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 MARK=/var/lib/round2.phase1.done
@@ -134,10 +135,14 @@ if [ ! -f "$MARK" ]; then
   git checkout "$GIT_SHA"
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
-  cargo build --release --locked
-  cargo build --release --locked --features mimalloc --target-dir target/mm-build
-  mkdir -p target/release-mimalloc
-  cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
+  # tput: one binary for every trial, with mini-knob; no mimalloc build. Other rounds keep the two binaries below.
+  if [ "$ROUND" = tput ]; then cargo build --release --locked --features mini-knob
+  else
+    cargo build --release --locked
+    cargo build --release --locked --features mimalloc --target-dir target/mm-build
+    mkdir -p target/release-mimalloc
+    cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
+  fi
   mkdir -p results/$ROUND_DIR; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
   # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
   # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
@@ -179,6 +184,8 @@ if [ ! -f "$MARK" ]; then
     done < "$TRIALS_FILE"
   }
   if [ "$ROUND" = next ]; then run_passes; PHASE_KEY=phase1; exit 0; fi
+  if [ "$ROUND" = tput ]; then ROUND_DIR=$ROUND_DIR TRIALS_FILE=$TRIALS_FILE HOST_INDEX=$HOST_INDEX TPUT_STAGE=${TPUT_STAGE:-} WORKLOADS=${WORKLOADS:-} \
+    RUNS=${RUNS:-} SEED=${SEED:-1} scripts/round2_tput_run.sh || exit $?; PHASE_KEY=phase1; exit 0; fi
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
