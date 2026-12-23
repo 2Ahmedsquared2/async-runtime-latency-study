@@ -768,3 +768,68 @@ def test_a_step_that_timed_out_has_no_blocked_time(tmp_path):
     assert o.returncode == 1 and "blocked_ms is null" in o.stderr, o.stderr
     for mode in ([], ["--t0"]):
         assert run(cal_file(tmp_path, last(None, 0)), *mode).returncode == 0
+
+
+# A step the server could not follow (A18): every condition holds. The figures are close to those of a calibration step.
+BEHIND = {"lag_p99": 14_426_000, "blocked_ms": 3_878, "recv_busy": 0.48, "server_cpu_ms": 3_881, "wall_ms": 3_900}
+NOT_BEHIND = [{"lag_p99": 4_000_000_000}, {"recv_busy": 0.81}, {"server_cpu_ms": 3_600}, {"achieved": 0.995}, {"blocked_ms": 0},
+              {"wall_ms": None}, {"blocked_ms": None}, {"lag_p99": None}]
+
+
+def late(trial, **other):
+    """The lowest step that did not pass, of each run of one trial, was late; the binary marks the run."""
+    fig = {**BEHIND, "achieved": 0.888, **other}
+
+    def change(r):
+        if r["trial"] == trial:
+            r = {**r, "gen_limited": True, "steps": [dict(s) for s in r["steps"]]}
+            s = max(r["steps"], key=lambda s: s["offered_rate"])   # the fixture's runs passed every step; this one did not
+            s["passed"] = False
+            s.update({k: v for k, v in fig.items() if k != "achieved"}, achieved_rate=fig["achieved"] * s["offered_rate"])
+            if fig["blocked_ms"] is None:
+                s["achieved_rate"] = 0
+        return r
+    return change
+
+
+def test_a_late_step_of_a_server_that_did_not_read_is_no_generator_limit(tmp_path):
+    out = cal(cal_file(tmp_path, late("monoio-base")))
+    row = [ln for ln in out.splitlines() if ln.startswith("| monoio-base")][0]
+    assert "| ok |" in row and "(A18, so MST1ms is measured and not a lower bound): monoio-base 1" in out, out
+
+
+def test_each_condition_of_a18_is_needed(tmp_path):
+    for other in NOT_BEHIND:
+        out = cal(cal_file(tmp_path, late("monoio-base", **other)))
+        row = [ln for ln in out.splitlines() if ln.startswith("| monoio-base")][0]
+        assert "generator-limited" in row and "A18, so" not in out, (other, row)
+
+
+def test_a18_needs_the_wall_time_so_an_older_record_keeps_its_mark(tmp_path):
+    def old(r):
+        r = late("monoio-base")(r)
+        for s in r["steps"]:
+            s.pop("wall_ms", None)
+        return r
+    assert "generator-limited" in cal(cal_file(tmp_path, old))
+
+
+def test_a_late_curve_point_of_a_slow_server_is_kept_and_a_late_generator_drops_the_run(tmp_path):
+    def point(**other):
+        fig = {**BEHIND, "achieved": 0.888, **other}
+
+        def change(r):
+            if r["trial"] == "tokio-final":
+                p = [p for p in r["points"] if p["name"] == "c90"][0]
+                p.update(fig, achieved=fig["achieved"] * p["offered"], valid=False, p99=77_000_000)
+                r["gen_invalid"], r["dropped"] = True, 1
+            return r
+        return change
+    good = run(rewrite(tmp_path, "good.jsonl", point())).stdout
+    assert "a late curve or ladder point is kept with its latency): tokio-final" in good, good
+    assert "Dropped runs (generator lag over its limit): 0" in good and "77000.0" in good, good
+    for other in NOT_BEHIND:
+        if other == {"blocked_ms": None}:
+            continue   # a point that timed out is valid already
+        bad = run(rewrite(tmp_path, "bad.jsonl", point(**other))).stdout
+        assert "Dropped runs (generator lag over its limit): 0" not in bad and "A18, so" not in bad, other

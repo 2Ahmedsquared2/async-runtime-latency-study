@@ -267,3 +267,35 @@ fn coop_taskrun_of_the_trial_reaches_the_ring() {
     assert_eq!(flags(r#"{"timer":"timerfd","coop_taskrun":true}"#) & COOP, COOP);
     assert_eq!(flags("{}") & COOP, 0);
 }
+
+/// A18 calls a late step the server's failure only when the server's core was busy for 95% of the step's wall time.
+/// The same load twice: once the server is the limit, once the sender stands still, because 60 busy threads share its core.
+#[test]
+fn only_a_saturated_server_is_busy_for_95_percent_of_the_wall_time() {
+    let _g = serial();
+    let Some((server, gen)) = cores() else { return };
+    let spec = ServerSpec { runtime: "smol".into(), msg_bytes: 4096, core: Some(server), knobs: Knobs::new() };
+    let h = start_server(&spec).unwrap();
+    let mut a = ask(400_000.0);
+    a.measure = Duration::from_secs(2);
+    let share = |what: &str| {
+        let o = observe_step(h.addr, &a, 4096, &gen, server).unwrap();
+        println!("{what}: server {} of {} ms, achieved {:.0}, lag p99 {:?}, blocked {:?} ms", o.server_cpu_ms, o.wall_ms, o.achieved, o.lag_p99, o.blocked_ms);
+        o.server_cpu_ms as f64 / o.wall_ms as f64
+    };
+    let full = share("saturated");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let still = std::thread::scope(|sc| {
+        for _ in 0..60 {
+            sc.spawn(|| {
+                assert!(core_affinity::set_for_current(core_affinity::CoreId { id: gen[0] }));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) { std::hint::spin_loop(); }
+            });
+        }
+        let s = share("sender standing still");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        s
+    });
+    assert!(full >= 0.95, "saturated server: {full}");
+    assert!(still < 0.95, "sender standing still: {still}");
+}

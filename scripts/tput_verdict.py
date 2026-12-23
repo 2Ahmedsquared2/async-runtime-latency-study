@@ -30,10 +30,12 @@ CPU = ("server_cpu_ms", "gen_cpu_ms", "ops_per_cpu_s")
 POINT = ("name", "offered", "achieved", "p50", "p75", "p99", "lost", "valid", *CPU)
 FAILED = ("blocked_ms", "recv_busy")
 STEP = ("offered_rate", "achieved_rate", "passed", *CPU, *FAILED)
+OPTIONAL = ("p99.9", "lag_p99", "blocked_ms", "recv_busy", "wall_ms")   # may be null, or absent in older files
 FLAGS = ("mst_capped", "gen_limited", "gen_invalid", "passed", "valid")
 NAMES = ("runtime", "workload", "trial", "name")
 UNUSED = ("steps", "points", "dropped")   # lists, and a count that is not read
 LIMITS = {"capped": "mst_capped", "generator-limited": "gen_limited"}   # why MST1ms can be only a lower bound
+LAG_LIMIT = 50_000   # ns, A12
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
 # A14, "Printed beside the numbers".
@@ -42,7 +44,7 @@ evenly spaced load can fall between the ticks."""
 RATE_NOTE = """Achieved rate (99% of the offered rate is needed to pass): short by about the median latency over the measured span, because echoes of the last
 requests arrive after it. That is under 0.04% at 1 ms and 3 s."""
 LAG_NOTE = """Generator-limited: a sender that waited on a full socket has to catch up, which counts as its lag, so a slow server can end a search this way.
-That can only lower a result."""
+That can only lower a result. By A18 it is not marked where the records show that the server was the limit."""
 
 med = statistics.median
 
@@ -77,7 +79,31 @@ def check_record(r):
         if not isinstance(r[name], list) or not all(isinstance(p, dict) for p in r[name]):
             raise ValueError(f"{name} is not a list of objects")
         for p in r[name]:
-            check(p, keys if p.get("p99.9") is None else (*keys, "p99.9"))
+            check(p, dict.fromkeys((*keys, *(k for k in OPTIONAL if p.get(k) is not None))))
+
+
+def server_behind(s, offered, achieved):
+    """A18: the senders were late in this step because the server did not read. False when a figure is missing or not known."""
+    lag, blocked, busy, server, wall = (s.get(k) for k in ("lag_p99", "blocked_ms", "recv_busy", "server_cpu_ms", "wall_ms"))
+    if None in (lag, blocked, busy, server, wall):
+        return False
+    return lag > LAG_LIMIT and achieved < 0.99 * offered and blocked * 1e6 >= lag and busy <= 0.80 and server >= 0.95 * wall
+
+
+def reread(r):
+    """Apply A18 to one record: the marks as they count. The file keeps the raw ones. Returns what changed."""
+    changed = []
+    low = min((s for s in r["steps"] if not s["passed"]), key=lambda s: s["offered_rate"], default=None)
+    if r["gen_limited"] and low and server_behind(low, low["offered_rate"], low["achieved_rate"]):
+        r["gen_limited"] = False
+        changed.append("limit")
+    late = [p for p in r["points"] if not p["valid"] and server_behind(p, p["offered"], p["achieved"])]
+    for p in late:
+        p["valid"] = True
+    if late:
+        changed.append("point")
+        r["gen_invalid"] = not all(p["valid"] for p in r["points"])
+    return changed
 
 
 def read(path, seen):
@@ -98,6 +124,7 @@ def read(path, seen):
         first = seen.setdefault(json.dumps(r, sort_keys=True), f"{path}:{n}")
         if first != f"{path}:{n}":
             sys.exit(f"error: {path}:{n}: the same record as {first}; a run counts once, and two hosts share none")
+        r["a18"] = reread(r)
         rows.append(r)
     if not rows:
         sys.exit(f"error: {path}: no records")
@@ -155,6 +182,7 @@ class Cell:
         # Dropped runs count here: a run that is both limited and dropped must not leave a better claim than one that is only limited.
         self.limited = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and r[field]))}
                         for kind, field in LIMITS.items()}
+        self.a18 = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and kind in r["a18"]))} for kind in ("limit", "point")}
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
@@ -277,6 +305,12 @@ def cells(rows, want=(), runs=RUNS["t1"]):
     return {w: Cell(w, rs, want, runs) for w, rs in sorted(by.items())}
 
 
+def print_a18(c):
+    for kind, text in (("limit", "MST1ms is measured and not a lower bound"), ("point", "a late curve or ladder point is kept with its latency")):
+        if c.a18[kind]:
+            print(f"Runs where the server and not the generator was the limit (A18, so {text}): " + ", ".join(f"{t} {n}" for t, n in c.a18[kind].items()))
+
+
 def print_runs(c, runs):
     print("CPU figures: the highest step each run passed, medians over the runs.\n")
     print("| trial | runs | dropped | median MST1ms (ops/s) | 95% interval | server CPU ms | generator CPU ms | ops per server CPU s |")
@@ -305,6 +339,7 @@ def print_runs(c, runs):
         if runs:
             print(f"{kind.capitalize()} runs ({why[kind]}, so MST1ms is only a lower bound): "
                   + ", ".join(f"{t} {n} of {count[t]}" for t, n in runs.items()))
+    print_a18(c)
     if c.nagle:
         print(f"TCP_NODELAY is off in {', '.join(sorted(c.nagle, key=place))}: with an open loop several echoes can be under way on one connection, and the kernel may merge or")
         print("delay them. A gain of such a trial is a gain of the setup, not of the runtime, and is read with its latency curve.")
@@ -491,6 +526,7 @@ def report_cal(path, rows):
             mst = f"{med(c.mst[t]):,.0f}" if c.mst.get(t) else "-"
             cpu = " | ".join(f"{x:,.0f}" for x in (c.step_cpu(t) if t in c.runs else None) or []) or "- | - | -"
             print(f"| {t} | {mst} | {cpu} | {why[t] or 'ok'} | {' | '.join(c.failed_step(t))} |")
+        print_a18(c)
         bad = [f"{b}: {why[b]}" for b in bases if why[b]]
         fails = [f"null: {why['null']}"] if why["null"] else []
         if len(bases) - len(bad) < CAL_BASES:
