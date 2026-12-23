@@ -987,3 +987,71 @@ no rule, whatever it shows. Its figures are compared only inside this round.
    $50, and $300 for the whole article.
 8. **Commit.** The code has its own reviewed pull request: the stage, the trials file, the pairs, and tests that the settings arrive. The servers, the generator and the search do not change. The launched commit is tagged
    `launch/tput-rounds` and compared with `main`, as in A19. It is launched after the hosts of A20 have ended.
+
+## Amendment A22: rt2 beside the five runtimes, asleep and awake, and tick to order (2026-12-23, written before any run of it on a benchmark host)
+Chosen by the agent that builds `rt2` and the coordinating agent on 2026-12-23. Ahmed asked for `rt2` to be shown beside the other five in latency and throughput, and has not reviewed this page.
+
+**What `rt2` is, and why it needs its own round.** `rt2` is this study's own runtime: one thread, made for trading programs. By default it never sleeps: it asks the kernel for news again and again
+and so uses its whole core, also when nothing happens. The five others sleep by default. A runtime that never sleeps saves the time of waking up, so `rt2` against the defaults alone would measure mostly that choice. This round therefore has two
+comparisons, and any text that uses one shows the other: **awake against awake**, and **asleep against asleep** (`rt2-park`, which sleeps as the others do).
+`rt2` was written after the results of the other five were known, by the people who run this study, and it does less than they do. Any text that uses the results says so.
+
+**What was seen before this page.** Laptop figures of `rt2` and of the five in the same tests, from a machine that was doing other work. They are no result. They did decide which parts of `rt2` were worked on.
+
+1. **Stages.** Four launches, each with its own floor and its own tests. No figure of one is compared with a figure of another, of the comparison (cmp) or of T1.
+
+| launch | workloads | hosts | passes | trials | runs | limit |
+|---|---|---|---|---|---|---|
+| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 20 | 15 | $15 |
+| `ROUND=rt2 RT2_STAGE=t2o` | `t2o-steady`, `t2o-burst` (point 3) | 3 x c7i.2xlarge | the same two | 20 | 20 | $8 |
+| `ROUND=tput TPUT_STAGE=rt2`, `echo64r` | as in T1, with its curve and ladder | 2 x c7i.4xlarge | one, as T1 | 15 | 20 | $12.50 |
+| the same, `echo4kr` | as in T1 | 2 x c7i.4xlarge | one | 15 | 20 | $12.50 |
+
+   A run measures 10 s after 1 s of warm-up, and `timer1ms` 30 s, as in cmp. cmp had 30 runs; 15 are taken here for cost, and that makes "could not tell" more likely for small gaps.
+2. **Trials.** The defaults (`-base`) and tuned setups (`-final`) of the five are the lines of cmp, and in throughput those of T1. The others:
+
+| trial | what it is | who keeps a core awake |
+|---|---|---|
+| `rt2-base` | `rt2` as it comes, on core 3 as the tuned setups | the runtime, always |
+| `rt2-park` | `rt2` with `idle: park` | nobody |
+| `tokio-worker` | tokio's final, with the measured code on its worker thread and not on the main thread | nobody |
+| `tokio-awake` | the same, and a task that never lets the worker sleep | a task of the harness, always |
+| `smol-awake`, `compio-awake` | the tuned setup and such a task | a task of the harness, always |
+| `glommio-awake` | pinned, `spin_before_park_us` 1,000,000 | the runtime, a setting of its own |
+| monoio awake | **does not exist**: it has no setting for it, and the harness's task works on it for one timer workload only | |
+| `busypoll` | a plain loop without a runtime, printed as the floor, in no pair | the loop, always |
+| `tokio-aa`, `rt2-aa` (throughput: `-twin`) | a second copy of `tokio-base` and of `rt2-base`, for the noise floor | as their base |
+| `rt2-batch`, throughput only | `rt2` with `batch_io`: replies that are ready together go to the kernel together | the runtime, always |
+
+   - `glommio-final` spins for 7 us before it sleeps. It is counted with the sleeping trials, and the tables say "at times".
+   - In throughput the servers of tokio, smol, monoio and compio have no setting that keeps them awake, so `glommio-awake` is the only awake trial beside `rt2`. At its highest rate a server hardly sleeps anyway; the choice shows in the
+     latency at low load, on the curve. `tokio-final` is left out there, because on one core it is `tokio-base` (A13 point 5). There is no null server, to keep the cost down.
+   - **`rt2-batch` is not the same service.** It groups replies, which no other trial does. It is compared with `rt2-base` only and never with another runtime.
+3. **Tick to order.** A mock exchange inside the test sends 64-byte price ticks over TCP on the same machine; the program reads each tick, updates a small book, and answers about one tick in seven with a 64-byte order on a second connection. The
+   time runs from just before the exchange hands the tick to the kernel until it has read the whole order. The exchange works out every order beforehand and compares every byte, so a lost, wrong or extra order fails the run.
+   - `t2o-steady`: a tick every 100 us. `t2o-burst`: 32 ticks at once every 3.2 ms, the same number a second. The schedule never waits for the program, so a slow program waits in its own figures.
+   - Every runtime gets the same ticks, the same decision code and the same socket options (TCP_NODELAY on). So smol's tuned setup runs without its part that turns TCP_NODELAY off, and is called `smol-pin`.
+   - The exchange thread never sleeps. It has CPU 2 for itself, and all threads of the program are kept off that CPU, as if the exchange were another machine. The program's pinned trials are on CPU 3. In the ordinary pass unpinned threads may still land on
+     the second half of the exchange's core (CPU 6).
+   - The exchange records how late it sent its ticks. If the median over the runs of its p99 is above 10 us for a trial in one pass on one host, that trial has no result there.
+   - **What it is not:** no real exchange, no encryption, no WebSocket, one feed and one order connection, loopback without a network card. The figure is not what a program would see against an exchange.
+4. **Pairs**, 22 in each of the two host stages: `rt2-base` over the four awake trials, `tokio-worker`, the five tuned setups and the five defaults; `rt2-park` over `tokio-worker`, the five tuned setups and `rt2-base`. In throughput 17: `rt2-base` over
+   `glommio-awake`, the four finals, and the five bases; `rt2-park` over the four finals, `tokio-base` and `rt2-base`; `rt2-batch` over `rt2-base`. The five others are not compared with each other: cmp and T1 did that.
+5. **Rule for a win.** Latency and tick to order: the test, the margin of 10% and the tie rule of cmp and A7 on p99, Holm over all pairs and workloads of one pass on one host, and "ranked" only when all three hosts agree and the gap is beyond the noise floor. The
+   floor is the larger one of the two A/A pairs of that host, pass and workload. An A/A pair that is itself BETTER or WORSE ranks nothing there. Throughput: the rule of T1 with 20 runs, on both hosts, with the larger of the two twin floors; A14, A17 and A18 hold.
+   p50, p99.9 and CPU time are printed and not tested. In tick to order a run has about 14,000 orders, too few for a p99.9, so none is printed.
+6. **CPU time is part of every result.** Each table names who keeps a core awake and how many cores the trial used. A win of an awake trial over a sleeping one is always written with both CPU figures, and never as "faster" alone.
+7. **What each outcome would mean**, said before the data:
+
+| outcome | what may be said |
+|---|---|
+| `rt2-base` ranked over an awake trial | At the same price, a core that never rests, `rt2` had the lower p99 in that test |
+| `rt2-base` ranked over sleeping trials only | It buys latency with a core. That is a choice any runtime could offer, and not a better runtime |
+| `rt2-park` ranked over a sleeping trial | `rt2` had the lower p99 in that test without spending more on waiting; the CPU figures show whether it is so |
+| `rt2` loses, or ties | It is printed in the same table and the same place as a win would be, with the change that could fix it, if one is known. A fix is a new version and needs a new run |
+| the passes disagree | both are reported, and the ordinary pass is the one a reader without a tuned machine would get |
+
+8. **Money.** The limits are $15, $8 and twice $12.50, **$48 for all four**. The launcher's estimates of the measuring time are $11.42, $5.24 and twice $10.23, $37.12 together, with builds and pauses to be added. A launch that fails is not
+   repeated when that would take the four above $50.
+9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
+   A change to `rt2` after the first launch does not enter this round.
