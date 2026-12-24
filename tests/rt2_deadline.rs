@@ -14,6 +14,7 @@ use std::io::Write;
 use std::pin::pin;
 use std::sync::mpsc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// 128 shares of 128 calls when it is read a byte at a time.
 const N: usize = 128 * 128;
@@ -23,13 +24,16 @@ async fn full_stream() -> (TcpStream, impl FnOnce()) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (go, wait) = mpsc::channel::<()>();
+    let (written, all_there) = oneshot::channel();
     let peer = std::thread::spawn(move || {
         let mut p = listener.accept().unwrap().0;
         p.write_all(&[1; N]).unwrap();
+        written.send(()).unwrap();
         let _ = wait.recv();
     });
     let s = TcpStream::connect(addr).await.unwrap();
-    rt2::sleep(Duration::from_millis(50)).await; // all of it is in the socket by now
+    all_there.await.unwrap();
+    rt2::yield_now().await; // the reading starts with a whole share
     (s, move || {
         go.send(()).unwrap();
         peer.join().unwrap();
@@ -72,7 +76,8 @@ fn a_deadline_polled_first_ends_the_reading_of_a_busy_stream() {
         let reading = pin!(read_all(&mut s, &read, Duration::from_micros(50)));
         let deadline_ended = matches!(select(deadline, reading).await, Either::Left(_));
         assert!(deadline_ended, "the reading ended first");
-        assert!(read.get() < N, "{} reads", read.get());
+        // The first poll takes a whole share.
+        assert!((128..N).contains(&read.get()), "{} reads", read.get());
         done();
     });
 }
