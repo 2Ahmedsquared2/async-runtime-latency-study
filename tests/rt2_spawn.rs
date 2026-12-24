@@ -243,7 +243,10 @@ async fn caught<F: Future>(f: F) -> Result<F::Output, String> {
     let mut f = std::pin::pin!(f);
     std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.as_mut().poll(cx))) {
         Ok(p) => p.map(Ok),
-        Err(e) => Poll::Ready(Err(e.downcast_ref::<&str>().map_or_else(String::new, ToString::to_string))),
+        Err(e) => {
+            let text = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned());
+            Poll::Ready(Err(text.expect("a panic with a text")))
+        }
     })
     .await
 }
