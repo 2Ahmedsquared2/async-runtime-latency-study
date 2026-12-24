@@ -45,7 +45,7 @@ fn tick() {
     GAUGE.set(Some(g));
 }
 
-/// One socket call was made. It costs more than a poll, so there is a limit for calls too.
+/// One socket call was made, or one child ran inside a poll. It costs more than a poll, so there is a limit for calls too.
 fn calls() {
     CALLS.with(|c| {
         let Some(looks) = with_local_if_present(|l| l.io.looks.get()) else { return };
@@ -94,6 +94,14 @@ async fn load(kind: &str, stop: &Arc<AtomicBool>) {
         busy(async {
             while total() < UNITS {
                 sleep(Duration::ZERO).await;
+            }
+        });
+    }
+    if all || kind == "children awaited at once" {
+        busy(async {
+            // Each child runs inside this poll, and counts like a call.
+            while total() < UNITS {
+                spawn(async { calls() }).await;
             }
         });
     }
@@ -169,14 +177,14 @@ fn longest_gap(cfg: Config, what: String, body: impl AsyncFnOnce() + Send + 'sta
     let (longest, calls) = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("{name}: the loop does not come round"));
     assert!(longest <= 2 * POLLS_PER_TURN, "{name}: {longest} units of work without a look at the sockets");
     // 128 units of four calls, and the last poll of the trip and the main future with a full share each.
-    assert!(calls <= 4 * 2 * POLLS_PER_TURN + 2 * 128, "{name}: {calls} socket calls without a look at the sockets");
+    assert!(calls <= 4 * 2 * POLLS_PER_TURN + 2 * 128, "{name}: {calls} calls or children without a look at the sockets");
 }
 
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
 fn no_load_keeps_the_loop_from_its_sockets() {
     for (mode, cfg) in modes() {
-        for kind in ["very short sleeps", "sleeps that are over at once", "many ready tasks", "a busy connection", "40 busy connections", "wakes from another thread", "all of them"] {
+        for kind in ["very short sleeps", "sleeps that are over at once", "children awaited at once", "many ready tasks", "a busy connection", "40 busy connections", "wakes from another thread", "all of them"] {
             longest_gap(cfg.clone(), format!("{mode}, {kind}"), async move || {
                 let stop = Arc::new(AtomicBool::new(false));
                 load(kind, &stop).await;
@@ -210,6 +218,33 @@ fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
             while total() < 5000 {
                 sleep(Duration::from_millis(1)).await;
             }
+        });
+    }
+}
+
+/// Eight messages that wait together are taken with one call, and the short read shows that the socket is empty: the
+/// ninth read asks nothing. Without reading ahead every message costs a call, and so does finding out that it was the last.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn reading_ahead_takes_all_that_waits_with_one_call() {
+    for (read_ahead, want) in [(true, 1), (false, 9)] {
+        let rt = Runtime::with_config(Config { idle: Idle::Park, read_ahead, ..Config::default() });
+        rt.block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (mut near, _) = l.accept().await.unwrap();
+            std::io::Write::write_all(&mut far, &[7; 8 * 64]).unwrap();
+            sleep(Duration::from_millis(50)).await;
+            let calls = || with_local_if_present(|l| l.io.kernel_calls.get()).unwrap();
+            let before = calls();
+            let mut b = [0; 64];
+            for left in (0..8).rev() {
+                near.read_exact(&mut b).await.unwrap();
+                assert_eq!(near.buffered(), if read_ahead { left * 64 } else { 0 });
+            }
+            let ninth = std::future::poll_fn(|cx| Poll::Ready(near.poll_read(cx, &mut b).is_pending())).await;
+            assert!(ninth, "nothing is left");
+            assert_eq!(calls() - before, want, "read_ahead {read_ahead}");
         });
     }
 }

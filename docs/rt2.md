@@ -1,6 +1,6 @@
 # `rt2`: a thread-per-core executor for spawn, wake, timers, and sockets
 
-`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). The core is a slab, an intrusive run queue, index wakers, a cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers (`sleep`) and TCP (`TcpListener` / `TcpStream`) sit on the same owner loop. The harness arm runs `spawn`, `wake`, `timer1ms`, and `echo64`. `fanout64` and `uneven` still exit 2.
+`rt2` is a from-scratch, single-threaded async runtime behind the cargo feature `rt2` (off by default, so the default binary stays unchanged). The core is a slab, an intrusive run queue, index wakers, a cross-thread inbox, `spawn` / `JoinHandle`, and `block_on`. Timers (`sleep`) and TCP (`TcpListener` / `TcpStream`) sit on the same owner loop. The latency harness runs `spawn`, `wake`, `timer1ms`, and `echo64` on it, and the throughput harness `echo64r` and `echo4kr`. `fanout64` and `uneven` still exit 2.
 
 The study workloads this runtime is built for:
 
@@ -30,9 +30,9 @@ block_on loop                         waker.wake()
 
 Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
 
-Within one poll a task may complete 128 socket calls and sleeps. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
+Within one poll a task may complete 128 socket calls, sleeps and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -48,7 +48,13 @@ Dropping the runtime drops every unfinished future or unread output exactly once
 
 The ready queue is an intrusive FIFO of slot indices. The `next` link lives in the slot. Push and pop are plain writes on the owner thread: no lock, no allocation, no atomic. A `queued` flag stops a double enqueue. The flag is cleared *before* the poll, so a wake that lands during the poll can re-queue the slot (the same lost-wakeup rule as `src/tpc.rs`).
 
-Tokio's current-thread scheduler keeps a LIFO slot for the task that was just woken, plus a local FIFO. `rt2` uses only the FIFO. The spawn workload is one child and one joiner; a LIFO slot is a later knob if spawn lands above the plan's 45 ns floor. The child always goes through the run queue: `spawn` does not poll it, and `JoinHandle` does not poll it either.
+The task that `spawn` just added is remembered as `fresh`. If its spawner awaits the handle before anything else is queued, the child runs right there, inside `JoinHandle::poll`, instead of going through the queue. It keeps its place in the order otherwise. A child runs there only while its chain is less than 64 deep and less than 64 KB of stack is in use since `block_on`; otherwise it is queued. So recursion does not use up the stack, however much each level puts on it. Each such child also counts against the 128 calls of its spawner's poll, so a loop of spawn and await cannot hold the core. In such a loop one child in 129 therefore goes through the queue: its await finds the share used up, and the spawner is polled again after the runtime has looked at the timers and the sockets. A `spawn` figure of `rt2` is a mix of the two paths, 128 to 1. The queued one is under 1% of the samples, so it hardly shows at p99 and does at p99.9.
+
+The stack in use is read from the address of a local variable. That is the thread's stack in every ordinary build. AddressSanitizer by default moves such variables to a "fake stack" of its own (`detect_stack_use_after_return`), where the address says nothing about depth: measured on this code, the address moved on with every await while the stack pointer stayed where it was, and the 64 KB rule sent most children through the queue. That is still correct, but it is not the path an ordinary build takes, and there only the 64 levels bound the recursion. So a sanitizer run of `rt2` sets `detect_stack_use_after_return=0`, as in the command below. Miri gives every local its own address too, and the stack rule is off there.
+
+The 64 KB are counted from a point in `block_on`'s own frame, and the main future can lie between that point and its polls. With a main future of more than 64 KB no child of the main task runs on the spot: 1,000 children took 1,001 polls with a 200 KB main future, and 8 with one of 48 KB. The results are the same. Box a main future that large.
+
+For measurements the shortcut is another path than the one `spawn` took before it. Registration A22, point 9, says so: no `spawn` sample of an earlier `rt2` is used or pooled with one of this.
 
 ## Wakers
 
@@ -93,13 +99,25 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
+A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+
+### `read_ahead`
+
+On by default. A read hands the kernel two buffers in one `readv`: the caller's, and behind it a spare one of 32 KB that belongs to the runtime. What the caller asked for is written where it belongs, and what had arrived behind it is served to the next reads without a call.
+
+- One message at a time costs what it did: one call, one copy. The read comes back short, so the runtime also knows that the socket is empty.
+- A stream holds a buffer only while it has unread bytes in it, and one unread byte holds all 32 KB. A buffer that comes back is kept for the next stream and is never given back to the allocator. So the runtime keeps 32 KB for every stream that had unread bytes at the same moment, also after those streams have closed: 2,000 of them took a process from 4 to 58 MB, and it stayed there. A limit on connections bounds it; a limit on the kept buffers is not built yet. A connection with nothing unread holds no buffer, and a stream is at most 32 KB ahead of its caller, so a slow reader still pushes back on its peer.
+- Reads from the buffer count toward the 128 calls of a poll.
+- A read that is given up loses nothing: the bytes belong to the stream before the caller sees them.
+- Every write is still a call of its own.
+
 A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 
 Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
 ## `spawn` and `block_on`
 
-`spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes.
+`spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output, and runs the child on the spot if it is still `fresh`. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes. That works only inside `block_on` of its runtime: a handle dropped between two `block_on` calls, for example one that the main future returned, changes nothing, and the task's output and slot stay until the runtime is dropped. Drop or await handles inside `block_on`.
 
 `block_on` pins the caller future, polls it as the main task, and runs the loop until that future is ready. Unfinished spawned tasks stay in the slab until the runtime is dropped.
 
@@ -115,13 +133,13 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **Glommio timer and `spin_before_park`.** Glommio keeps timers on the executor and can spin for a configured window before parking, so a nearby deadline does not pay a full idle-state exit. `rt2`'s `prewake` is that idea with an explicit `prewake_us` guard: park until `deadline - prewake_us`, then spin on `Instant`.
 - **Monoio timerfd driver.** Monoio can drive timers from a `CLOCK_MONOTONIC` timerfd. `rt2` arms the same kind of fd with `TFD_TIMER_ABSTIME` when `idle` is `park` or `prewake`, and still confirms the fire with `Instant::now()`.
 - **Tokio and `mio` readiness.** Edge-triggered registration, cached readiness, clearing it after a short read, and remembering the peer's close apart from it are how Tokio drives epoll; an eventfd registered edge-triggered and never read is `mio`'s waker. The ideas are used, no code was copied (both are MIT).
-- **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO and leaves the LIFO slot for a later spawn-latency pass.
+- **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO, and `fresh` in place of the LIFO slot: it never changes the order in which tasks run unless the spawner is waiting for the child. The limit of 128 calls per poll is Tokio's cooperative budget.
 - **`async-task` header layout.** State, vtable, and the future/output body in one allocation. `rt2` puts that header in a slab slot and drops the reference count: the waker is an index and a generation.
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.
 
 ## Checks that are not in `local-checks.sh`
 
-- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
-- The sockets and the timers under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo +nightly test --features rt2 --target <host triple> --test rt2_net --test rt2_timer`. Leak detection is off because some tests keep sockets on purpose.
+- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_spawn --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
+- The core, the sockets, the timers and `spawn` under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo +nightly test --features rt2 --target <host triple> --lib --test rt2_net --test rt2_timer --test rt2_spawn`. Leak detection is off because some tests keep sockets on purpose. The fake stack is off because of the stack rule above: with it on, hardly any child runs on the spot: `spawn_then_await_does_not_leave_the_main_poll` counts about 1,000 polls where 8 are allowed, and the other tests of `rt2_spawn` that need a child to run on the spot fail for the same reason, all with no memory error.
 
-A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first.
+A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first. A task that panicked is never polled again, and awaiting its handle panics too, so nobody waits for it without end. That holds as well for a task whose future returned its value and then panicked in its own `Drop`. The slot of a task that panicked goes back when its handle is dropped. If the handle was dropped before the panic, or is dropped in the same unwind, the slot stays taken until the runtime is dropped: a program that keeps spawning detached tasks that panic grows the slab by one slot for each. `local-checks.sh` runs the `rt2` tests in a release build and once in a debug build, because the assertions of `rt2` are on only in the second.

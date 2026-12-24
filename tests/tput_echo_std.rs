@@ -36,6 +36,9 @@ fn runtimes() -> Vec<&'static str> {
     if cfg!(feature = "mini-knob") {
         v.push("mini-knob");
     }
+    if cfg!(feature = "rt2") {
+        v.push("rt2");
+    }
     v
 }
 
@@ -160,6 +163,33 @@ fn every_server_writes_once_per_message_when_several_wait() {
         let h = start(rt, 64, test_core());
         assert_eq!(common::segments_for_eight_messages(h.addr), 8, "{rt}: segments for 8 messages");
     }
+}
+
+/// With `read_ahead` one read may take several messages; each is still answered with a write of its own.
+#[cfg(all(target_os = "linux", feature = "rt2"))]
+#[test]
+fn rt2_writes_once_per_message_with_and_without_read_ahead() {
+    let _g = serial();
+    for on in [true, false] {
+        let mut s = spec("rt2", 64, test_core());
+        s.knobs.insert("read_ahead".into(), json!(on));
+        let h = start_server(&s).unwrap();
+        assert_eq!(common::segments_for_eight_messages(h.addr), 8, "read_ahead {on}");
+    }
+}
+
+#[cfg(feature = "rt2")]
+#[test]
+fn rt2_echo_round_trips_64_connections_at_64_and_4096_bytes() {
+    round_trip("rt2", 64);
+    round_trip("rt2", 4096);
+}
+
+#[cfg(not(feature = "rt2"))]
+#[test]
+fn rt2_without_its_feature_is_not_built() {
+    let _g = serial();
+    assert!(matches!(start_server(&spec("rt2", 64, None)), Err(StartError::NotBuilt)));
 }
 
 #[test]

@@ -243,6 +243,7 @@ class Cell:
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
+        self.no_ahead = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("read_ahead") is False for r in rs)}   # rt2 only, on by default
         self.twins = {}
         for b in self.bases:
             t = twin_of(self.trials, b)
@@ -361,7 +362,9 @@ class Cell:
     def note(self, a, b):
         """A17: the kernel may merge the echoes of a trial with TCP_NODELAY off, so its pairs with other trials say so."""
         off = [t for t in (a, b) if t in self.nagle]
-        return f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
+        note = f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
+        slow = [t for t in (a, b) if t in self.no_ahead]
+        return note + (f"; reading ahead is off in {slow[0]} only" if len(slow) == 1 else "")
 
     def ahead(self, a, b, c):
         """The trial that clears the bar on this host, or None."""
@@ -438,6 +441,8 @@ def print_runs(c, runs):
     if c.nagle:
         print(f"TCP_NODELAY is off in {', '.join(sorted(c.nagle, key=place))}: with an open loop several echoes can be under way on one connection, and the kernel may merge or")
         print("delay them. A gain of such a trial is a gain of the setup, not of the runtime, and is read with its latency curve.")
+    if c.no_ahead:
+        print(f"Reading ahead is off in {', '.join(sorted(c.no_ahead, key=place))}: a setup of its own, not the default of rt2.")
 
 
 def print_floor(c):

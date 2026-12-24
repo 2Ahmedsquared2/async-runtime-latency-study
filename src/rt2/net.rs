@@ -10,10 +10,14 @@
 //!   with a zero timeout while the runtime spins, blocking when it parks.
 //!
 //! A spinning runtime starts direct and changes to epoll, for good, when one socket too many is opened.
+//!
+//! A read offers the kernel the caller's buffer and, behind it, a spare one of the runtime (`Config::read_ahead`).
+//! What the caller asked for lands where it belongs without a second copy, and what came with it is served to the
+//! next reads without a call. A stream holds such a buffer only while it has unread bytes in it.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,6 +26,8 @@ use std::ptr;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+/// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
+const READ_AHEAD: usize = 32 * 1024;
 /// Socket calls and sleeps a task may complete in one poll before it has to let the others run.
 pub(crate) const CALLS_PER_POLL: u32 = 128;
 
@@ -32,7 +38,8 @@ pub(crate) const TOKEN_TIMER: u64 = u64::MAX - 1;
 
 #[derive(Default)]
 struct Dir {
-    /// Epoll only: the last call did not report `WouldBlock`, or an event came since.
+    /// A call may do something: the last one did not empty the socket, or an event (epoll) or the next idle
+    /// turn (direct) came since.
     ready: bool,
     /// Epoll only: the peer closed this direction or the socket failed. That edge comes once, so it is kept.
     closed: bool,
@@ -64,6 +71,17 @@ struct Inner {
     epoll: Option<OwnedFd>,
 }
 
+impl Inner {
+    /// Give the slot back. The wakers must be out already.
+    fn free(&mut self, index: u32) {
+        let s = &mut self.sources[at(index)];
+        s.fd = -1;
+        s.generation = s.generation.wrapping_add(1);
+        self.free.push(index);
+        self.live -= 1;
+    }
+}
+
 /// The sockets of one runtime. No user code runs while `inner` is borrowed: wakers are cloned, woken
 /// and dropped outside.
 pub(crate) struct Io {
@@ -72,9 +90,15 @@ pub(crate) struct Io {
     inner: RefCell<Inner>,
     /// Stored wakers.
     waiting: Cell<usize>,
+    read_ahead: bool,
+    /// Read-ahead buffers that no stream holds. Never more than one above the most streams that had unread bytes at one time.
+    spare: RefCell<Vec<Box<[u8]>>>,
     /// Times the loop looked at the sockets.
     #[cfg(test)]
     pub(crate) looks: Cell<u64>,
+    /// Calls that sockets made into the kernel.
+    #[cfg(test)]
+    pub(crate) kernel_calls: Cell<u64>,
     /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
     calls: Cell<u32>,
     /// Reused by `retry_direct`.
@@ -120,12 +144,10 @@ pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, flags: i32, token: u64) -> io::Res
 }
 
 #[cfg(target_os = "linux")]
-fn register(ep: RawFd, source: &mut Source, index: u32) -> io::Result<()> {
+fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
     // Adding a descriptor that is already ready reports it, so an edge from before this call is not lost.
     let flags = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP;
     epoll_add(ep, source.fd, flags, u64::from(index) | (u64::from(source.generation) << 32))?;
-    source.read.ready = true;
-    source.write.ready = true;
     Ok(())
 }
 
@@ -168,14 +190,18 @@ impl Drop for Events<'_> {
 }
 
 impl Io {
-    pub(crate) fn new(uid: u64, direct_max: usize, epoll: Option<OwnedFd>) -> Self {
+    pub(crate) fn new(uid: u64, direct_max: usize, read_ahead: bool, epoll: Option<OwnedFd>) -> Self {
         Io {
             uid,
             direct_max,
             inner: RefCell::new(Inner { sources: Vec::new(), free: Vec::new(), live: 0, epoll }),
             waiting: Cell::new(0),
+            read_ahead,
+            spare: RefCell::new(Vec::new()),
             #[cfg(test)]
             looks: Cell::new(0),
+            #[cfg(test)]
+            kernel_calls: Cell::new(0),
             calls: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
@@ -224,7 +250,7 @@ impl Io {
     #[cfg(target_os = "linux")]
     fn switch_to_epoll(inner: &mut Inner) -> io::Result<()> {
         let ep = epoll_create()?;
-        for (i, s) in inner.sources.iter_mut().enumerate().filter(|(_, s)| s.fd >= 0) {
+        for (i, s) in inner.sources.iter().enumerate().filter(|(_, s)| s.fd >= 0) {
             // On an error the new epoll fd is closed, which removes what was added, and the runtime stays direct.
             register(ep.as_raw_fd(), s, u32::try_from(i).expect("socket index"))?;
         }
@@ -245,8 +271,8 @@ impl Io {
         });
         let source = &mut inner.sources[at(index)];
         source.fd = fd;
-        source.read = Dir::default();
-        source.write = Dir::default();
+        source.read = Dir { ready: true, ..Dir::default() };
+        source.write = Dir { ready: true, ..Dir::default() };
         #[cfg(target_os = "linux")]
         if let Some(ep) = &inner.epoll {
             if let Err(e) = register(ep.as_raw_fd(), source, index) {
@@ -262,9 +288,16 @@ impl Io {
     /// Direct mode: wake every waiting task, so that each makes its call again.
     fn retry_direct(&self) {
         let mut wakers = self.scratch.take();
-        for s in &mut self.inner.borrow_mut().sources {
-            wakers.extend(s.read.waker.take());
-            wakers.extend(s.write.waker.take());
+        {
+            let mut inner = self.inner.borrow_mut();
+            for s in &mut inner.sources {
+                for d in [&mut s.read, &mut s.write] {
+                    if let Some(w) = d.waker.take() {
+                        d.ready = true;
+                        wakers.push(w);
+                    }
+                }
+            }
         }
         self.waiting.set(0);
         {
@@ -371,19 +404,20 @@ impl Reg {
     /// Make the call if it can do something, and store the waker if it would block.
     fn poll<T>(&self, cx: &mut Context<'_>, write: bool, mut call: impl FnMut() -> io::Result<T>) -> Poll<io::Result<T>> {
         if !self.io.is_current() {
-            return Poll::Ready(Err(io::Error::other("rt2: a socket was used outside the runtime that opened it")));
+            return Poll::Ready(Err(outside()));
         }
         if !self.io.may_go_on(cx) {
             return Poll::Pending;
         }
         let attempt = {
             let mut inner = self.io.inner.borrow_mut();
-            let direct = inner.epoll.is_none();
             let d = inner.sources[at(self.index)].dir(write);
-            direct || d.ready || d.closed
+            d.ready || d.closed
         };
         if attempt {
             loop {
+                #[cfg(test)]
+                self.io.kernel_calls.set(self.io.kernel_calls.get() + 1);
                 match call() {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -431,17 +465,18 @@ impl Drop for Reg {
         let wakers = {
             let mut inner = self.io.inner.borrow_mut();
             let s = &mut inner.sources[at(self.index)];
-            s.fd = -1;
-            s.generation = s.generation.wrapping_add(1);
             let wakers = [s.read.waker.take(), s.write.waker.take()];
-            inner.free.push(self.index);
-            inner.live -= 1;
+            inner.free(self.index);
             wakers
         };
         self.io.waiting.set(self.io.waiting.get() - wakers.iter().flatten().count());
         // Closing the descriptor, which the owner of this `Reg` does next, takes it out of epoll.
         drop(wakers);
     }
+}
+
+fn outside() -> io::Error {
+    io::Error::other("rt2: a socket was used outside the runtime that opened it")
 }
 
 fn os(rc: libc::c_int) -> io::Result<()> {
@@ -544,12 +579,16 @@ pub struct TcpStream {
     // Before `inner`, as in `TcpListener`.
     reg: Reg,
     inner: std::net::TcpStream,
+    /// Bytes read ahead of the caller: `ahead[from..to]`. Empty, without memory, when there are none.
+    ahead: Box<[u8]>,
+    from: usize,
+    to: usize,
 }
 
 impl TcpStream {
     /// `s` must be non-blocking.
     fn from_std(s: std::net::TcpStream) -> io::Result<Self> {
-        Ok(TcpStream { reg: Reg::new(s.as_raw_fd())?, inner: s })
+        Ok(TcpStream { reg: Reg::new(s.as_raw_fd())?, inner: s, ahead: Box::default(), from: 0, to: 0 })
     }
 
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
@@ -582,21 +621,87 @@ impl TcpStream {
         self.inner.peer_addr()
     }
 
-    /// Close one or both directions now. The peer sees the end of the stream after the data written so far.
+    /// Close one or both directions. The peer sees the end of the stream after the data written so far.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.shutdown(how)
     }
 
-    pub fn poll_read(&self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
-        let r = self.reg.poll(cx, false, || (&self.inner).read(b));
-        if matches!(r, Poll::Ready(Ok(n)) if n < b.len()) {
-            self.reg.emptied();
-        }
-        r
+    /// Bytes that have been read ahead and can be taken without a call into the kernel.
+    pub fn buffered(&self) -> usize {
+        self.to - self.from
     }
 
-    pub fn poll_write(&self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+    /// One call into the kernel, for `b` and for what waits behind it.
+    fn poll_socket_read(&mut self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut sock = &self.inner;
+        let io = &self.reg.io;
+        if !io.read_ahead || b.len() >= READ_AHEAD || b.is_empty() {
+            let r = self.reg.poll(cx, false, || sock.read(b));
+            if matches!(r, Poll::Ready(Ok(n)) if n < b.len()) {
+                self.reg.emptied();
+            }
+            return r;
+        }
+        let mut spare = io.spare.borrow_mut().pop().unwrap_or_else(|| vec![0; READ_AHEAD].into_boxed_slice());
+        let r = self.reg.poll(cx, false, || sock.read_vectored(&mut [IoSliceMut::new(b), IoSliceMut::new(&mut spare)]));
+        let more = match r {
+            Poll::Ready(Ok(n)) => {
+                if n < b.len() + READ_AHEAD {
+                    self.reg.emptied();
+                }
+                n.saturating_sub(b.len())
+            }
+            _ => 0,
+        };
+        if more > 0 {
+            (self.ahead, self.from, self.to) = (spare, 0, more);
+        } else {
+            io.spare.borrow_mut().push(spare);
+        }
+        r.map_ok(|n| n.min(b.len()))
+    }
+
+    pub fn poll_read(&mut self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
+        if self.buffered() == 0 {
+            return self.poll_socket_read(cx, b);
+        }
+        if !self.reg.io.is_current() {
+            return Poll::Ready(Err(outside()));
+        }
+        if !self.reg.io.may_go_on(cx) {
+            return Poll::Pending;
+        }
+        self.reg.io.count();
+        let n = b.len().min(self.buffered());
+        b[..n].copy_from_slice(&self.ahead[self.from..self.from + n]);
+        self.from += n;
+        if self.buffered() == 0 {
+            self.give_back();
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    /// The read-ahead buffer goes back to the runtime.
+    fn give_back(&mut self) {
+        if !self.ahead.is_empty() {
+            self.reg.io.spare.borrow_mut().push(std::mem::take(&mut self.ahead));
+            (self.from, self.to) = (0, 0);
+        }
+    }
+
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
         self.reg.poll(cx, true, || (&self.inner).write(b))
+    }
+
+    /// Always ready: the kernel has the bytes of a write when the write returns. For code that works with streams which
+    /// hold bytes back, such as TLS.
+    #[allow(clippy::unused_self, reason = "same shape as the streams that do have something to flush")]
+    pub fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    pub async fn flush(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.poll_flush(cx)).await
     }
 
     /// Read what is there, at least one byte. 0 is the end of the stream (or an empty `b`).
@@ -626,5 +731,11 @@ impl TcpStream {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }

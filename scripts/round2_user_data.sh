@@ -135,8 +135,8 @@ if [ ! -f "$MARK" ]; then
   git checkout "$GIT_SHA"
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
-  # tput: one binary for every trial, with mini-knob; no mimalloc build. Other rounds keep the two binaries below.
-  if [ "$ROUND" = tput ]; then cargo build --release --locked --features mini-knob
+  # tput: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
+  if [ "$ROUND" = tput ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
     cargo build --release --locked --features mimalloc --target-dir target/mm-build

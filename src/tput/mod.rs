@@ -63,7 +63,7 @@ impl Drop for ServerHandle {
     }
 }
 
-/// `NotBuilt`: this binary has no such server (mini-knob without its feature, or not Linux). `Io` is a refused knob or a socket error.
+/// `NotBuilt`: this binary has no such server (mini-knob or rt2 without its feature, or not Linux). `Io` is a refused knob or a socket error.
 #[derive(Debug)]
 pub enum StartError {
     NotBuilt,
@@ -120,12 +120,12 @@ fn check_pin_core(spec: &ServerSpec) -> Result<(), StartError> {
     }
 }
 
-/// Start the echo server for `spec.runtime`. tokio, smol, mini-knob and null go to `echo_std`;
+/// Start the echo server for `spec.runtime`. tokio, smol, mini-knob, rt2 and null go to `echo_std`;
 /// monoio, glommio and compio go to `echo_tpc`.
 pub fn start_server(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     check_pin_core(spec)?;
     match spec.runtime.as_str() {
-        "tokio" | "smol" | "mini-knob" | "null" => echo_std::start(spec),
+        "tokio" | "smol" | "mini-knob" | "rt2" | "null" => echo_std::start(spec),
         "monoio" | "glommio" | "compio" => echo_tpc::start(spec),
         other => Err(io_err(format!("unknown runtime {other}"))),
     }

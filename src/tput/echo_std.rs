@@ -1,4 +1,4 @@
-//! Echo servers for runtimes that share one process-wide executor: tokio, smol, mini-knob, and the null server.
+//! Echo servers for tokio, smol, the own runtimes mini-knob and rt2, and the null server.
 //!
 //! Each server runs on its own thread. That thread pins itself to `spec.core` before the runtime is
 //! built, so worker, pool and reactor threads inherit the same mask. One task (or, for `null`, one
@@ -18,6 +18,7 @@ pub fn start(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         "tokio" => start_tokio(spec),
         "smol" => start_smol(spec),
         "mini-knob" => start_mini_knob(spec),
+        "rt2" => start_rt2(spec),
         "null" => start_null(spec),
         other => Err(fail(format!("unknown runtime {other}"))),
     }
@@ -389,6 +390,73 @@ fn start_mini_knob_built(spec: &ServerSpec) -> Result<ServerHandle, StartError> 
         }),
         Some(thread),
     ))
+}
+
+/// Same accept loop, task per connection and calls as the servers above. What differs is inside `rt2`: see `Config::read_ahead`.
+#[cfg(feature = "rt2")]
+fn start_rt2(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
+    use crate::rt2;
+    let nd = nodelay(&spec.knobs)?;
+    let mut rest = spec.knobs.clone();
+    rest.remove("nodelay");
+    let cfg = rt2::config_from_knobs(&rest).map_err(fail)?;
+    let size = spec.msg_bytes.max(1);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped2 = stopped.clone();
+    let (addr, thread) = spawn_server("tput-rt2", spec.core, move |ready| {
+        let rt = match rt2::Runtime::try_with_config(cfg) {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = ready.send(Err(fail(e)));
+                return;
+            }
+        };
+        rt.block_on(async move {
+            let bound = rt2::TcpListener::bind("127.0.0.1:0").await.and_then(|l| Ok((l.local_addr()?, l)));
+            let (addr, listener) = match bound {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = ready.send(Err(e.into()));
+                    return;
+                }
+            };
+            if ready.send(Ok(addr)).is_err() {
+                return;
+            }
+            loop {
+                let accepted = listener.accept().await;
+                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let Ok((mut s, _)) = accepted else { continue };
+                drop(rt2::spawn(async move {
+                    let _ = s.set_nodelay(nd);
+                    let mut b = vec![0u8; size];
+                    loop {
+                        if s.read_exact(&mut b).await.is_err() {
+                            break;
+                        }
+                        if s.write_all(&b).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        });
+    })?;
+    Ok(ServerHandle::new(
+        addr,
+        Box::new(move || {
+            stopped2.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(addr);
+        }),
+        Some(thread),
+    ))
+}
+
+#[cfg(not(feature = "rt2"))]
+fn start_rt2(_spec: &ServerSpec) -> Result<ServerHandle, StartError> {
+    Err(StartError::NotBuilt)
 }
 
 fn start_null(spec: &ServerSpec) -> Result<ServerHandle, StartError> {

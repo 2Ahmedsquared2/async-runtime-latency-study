@@ -577,6 +577,19 @@ def test_a_pair_with_tcp_nodelay_off_on_one_side_says_so(tmp_path):
     assert "TCP_NODELAY" not in run(fixture("t1_host0.jsonl")).stdout
 
 
+def test_a_trial_of_rt2_that_does_not_read_ahead_is_a_setup_of_its_own(tmp_path):
+    def knobs(value):
+        return lambda r: r.update(knobs={"read_ahead": value}) if r["trial"] == "smol-final" else None
+    note = "reading ahead is off in smol-final only"   # any trial stands for rt2 here
+    off = rewrite(tmp_path, "off.jsonl", knobs(False))
+    o = run(off, *trials_of(tmp_path, off)).stdout
+    pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
+    assert len(pairs) >= 4 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
+    assert "Reading ahead is off in smol-final:" in o, o
+    on = rewrite(tmp_path, "on.jsonl", knobs(True))
+    assert "eading ahead" not in run(on, *trials_of(tmp_path, on)).stdout, "the default needs no note"
+
+
 def test_a_small_win_is_called_small(tmp_path):
     def times(k):
         return lambda r: r.update(mst1ms=r["mst1ms"] * k) if r["trial"] == "tokio-final" else None
