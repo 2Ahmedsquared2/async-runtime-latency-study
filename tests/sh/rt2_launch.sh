@@ -23,12 +23,12 @@ t "plan latency: 3 hosts, 15 runs, both passes, \$16, no deviation, no aws call"
 t "plan latency: half an hour is left for the builds and the reboot" fits
 run plan ROUND=rt2 RT2_STAGE=t2o
 t "plan t2o: 3 hosts, 20 runs, both passes, \$8, no deviation" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "cap=.8 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/rt2/t2o.trials trials=19 workloads=\"t2o-steady t2o-burst\" reps=20 phases=2 est_s_per_host=16720 est_cost_usd=4.97 " "$Q/out"'
+  grep -q "trials_file=configs/rt2/t2o.trials trials=19 workloads=\"t2o-steady t2o-burst\" reps=20 phases=2 est_s_per_host=16720 est_cost_usd=4.97 .* max_run_min=403\$" "$Q/out"'
 t "plan t2o: half an hour is left for the builds and the reboot" fits
 for wl in echo64r echo4kr; do
   run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
   t "plan throughput $wl: 2 hosts, 20 runs of 14 trials, \$12.50" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "type=c7i.4xlarge hosts=2 .* cap=.12.50 total .* runs/cell=20\$" "$Q/out" &&
-    grep -q "trials_file=configs/throughput/rt2.trials trials=14 .* est_s_per_host=24080 est_cost_usd=9.55 " "$Q/out"'
+    grep -q "trials_file=configs/throughput/rt2.trials trials=14 .* est_s_per_host=24080 est_cost_usd=9.55 .* max_run_min=472\$" "$Q/out"'
   t "plan throughput $wl: half an hour is left for the build" fits
 done
 t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16+8+2*12.5<50)}"'
@@ -47,6 +47,44 @@ finals() { grep -E '^(tokio|smol|glommio|monoio|compio)-(base|final)\|' "$1" | s
 t "latency: defaults and tuned setups are the lines of the comparison" eval '[ "$(finals configs/rt2/latency.trials)" = "$(finals configs/comparison/trials | grep -v "^smol-final")" ]'
 t "throughput: defaults and tuned setups are lines of T1" eval '[ -z "$(finals configs/throughput/rt2.trials | grep -vxFf configs/throughput/t1.trials)" ]'
 t "TCP_NODELAY is off in no trial of the four launches" eval '! grep -Eq "NODELAY=0|nodelay" configs/rt2/*.trials configs/throughput/rt2.trials'
+# The generator writes these lines, so its own check cannot see a mistake in them: here they stand as A22 point 2 has them.
+settings() { awk -F'|' '$1=="" || /^#/ {next} {sub(/;?ARL_T2O_CPU=2$/, "", $4); print $1, $3 ($4=="" ? "" : " " $4)}' "$1" | grep -Ev '^(tokio|smol|glommio|monoio|compio)-(base|final) ' || true; }
+cat > "$Q/want" <<'N'
+tokio-aa tokio-knob ARL_KNOBS={"flavor":"multi_thread"}
+tokio-worker tokio-knob TOKIO_FINAL,"driven":true}
+tokio-awake tokio-knob TOKIO_FINAL,"driven":true,"spinner_us":"forever"}
+smol-pin smol SMOL_PIN
+smol-awake smol SMOL_PIN;ARL_KNOBS={"spinner_us":"forever"}
+glommio-awake glommio-knob ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}
+compio-awake compio-knob COMPIO_FINAL,"spinner_us":"forever"}
+rt2-base rt2 ARL_KNOBS={"pin_core":3}
+rt2-aa rt2 ARL_KNOBS={"pin_core":3}
+rt2-park rt2 ARL_KNOBS={"idle":"park","pin_core":3}
+busypoll busypoll ARL_KNOBS={"pin_core":3}
+N
+of_cmp() { awk -F'|' -v t="$1" '$1==t {print $4}' configs/comparison/trials; }
+python3 - "$Q/want" "$(of_cmp tokio-final)" "$(of_cmp smol-final)" "$(of_cmp compio-final)" <<'P'
+import sys
+p, tokio, smol, compio = sys.argv[1:]
+s = open(p).read().replace("TOKIO_FINAL", tokio[:-1]).replace("COMPIO_FINAL", compio[:-1]).replace("SMOL_PIN", ";".join(x for x in smol.split(";") if x != "ARL_SMOL_NODELAY=0"))
+open(p, "w").write(s)
+P
+t "latency: the trials that cmp does not have are those of A22" eval 'settings configs/rt2/latency.trials | diff "$Q/want" - >&2'
+t "t2o: the same trials without compio-awake" eval 'settings configs/rt2/t2o.trials | diff <(grep -v "^compio-awake" "$Q/want") - >&2'
+printf '%s\n' 'tokio-twin tokio ARL_KNOBS={"flavor":"multi_thread"}' 'smol-pin smol ARL_KNOBS={"pin_core":3}' 'glommio-awake glommio ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}' \
+  'rt2-base rt2 ARL_KNOBS={"pin_core":3}' 'rt2-twin rt2 ARL_KNOBS={"pin_core":3}' 'rt2-park rt2 ARL_KNOBS={"idle":"park","pin_core":3}' > "$Q/want-tput"
+t "throughput: the trials that T1 does not have are those of A22" eval 'settings configs/throughput/rt2.trials | diff "$Q/want-tput" - >&2'
+says() { sed -n 's/^# awake: \([^|]*\)|\([a-z ]*\):.*/\1 \2/p' "$1" | grep -v ' never$' | sort | tr '\n' ','; }
+t "awake: who never rests, as A22 point 2 has it; all others sleep" eval '
+  [ "$(says configs/rt2/latency.trials)" = "busypoll always,compio-awake always,glommio-awake always,glommio-final at times,rt2-aa always,rt2-base always,smol-awake always,tokio-awake always," ] &&
+  [ "$(says configs/rt2/t2o.trials)" = "busypoll always,glommio-awake always,glommio-final at times,rt2-aa always,rt2-base always,smol-awake always,tokio-awake always," ] &&
+  [ "$(says configs/throughput/rt2.trials)" = "glommio-awake always,glommio-final at times,rt2-base always,rt2-twin always," ]'
+{ for x in tokio-awake smol-awake glommio-awake compio-awake tokio-worker tokio-final smol-pin glommio-final monoio-final compio-final {tokio,smol,glommio,monoio,compio}-base; do echo "rt2-base|$x"; done
+  for x in tokio-worker tokio-final smol-pin glommio-final monoio-final compio-final rt2-base; do echo "rt2-park|$x"; done; } | sort > "$Q/pairs"
+pairs() { sed -n 's/^# contrast: //p' "$1" | sort; }
+t "pairs: the 22 of the latency stage and the 21 of tick to order (A22 point 4)" eval '[ "$(wc -l < "$Q/pairs")" -eq 22 ] &&
+  pairs configs/rt2/latency.trials | cmp -s "$Q/pairs" - && pairs configs/rt2/t2o.trials | cmp -s <(grep -v "|compio-awake" "$Q/pairs") -'
+t "pairs: the A/A files hold the two twins" eval 'for s in latency t2o; do [ "$(pairs configs/rt2/$s-aa.trials | tr "\n" ,)" = "rt2-aa|rt2-base,tokio-aa|tokio-base," ] || exit 1; done'
 t "t2o: the exchange has its own CPU in every trial" eval '
   [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 19 ]'
 
@@ -58,6 +96,53 @@ done
 t "host: rt2 is in the binary" grep -q '= rt2 \]; then cargo build --release --locked --features mini-knob,rt2' scripts/round2_user_data.sh
 t "host: a workload with a dash has a valid name for its own length" grep -qF 'mv="MEASURE_S_${wl//-/_}"' scripts/knob_sweep.sh
 t "collect: the state file names the stage" eval 'grep -q "echo \"RT2_STAGE=" scripts/round2_launch.sh && grep -q "PHASES|RT2_STAGE) printf" scripts/round2_launch.sh'
+
+# ---- launch, with a fake EC2 that keeps the user data of each host; the launcher runs in a copy, whose origin is a local folder ----
+R=$Q/repo; mkdir -p "$R/docs" "$Q/ec2"; cp -R scripts configs "$R/"; cp docs/round3-registration.md "$R/docs/"
+cat > "$Q/ec2/aws" <<'A'
+#!/bin/sh
+echo "$@" >> "$Q/aws.log"
+case "$1 $2" in
+  "ssm get-parameter") echo ami ;;
+  "ec2 run-instances") n=$(ls "$Q" | grep -c '^ud-' || true); for a; do case "$a" in file://*) cp "${a#file://}" "$Q/ud-$n" ;; esac; done; echo "i-$n" ;;
+  "ec2 describe-instances"|"ec2 terminate-instances") ;;
+  *) exit 99 ;;
+esac
+A
+chmod +x "$Q/ec2/aws"; URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
+g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
+save() { g add -A; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; }
+save start
+launch() { rm -f "$Q"/ud-*; : > "$Q/aws.log"; rc=0; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes \
+  GIT_SHA="$(g rev-parse HEAD)" "$@" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+hosts() { ls "$Q" | grep -c '^ud-' || true; }
+gets() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\$ROUND/\${RT2_STAGE:-}\${TPUT_STAGE:-}/\$WORKLOADS/\$RUNS/\$PHASES/\$MAX_RUN_MIN/\$HOST_INDEX/\$SEED/\${MEASURE_S:-}/\${MEASURE_S_timer1ms:-}\""; }
+no_host() { [ $rc != 0 ] && [ "$(hosts)" = 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
+launch ROUND=rt2 RT2_STAGE=latency
+t "launch latency: three hosts, each with the stage, its own seed and the deadline of \$16" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  for i in 0 1 2; do [ "$(gets $i)" = "rt2/latency/spawn wake timer1ms echo64/15/2/806/$i/$((i+1))/10/30" ] || exit 1; done'
+launch ROUND=rt2 RT2_STAGE=t2o
+t "launch t2o: three hosts, each with the stage, its own seed and the deadline of \$8" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  for i in 0 1 2; do [ "$(gets $i)" = "rt2/t2o/t2o-steady t2o-burst/20/2/403/$i/$((i+1))/10/30" ] || exit 1; done'
+t "launch t2o: every host ends itself, by terminating, at its deadline" eval '[ "$(grep -c "^ec2 run-instances .*--instance-initiated-shutdown-behavior terminate " "$Q/aws.log")" = 3 ]'
+t "launch t2o: the state file has the stage, for collect" grep -qx RT2_STAGE=t2o "$Q"/st/art2-rrt2-*.state
+for wl in echo64r echo4kr; do
+  launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
+  t "launch throughput $wl: two hosts, each with the stage, its own seed and the deadline of \$12.50" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
+    for i in 0 1; do [ "$(gets $i)" = "tput/rt2/$wl/20/1/472/$i/$((i+1))//" ] || exit 1; done'
+done
+rt2_launches() { launch ROUND=rt2 RT2_STAGE=t2o; no_host "$1" || return 1; launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r; no_host "$1"; }
+sed -i.bak 's/^## Amendment A22:/## A22:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A22"
+t "launch: refused while the page has no A22" rt2_launches "Amendment A22"
+cp docs/round3-registration.md "$R/docs/"
+for f in configs/rt2/t2o.trials configs/rt2/t2o-aa.trials; do   # committed, so only the generator can tell
+  sed -i.bak 's/"idle":"park",//; s/tokio-aa|tokio-base/rt2-aa|tokio-base/' "$R/$f"; rm "$R/$f.bak"; save "changed $f"
+  case $f in *throughput*) launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r ;; *) launch ROUND=rt2 RT2_STAGE=t2o ;; esac
+  t "launch: refused with a committed $f that rt2_trials.py does not write" no_host "is not what rt2_trials.py make writes"
+  cp "$f" "$R/$f"
+done
+save "as before"
 
 # ---- the report, from made-up runs in which rt2 is twice as fast ----
 python3 - "$Q" <<'P'
