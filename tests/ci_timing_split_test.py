@@ -67,6 +67,22 @@ def test_an_ignored_test_fails_because_timing_would_not_run_it(tmp_path):
     assert rc == 1 and "slow_clock" in out and "#[ignore]" in out, out
 
 
+def test_ignore_above_the_test_attribute_fails_too(tmp_path):
+    for attrs in ("#[ignore]\n#[test]\n", "#[ignore = \"slow\"]\n// why\n#[test]\n", "#[test]\n#[cfg_attr(target_os = \"linux\", ignore)]\n"):
+        rc, out = check(tmp_path, rust=f"#[test]\nfn quick() {{}}\n\n{attrs}fn slow_clock() {{}}\n")
+        assert rc == 1 and "slow_clock" in out and "ignore" in out, (attrs, out)
+    fine = "#[ignore]\n#[test]\nfn quick() {}\n\n#[cfg_attr(miri, ignore)] // ignore\n#[test]\nfn slow_clock() {}\n"
+    rc, out = check(tmp_path, rust=fine)
+    assert rc == 0, out
+
+
+def test_the_same_name_in_a_source_file_of_the_same_name_fails(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "knobs.rs").write_text("#[test]\nfn slow_clock() {}\n")
+    rc, out = check(tmp_path)
+    assert rc == 1 and "src/knobs.rs" in out, out
+
+
 def test_a_name_inside_another_test_s_name_fails(tmp_path):
     longer = "#[test]\nfn a_slow_clock_too() {}\n"
     rc, out = check(tmp_path, rust=RUST + longer)
