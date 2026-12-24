@@ -118,9 +118,13 @@ impl Conn {
     }
 
     /// Waits for the client to end its side, with nothing more to say. Under TLS an end without the client's
-    /// `close_notify` is an error here.
+    /// `close_notify` is an error here, and the TCP stream must end after it.
     pub fn client_end(&mut self) -> io::Result<()> {
-        match self.read(&mut [0u8; 64])? {
+        let mut n = self.read(&mut [0u8; 64])?;
+        if let (0, Conn::Tls(s)) = (n, &mut *self) {
+            n = s.sock.read(&mut [0u8; 64])?;
+        }
+        match n {
             0 => Ok(()),
             n => Err(io::Error::new(ErrorKind::InvalidData, format!("{n} bytes more from the client"))),
         }
@@ -335,7 +339,7 @@ pub fn http(over_tls: bool) -> Server<HttpEnd> {
         let stream = loop {
             let head = match request_head(&mut c) {
                 Ok(Some(head)) => head,
-                Ok(None) => break Ok(()),
+                Ok(None) => break c.client_end(),
                 Err(e) => break Err(e),
             };
             let path = head.strip_prefix("GET ").and_then(|h| h.split(' ').next()).expect("a GET").to_string();
