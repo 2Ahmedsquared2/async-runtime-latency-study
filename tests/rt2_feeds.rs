@@ -624,7 +624,8 @@ fn a_stop_closes_the_connection_in_order_and_ends_a_wait_for_the_next_try() {
         accept_ws(&mut s);
         s.write_all(&hl_book(1, "10")).unwrap();
         let last = std::iter::from_fn(|| read_frame(&mut s)).last();
-        tx.send(last).unwrap();
+        // An error means that the test has failed already.
+        let _ = tx.send(last);
     });
     follow(timing(), 2, move || Hyperliquid::at(&format!("ws://127.0.0.1:{port}/"), &["BTC"]), |log| assert_eq!(log.len(), 2));
     for _ in 0..2 {
