@@ -470,7 +470,11 @@ class Run:
         gone = "".join(f"- INCOMPLETE RUN: {h} ({'no ' + ', '.join(p) if p else 'only a partial upload'})\n" for h, p in sorted(self.missing.items()))
         gone_phases = "".join(f"- Phase left out: {phase} ({n} files). {last} has each of them: byte for byte, or, for index.csv and status.txt, as its first lines\n"
                               for phase, last, n in self.repeated)
-        rows = "The last phase repeats the rows of the one before it." if not self.repeated else "Only the last phase of each host is here, since it repeats the earlier one."
+        rows = ""   # one phase per host: there is nothing that it repeats
+        if self.repeated:
+            rows = "Only the last phase of each host is here, since it repeats the earlier one. "
+        elif any(len(phases) > 1 for phases in self.phases.values()):
+            rows = "The last phase repeats the rows of the one before it. "
         made = f"`report/` was made from them by `scripts/{'screening_next_score.py' if self.round == 'screening-next' else 'round2_all.sh'}`.\n"
         if any(f.startswith("report-aa/") for f in self.files):
             made += "`report-aa/` was made in the same way, with the A/A contrasts of `configs/comparison/aa.trials`.\n"
@@ -480,7 +484,7 @@ class Run:
         return (f"# {name}, run {self.id}: {hosts}\n\n{gone}- Commit that was measured: {self.commit()}\n- Hosts launched: {self.hosts}\n"
                 f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n{gone_phases}\n"
                 "`host-<i>/phase<n>/` has the raw files of each host: one JSON file per run, `index.csv`, the order of the runs, and the state\n"
-                f"of the host. {rows} {made}"
+                f"of the host. {rows}{made}"
                 "Left out: the tarballs these files came in, and empty `.err` files. Every file is here byte for byte as it was collected;\n"
                 "`shasum -a 256 -c SHA256SUMS`, run in this folder, checks that.\n")
 
