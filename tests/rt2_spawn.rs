@@ -281,7 +281,8 @@ fn whoever_awaits_a_child_that_panicked_in_the_queue_is_told_when_the_runtime_go
             });
         }));
         assert!(stopped.is_err());
-        let told = r.block_on(async { waits.borrow_mut().take().unwrap().await });
+        let waiting = waits.borrow_mut().take().unwrap();
+        let told = r.block_on(waiting);
         assert_eq!(told, Err::<(), _>("rt2: the awaited task panicked".into()));
     });
 }
