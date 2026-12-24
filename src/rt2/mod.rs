@@ -15,6 +15,8 @@ mod timer;
 pub mod tls;
 #[cfg(feature = "rt2-net")]
 pub mod ws;
+#[cfg(test)]
+mod fair_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
@@ -41,8 +43,12 @@ pub use timer::{sleep, sleep_until, Sleep};
 
 const MAX_RUNTIMES: usize = 256;
 const INBOX_CAP: usize = 65_536;
-/// Task polls between two looks at the timers, the sockets and the inbox while tasks keep the queue full.
+/// Most tasks polled, and most timers fired, in one trip of the loop; fewer tasks if they make many socket calls.
+/// Also the units of work after which the loop
+/// looks at the sockets, whatever kept it from being idle.
 const POLLS_PER_TURN: usize = 64;
+/// Most remote wakes taken from the inbox in one trip. Taking one is much cheaper than a poll: 16 count as one unit.
+const INBOX_PER_TURN: usize = 1024;
 
 /// Idle policy for [`Runtime::block_on`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,16 +79,14 @@ pub struct Config {
     /// `NeverPark` only: with at most this many sockets open, a waiting task's call is simply made again on
     /// every idle turn. One socket more and the runtime uses epoll from then on.
     pub direct_sockets: usize,
-    /// Read what a socket holds with one call, whatever size the task asks for. Off by default. Writes stay one each.
+    /// Take all that a socket holds with one call, up to 32 KB more than the task asked for. On by default. Each write
+    /// is still a call of its own.
     pub read_ahead: bool,
-    /// Read ahead, and let answers to requests that arrived together leave together: see [`TcpStream`]. Off by
-    /// default. The study's other servers write once per message, so a run with this on is a setup of its own.
-    pub batch_io: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: false, batch_io: false }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true }
     }
 }
 
@@ -99,6 +103,8 @@ pub(crate) struct Local {
     pub io: Rc<net::Io>,
     /// Nesting depth of children run inline from `JoinHandle::poll`.
     pub inline_depth: u32,
+    /// Where the stack was when `block_on` began.
+    pub stack_base: usize,
 }
 
 thread_local! {
@@ -271,7 +277,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
-        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, cfg.batch_io, epoll));
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -283,6 +289,7 @@ impl Runtime {
                 timers: timer::Timers::new(),
                 io,
                 inline_depth: 0,
+                stack_base: 0,
             }),
             shared,
             parks: Cell::new(0),
@@ -332,49 +339,51 @@ impl Runtime {
         // `guard` stays live so `Local` is not borrowed through the `RefCell`
         // again; the loop talks to `Local` only through the TLS pointer.
         let _guard = &guard;
-        with_local(|l| l.poll_main = true);
+        with_local(|l| {
+            l.poll_main = true;
+            l.stack_base = task::stack_now();
+        });
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
         let io = with_local(|l| l.io.clone());
-        let mut since_io = 0;
+        // Units of work since the last look at the sockets.
+        let mut since_look = 0;
         loop {
-            self.drain_inbox();
-            fire_timers();
-            // Bounded, so that a task that keeps waking itself cannot shut out the rest of the loop.
+            // Each kind of work has a bounded share of a trip, so none of them can shut out the others.
+            let drained = self.drain_inbox();
+            let fired = fire_timers();
             let mut polled = 0;
             while polled < POLLS_PER_TURN {
                 let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
                 poll_slot(index, runtime_id);
-                io.end_of_poll();
-                polled += 1;
+                polled += 1 + io.end_of_poll();
             }
             if with_local(|l| std::mem::take(&mut l.poll_main)) {
                 let mut cx = Context::from_waker(&main_waker);
                 let done = f.as_mut().poll(&mut cx);
-                io.end_of_poll();
+                polled += 1 + io.end_of_poll();
                 if let Poll::Ready(v) = done {
                     return v;
                 }
-                polled += 1;
             }
-            if with_local(|l| l.queue.is_empty() && !l.poll_main) {
-                since_io = 0;
-                // The flag may be left over from a wake that `drain_inbox` already took: one more turn, no harm.
-                if !self.shared.ready.take() {
-                    self.wait(&io);
-                }
-            } else {
-                since_io += polled;
-                if since_io >= POLLS_PER_TURN {
-                    since_io = 0;
-                    io.poll_now();
-                }
+            // Counted before it is known whether there is more to do: a deadline that is always due or a flag that is
+            // always set brings the loop round without a wait, and so without a look. A trip counts even if it did nothing.
+            since_look += polled + fired + drained / 16 + 1;
+            if since_look >= POLLS_PER_TURN {
+                since_look = 0;
+                io.poll_now();
+            }
+            let idle = drained < INBOX_PER_TURN && with_local(|l| l.queue.is_empty() && !l.poll_main);
+            // The flag may be left over from a wake that `drain_inbox` already took: one more turn, no harm.
+            if idle && !self.shared.ready.take() && self.wait(&io) {
+                since_look = 0;
             }
         }
     }
 
     /// Nothing to run: spin or sleep until a wake, a deadline or a socket gives a reason to look again.
-    fn wait(&self, io: &net::Io) {
+    /// True if it looked at the sockets.
+    fn wait(&self, io: &net::Io) -> bool {
         let next = next_deadline();
         let park_until = match self.cfg.idle {
             Idle::NeverPark => return self.spin(io),
@@ -395,18 +404,26 @@ impl Runtime {
             return self.spin(io);
         }
         self.shared.parked.store(true, Ordering::SeqCst);
-        if !self.shared.ready.load() && !timer_due() {
+        let sleeps = !self.shared.ready.load() && !timer_due();
+        if sleeps {
             self.park(io, park_until);
             self.parks.set(self.parks.get() + 1);
         }
         self.shared.parked.store(false, Ordering::SeqCst);
+        sleeps
     }
 
     /// A remote wake sets `ready` last, so that one flag covers the inbox and the overflow flag too.
-    fn spin(&self, io: &net::Io) {
-        while !self.shared.ready.load() && !timer_due() && !io.poll_now() {
+    fn spin(&self, io: &net::Io) -> bool {
+        let mut looked = false;
+        while !self.shared.ready.load() && !timer_due() {
+            looked = true;
+            if io.poll_now() {
+                break;
+            }
             std::hint::spin_loop();
         }
+        looked
     }
 
     #[cfg(target_os = "linux")]
@@ -431,11 +448,15 @@ impl Runtime {
         }
     }
 
-    fn drain_inbox(&self) {
+    /// Queue the tasks that other threads woke, at most `INBOX_PER_TURN` of them. Returns how many it took.
+    fn drain_inbox(&self) -> usize {
         // Take the flag before draining: a wake dropped after this swap sets it again and
         // `ready`, so the next pass sees it. Everything dropped before it is covered below.
         let overflowed = self.shared.overflow.load(Ordering::SeqCst) && self.shared.overflow.swap(false, Ordering::SeqCst);
-        while let Some(v) = self.shared.inbox.pop() {
+        let mut taken = 0;
+        while taken < INBOX_PER_TURN {
+            let Some(v) = self.shared.inbox.pop() else { break };
+            taken += 1;
             let (generation, index) = unpack_inbox(v);
             with_local(|local| {
                 if index == MAIN {
@@ -464,8 +485,8 @@ impl Runtime {
                 local.poll_main = true;
             });
         }
+        taken
     }
-
 }
 
 impl Drop for Runtime {
@@ -529,15 +550,20 @@ fn timer_due() -> bool {
     next_deadline().is_some_and(|d| Instant::now() >= d)
 }
 
-/// Wake every task whose deadline has passed, earliest first. Reads the clock only if a timer is set.
-fn fire_timers() {
+/// Wake the tasks whose deadline has passed, earliest first and at most `POLLS_PER_TURN` of them. Reads the clock
+/// only if a timer is set. Returns how many it woke; those left over are still due on the next trip.
+fn fire_timers() -> usize {
     if next_deadline().is_none() {
-        return;
+        return 0;
     }
     let now = Instant::now();
-    while let Some(w) = with_local(|l| l.timers.pop_due(now)) {
+    let mut fired = 0;
+    while fired < POLLS_PER_TURN {
+        let Some(w) = with_local(|l| l.timers.pop_due(now)) else { break };
+        fired += 1;
         w.wake();
     }
+    fired
 }
 
 #[cfg(target_os = "linux")]
@@ -919,7 +945,6 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
             }
             "read_ahead" => cfg.read_ahead = val.as_bool().ok_or_else(|| "read_ahead must be true or false".to_string())?,
-            "batch_io" => cfg.batch_io = val.as_bool().ok_or_else(|| "batch_io must be true or false".to_string())?,
             other => return Err(format!("unsupported setting {other}")),
         }
     }

@@ -165,16 +165,16 @@ fn every_server_writes_once_per_message_when_several_wait() {
     }
 }
 
-/// `batch_io` is the setting that breaks the rule above on purpose, so it must do so visibly and only when asked for.
+/// With `read_ahead` one read may take several messages; each is still answered with a write of its own.
 #[cfg(all(target_os = "linux", feature = "rt2"))]
 #[test]
-fn rt2_answers_waiting_messages_together_only_with_batch_io() {
+fn rt2_writes_once_per_message_with_and_without_read_ahead() {
     let _g = serial();
-    for (setting, on, want) in [("batch_io", false, 8), ("read_ahead", true, 8), ("batch_io", true, 1)] {
+    for on in [true, false] {
         let mut s = spec("rt2", 64, test_core());
-        s.knobs.insert(setting.into(), json!(on));
+        s.knobs.insert("read_ahead".into(), json!(on));
         let h = start_server(&s).unwrap();
-        assert_eq!(common::segments_for_eight_messages(h.addr), want, "{setting} {on}");
+        assert_eq!(common::segments_for_eight_messages(h.addr), 8, "read_ahead {on}");
     }
 }
 

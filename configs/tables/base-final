@@ -1,0 +1,10 @@
+# The base and final trials in results/tables/base-final-percentiles.md, one row group a line (scripts/latency_tables.py percentiles):
+#   name in the table|run id|label|base trial|final trial
+# These are the search runs that chose or repeated each final, 10 runs a cell on two hosts. They are not the comparison run, which has 30 runs
+# on three hosts and is the only source of latency claims. The raw files are not in this repository.
+tokio|art2-rnext-1797649657-38177|aws-tokio-r3|tokio-base|tokio-workers1
+smol|art2-rnext-1797649657-38177|aws-smol-r3|smol-base|smol-pin3-nodelayoff
+monoio|art2-rnext-1797649657-38177|aws-monoio-r4|monoio-base|monoio-timerfd-pin3-coop
+glommio|art2-rnext-1797644667-51565|aws-glommio-r4|glommio-base|glommio-pin3-spin7
+compio|art2-r5-1797598265-87278|aws-unpinned|compio-base|compio-best
+compio (pinned pass)|art2-r5-1797598265-87278|aws-pinned|compio-base|compio-best
