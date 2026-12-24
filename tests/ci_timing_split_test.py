@@ -147,7 +147,7 @@ def test_a_piece_that_cannot_be_shown_fails(tmp_path):
 def test_this_repository_s_split_is_right():
     r = subprocess.run([sys.executable, CHECK], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "4 timing tests" in r.stdout
+    assert "5 timing tests" in r.stdout
 
 
 def test_this_repository_s_check_sees_a_renamed_test(tmp_path):
