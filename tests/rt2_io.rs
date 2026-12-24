@@ -870,6 +870,23 @@ fn halves_of_two_streams_do_not_reunite_and_come_back() {
     });
 }
 
+#[test]
+fn write_halves_end_their_streams_after_a_reunite_that_failed() {
+    in_every_mode(5, || async {
+        let (a, peer_a) = connect(|p| read_all(&p)).await;
+        let (b, peer_b) = connect(|p| read_all(&p)).await;
+        let (ra, wa) = a.split();
+        let (rb, wb) = b.split();
+        let rt2::ReuniteError(ra, wb) = ra.reunite(wb).err().expect("they belong to two streams");
+        drop(wa);
+        drop(wb);
+        // Both read halves are still here, so only the write halves can have ended the streams.
+        assert!(peer_a.join().unwrap().is_empty());
+        assert!(peer_b.join().unwrap().is_empty());
+        drop((ra, rb));
+    });
+}
+
 thread_local! {
     /// The write half that [`DropsTheWriteHalf`] owns. A waker must be `Send`, and a half is not.
     static OWNED: RefCell<Option<WriteHalf>> = const { RefCell::new(None) };
