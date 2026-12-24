@@ -9,8 +9,6 @@ use futures_util::io::{copy, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io::{ErrorKind, IoSlice, Read, Write};
-use std::net::SocketAddr;
-use std::os::fd::{FromRawFd, IntoRawFd};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
@@ -80,25 +78,6 @@ async fn fill(s: &mut (impl AsyncWrite + Unpin)) -> usize {
 /// `data` as slices, none of them as long as what a socket takes at once.
 fn slices(data: &[u8]) -> Vec<IoSlice<'_>> {
     data.chunks(100_003).map(IoSlice::new).collect()
-}
-
-/// Whether Nagle's algorithm is off on this process's socket with these two addresses. The runtime's stream has no
-/// getter for it, so the socket is looked up among the open descriptors.
-fn nodelay(local: SocketAddr, peer: SocketAddr) -> bool {
-    let of = |fd| {
-        // SAFETY: a plain syscall, which fails cleanly on a descriptor that is closed.
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-            return None;
-        }
-        // SAFETY: only getsockname, getpeername and getsockopt are called, which fail cleanly on a descriptor that is
-        // closed or no socket, and into_raw_fd gives it back without closing it.
-        let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        let found = s.local_addr().is_ok_and(|a| a == local) && s.peer_addr().is_ok_and(|a| a == peer);
-        let on = s.nodelay();
-        let _ = s.into_raw_fd();
-        found.then(|| on.unwrap())
-    };
-    (3..4096).find_map(of).expect("the socket is open")
 }
 
 fn pattern(n: usize, seed: usize) -> Vec<u8> {
@@ -428,6 +407,21 @@ fn flush_is_ready_at_once_even_when_the_socket_is_full() {
         let mut s = traits_only(s);
         fill(&mut s).await;
         assert!(matches!(once(|cx| Pin::new(&mut s).poll_flush(cx)).await, Poll::Ready(Ok(()))));
+        go.send(()).unwrap();
+        peer.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn an_empty_write_waits_on_a_full_socket() {
+    in_every_mode(10, || async {
+        let (go, wait) = mpsc::channel::<()>();
+        let (s, peer) = connect(move |_p| wait.recv()).await;
+        let mut s = traits_only(s);
+        fill(&mut s).await;
+        // Unlike the empty read, the empty write goes the way of every write: the socket is known to be full.
+        assert!(once(|cx| Pin::new(&mut s).poll_write(cx, &[])).await.is_pending());
+        assert!(once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &[])).await.is_pending());
         go.send(()).unwrap();
         peer.join().unwrap().unwrap();
     });
@@ -876,16 +870,18 @@ fn set_nodelay_through_the_write_half_reaches_the_socket() {
     in_every_mode(5, || async {
         let (go, wait) = mpsc::channel::<()>();
         let (s, peer) = connect(move |_p| wait.recv()).await;
-        let (local, remote) = (s.local_addr().unwrap(), s.peer_addr().unwrap());
         let (r, w) = s.split();
+        // `nodelay` asks the kernel, so it sees what `set_nodelay` did to the socket and not what it was told.
         for on in [true, false, true] {
             w.set_nodelay(on).unwrap();
-            assert_eq!(nodelay(local, remote), on);
+            assert_eq!(w.nodelay().unwrap(), on);
         }
         let s = r.reunite(w).unwrap();
-        assert!(nodelay(local, remote), "it stays set on the whole stream");
+        s.set_nodelay(false).unwrap();
+        let (r, w) = s.split();
+        assert!(!w.nodelay().unwrap(), "the whole stream and the half set the same socket");
         go.send(()).unwrap();
         peer.join().unwrap().unwrap();
-        drop(s);
+        drop((r, w));
     });
 }

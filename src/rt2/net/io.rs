@@ -144,6 +144,11 @@ impl WriteHalf {
     pub fn set_nodelay(&self, v: bool) -> io::Result<()> {
         self.shared.stream.borrow().set_nodelay(v)
     }
+
+    /// Whether Nagle's algorithm is off on the socket, read from the socket itself.
+    pub fn nodelay(&self) -> io::Result<bool> {
+        self.shared.stream.borrow().inner.nodelay()
+    }
 }
 
 impl Drop for WriteHalf {
