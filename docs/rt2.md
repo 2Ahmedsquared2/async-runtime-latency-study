@@ -117,14 +117,14 @@ Wakers are cloned, woken and dropped only while no state of the runtime is borro
 
 ### Standard read and write traits
 
-With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries that take any stream with those traits can then use an `rt2` socket as it is, if they do not ask for `Send`. Without the feature nothing here is compiled.
+With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries written against `futures-io`, for example `async-tungstenite` and `futures-rustls`, can then take an `rt2` socket as it is, if they do not ask for `Send`. Libraries written against Tokio's own traits (`tokio-tungstenite`, `tokio-rustls`) and `hyper`, which has traits of its own, need an adapter. The one for `hyper` is `rt2::hyper_io::HyperIo`, described below; there is none here for Tokio's traits. Without the feature nothing here is compiled.
 
 - **Read** returns what is there, and 0 at the end of the stream. A read into an empty buffer returns 0 at once and does not touch the socket.
-- **Write** may take only a part of the bytes. A vectored write hands all its slices to the kernel in one call.
+- **Write** may take only a part of the bytes. A vectored write is one `writev`, of at most 1024 slices. An empty write on a socket that the runtime believes full returns `Pending`, unlike the empty read.
 - **Flush** is always ready: the stream keeps no written bytes back, so the kernel has them when the write returns.
 - **Close** ends the write side. The peer sees the end of the stream after everything written before, and what it still sends can be read. A second close does nothing, and a close after the peer has reset the connection is no error. A write after a close is a `BrokenPipe` error.
-- **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, and the socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
-- **Share**: calls through the traits count toward the 128 calls of a poll like all others. After that a call returns `Pending` and the task is queued again, also if there is more to read.
+- **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, except when a waker drops it while the read half is being polled: then the write side ends with the read half. The wakers of `rt2` never do that. The socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
+- **Share**: a read or write through the traits that completes, with bytes or with an error, counts toward the 128 calls of a poll, as it does without them. After that the next one returns `Pending` and the task is queued again, also if there is more to read. An empty read, a write that is refused after a close, a flush and a close are not counted and do not wait for a new share.
 
 ## Libraries
 

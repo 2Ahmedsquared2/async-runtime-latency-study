@@ -75,6 +75,11 @@ async fn fill(s: &mut (impl AsyncWrite + Unpin)) -> usize {
     }
 }
 
+/// `data` as slices, none of them as long as what a socket takes at once.
+fn slices(data: &[u8]) -> Vec<IoSlice<'_>> {
+    data.chunks(100_003).map(IoSlice::new).collect()
+}
+
 fn pattern(n: usize, seed: usize) -> Vec<u8> {
     (0..n).map(|i| u8::try_from((i + seed) % 251).unwrap()).collect()
 }
@@ -190,6 +195,20 @@ fn a_read_into_an_empty_buffer_is_ready_when_nothing_waits() {
 }
 
 #[test]
+fn an_empty_read_through_the_read_half_is_ready_when_nothing_waits() {
+    in_every_mode(5, || async {
+        let (go, wait) = mpsc::channel::<()>();
+        let (s, peer) = connect(move |_p| wait.recv()).await;
+        let (mut r, _w) = s.split();
+        assert!(once(|cx| Pin::new(&mut r).poll_read(cx, &mut [0u8; 8])).await.is_pending());
+        let n = once(|cx| Pin::new(&mut r).poll_read(cx, &mut [])).await;
+        assert!(matches!(n, Poll::Ready(Ok(0))), "{n:?}");
+        go.send(()).unwrap();
+        peer.join().unwrap().unwrap();
+    });
+}
+
+#[test]
 fn close_ends_the_stream_for_the_peer_and_leaves_reading_open() {
     in_every_mode(10, || async {
         let (s, peer) = connect(|mut p| {
@@ -235,6 +254,21 @@ fn close_is_ok_when_the_peer_has_reset_the_connection() {
     });
 }
 
+#[test]
+fn a_close_after_an_unnoticed_reset_is_remembered() {
+    in_every_mode(5, || async {
+        let (s, peer) = connect(|p| assert_eq!(p.peek(&mut [0u8; 1]).unwrap(), 1)).await;
+        let mut s = traits_only(s);
+        s.write_all(b"never read").await.unwrap();
+        peer.join().unwrap();
+        rt2::sleep(Duration::from_millis(20)).await; // the reset is here by now, and no call has reported it
+        s.close().await.unwrap();
+        // A write that reached the kernel would be told of the reset, and not of the close.
+        assert_writes_are_refused(&mut s).await;
+        assert_eq!(s.read(&mut [0u8; 1]).await.unwrap_err().kind(), ErrorKind::ConnectionReset, "still to be reported");
+    });
+}
+
 /// Both kinds of write must fail at once: not wait, and not report bytes as written.
 async fn assert_writes_are_refused(s: &mut (impl AsyncWrite + Unpin)) {
     let r = once(|cx| Pin::new(&mut *s).poll_write(cx, b"x")).await;
@@ -274,6 +308,43 @@ fn a_write_after_the_close_of_a_full_socket_is_a_broken_pipe() {
 }
 
 #[test]
+fn a_write_through_the_half_after_the_close_of_a_full_socket_is_a_broken_pipe() {
+    in_every_mode(10, || async {
+        let (go, wait) = mpsc::channel();
+        let (s, peer) = connect(move |p| {
+            wait.recv().unwrap();
+            read_all(&p).len()
+        })
+        .await;
+        let (_r, mut w) = s.split();
+        let n = fill(&mut w).await;
+        w.close().await.unwrap();
+        assert_writes_are_refused(&mut w).await;
+        go.send(()).unwrap();
+        assert_eq!(peer.join().unwrap(), n, "what was accepted before the close arrives");
+    });
+}
+
+#[test]
+fn a_reunited_stream_remembers_the_close_of_a_full_socket() {
+    in_every_mode(10, || async {
+        let (go, wait) = mpsc::channel();
+        let (s, peer) = connect(move |p| {
+            wait.recv().unwrap();
+            read_all(&p).len()
+        })
+        .await;
+        let (r, mut w) = s.split();
+        let n = fill(&mut w).await;
+        w.close().await.unwrap();
+        let mut s = traits_only(r.reunite(w).unwrap());
+        assert_writes_are_refused(&mut s).await;
+        go.send(()).unwrap();
+        assert_eq!(peer.join().unwrap(), n, "what was accepted before the close arrives");
+    });
+}
+
+#[test]
 fn one_vectored_write_takes_more_than_the_first_slice() {
     in_every_mode(5, || async {
         let (s, peer) = connect(|p| read_all(&p)).await;
@@ -298,6 +369,37 @@ fn the_write_half_hands_on_every_slice_of_a_vectored_write() {
 }
 
 #[test]
+fn a_partial_vectored_write_reports_what_the_socket_took() {
+    in_every_mode(20, || async {
+        const N: usize = 16 << 20;
+        let (go, wait) = mpsc::channel();
+        let (s, peer) = connect(move |p| {
+            wait.recv().unwrap();
+            read_all(&p)
+        })
+        .await;
+        let mut s = traits_only(s);
+        let data = pattern(N, 13);
+        let (mut n, mut first) = (0, None);
+        while n < N {
+            rt2::yield_now().await; // a fresh share, as in `fill`
+            match once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &slices(&data[n..]))).await {
+                Poll::Ready(r) => n += r.unwrap(),
+                Poll::Pending => break,
+            }
+            first.get_or_insert(n);
+        }
+        s.close().await.unwrap();
+        go.send(()).unwrap();
+        let got = peer.join().unwrap();
+        assert_eq!(got.len(), n, "the counts add up to what the peer received");
+        assert!(got == data[..n], "in order");
+        let first = first.unwrap();
+        assert!((100_004..N).contains(&first), "a part of the slices, and more than one: {first}");
+    });
+}
+
+#[test]
 fn flush_is_ready_at_once_even_when_the_socket_is_full() {
     in_every_mode(10, || async {
         let (go, wait) = mpsc::channel::<()>();
@@ -307,6 +409,34 @@ fn flush_is_ready_at_once_even_when_the_socket_is_full() {
         assert!(matches!(once(|cx| Pin::new(&mut s).poll_flush(cx)).await, Poll::Ready(Ok(()))));
         go.send(()).unwrap();
         peer.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn an_empty_write_waits_on_a_full_socket() {
+    in_every_mode(10, || async {
+        let (go, wait) = mpsc::channel::<()>();
+        let (s, peer) = connect(move |_p| wait.recv()).await;
+        let mut s = traits_only(s);
+        fill(&mut s).await;
+        // Unlike the empty read, the empty write goes the way of every write: the socket is known to be full.
+        assert!(once(|cx| Pin::new(&mut s).poll_write(cx, &[])).await.is_pending());
+        assert!(once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &[])).await.is_pending());
+        go.send(()).unwrap();
+        peer.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn flush_after_close_is_ok() {
+    in_every_mode(5, || async {
+        let (s, peer) = connect(|p| read_all(&p)).await;
+        let (r, mut w) = s.split();
+        w.close().await.unwrap();
+        assert!(matches!(once(|cx| Pin::new(&mut w).poll_flush(cx)).await, Poll::Ready(Ok(()))));
+        let mut s = traits_only(r.reunite(w).unwrap());
+        assert!(matches!(once(|cx| Pin::new(&mut s).poll_flush(cx)).await, Poll::Ready(Ok(()))));
+        assert!(peer.join().unwrap().is_empty());
     });
 }
 
@@ -385,6 +515,36 @@ fn a_stream_that_always_has_data_lets_other_tasks_run() {
 }
 
 #[test]
+fn a_socket_that_always_has_room_lets_other_tasks_run() {
+    // One kind of write at a time, so that each is seen to count.
+    for vectored in [false, true] {
+        in_every_mode(10, move || async move {
+            let (s, peer) = connect(|p| read_all(&p)).await;
+            let mut s = traits_only(s);
+            let (turns, done) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+            let (t, d) = (turns.clone(), done.clone());
+            let other = rt2::spawn(async move {
+                while !d.get() {
+                    t.set(t.get() + 1);
+                    rt2::yield_now().await;
+                }
+            });
+            for _ in 0..4096 {
+                let n = if vectored { s.write_vectored(&[IoSlice::new(b"x")]).await } else { s.write(b"x").await };
+                assert_eq!(n.unwrap(), 1);
+            }
+            // 4096 writes are 32 shares of 128.
+            let during = turns.get();
+            done.set(true);
+            other.await;
+            s.close().await.unwrap();
+            assert!(during >= 30, "the other task ran {during} times during 4096 writes");
+            assert_eq!(peer.join().unwrap(), [b'x'; 4096]);
+        });
+    }
+}
+
+#[test]
 fn the_halves_carry_a_megabyte_each_way_at_the_same_time() {
     in_every_mode(20, || async {
         const N: usize = 1 << 20;
@@ -430,16 +590,82 @@ fn a_waiting_reader_and_a_waiting_writer_are_both_woken() {
             r.read_exact(&mut b).await.unwrap();
             b
         });
+        let waited = Rc::new(Cell::new(false));
+        let seen = waited.clone();
         let writer = rt2::spawn(async move {
-            w.write_all(&vec![9u8; N]).await.unwrap();
+            let data = vec![9u8; N];
+            let mut all = w.write_all(&data);
+            poll_fn(|cx| {
+                let r = Pin::new(&mut all).poll(cx);
+                seen.set(seen.get() || r.is_pending());
+                r
+            })
+            .await
+            .unwrap();
             w
         });
         rt2::sleep(Duration::from_millis(20)).await; // both wait by now
+        assert!(waited.get(), "16 MB do not fit into a socket that nobody reads");
         go.send(()).unwrap();
         let w = writer.await;
         go.send(()).unwrap();
         assert_eq!(&reader.await, b"now you");
         peer.join().unwrap();
+        drop(w);
+    });
+}
+
+#[test]
+fn a_vectored_write_that_waits_is_woken_and_leaves_the_reader_waiting() {
+    in_every_mode(20, || async {
+        const N: usize = 4 << 20;
+        let (go, wait) = mpsc::channel();
+        let (s, peer) = connect(move |mut p| {
+            let filled = wait.recv().unwrap();
+            p.read_exact(&mut vec![0u8; filled]).unwrap();
+            let mut got = vec![0u8; N];
+            p.read_exact(&mut got).unwrap();
+            wait.recv().unwrap(); // the writer has finished, and the reader still waits
+            p.write_all(b"now you").unwrap();
+            got
+        })
+        .await;
+        let (mut r, mut w) = s.split();
+        let filled = fill(&mut w).await;
+        let read = Rc::new(Cell::new(false));
+        let done = read.clone();
+        let reader = rt2::spawn(async move {
+            let mut b = [0u8; 7];
+            r.read_exact(&mut b).await.unwrap();
+            done.set(true);
+            b
+        });
+        rt2::sleep(Duration::from_millis(5)).await; // the reader waits first, so its waker is there to be displaced
+        let waited = Rc::new(Cell::new(false));
+        let seen = waited.clone();
+        let writer = rt2::spawn(async move {
+            let data = pattern(N, 17);
+            let mut n = 0;
+            while n < N {
+                n += poll_fn(|cx| {
+                    let r = Pin::new(&mut w).poll_write_vectored(cx, &slices(&data[n..]));
+                    seen.set(seen.get() || r.is_pending());
+                    r
+                })
+                .await
+                .unwrap();
+            }
+            w
+        });
+        rt2::sleep(Duration::from_millis(20)).await;
+        assert!(waited.get(), "the socket was full");
+        go.send(filled).unwrap();
+        let w = writer.await;
+        rt2::sleep(Duration::from_millis(5)).await;
+        assert!(!read.get(), "nothing has been sent to the reader");
+        go.send(0).unwrap();
+        assert_eq!(&reader.await, b"now you");
+        assert!(peer.join().unwrap() == pattern(N, 17));
         drop(w);
     });
 }
@@ -636,5 +862,26 @@ fn the_halves_know_their_addresses() {
             assert_eq!((r.local_addr().unwrap(), r.peer_addr().unwrap()), (local, remote));
             assert_eq!((w.local_addr().unwrap(), w.peer_addr().unwrap()), (local, remote));
         });
+    });
+}
+
+#[test]
+fn set_nodelay_through_the_write_half_reaches_the_socket() {
+    in_every_mode(5, || async {
+        let (go, wait) = mpsc::channel::<()>();
+        let (s, peer) = connect(move |_p| wait.recv()).await;
+        let (r, w) = s.split();
+        // `nodelay` asks the kernel, so it sees what `set_nodelay` did to the socket and not what it was told.
+        for on in [true, false, true] {
+            w.set_nodelay(on).unwrap();
+            assert_eq!(w.nodelay().unwrap(), on);
+        }
+        let s = r.reunite(w).unwrap();
+        s.set_nodelay(false).unwrap();
+        let (r, w) = s.split();
+        assert!(!w.nodelay().unwrap(), "the whole stream and the half set the same socket");
+        go.send(()).unwrap();
+        peer.join().unwrap().unwrap();
+        drop((r, w));
     });
 }
