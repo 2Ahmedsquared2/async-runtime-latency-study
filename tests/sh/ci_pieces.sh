@@ -199,6 +199,10 @@ for x in a b c d e f g h i; do
   [ "$on" = "$off" ] || fail "piece $x runs $off commands plain and $on with assertions"
 done
 for x in a-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
+for x in b-asan c-asan; do      # every command, with both options
+  out="$(bash "$p" --show "$x" | grep '^+ ')"
+  if grep -qv ' ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 ' <<<"$out"; then fail "piece $x does not set both options of AddressSanitizer: $out"; fi
+done
 must_fail 3 101 b "cargo fails"; names "env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false"
 [ "$(wc -l < "$t/calls")" -ge 2 ] || fail "piece b stops at its first failing command and hides the rest"
 must_fail 3 "101 0" b "its first command fails"; names "env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false"
