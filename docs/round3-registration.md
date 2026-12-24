@@ -1107,7 +1107,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 8. **Money.** The limits are $16, $8 and twice $12.50, **$49 for all four**. The launcher's estimates of the measuring time are $11.42, $4.97 and twice $9.55, $35.49 together, with builds and pauses to be added. A launch that fails is not
    repeated when that would take the four above $50.
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
-   A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these.
+   A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these. (Added on 2026-12-24, before any run: with `rt2`'s share of 128 calls a poll, one `spawn` sample in 129 goes through the run queue and not through the fast path. That is under 1% of the samples, so a p99 hardly shows it and a p99.9 does.)
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
