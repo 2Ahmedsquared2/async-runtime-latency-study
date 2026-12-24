@@ -15,6 +15,11 @@
 //! What the caller asked for lands where it belongs without a second copy, and what came with it is served to the
 //! next reads without a call. A stream holds such a buffer only while it has unread bytes in it.
 
+// Not `mod io`: that name is `std::io` here.
+#[cfg(feature = "rt2-io")]
+#[path = "net/io.rs"]
+pub(super) mod std_io;
+
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io::{self, IoSliceMut, Read, Write};
@@ -583,12 +588,23 @@ pub struct TcpStream {
     ahead: Box<[u8]>,
     from: usize,
     to: usize,
+    /// The write side was ended through `AsyncWrite::poll_close`.
+    #[cfg(feature = "rt2-io")]
+    write_closed: bool,
 }
 
 impl TcpStream {
     /// `s` must be non-blocking.
     fn from_std(s: std::net::TcpStream) -> io::Result<Self> {
-        Ok(TcpStream { reg: Reg::new(s.as_raw_fd())?, inner: s, ahead: Box::default(), from: 0, to: 0 })
+        Ok(TcpStream {
+            reg: Reg::new(s.as_raw_fd())?,
+            inner: s,
+            ahead: Box::default(),
+            from: 0,
+            to: 0,
+            #[cfg(feature = "rt2-io")]
+            write_closed: false,
+        })
     }
 
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
