@@ -30,6 +30,8 @@ const BURST: usize = 32;
 const SYMBOLS: usize = 16;
 /// How long the exchange waits for the last orders.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How long it listens for a surplus order once the program's loop has ended. Nothing is timed any more by then.
+const QUIET: Duration = Duration::from_millis(20);
 
 /// Marks on a tick: the first and the last one of the measured part.
 const FIRST: u8 = 1;
@@ -216,7 +218,7 @@ fn refuse_nagle() -> Result<(), String> {
 pub struct Exchange {
     pub feed: SocketAddr,
     pub orders: SocketAddr,
-    thread: std::thread::JoinHandle<Result<Histogram<u64>, String>>,
+    thread: std::thread::JoinHandle<Result<(Histogram<u64>, TcpStream), String>>,
 }
 
 impl Exchange {
@@ -244,14 +246,25 @@ impl Exchange {
             };
             let feed = accept(feed_l).map_err(|e| e.to_string())?;
             let orders = accept(orders_l).map_err(|e| e.to_string())?;
-            trade(&feed, &orders, &plan, burst, skip)
+            // The feed closes here, which ends the program's loop. The order connection stays open for `finish`.
+            Ok((trade(&feed, &orders, &plan, burst, skip)?, orders))
         });
         Ok(Exchange { feed, orders, thread })
     }
 
     /// The program's loop has ended. Err says why the run does not count.
     pub fn finish(self) -> Result<Histogram<u64>, String> {
-        self.thread.join().map_err(|_| "the exchange thread panicked".to_string())?
+        let (h, mut orders) = self.thread.join().map_err(|_| "the exchange thread panicked".to_string())??;
+        orders.set_nonblocking(false).and_then(|()| orders.set_read_timeout(Some(QUIET))).map_err(|e| e.to_string())?;
+        let surplus = match orders.read(&mut [0u8; MSG]) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => 0,
+            Err(e) => return Err(format!("orders: {e}")),
+        };
+        if surplus > 0 {
+            return Err("an order that no tick asked for, after the last one".into());
+        }
+        Ok(h)
     }
 }
 
@@ -340,7 +353,9 @@ fn trade(mut feed: impl Write, orders: &TcpStream, plan: &[Planned], burst: usiz
     TICKS.store(u64::try_from(plan.len() - skip).expect("tick count"), Relaxed);
     LAG_P99.store(lag.value_at_quantile(0.99), Relaxed);
     USED.store(true, Relaxed);
-    // Dropping the connections, which the caller of this function does, ends the program's loop.
+    if have > 0 {
+        return Err("a piece of an order that no tick asked for".into());
+    }
     Ok(h)
 }
 
@@ -422,6 +437,15 @@ mod tests {
         for at in 0..MSG {
             let e = run_with(move |n, mut o| { o[at] ^= u8::from(n > 40); o.to_vec() }).expect_err(&format!("byte {at} was not compared"));
             assert!(e.contains("wrong order"), "byte {at}: {e}");
+        }
+    }
+
+    /// Bytes after the last order that the exchange waits for are still too many: a whole order, and a piece of one.
+    #[test]
+    fn an_extra_order_after_the_last_one_fails_the_run() {
+        for extra in [MSG, 1] {
+            let e = run_and_end_with(|_, o| o.to_vec(), vec![7; extra]).expect_err(&format!("{extra} extra bytes were not noticed"));
+            assert!(e.contains("no tick asked for"), "{e}");
         }
     }
 
