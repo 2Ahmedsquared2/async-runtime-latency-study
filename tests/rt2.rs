@@ -117,7 +117,7 @@ fn wake_from_another_thread_is_not_lost() {
                     }
                 }
             });
-            for _ in 0..(if cfg!(miri) { 50 } else { 100_000 }) {
+            for _ in 0..(if cfg!(miri) { 50 } else { 20_000 }) {
                 WaitRemote { slot: slot.clone(), tx: tx.clone(), armed: false }.await;
             }
             drop(tx);

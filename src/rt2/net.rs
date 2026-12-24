@@ -25,6 +25,7 @@ use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::net::{Shutdown, SocketAddr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
@@ -34,7 +35,7 @@ use std::task::{Context, Poll, Waker};
 const READ_AHEAD: usize = 32 * 1024;
 /// Most bytes a stream holds back before it writes.
 const HOLD_MAX: usize = 64 * 1024;
-/// Socket calls a task may complete in one poll before it has to let the others run.
+/// Socket calls and sleeps a task may complete in one poll before it has to let the others run.
 pub(crate) const CALLS_PER_POLL: u32 = 128;
 
 /// Token of the eventfd that wakes a parked runtime.
@@ -171,8 +172,11 @@ pub(crate) struct Io {
     batch: bool,
     /// Read-ahead buffers that no stream holds. Never more than one above the most streams that had unread bytes at one time.
     spare: RefCell<Vec<Box<[u8]>>>,
-    /// Socket calls the running task may still complete before it yields.
-    pub(crate) calls_left: Cell<u32>,
+    /// Times the loop looked at the sockets.
+    #[cfg(test)]
+    pub(crate) looks: Cell<u64>,
+    /// What is left of `CALLS_PER_POLL` for the running task.
+    calls_left: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
 }
@@ -223,6 +227,19 @@ fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Repeat `step` until it returns false. If a foreign waker panics in one step, the other steps are still made before
+/// the panic goes on: an edge or a waker that is dropped here would leave its task waiting for good.
+fn to_the_end(step: impl FnMut() -> bool) {
+    struct Rest<F: FnMut() -> bool>(F);
+    impl<F: FnMut() -> bool> Drop for Rest<F> {
+        fn drop(&mut self) {
+            while std::thread::panicking() && catch_unwind(AssertUnwindSafe(&mut self.0)).unwrap_or(true) {}
+        }
+    }
+    let mut rest = Rest(step);
+    while (rest.0)() {}
+}
+
 impl Io {
     pub(crate) fn new(uid: u64, direct_max: usize, read_ahead: bool, batch: bool, epoll: Option<OwnedFd>) -> Self {
         Io {
@@ -234,6 +251,8 @@ impl Io {
             read_ahead: read_ahead || batch,
             batch,
             spare: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            looks: Cell::new(0),
             calls_left: Cell::new(CALLS_PER_POLL),
             scratch: Cell::new(Vec::new()),
         }
@@ -243,13 +262,14 @@ impl Io {
         self.waiting.get() > 0 || self.inner.borrow().stuck > 0
     }
 
-    /// To be called when a task's poll has ended: write what its streams held back.
+    /// To be called when a task's poll has ended: write what its streams held back. Returns the units of work in what it completed: four calls are one.
     #[inline]
-    pub(crate) fn end_of_poll(&self) {
-        self.calls_left.set(CALLS_PER_POLL);
+    pub(crate) fn end_of_poll(&self) -> usize {
         if self.has_dirty.replace(false) {
             self.flush_dirty();
         }
+        let used = CALLS_PER_POLL - self.calls_left.replace(CALLS_PER_POLL);
+        usize::try_from(used / 4).expect("at most CALLS_PER_POLL")
     }
 
     fn flush_dirty(&self) {
@@ -261,6 +281,24 @@ impl Io {
                 inner.flush(index);
             }
         }
+    }
+
+    /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again
+    /// behind the others.
+    pub(crate) fn budget(&self, cx: &mut Context<'_>) -> bool {
+        let some_left = self.spend();
+        if !some_left {
+            cx.waker().wake_by_ref();
+        }
+        some_left
+    }
+
+    /// Take one from what is left of the running task's share. False: nothing is left.
+    #[inline]
+    pub(crate) fn spend(&self) -> bool {
+        let left = self.calls_left.get();
+        self.calls_left.set(left.saturating_sub(1));
+        left > 0
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -328,14 +366,17 @@ impl Io {
             }
         }
         self.waiting.set(0);
-        for w in wakers.drain(..) {
-            w.wake();
+        {
+            let mut rest = wakers.drain(..);
+            to_the_end(|| rest.next().map(Waker::wake).is_some());
         }
         self.scratch.set(wakers);
     }
 
     /// Look at the sockets once, without blocking. Returns true if a task may have been woken.
     pub(crate) fn poll_now(&self) -> bool {
+        #[cfg(test)]
+        self.looks.set(self.looks.get() + 1);
         if !self.has_waiters() {
             return false;
         }
@@ -350,6 +391,8 @@ impl Io {
     /// `timeout_ms` as in `epoll_wait(2)`. The runtime must be in epoll mode.
     #[cfg(target_os = "linux")]
     pub(crate) fn epoll_wait(&self, timeout_ms: i32) -> Seen {
+        #[cfg(test)]
+        self.looks.set(self.looks.get() + 1);
         let ep = self.inner.borrow().epoll.as_ref().expect("epoll mode").as_raw_fd();
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut seen = Seen::default();
@@ -360,18 +403,22 @@ impl Io {
             assert!(e.kind() == io::ErrorKind::Interrupted, "rt2: epoll_wait: {e}");
             return seen;
         }
-        for ev in evs.iter().take(usize::try_from(n).expect("epoll_wait count")) {
+        let mut evs = evs.iter().take(usize::try_from(n).expect("epoll_wait count"));
+        let mut wakers: [Option<Waker>; 2] = [None, None];
+        to_the_end(|| {
+            if let Some(w) = wakers.iter_mut().find_map(Option::take) {
+                seen.woke = true;
+                w.wake();
+                return true;
+            }
+            let Some(ev) = evs.next() else { return false };
             match ev.u64 {
                 TOKEN_WAKE => seen.woke = true,
                 TOKEN_TIMER => seen.timer = true,
-                token => {
-                    for w in self.on_ready(token, ev.events).into_iter().flatten() {
-                        seen.woke = true;
-                        w.wake();
-                    }
-                }
+                token => wakers = self.on_ready(token, ev.events),
             }
-        }
+            true
+        });
         seen
     }
 
@@ -422,7 +469,7 @@ impl Reg {
         if !self.io.is_current() {
             return Poll::Ready(Err(outside()));
         }
-        if !self.budget(cx) {
+        if !self.io.budget(cx) {
             return Poll::Pending;
         }
         let attempt = {
@@ -441,17 +488,6 @@ impl Reg {
         }
         self.wait(cx, write);
         Poll::Pending
-    }
-
-    /// Count one call. False: the task has had its share of this turn, and it is queued again behind the others.
-    fn budget(&self, cx: &mut Context<'_>) -> bool {
-        let left = self.io.calls_left.get();
-        if left == 0 {
-            cx.waker().wake_by_ref();
-            return false;
-        }
-        self.io.calls_left.set(left - 1);
-        true
     }
 
     fn held(&self) -> usize {
@@ -594,7 +630,7 @@ fn start_connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     }
 }
 
-/// Async TCP listener.
+/// Async TCP listener. One task at a time may wait in [`TcpListener::accept`]: of two, only the last is woken.
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
     reg: Reg,
@@ -625,6 +661,7 @@ impl TcpListener {
 }
 
 /// Async TCP stream. It belongs to the runtime that opened it.
+/// One task at a time may wait to read, and one to write: of two that wait for the same, only the last is woken.
 ///
 /// With `Config::batch_io`, `write_all` may return before the kernel has the bytes. They go out when the task has
 /// no more input in hand, at the latest when its poll ends; [`TcpStream::flush`] waits for that. An error shows up
@@ -737,7 +774,7 @@ impl TcpStream {
         if !self.reg.io.is_current() {
             return Poll::Ready(Err(outside()));
         }
-        if !self.reg.budget(cx) {
+        if !self.reg.io.budget(cx) {
             return Poll::Pending;
         }
         let n = b.len().min(self.buffered());
@@ -769,6 +806,9 @@ impl TcpStream {
         }
         if !self.reg.io.is_current() {
             return Poll::Ready(Err(outside()));
+        }
+        if !self.reg.io.budget(cx) {
+            return Poll::Pending;
         }
         if held + b.len() > HOLD_MAX {
             // Make room first. What is held must leave before `b`.

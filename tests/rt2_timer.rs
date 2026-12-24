@@ -215,3 +215,36 @@ fn a_waker_that_enters_the_runtime_when_dropped_is_safe() {
         });
     });
 }
+
+#[test]
+#[cfg_attr(miri, ignore)] // timerfd
+fn a_shorter_sleep_set_after_a_longer_one_ends_in_time() {
+    for idle in [Idle::NeverPark, Idle::Park, Idle::Prewake] {
+        with_timeout(20, move || {
+            rt(idle).block_on(async move {
+                let long = rt2::spawn(rt2::sleep(Duration::from_secs(4)));
+                rt2::sleep(Duration::from_millis(20)).await; // the runtime has slept with the long deadline set
+                let wakes = Arc::new(AtomicUsize::new(0));
+                let mut third = Box::pin(rt2::sleep(Duration::from_secs(3)));
+                assert!(poll_once(third.as_mut(), &wakes).is_pending());
+                let t = Instant::now();
+                rt2::sleep(Duration::from_millis(20)).await;
+                assert!(t.elapsed() < Duration::from_secs(2), "{idle:?}: 20 ms took {:?}", t.elapsed());
+                drop(long);
+            });
+        });
+    }
+}
+
+#[test]
+fn a_sleep_that_moves_to_another_task_wakes_that_task() {
+    with_timeout(5, || {
+        rt(Idle::NeverPark).block_on(async {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let mut sleep = Box::pin(rt2::sleep(ms(20)));
+            assert!(poll_once(sleep.as_mut(), &wakes).is_pending());
+            rt2::spawn(sleep).await;
+            assert_eq!(wakes.load(Ordering::SeqCst), 0, "the first task has given the sleep away");
+        });
+    });
+}
