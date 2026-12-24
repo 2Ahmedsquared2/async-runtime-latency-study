@@ -248,25 +248,68 @@ fn worker_threads_of_the_trial_is_the_number_of_workers() {
     }
 }
 
-/// The flags word the kernel accepted, from the preload library that tests/uring_trace.rs uses too.
-#[test]
-fn coop_taskrun_of_the_trial_reaches_the_ring() {
-    let _g = serial();
-    if cores().is_none() { return; }
+/// The rings that a monoio trial sets up, as (flags, submission entries) the kernel accepted, from the preload library that
+/// tests/uring_trace.rs uses too. None without a C compiler.
+fn monoio_rings(knobs: &str) -> Option<Vec<(u32, u32)>> {
     let so = std::env::temp_dir().join(format!("tput_trace-{}.so", std::process::id()));
     let src = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/uring_trace/uring_setup_trace.c");
     if !std::process::Command::new("cc").args(["-shared", "-fPIC", "-O2", "-o"]).arg(&so).arg(src).arg("-ldl").status().is_ok_and(|s| s.success()) {
         println!("NOT RUN: no C compiler for the preload library");
-        return;
+        return None;
     }
-    let flags = |knobs: &str| {
-        let (_, err) = trial("monoio", knobs, &[("LD_PRELOAD", so.to_str().unwrap())], |_| Some(()));
-        let line = err.lines().find(|l| l.starts_with("URING_SETUP ") && !l.ends_with("ret=-1")).unwrap_or_else(|| panic!("no ring: {err}")).to_string();
-        u32::from_str_radix(line.split_whitespace().find_map(|w| w.strip_prefix("flags=0x")).unwrap(), 16).unwrap()
-    };
+    let (open, err) = trial("monoio", knobs, &[("LD_PRELOAD", so.to_str().unwrap())], server_nodelay);
+    assert!(open.is_some_and(|c| c.len() >= 60), "{knobs}: the server does not serve: {err}");
+    let word = |l: &str, k: &str| l.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {l}")).to_string();
+    Some(err.lines().filter(|l| l.starts_with("URING_SETUP ") && !l.ends_with("ret=-1"))
+        .map(|l| (u32::from_str_radix(&word(l, "flags=0x"), 16).unwrap(), word(l, "sq_entries=").parse().unwrap())).collect())
+}
+
+#[test]
+fn ring_settings_of_the_trial_reach_the_ring() {
+    let _g = serial();
+    if cores().is_none() { return; }
+    const SQPOLL: u32 = 1 << 1;
     const COOP: u32 = 1 << 8;
-    assert_eq!(flags(r#"{"timer":"timerfd","coop_taskrun":true}"#) & COOP, COOP);
-    assert_eq!(flags("{}") & COOP, 0);
+    const SINGLE_DEFER: u32 = 1 << 12 | 1 << 13;
+    let Some(base) = monoio_rings("{}") else { return };
+    assert!(base.iter().all(|(f, n)| f & (SQPOLL | COOP | SINGLE_DEFER) == 0 && *n != 4096) && !base.is_empty(), "{base:x?}");
+    let has = |knobs: &str, good: &dyn Fn(u32, u32) -> bool| {
+        let r = monoio_rings(knobs).unwrap();
+        assert!(!r.is_empty() && r.iter().all(|(f, n)| good(*f, *n)), "{knobs}: {r:x?}");
+    };
+    has(r#"{"timer":"timerfd","coop_taskrun":true}"#, &|f, _| f & COOP != 0);
+    has(r#"{"defer_taskrun":true}"#, &|f, _| f & SINGLE_DEFER == SINGLE_DEFER);
+    has(r#"{"sqpoll_idle_ms":0}"#, &|f, _| f & SQPOLL != 0);
+    has(r#"{"entries":4096}"#, &|_, n| n == 4096);
+    assert_eq!(monoio_rings(r#"{"driver":"legacy"}"#).unwrap(), [], "the legacy driver has no ring");
+}
+
+/// A23: the threads of a runtime by the start of their names, with the cores each may run on.
+fn threads_named(pid: u32, start: &str) -> Vec<String> {
+    let get = |s: &str, k: &str| s.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
+    std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("status")).ok())
+        .filter(|s| get(s, "Name:").starts_with(start)).map(|s| get(&s, "Cpus_allowed_list:")).collect()
+}
+
+/// The settings arrive the way a trial's do, and the extra threads stay on the server's core.
+#[test]
+fn thread_settings_of_the_rounds_stage_reach_the_server() {
+    let _g = serial();
+    let Some((server, _)) = cores() else { return };
+    let look = |rt: &str, knobs: &str, env: &[(&str, &str)], name: &str, want: usize| {
+        let (found, err) = trial(rt, knobs, env, |pid| Some(threads_named(pid, name)));
+        assert_eq!(found.unwrap(), vec![server.to_string(); want], "{rt} {knobs} {env:?}: {err}");
+    };
+    // The base has one worker, because the server may use one core: rounds 1, 3 and 4 with one worker are the base here.
+    look("tokio", r#"{"flavor":"multi_thread"}"#, &[], "tokio-", 1);
+    look("tokio", r#"{"flavor":"multi_thread","worker_threads":4}"#, &[], "tokio-", 4);
+    look("tokio", r#"{"flavor":"current_thread"}"#, &[], "tokio-", 0);
+    // The kernel's submission thread: Linux 6.2 and later keep it on the cores of the thread that made it.
+    look("monoio", "{}", &[], "iou-sqp-", 0);
+    look("monoio", r#"{"sqpoll_idle_ms":0}"#, &[], "iou-sqp-", 1);
+    look("smol", "{}", &[], "smol-", 1);
+    look("smol", "{}", &[("SMOL_THREADS", "4")], "smol-", 4);
 }
 
 /// A18 calls a late step the server's failure only when the server's core was busy for 95% of the step's wall time.

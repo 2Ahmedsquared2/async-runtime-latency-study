@@ -392,7 +392,7 @@ fn start_mini_knob_built(spec: &ServerSpec) -> Result<ServerHandle, StartError> 
     ))
 }
 
-/// Same accept loop, task per connection and calls as the servers above. What differs is inside `rt2`: see `Config::batch_io`.
+/// Same accept loop, task per connection and calls as the servers above. What differs is inside `rt2`: see `Config::read_ahead`.
 #[cfg(feature = "rt2")]
 fn start_rt2(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     use crate::rt2;

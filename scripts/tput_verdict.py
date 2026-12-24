@@ -4,6 +4,7 @@
 Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host, then both together; --runs 20 for a workload registered with 20
        tput_verdict.py --t0 HOST.jsonl                  T0: twin floors and the ladder, no claim
        tput_verdict.py --nagle HOST.jsonl [OTHER_HOST.jsonl]    A20: TCP_NODELAY off on three runtimes, its own trials and pairs, 20 runs
+       tput_verdict.py --rounds HOST.jsonl [OTHER_HOST.jsonl]   A23: settings of the latency rounds, each over its own base, 20 runs
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
@@ -12,7 +13,7 @@ final over its base, base over base, and final over final (mini-knob, which has 
 The twin floor is the largest one on that host and workload; with a base or twin of the trials file absent there is none. A win needs all
 registered runs (10 or 20) a side, Holm p < 0.05, and the low end above 1.05 and above the floor, on both hosts, and no capped or
 generator-limited run on either side, dropped ones included: there MST1ms is only a lower bound.
-A record that stands twice, in one file or in two, is refused: it is one run.
+A record that stands twice, in one file or in two, is refused: it is one run. So is a run with other settings than its line in the trials file.
 A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
 import argparse, itertools, json, os, random, re, statistics, sys
 
@@ -44,6 +45,10 @@ OWN_NAGLE = tuple((f"{r}-nagle", f"{r}-base") for r in ("smol", "tokio", "glommi
 NAGLE_PAIRS = (*OWN_NAGLE, ("smol-pin", "smol-base"), ("smol-final", "smol-base"), ("smol-final", "smol-nagle"), ("smol-final", "smol-pin"),
                *itertools.combinations((a for a, _ in OWN_NAGLE), 2))
 NAGLE_RUNS = 20
+# A23, point 3: every setting over its own base, and nothing else.
+ROUNDS_PAIRS = tuple((f"{r}-{t}", f"{r}-base") for r, ts in (("tokio", ("ct", "workers4", "ei255", "gqi127")), ("smol", ("threads4",)),
+                     ("monoio", ("legacy", "sqpoll", "defer", "entries4096")), ("glommio", ("preempt1ms", "spin10", "spin32")), ("compio", ("ei1", "ei512", "ei153"))) for t in ts)
+ROUNDS_RUNS = 20
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
@@ -146,11 +151,39 @@ def read(path, seen):
 
 
 def expected(path):
-    """The trial names of a trials file, one name|binary|runtime|settings a line."""
+    """{trial: (runtime, its ARL_KNOBS, its other settings as text)} of a trials file, one name|binary|runtime|settings a line."""
+    out = {}
     try:
-        return [ln.split("|")[0] for ln in open(path).read().splitlines() if ln and not ln.startswith("#")]
-    except (OSError, UnicodeDecodeError) as e:
+        for ln in open(path).read().splitlines():
+            if ln and not ln.startswith("#"):
+                name, _, runtime, sets = (ln.split("|") + [""] * 3)[:4]
+                sets = [x for x in sets.split(";") if x]
+                knobs = [x.removeprefix("ARL_KNOBS=") for x in sets if x.startswith("ARL_KNOBS=")]
+                out[name] = runtime, json.loads(knobs[0]) if knobs else {}, [x for x in sets if not x.startswith("ARL_KNOBS=")]
+    except (OSError, UnicodeDecodeError, ValueError) as e:
         sys.exit(f"error: {path}: {e}")
+    return out
+
+
+def check_settings(path, rows, want):
+    """Stop when a run has another runtime or other settings than its line in the trials file. A record without settings is named by not_recorded()."""
+    text = lambda x: json.dumps(x, sort_keys=True)   # as text: 1 and true are not the same setting
+    for r in rows:
+        runtime, knobs, _ = want.get(r["trial"], (None,) * 3)
+        if runtime and (r["runtime"], text(r.get("knobs") or {})) != (runtime, text(knobs)) and (r["runtime"] != runtime or r.get("knobs") is not None):
+            sys.exit(f"error: {path}:{r['line']}: {r['trial']} ran with {r['runtime']} {text(r.get('knobs'))}, its line in the trials file says {runtime} {text(knobs)}")
+
+
+def not_recorded(rows, want):
+    """The settings that no check compared, because the records do not hold them."""
+    out = []
+    for t in dict.fromkeys(want):
+        rs = [r for r in rows if r["trial"] == t]
+        gone = sum(1 for r in rs if r.get("knobs") is None)
+        what = [*(want[t][2] if rs else []), *([f"ARL_KNOBS in {gone} runs"] if gone else [])]
+        if what:
+            out.append(f"{t} ({', '.join(what)})")
+    return out
 
 
 def format_factor(ratio, low):
@@ -190,6 +223,8 @@ class Cell:
 
     def __init__(self, workload, rows, want=(), runs=RUNS["t1"], fixed=()):
         self.workload, self.fixed = workload, fixed   # fixed: the registered pairs of a stage that names them one by one
+        self.curve = fixed != ROUNDS_PAIRS   # A23 searches the highest rate only: no curve, no bursts, no segments
+        self.cpu_at = "c90" if self.curve else "the highest step passed"
         self.trials = sorted({r["trial"] for r in rows}, key=place)
         self.runs, self.bad = {t: [] for t in self.trials}, dict.fromkeys(self.trials, 0)
         for r in rows:
@@ -199,6 +234,7 @@ class Cell:
             else:
                 self.runs[t].append(r)
         self.mst = {t: sorted(float(r["mst1ms"]) for r in rs) for t, rs in self.runs.items()}
+        self.registered = runs
         self.need = max(runs, *map(len, self.runs.values()), 0)   # usable runs a side for a win
         # Dropped runs count here: a run that is both limited and dropped must not leave a better claim than one that is only limited.
         self.limited = {kind: {t: n for t in self.trials if (n := sum(1 for r in rows if r["trial"] == t and r[field]))}
@@ -245,7 +281,9 @@ class Cell:
         return out
 
     def cpu(self, trial):
-        """Median of each CPU figure at 90% of the trial's own MST, the busiest curve point."""
+        """Median of each CPU figure at 90% of the trial's own MST, the busiest curve point. Without a curve, step_cpu()."""
+        if not self.curve:
+            return (self.step_cpu(trial) if trial in self.runs else None) or [None] * len(CPU)
         ps = self.points(trial).get("c90")
         return [med(p[k] for p in ps) if ps else None for k in CPU]
 
@@ -279,12 +317,13 @@ class Cell:
         n, rs = len(self.segments(trial, point)), self.runs.get(trial, [])
         late = sum(1 for p in (self.points(trial).get(point, []) if rs else []) if not p["achieved"] and p.get("data_segs") is None)
         dropped = self.bad.get(trial, 0)
-        why = {"timed out": late, "dropped": dropped, "without a count": len(rs) - n - late, "with no record": self.need - len(rs) - dropped}
+        why = {"timed out": late, "dropped": dropped, "without a count": len(rs) - n - late, "with no record": self.registered - len(rs) - dropped}
         short = ", ".join(f"{k} {text}" for text, k in why.items() if k > 0)
-        return f"{n} of {self.need}" + (f" ({short})" if short else "")
+        return f"{n} of {self.registered}" + (f" ({short})" if short else "")
 
     def burst_p99(self, who, other):
-        """A20, point 7: the p99 at burst-common of the trial that gains, beside that of the other one. Medians as printed in the curve table, no test."""
+        """A20, point 7: the p99 at burst-common of the trial that gains, beside that of the other one. Medians as printed in the curve table, no test.
+        The number of runs behind a figure is named when it is under the registered one."""
         a, b = (self.points(t).get("burst-common") for t in (who, other))
         x, y = (latency(ps, "p99") if ps else "not measured" for ps in (a, b))
         # (lowest value it can have, whether it can be higher). Lost requests make a median a lower bound; "no figure" is above any latency.
@@ -295,7 +334,8 @@ class Cell:
             (u, u_open), (v, v_open) = value(x), value(y)
             says = "cannot say" if (v_open if u > v else u_open) else "HIGHER" if u > v else "not higher"
         unit = lambda s: s if s in ("no figure", "not measured") else f"{s} us"
-        return f"p99 at burst-common {unit(x)}, {other} {unit(y)}: {says}"
+        few = lambda ps: f" ({len(ps)} of {self.registered} runs)" if ps and len(ps) < self.registered else ""
+        return f"p99 at burst-common {unit(x)}{few(a)}, {other} {unit(y)}{few(b)}: {says}"
 
     def pairs(self):
         if self.fixed:
@@ -499,8 +539,8 @@ def print_merging(c0, c1):
                     says = "not tested"
                 else:
                     says = f"shown{where}: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else f"not shown{where}"
-                    if any(len(c.segments(t, name)) < c.need for c in (c0, c1) for t in (a, b)):
-                        says += f", on fewer runs than the {max(c0.need, c1.need)} registered"
+                    if any(len(c.segments(t, name)) < c.registered for c in (c0, c1) for t in (a, b)):
+                        says += f", on fewer runs than the {c0.registered} registered"
                 runs = "; ".join(f"{c.counted(a, name)} / {c.counted(b, name)}" for c in (c0, c1))
                 late = late or "timed out" in runs
                 print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {runs} | {says} |")
@@ -516,7 +556,7 @@ def print_merging(c0, c1):
 def print_pairs(c, scores):
     m = sum(1 for r in scores.values() if r)
     print(f"\nPairs, Holm over {m} tests on this host and workload. This is one host; a win needs two.\n")
-    print("| pair | factor | 95% interval | Holm p | server CPU ms at c90 | generator CPU ms at c90 | ops per server CPU s at c90 | this host |")
+    print(f"| pair | factor | 95% interval | Holm p | server CPU ms at {c.cpu_at} | generator CPU ms at {c.cpu_at} | ops per server CPU s at {c.cpu_at} | this host |")
     print("|---|---|---|---|---|---|---|---|")
     for (a, b), r in scores.items():
         if not r:
@@ -527,7 +567,7 @@ def print_pairs(c, scores):
         if r["ahead"] and scaling(r):
             says += ", scaling"
         says += c.note(a, b)
-        if c.fixed and r["ahead"]:
+        if c.fixed and c.curve and r["ahead"]:
             says += "; " + c.burst_p99(r["ahead"], b if r["ahead"] == a else a)
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
@@ -541,15 +581,17 @@ def from_run(path):
 def report_host(path, rows, want, runs, fixed=()):
     print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
+    if unknown := not_recorded(rows, want):
+        print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want, runs, fixed).items():
         print(f"## {w}\n")
         print_runs(c, runs)
         print()
         print_floor(c)
-        if not c.fixed:   # A20 has no null server
+        if not c.fixed:   # A20 and A23 have no null server
             print_null(c)
         print_points(c)
-        if c.fixed:
+        if c.fixed and c.curve:
             print_segments(c)
         scores = c.score()
         print_pairs(c, scores)
@@ -566,7 +608,7 @@ def report_both(one, two):
             print("not a result: missing on at least one host.\n")
             continue
         (c0, x), (c1, y) = one[w], two[w]
-        print("CPU figures at c90: the first trial / the second on host 0; then on host 1.\n")
+        print(f"CPU figures at {c0.cpu_at}: the first trial / the second on host 0; then on host 1.\n")
         print("| pair | host 0 | host 1 | server CPU ms | generator CPU ms | ops per server CPU s | reading |\n|---|---|---|---|---|---|---|")
         for pair in dict.fromkeys([*x, *y]):
             rs = [x.get(pair), y.get(pair)]
@@ -574,12 +616,12 @@ def report_both(one, two):
             cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
             says = reading(pair, rs, untested, (c0.floor, c1.floor)) + (c0.note(*pair) or c1.note(*pair))
-            if c0.fixed and (who := winner(rs)):
+            if c0.fixed and c0.curve and (who := winner(rs)):
                 other = pair[1] if who == pair[0] else pair[0]
                 says += "".join(f"; host {i}: {c.burst_p99(who, other)}" for i, c in enumerate((c0, c1)))
             print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {says} |")
         print()
-        if c0.fixed:
+        if c0.fixed and c0.curve:
             print_merging(c0, c1)
 
 
@@ -608,6 +650,8 @@ def reading(pair, rs, untested, floors):
 
 def report_t0(path, rows, want):
     print(f"# T0, host file {from_run(path)}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    if unknown := not_recorded(rows, want):
+        print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want).items():
         print(f"## {w}\n")
         print_runs(c, RUNS["t0"])
@@ -674,10 +718,11 @@ def main():
     mode.add_argument("--t0", action="store_true")
     mode.add_argument("--cal", action="store_true")
     mode.add_argument("--nagle", action="store_true")
-    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials)")
+    mode.add_argument("--rounds", action="store_true")
+    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials, with --rounds rounds.trials)")
     ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.runs and (a.t0 or a.cal or a.nagle):
+    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds):
         ap.error("--runs is for T1")
     if a.cal and len(a.hosts) > 1:
         ap.error("the calibration is one host file")
@@ -686,9 +731,11 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "t1.trials"))
+    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
+    for path, rows in hosts:
+        check_settings(path, rows, want)
     if a.cal:
         report_cal(*hosts[0])
         return
@@ -696,7 +743,7 @@ def main():
         for path, rows in hosts:
             report_t0(path, rows, want)
         return
-    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (a.runs or RUNS["t1"], ())
+    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (a.runs or RUNS["t1"], ())
     done = [report_host(path, rows, want, runs, fixed) for path, rows in hosts]
     if len(done) == 2:
         report_both(*done)
