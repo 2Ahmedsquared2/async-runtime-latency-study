@@ -40,6 +40,21 @@ pub fn serve(n: usize, f: impl Fn(usize, TcpStream) + Send + 'static) -> u16 {
     port
 }
 
+/// The client went away. At the end of a test it may, so `serve_forever` goes on; what the client reported is checked
+/// by the test itself. Under `serve` it is a failure like any other.
+struct Left;
+
+pub fn left() -> ! {
+    std::panic::resume_unwind(Box::new(Left))
+}
+
+/// Write everything, unless the client has left.
+pub fn put(s: &mut dyn Stream, b: &[u8]) {
+    if s.write_all(b).is_err() {
+        left();
+    }
+}
+
 /// The same for any number of connections, until the test process ends. A failed assertion ends the process.
 pub fn serve_forever(f: impl Fn(usize, TcpStream) + Send + 'static) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -48,6 +63,9 @@ pub fn serve_forever(f: impl Fn(usize, TcpStream) + Send + 'static) -> u16 {
         for i in 0.. {
             let s = accept(&l);
             if let Err(e) = std::panic::catch_unwind(AssertUnwindSafe(|| f(i, s))) {
+                if e.is::<Left>() {
+                    continue;
+                }
                 let why = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
                 // Not `eprintln`, whose text the test harness keeps and `exit` throws away.
                 let _ = writeln!(std::io::stderr(), "a mock server failed: {why:?}");
@@ -83,7 +101,9 @@ pub fn read_request(s: &mut dyn Stream) -> String {
     let mut head = Vec::new();
     let mut b = [0];
     while !head.ends_with(b"\r\n\r\n") {
-        s.read_exact(&mut b).unwrap();
+        if s.read_exact(&mut b).is_err() {
+            left();
+        }
         head.push(b[0]);
     }
     String::from_utf8(head).unwrap()
@@ -103,7 +123,7 @@ pub fn upgrade(request: &str) -> Vec<u8> {
 /// Do the server's side of the handshake. Returns the request.
 pub fn accept_ws(s: &mut dyn Stream) -> String {
     let request = read_request(s);
-    s.write_all(&upgrade(&request)).unwrap();
+    put(s, &upgrade(&request));
     s.flush().unwrap();
     request
 }
