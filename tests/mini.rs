@@ -93,9 +93,15 @@ fn s2_pins_to_core() {
 fn s3_busy_poll_never_blocks() {
     let r = rt(3);
     assert!(r.config().busy_poll);
-    let late = r.block_on(async { let t = Instant::now(); mini::sleep(Duration::from_micros(100)).await; t.elapsed() });
+    // The best of 20: rounding to the millisecond delays every sleep. A single sleep can also be late because its code
+    // is read from disk for the first time, as in a fresh CI job: 600 to 780 us, in about 1 of 90 cold starts.
+    let best = |r: &mini::Runtime| (0..20).map(|_| r.block_on(async { let t = Instant::now(); mini::sleep(Duration::from_micros(100)).await; t.elapsed() })).min().unwrap();
+    let late = best(&r);
     assert_eq!(r.stats().blocking_waits, 0);
     assert!(late < Duration::from_micros(600), "busy-poll timer should not round to ms: {late:?}");
+    // The step before it parks in epoll and does round up: the limit tells the two apart, also at their best.
+    let parked = best(&rt(2));
+    assert!(parked >= Duration::from_micros(600), "step 2 should round a 100 us sleep up to a millisecond: {parked:?}");
 }
 
 #[test]

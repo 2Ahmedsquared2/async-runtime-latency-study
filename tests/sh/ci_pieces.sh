@@ -174,13 +174,13 @@ done < "$t/list"
 runs() { grep -qE -- "^\\+ .*cargo .*test .*--features $2 .*$3" <<<"$(bash "$t/r/$p" --show "$1")" || fail "piece $1 does not run $3 with $2: $(bash "$t/r/$p" --show "$1")"; }
 # the start is a commit without any of it: its rows are later there, whatever they are by now
 copy; sed -i.bak -E '/^rt2-(io|hyper) *=/d' "$t/r/Cargo.toml"; mkdir -p "$t/r/docs"
-unlanded='tests/rt2_(io|spawn|ws_lib|http_lib|soak_local|channels|deadline)\.rs|src/rt2/hyper_io\.rs|docs/rt2-guide\.md|feature:rt2-(io|hyper)'
+unlanded='tests/rt2_(io|spawn|ws_lib|http_lib|soak_local|soak_heap|channels|deadline)\.rs|src/rt2/hyper_io\.rs|docs/rt2-guide\.md|feature:rt2-(io|hyper)'
 sed -i.bak -E "s#^((i|a|a-miri|b-asan|c-asan|lint) +)need +($unlanded) *\$#\\1later \\3 x#; s#^(i +)need +(tests/rt2_net\.rs) *\$#\\1later \\2 x#" "$t/r/$p"
 rm -f "$t/r/tests/rt2_spawn.rs"
-for x in io ws_lib http_lib soak_local channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
+for x in io ws_lib http_lib soak_local soak_heap channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
 [ "$(bash "$t/r/$p" i | tail -1)" = "piece i: not on this commit" ] || fail "piece i runs the socket tests with a feature that is not there"
 before="$(bash "$t/r/$p" --show c-asan | grep '^+ ')"
-for x in io spawn ws_lib http_lib soak_local channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
+for x in io spawn ws_lib http_lib soak_local soak_heap channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
 printf '[features]\nrt2-io = []\n' >> "$t/r/Cargo.toml"      # the traits have landed, the adapter for hyper has not
 runs i rt2-io '--test rt2_net$'; runs i rt2-io '--test rt2_ws_lib$'; runs i rt2 '--test rt2_channels$'
 if grep -q '^+ .*rt2-hyper' <<<"$(bash "$t/r/$p" --show i)"; then fail "piece i uses a feature that is not there"; fi
@@ -189,7 +189,7 @@ for x in i c-asan; do
   runs "$x" rt2-hyper '--lib -- rt2::hyper_io$'; runs "$x" rt2-hyper '--test rt2_http_lib$'; runs "$x" rt2-hyper '--test rt2_soak_local$'
   runs "$x" rt2-io '--test rt2_ws_lib$'; runs "$x" rt2 '--test rt2_channels$'; runs "$x" rt2 '--test rt2_deadline$'
 done
-runs i rt2-hyper '--doc$'; runs c-asan rt2-io '--test rt2_io$'; for x in a a-miri b-asan; do runs "$x" rt2 '--test rt2_spawn$'; done
+runs i rt2-hyper '--test rt2_soak_heap$'; runs i rt2-hyper '--doc$'; runs c-asan rt2-io '--test rt2_io$'; for x in a a-miri b-asan; do runs "$x" rt2 '--test rt2_spawn$'; done
 # clippy sees each feature that is there, whether its row is still later or a need by now
 lints() { [ "$(grep -cE -- "--features $1 -- " <<<"$(bash "$t/r/$p" --show lint | tr -d '\\')")" = 1 ] || fail "lint does not run clippy once with $1: $(bash "$t/r/$p" --show lint)"; }
 lints rt2; lints mini-knob,rt2; lints mimalloc; lints rt2-io; lints rt2-hyper
@@ -205,8 +205,8 @@ if out="$(known "$t/r")"; then fail "a feature that clippy never sees is accepte
 grep -qx 'the feature new has no row in lint' <<<"$out" || fail "the feature without a row is not named: $out"
 copy; sed -i.bak -E 's/^i +(need|later) +tests\/rt2_net\.rs.*/i later tests\/rt2_net.rs/' "$t/r/$p"
 grep -qx 'i later tests/rt2_net.rs - rt2-io' <<<"$(bash "$t/r/$p" --table)" || fail "a later row with no pull request shows its feature in that place"
-# files are there and no command came of it: that is no pass
-copy
+# files are there and no command came of it: that is no pass (rows that are later in the copy: a missing need fails before that)
+copy; sed -i.bak -E 's/^(g +)need +(src\/t2o\.rs|tests\/t2o_cli\.rs).*/\1later \2 x/' "$t/r/$p"
 rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs"; echo '// no test' > "$t/r/src/t2o.rs"
 for how in "--show g" g; do
   # shellcheck disable=SC2086
