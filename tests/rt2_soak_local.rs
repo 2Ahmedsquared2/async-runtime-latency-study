@@ -305,7 +305,7 @@ fn a_stream_with_heartbeats_and_no_price_is_connected_again() {
             steady,
         ],
         vec![
-            // As many as the connection takes: the end of the limit must be seen beside a stream that always has more.
+            // As fast as the server can. (A stream that never lets its reader wait is the case of `rt2_deadline.rs`.)
             |s| {
                 s.subscribed();
                 while s.text(HEARTBEAT) {}
