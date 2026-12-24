@@ -419,7 +419,12 @@ fn a_dropped_connection_is_opened_and_subscribed_again() {
         timing(),
         5,
         move || Hyperliquid::at(&format!("ws://127.0.0.1:{port}/ws"), &["BTC"]),
-        |log| assert_eq!(log, ["connected", "book 0: 10 x 1 / 20 x 2", "disconnected: connection: ended without a close frame", "connected", "book 0: 11 x 1 / 20 x 2"]),
+        |log| {
+            assert_eq!(log[..2], ["connected", "book 0: 10 x 1 / 20 x 2"]);
+            // A reset, if a ping of ours was still unread there.
+            assert!(log[2].starts_with("disconnected: connection: ended without") || log[2].contains("reset by peer"), "{log:?}");
+            assert_eq!(log[3..], ["connected", "book 0: 11 x 1 / 20 x 2"]);
+        },
     );
 }
 
