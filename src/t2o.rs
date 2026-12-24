@@ -269,7 +269,7 @@ fn others_cpu_us() -> (u64, u64) {
     (crate::proc_cpu_us().saturating_sub(own), own)
 }
 
-fn trade(feed: &TcpStream, orders: &TcpStream, plan: &[Planned], burst: usize, skip: usize) -> Result<Histogram<u64>, String> {
+fn trade(mut feed: impl Write, orders: &TcpStream, plan: &[Planned], burst: usize, skip: usize) -> Result<Histogram<u64>, String> {
     let mut out: Vec<u8> = Vec::with_capacity(plan.len() * MSG);
     out.extend(plan.iter().flat_map(|p| p.tick));
     let mut expected = plan.iter().enumerate().filter_map(|(i, p)| p.order.as_ref().map(|o| (i, o))).peekable();
@@ -299,7 +299,7 @@ fn trade(feed: &TcpStream, orders: &TcpStream, plan: &[Planned], burst: usize, s
         // What is due and not yet in the kernel. A full socket is the program's delay: `sent_at` stays.
         let due = told * burst * MSG;
         if sent < due {
-            match (&*feed).write(&out[sent..due]) {
+            match feed.write(&out[sent..due]) {
                 Ok(n) => sent += n,
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(format!("feed: {e}")),
@@ -369,10 +369,26 @@ mod tests {
 
     /// Run a program that answers as `answer` says, given the tick's number and the right order.
     fn run_with(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static) -> Result<Histogram<u64>, String> {
+        run_and_end_with(answer, Vec::new())
+    }
+
+    /// The same, and the program writes `end` after the last tick.
+    fn run_and_end_with(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static, end: Vec<u8>) -> Result<Histogram<u64>, String> {
         crate::placement::remember_start_cpus();
         let x = Exchange::start("t2o-burst", Duration::from_millis(10), Duration::from_millis(100)).unwrap();
-        let (feed, orders) = (x.feed, x.orders);
-        let t = std::thread::spawn(move || {
+        let t = program(x.feed, x.orders, answer, end);
+        // As in the adapters: the exchange is asked for its result when the program's loop has ended.
+        let orders = t.join().unwrap();
+        let r = x.finish();
+        drop(orders);
+        r
+    }
+
+    /// A plain program on a thread of its own. It hands back its order connection, still open.
+    fn program(
+        feed: SocketAddr, orders: SocketAddr, answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static, end: Vec<u8>,
+    ) -> std::thread::JoinHandle<TcpStream> {
+        std::thread::spawn(move || {
             let (mut f, mut o) = (TcpStream::connect(feed).unwrap(), TcpStream::connect(orders).unwrap());
             o.set_nodelay(true).unwrap();
             let (mut s, mut b, mut n) = (Strategy::default(), [0u8; MSG], 0);
@@ -384,10 +400,9 @@ mod tests {
                 }
                 n += 1;
             }
-        });
-        let r = x.finish();
-        t.join().unwrap();
-        r
+            let _ = o.write_all(&end);
+            o
+        })
     }
 
     #[test]
@@ -400,5 +415,56 @@ mod tests {
         assert!(e.contains("did not arrive"), "{e}");
         let e = run_with(|n, o| if n > 200 { [o, o].concat() } else { o.to_vec() }).unwrap_err();
         assert!(e.contains("wrong order"), "{e}");
+    }
+
+    #[test]
+    fn one_wrong_byte_anywhere_in_an_order_fails_the_run() {
+        for at in 0..MSG {
+            let e = run_with(move |n, mut o| { o[at] ^= u8::from(n > 40); o.to_vec() }).expect_err(&format!("byte {at} was not compared"));
+            assert!(e.contains("wrong order"), "byte {at}: {e}");
+        }
+    }
+
+    /// Notes the size of every write, and takes `HAND_OVER` before the kernel gets it.
+    struct SlowFeed {
+        to: TcpStream,
+        sizes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+    const HAND_OVER: Duration = Duration::from_millis(2);
+
+    impl Write for SlowFeed {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.sizes.lock().unwrap().push(b.len());
+            std::thread::sleep(HAND_OVER);
+            self.to.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Two things that no order shows: the clock starts before the kernel gets the tick, and a burst is one write.
+    #[test]
+    fn the_time_includes_the_hand_over_and_a_burst_goes_out_at_once() {
+        for wl in WORKLOADS {
+            let burst = burst_of(wl).unwrap();
+            let (n, skip) = (burst * 30, burst * 3);
+            let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+            let (feed_l, orders_l) = (bind(), bind());
+            let t = program(feed_l.local_addr().unwrap(), orders_l.local_addr().unwrap(), |_, o| o.to_vec(), Vec::new());
+            let (to, orders) = (feed_l.accept().unwrap().0, orders_l.accept().unwrap().0);
+            for s in [&to, &orders] {
+                s.set_nodelay(true).unwrap();
+                s.set_nonblocking(true).unwrap();
+            }
+            let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let h = trade(SlowFeed { to, sizes: sizes.clone() }, &orders, &plan(n, skip), burst, skip).unwrap();
+            t.join().unwrap();
+            assert!(!h.is_empty() && h.min() >= 1_990_000, "{wl}: min {} ns is without the {HAND_OVER:?} of the hand-over", h.min());
+            // A machine that lags behind may owe two bursts at once, but never sends a part of one.
+            let sizes = sizes.lock().unwrap();
+            assert!(sizes.iter().all(|s| s % (if wl == "t2o-burst" { 32 } else { 1 } * MSG) == 0), "{wl}: {sizes:?}");
+            assert_eq!(sizes.iter().sum::<usize>(), n * MSG, "{wl}");
+        }
     }
 }
