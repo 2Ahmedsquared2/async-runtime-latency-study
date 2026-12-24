@@ -286,9 +286,11 @@ unsafe fn poll_f<F: Future + 'static>(cell: *mut Cell, waker: &Waker) -> Poll<()
     // SAFETY: `fut` points at the live `F` in this cell; we pin it in place and poll it. The cell
     // is never moved or freed while the runtime lives.
     let poll = unsafe { Pin::new_unchecked(&mut *fut).poll(&mut cx) };
-    std::mem::forget(failed);
     match poll {
-        Poll::Pending => Poll::Pending,
+        Poll::Pending => {
+            std::mem::forget(failed);
+            Poll::Pending
+        }
         Poll::Ready(val) => {
             // SAFETY: owner-exclusive cell, and no user code is running now.
             let (boxed, heap) = unsafe { ((*cell).slot.boxed_future, (*cell).slot.heap) };
@@ -306,6 +308,9 @@ unsafe fn poll_f<F: Future + 'static>(cell: *mut Cell, waker: &Waker) -> Poll<()
                 // before the same storage is reused for `F::Output`.
                 unsafe { ptr::drop_in_place(fut) };
             }
+            // The future's `Drop` is user code as its poll is: only now is the task past the point where an unwind
+            // marks it as failed and wakes its waiter. Nothing below can unwind.
+            std::mem::forget(failed);
             if fits_inline::<F::Output>() {
                 // SAFETY: inline storage is aligned to `INLINE_ALIGN` and large enough for
                 // `F::Output`; the future has been dropped.
@@ -343,6 +348,9 @@ unsafe fn drop_body_f<F: Future + 'static>(cell: *mut Cell) {
         (*cell).slot.boxed_future = false;
         (*cell).slot.boxed_output = false;
         (*cell).slot.vtable = None;
+        // The body is on its way out and `drop_slot` gives the slot back. A handle that the body's own `Drop` drops
+        // must not take this for "panicked in its `Drop` after Ready" and give the slot back a second time.
+        (*cell).slot.failed = false;
         // The waker of a task awaiting this one is user code: drop it last, after the body, with
         // no runtime borrow live (this function is called with none).
         let join_waker = (*cell).slot.join_waker.take();
@@ -572,15 +580,21 @@ impl<T> Future for JoinHandle<T> {
             }
             local.io.count();
             local.inline_depth += 1;
-            Some((vtable, local.slab.ptr_mut(this.index), local.runtime_id))
+            // An earlier poll of this handle may have been refused and have left its waker in the slot, with the child
+            // still `fresh`. The child now runs inside this poll, so that waker has nobody to wake: it leaves the slot
+            // here, and the slot has none while the child runs.
+            let stale = local.slab.get_mut(this.index).join_waker.take();
+            Some((vtable, local.slab.ptr_mut(this.index), local.runtime_id, stale))
         });
-        if let Some((vtable, cell, runtime_id)) = inline {
+        if let Some((vtable, cell, runtime_id, stale)) = inline {
             let _depth = InlineDepth(crate::rt2::local_ptr());
             let waker = waker_for(runtime_id, this.generation, this.index);
             // SAFETY: the cell is live (a fresh slot is queued, so it cannot have been freed) and
             // its vtable matches its body; the slab never moves a cell. No borrow of `Local` is
             // held. A wake of this slot during the poll finds it unqueued and queues it once.
             let _ = unsafe { (vtable.poll)(cell, &waker) };
+            // A foreign waker's drop is user code: after the child's poll, with no borrow live.
+            drop(stale);
         }
         // `Err`: a misuse, raised as a panic only after the borrow of `Local` has ended, so a panic
         // hook that enters the runtime cannot alias it. `Ok(None)`: still running, store the waker.
@@ -646,11 +660,21 @@ impl<T> Drop for JoinHandle<T> {
             if slot.generation != self.generation {
                 return None;
             }
+            // A task whose future panicked in its own `Drop`, after it had returned Ready: the body is gone, so
+            // nothing of the user's is left to run and the slot goes back at once, also in the middle of an unwind.
+            if slot.state == ST_EMPTY && slot.failed {
+                slot.vtable = None;
+                local.slab.release(self.index);
+                return None;
+            }
             // A task that panicked is over too, but its `Drop` is not run in the middle of an unwind, where a second
             // panic would end the process. It then goes with the runtime.
             if slot.state == ST_OUTPUT || (slot.failed && !std::thread::panicking()) {
                 Some(Action::DropOutput)
-            } else if slot.state == ST_FUTURE {
+            } else if slot.state == ST_FUTURE || (slot.state == ST_EMPTY && slot.vtable.is_some()) {
+                // The second case: the future has returned Ready and is being dropped inside its poll (`poll_f`), and
+                // its output is not in the slot yet. Without the mark nobody would drop that output, and the waker of
+                // this handle would be woken although the handle is gone.
                 slot.detached = true;
                 Some(Action::DropWaker(slot.join_waker.take()))
             } else {
