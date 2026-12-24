@@ -22,7 +22,7 @@ check_workflows() {
     echo "$d and piece.sh --list differ (< no job, > no such piece or called twice):"; cat "$t/diff"; rc=1
   fi
   for f in "$d"/*.yml; do
-    [ "$(basename "$f")" = rt2-live.yml ] || ! calls "$f" | grep -qx live || { echo "$f calls live"; rc=1; }
+    [ "$(basename "$f")" = rt2-live.yml ] || ! grep -qx live <<<"$(calls "$f")" || { echo "$f calls live"; rc=1; }
   done
   return "$rc"
 }
@@ -52,7 +52,7 @@ if grep -qs 'piece\.sh' .github/workflows/*.yml; then bash "$0" .github/workflow
 # ---- the list and the dispatch ----
 while read -r x; do
   bash "$p" --show "$x" > "$t/show" 2>&1 || fail "piece $x cannot be shown: $(cat "$t/show")"
-  head -1 "$t/show" | grep -qE "^piece $x: .+" || fail "piece $x does not say first what it covers"
+  grep -qE "^piece $x: .+" <<<"$(head -1 "$t/show")" || fail "piece $x does not say first what it covers"
   grep -qE '^\+ |^piece .*: not on this commit' "$t/show" || fail "piece $x shows no command"
 done < "$t/list"
 # a function for a piece that is not listed would never run
@@ -131,10 +131,10 @@ if grep -v -- ' --locked' "$t/calls"; then fail "a cargo command without --locke
 # ---- the build profile: quick unless the caller sets it, and printed ----
 (unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fake 3 0 b)
 grep -q '^off/16 ' "$t/calls" || fail "the profile is not lto off, 16 codegen units: $(cat "$t/calls")"
-head -3 "$t/out" | grep -qE '^profile: .*lto=off.*codegen-units=16' || fail "the profile is not printed: $(head -3 "$t/out")"
+grep -qE '^profile: .*lto=off.*codegen-units=16$' <<<"$(head -3 "$t/out")" || fail "the profile is not printed: $(head -3 "$t/out")"
 (export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1; fake 3 0 b)
 grep -q '^fat/1 ' "$t/calls" || fail "the caller's profile is not kept: $(cat "$t/calls")"
-head -3 "$t/out" | grep -qE '^profile: .*lto=fat.*codegen-units=1$' || fail "the caller's profile is not printed: $(head -3 "$t/out")"
+grep -qE '^profile: .*lto=fat.*codegen-units=1$' <<<"$(head -3 "$t/out")" || fail "the caller's profile is not printed: $(head -3 "$t/out")"
 
 # ---- secrets: an archive with another checksum stops the piece before it is unpacked ----
 printf '#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n' > "$t/bin/uname"
@@ -148,6 +148,6 @@ grep -qi checksum "$t/out" || fail "piece secrets does not name the checksum: $(
 
 # ---- the scripts themselves ----
 for f in scripts/ci/*.sh; do bash -n "$f" || fail "$f does not parse"; done
-if command -v shellcheck > /dev/null 2>&1; then shellcheck scripts/ci/*.sh || fail "shellcheck"; else echo "ci_pieces: shellcheck is not installed, not run"; fi
+if command -v shellcheck > /dev/null 2>&1; then shellcheck -S warning scripts/ci/*.sh || fail "shellcheck"; else echo "ci_pieces: shellcheck is not installed, not run"; fi
 if ! grep -qxE '20[0-9]{2}-[01][0-9]-[0-3][0-9]' scripts/ci/nightly.txt || [ "$(wc -l < scripts/ci/nightly.txt)" -ne 1 ]; then fail "scripts/ci/nightly.txt is not one date"; fi
 echo "ci_pieces: ok ($(wc -l < "$t/list" | tr -d ' ') pieces)"

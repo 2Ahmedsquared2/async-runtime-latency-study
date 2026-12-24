@@ -136,9 +136,10 @@ def test_this_repository_s_split_is_right():
 
 def test_this_repository_s_check_sees_a_renamed_test(tmp_path):
     """The real scripts and tests, with one listed test renamed."""
-    for d in ("scripts/ci", "tests", "src"):
+    for d in ("scripts", "tests", "src"):
         shutil.copytree(os.path.join(ROOT, d), tmp_path / d)
-    shutil.copy(os.path.join(ROOT, "Cargo.toml"), tmp_path)
+    for f in ("Cargo.toml", "requirements-dev.txt", ".gitleaks.toml"):
+        shutil.copy(os.path.join(ROOT, f), tmp_path)
     f = tmp_path / "tests" / "w2_knobs.rs"
     f.write_text(f.read_text().replace("fn spinner_stops()", "fn spinner_ends()"))
     r = subprocess.run([sys.executable, CHECK, str(tmp_path)], capture_output=True, text=True)
