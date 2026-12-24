@@ -160,7 +160,7 @@ grep -qE '^\+ .*cargo test .*--test rt2_feeds( |$)' <<<"$out" || fail "piece f d
 grep -qx 'not on this commit: src/rt2/feeds/mod.rs' <<<"$out" || fail "piece f does not say what is left out: $out"
 grep -qF 'note: tests/rt2_feeds.rs is on this commit' <<<"$(landed "$t/r")" || fail "a later row that has landed is not reported"
 # the live tests: two files, each with its own feature, none of them in a blocking piece
-rm -f "$t"/r/tests/rt2_*live.rs
+rm -f "$t"/r/tests/rt2_*live.rs; sed -i.bak -E 's/^(live +)need +(tests\/rt2_(feeds_)?live\.rs).*/\1later \2 x/' "$t/r/$p"
 grep -qx 'piece live: not on this commit' <<<"$(bash "$t/r/$p" live)" || fail "piece live does not say that it is not on this commit"
 for x in rt2_feeds_live:rt2-net rt2_live:rt2-hyper; do
   echo '// here' > "$t/r/tests/${x%:*}.rs"
@@ -318,11 +318,11 @@ for x in shell python; do
   if grep -qv ' --version ' "$t/calls"; then fail "piece $x runs its tests without pytest"; fi
 done
 # harness: targets without tests are right there, a suite without tests is not
-fake "0 200 130" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
+fake "0 200 141" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
 must_fail "0 0" 0 harness "no test ran"
-must_fail "0 324" 0 harness "a part of the suite did not run"
+must_fail "0 340" 0 harness "a part of the suite did not run"
 must_fail "0/400" 0 harness "every test was ignored"
-must_fail "0 200 130" 101 harness "cargo fails"
+must_fail "0 200 141" 101 harness "cargo fails"
 copy
 
 # ---- the build profile: quick unless the caller sets it, and printed ----
