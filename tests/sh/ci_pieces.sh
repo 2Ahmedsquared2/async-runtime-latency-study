@@ -213,13 +213,17 @@ copy; mkdir -p "$t/r/tests/sh" "$t/r/results"; cp requirements-dev.txt "$t/r/"; 
 printf '#!/bin/sh\nexit 0\n' > "$t/bin/taskset"
 cat > "$t/bin/python3" <<'C'
 #!/bin/sh
+has_pytest=""      # as on the GitHub runner: only the virtual environment gets it
 case "$1 $2" in
-  "-m venv") mkdir -p "$3/bin"; cp "$0" "$3/bin/python" ;;
-  "-m pytest") if [ -n "$DIRT" ]; then echo 2 > "results/$DIRT"; fi ;;
+  "-m venv") mkdir -p "$3/bin"; for x in python python3; do sed "s/^has_pytest=.*/has_pytest=$FAKE_PYTEST/" "$0" > "$3/bin/$x"; chmod +x "$3/bin/$x"; done ;;
+  "-m pytest")
+    [ -n "$has_pytest" ] || { echo "No module named pytest" >&2; exit 1; }
+    if [ -n "$DIRT" ] && [ "$3" != --version ]; then echo 2 > "results/$DIRT"; fi ;;
 esac
 C
 chmod +x "$t"/bin/*
-for x in a b; do echo 'if [ -n "$DIRT" ]; then echo 2 > "results/$DIRT"; fi' > "$t/r/tests/sh/$x.sh"; done; cp "$t/r/tests/sh/a.sh" "$t/r/tests/round2_x_test.sh"
+export FAKE_PYTEST=yes
+for x in a b; do echo 'echo "$0" >> "$FAKE_CALLS"; python3 -m pytest --version || exit 1; if [ -n "$DIRT" ]; then echo 2 > "results/$DIRT"; fi' > "$t/r/tests/sh/$x.sh"; done; cp "$t/r/tests/sh/a.sh" "$t/r/tests/round2_x_test.sh"
 g() { git -C "$t/r" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 g init -q; g add -A; g commit -qm x; g update-ref refs/remotes/origin/main HEAD
 for x in shell python; do
@@ -229,6 +233,14 @@ for x in shell python; do
     grep -q "FAILED: .*results/" "$t/out" || fail "piece $x does not name results/: $(cat "$t/out")"
     g checkout -q -- results; rm -f "$t/r/results/new"
   done
+done
+# a shell test calls `python3 -m pytest`: the piece brings it, and stops before the tests when it could not
+DIRT="" fake "" 0 shell || fail "piece shell does not bring pytest: $(cat "$t/out")"
+[ "$(wc -l < "$t/calls")" -eq 3 ] || fail "piece shell did not run its three tests: $(cat "$t/calls")"
+for x in shell python; do
+  if DIRT="" FAKE_PYTEST="" fake "" 0 "$x"; then fail "piece $x passes without pytest"; fi
+  grep -q "^piece $x: .*pytest" "$t/out" || fail "piece $x does not say that pytest is missing: $(cat "$t/out")"
+  [ ! -s "$t/calls" ] || fail "piece $x runs its tests without pytest"
 done
 copy
 
