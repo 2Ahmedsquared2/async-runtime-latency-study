@@ -26,6 +26,7 @@ The files behind the article on tuning tokio, smol, glommio, monoio and compio, 
 | The final comparison of default against tuned | `comparison/art2-rcmp-1797662893-4931/report/PERCENTILES.md`, `VERDICTS.md` | `host-0`, `aws-pinned`; `aws-unpinned` for an ordinary machine |
 | Throughput | `throughput/art2-rtput-1798021656-24936/report/t1-echo64r.md` (64 bytes), `throughput/art2-rtput-1798021665-25084/report/t1-echo4kr.md` (4 KB) | the first host file of each |
 | TCP NODELAY on the others | `throughput/art2-rtput-1798061132-29923/report/nagle-echo64r.md`, `throughput/art2-rtput-1798061130-29820/report/nagle-echo4kr.md` | the first host file of each |
+| Throughput of the setups tried in the rounds | `throughput/art2-rtput-1798086019-73881/report/rounds-echo64r.md` (64 bytes), `throughput/art2-rtput-1798086029-74038/report/rounds-echo4kr.md` (4 KB) | the table "Both hosts" at the end of each; the rates are in the tables of the first host file |
 
 Not used by the article: `reports/art2-r2-1797226410-60311`, `round1`, `round2`, `sweep2`, `v1-pilot`, `v2-pilot`, `mini-local` and `tables/base-final-percentiles.md`. They are earlier runs and pilots.
 
@@ -35,6 +36,8 @@ Not used by the article: `reports/art2-r2-1797226410-60311`, `round1`, `round2`,
 - **`reports/` has reports only.** For the three search rounds there, the files of the single runs are not published, so these reports cannot be made again from this branch. Every other folder with a `NOTE.md` has its raw files and a `SHA256SUMS`.
 - **"host mismatch ... results are not comparable with the plan"** at the top of a `PERCENTILES.md` does not mean two machines. Each host is one machine with 8 CPUs. The quiet pass sets CPUs aside and sees 6 of the 8 (`host-<i>/phase<n>/tune.txt`), the ordinary pass sees all 8, and the report counts those as two kinds of host.
 - **"EXPLORATORY" and "3 hosts, exploratory"** at the top of the comparison report. The scorer prints these words on every report with more than one host, because the rule for several hosts is younger than the first pre-registration. For the comparison the registered reading is that a pair counts when all three hosts agree (amendment A7).
+- **The throughput of the rounds is a run of its own** (amendment A23 in `docs/round3-registration.md`). It was made after the rounds and guided none of them. Compare a setup only with the `-base` of the same report, and not
+  with the rates of the final throughput test. The whole server has one core there, so `tokio-workers4`, `smol-threads4` and `monoio-sqpoll` show what extra threads cost on one core, and nothing about more cores.
 - **"The last phase repeats the rows of the one before it"** in the `NOTE.md` files under `screening-next`: these runs have one phase per host, so there is nothing before it.
 
 How a run is checked and scored again is in its `NOTE.md` and in `docs/publishing-results.md`.
