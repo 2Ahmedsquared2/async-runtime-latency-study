@@ -47,6 +47,19 @@ http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 webpki-roots = "1"
 
+# rt2 with ordinary libraries on public market data. No key, no account, no order.
+[[example]]
+name = "rt2_ws_prices"
+required-features = ["rt2-io"]
+
+[[example]]
+name = "rt2_http_price"
+required-features = ["rt2-hyper"]
+
+[[example]]
+name = "rt2_soak"
+required-features = ["rt2-hyper"]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
