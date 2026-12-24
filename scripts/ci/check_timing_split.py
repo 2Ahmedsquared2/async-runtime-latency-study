@@ -16,9 +16,19 @@ import sys
 from pathlib import Path
 
 LINE = re.compile(r"(\w+)\s+(\w+)\s+#\s*\S.*")
-# #[test], then any other attributes and comments, then the function
-TEST = re.compile(r"#\[test\]((?:\s|//[^\n]*|#\[(?:[^\[\]]|\[[^\]]*\])*\])*)(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")
+# a function with the attributes and comments above it
+FUNCTION = re.compile(r"((?:#\[(?:[^\[\]]|\[[^\]]*\])*\]\s*|//[^\n]*\n\s*)+)(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")
 MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)", re.MULTILINE)
+
+
+def tests_in(text: str) -> dict[str, bool]:
+    """The #[test] functions of a file: name, and whether it is ignored (outside Miri)."""
+    out = {}
+    for m in FUNCTION.finditer(text):
+        attributes = re.sub(r"//[^\n]*", "", m[1])
+        if "#[test]" in attributes:
+            out[m[2]] = bool(re.search(r"#\[ignore\b|#\[cfg_attr\((?!\s*miri\s*,)[^\]]*\bignore\b", attributes))
+    return out
 
 
 class Split:
@@ -69,10 +79,10 @@ class Split:
             if not path.is_file():
                 self.errors.append(f"{target} {name}: there is no tests/{target}.rs")
                 continue
-            found = {m[2]: m[1] for m in TEST.finditer(path.read_text())}
+            found = tests_in(path.read_text())
             if name not in found:
                 self.errors.append(f"{target} {name}: no such test in tests/{target}.rs")
-            elif "#[ignore" in found[name]:
+            elif found[name]:
                 self.errors.append(f"{target} {name}: has #[ignore], so timing would not run it")
         timed = set()
         for words in self.pieces.get("timing", []):
@@ -100,8 +110,8 @@ class Split:
                 self.errors.append(f"piece {piece} skips {skip}, and timing does not run it")
             for path in files:
                 text, shown = path.read_text(), path.relative_to(self.root)
-                for name in [m[2] for m in TEST.finditer(text)]:
-                    if skip in name and (path.stem, name) not in timed:
+                for name in tests_in(text):
+                    if skip in name and not (path.parent == self.root / "tests" and (path.stem, name) in timed):
                         self.errors.append(f"piece {piece}: --skip {skip} also skips {name} in {shown}")
                 for name in MODULE.findall(text):
                     if skip in name:

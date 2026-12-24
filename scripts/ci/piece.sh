@@ -5,6 +5,7 @@
 #   piece.sh --show <piece>   print its commands on this commit, run nothing
 #   piece.sh --table          the files the pieces need: piece, need or later, path, what a later one arrives with
 set -euo pipefail
+unset CDPATH
 cd "$(dirname "$0")/../.."
 
 # piece | how | features | what it covers
@@ -23,7 +24,7 @@ f       |test|rt2-net |the example feeds on recorded data
 g       |test|rt2     |tick to order
 h       |test|rt2     |rt2 in the throughput harness
 i       |test|rt2-io  |the standard read and write traits
-live    |own |        |ordinary libraries on rt2 against public prices, over the network; never blocks
+live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
 lint    |own |        |clippy with every set of features
 harness |own |        |the Rust suite without rt2: the five runtimes, needs io_uring
 python  |own |        |the Python tests
@@ -46,7 +47,6 @@ a       later tests/rt2_drop_panic.rs   the-drop-panic-fix
 a-miri  need  src/rt2/mod.rs
 a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
-a-miri  need  src/rt2/fair_tests.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
@@ -66,15 +66,14 @@ e       later tests/rt2_ws.rs           PR-161
 f       later src/rt2/feeds/mod.rs      PR-163
 f       later src/rt2/feeds/kraken.rs   PR-163
 f       later tests/rt2_feeds.rs        PR-163
-f       later tests/rt2_feeds_live.rs   PR-163
 g       later src/t2o.rs                PR-164
 g       later tests/t2o_cli.rs          PR-164
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
 i       later tests/rt2_io.rs           the-traits
-live    later feature:rt2-hyper         the-library-proof
 live    later tests/rt2_live.rs         the-library-proof
+live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
 lint    need  feature:mini-knob
 lint    later feature:rt2-io            the-traits
@@ -134,21 +133,27 @@ done < <(rows "$piece")
 [ "$gone" -eq 0 ] || exit 1
 if [ "$found" -eq 0 ]; then echo "piece $piece: not on this commit"; exit 0; fi
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-rc=0
+if [ -n "$show" ]; then
+  tmp=/tmp/piece      # only printed
+else
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+fi
+rc=0 commands=0
 
 # Every command goes through `run` or `tests`, which print it first. A failing one does not stop the others; the piece fails at the end.
-say() { local s; s="$(printf '%q ' "$@")"; echo "+ ${s% }"; }
-run() { say "$@"; [ -n "$show" ] || "$@" < /dev/null || { echo "piece $piece: FAILED: $*"; rc=1; }; }
-# tests <n> <cargo command>: the command must pass, every target in it must run a test, and all together at least n.
+say() { local s; s="$(printf '%q ' "$@")"; echo "+ ${s% }"; commands=$((commands + 1)); }
+failed() { echo "piece $piece: FAILED: $*"; rc=1; }
+run() { say "$@"; [ -n "$show" ] || "$@" < /dev/null || failed "$*"; }
+# tests <n> <cargo command>: the command must pass, in every target of it a test must pass, and all together at least n.
+# An ignored test does not count.
 tests() {
   local want="$1" ran; shift
   say "$@"
   [ -z "$show" ] || return 0
-  "$@" < /dev/null | tee "$tmp/out" || { echo "piece $piece: FAILED: $*"; rc=1; return 0; }
-  ran="$(awk '/^running [0-9]+ tests?$/ {n += $2; if ($2 == 0) z = 1} END {print z ? 0 : n + 0}' "$tmp/out")"
-  [ "$ran" -ge "$want" ] || { echo "piece $piece: FAILED: a target ran no test, or fewer than $want ran: $*"; rc=1; }
+  "$@" < /dev/null | tee "$tmp/out" || { failed "$*"; return 0; }
+  ran="$(awk '/^test result: / {n += $4; if ($4 == 0) z = 1} END {print z ? 0 : n + 0}' "$tmp/out")"
+  [ "$ran" -ge "$want" ] || failed "in a target no test passed, or fewer than $want did: $*"
 }
 # Several tests ask git about older commits, and so does the secret scan; without them some would pass unchecked.
 full_history() {
@@ -160,6 +165,13 @@ need_tools() {
   local x missing=""
   for x in "$@"; do command -v "$x" > /dev/null 2>&1 || missing="$missing $x"; done
   [ -z "$missing" ] || die "not installed:$missing"
+}
+
+# results/ holds published numbers: the tests must leave it as it was, as in scripts/local-checks.sh.
+results_state() { git status --porcelain --untracked-files=all -- results; git diff HEAD -- results | cksum; }
+keep_results() { [ -n "$show" ] || results_before="$(results_state)"; }
+results_unchanged() {
+  [ -n "$show" ] || [ "$(results_state)" = "$results_before" ] || { failed "the tests changed results/:"; git status --short --untracked-files=all -- results; }
 }
 
 # ---- pieces a to i ----
@@ -191,8 +203,12 @@ nightly() {
 
 # ---- the other pieces ----
 piece_live() {
-  present tests/rt2_live.rs || { echo "piece live: not on this commit"; return 0; }
-  tests 1 cargo test --release --locked --features rt2-hyper --test rt2_live -- --ignored --test-threads 1
+  local target feature
+  while read -r target feature; do
+    if present "tests/$target.rs"; then
+      tests 1 cargo test --release --locked --features "$feature" --test "$target" -- --ignored --test-threads 1
+    fi
+  done <<<$'rt2_live rt2-hyper\nrt2_feeds_live rt2-net'
 }
 
 piece_lint() {
@@ -224,11 +240,11 @@ if libc.syscall(425, 1, ctypes.create_string_buffer(120)) < 0:  # io_uring_setup
 
 piece_timing() {
   local target name names
-  for target in $(timing_list | awk '!seen[$1]++ {print $1}'); do
+  while read -r target; do
     names=()
     while read -r name; do names+=("$name"); done < <(timing_list | awk -v t="$target" '$1 == t {print $2}')
     tests "${#names[@]}" cargo test --release --locked --test "$target" -- --test-threads 1 --exact "${names[@]}"
-  done
+  done < <(timing_list | awk '!seen[$1]++ {print $1}')
 }
 
 piece_python() {
@@ -237,7 +253,9 @@ piece_python() {
   [ "$rc" -eq 0 ] || die "python3 cannot make a virtual environment (Debian and Ubuntu: the package python3-venv)"
   run "$tmp/venv/bin/python" -m pip install -q --disable-pip-version-check -r requirements-dev.txt
   [ "$rc" -eq 0 ] || exit 1
+  keep_results
   run "$tmp/venv/bin/python" -m pytest -q tests
+  results_unchanged
 }
 
 # The same files as run_shell_tests in scripts/local-checks.sh, by the same glob.
@@ -246,7 +264,9 @@ piece_shell() {
   full_history
   need_tools cargo python3 git taskset
   [ -n "$show" ] || git rev-parse -q --verify origin/main > /dev/null || die "origin/main is missing: git fetch origin main:refs/remotes/origin/main"
+  keep_results
   for f in tests/sh/*.sh tests/round2_*_test.sh; do run bash "$f"; done
+  results_unchanged
 }
 
 piece_secrets() {
@@ -276,9 +296,11 @@ case "$how" in
   miri) nightly; cargo_piece env MIRIFLAGS=-Zmiri-disable-isolation cargo "+$toolchain" miri test --locked --features "$features" --no-fail-fast ;;
   asan)
     nightly
-    host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
-    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo "+$toolchain" test --locked --features "$features" --target "${host:-<host>}" --no-fail-fast ;;
+    host="<host>"
+    [ -n "$show" ] || host="$(rustc -vV | sed -n 's/^host: //p')"
+    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo "+$toolchain" test --locked --features "$features" --target "$host" --no-fail-fast ;;
   own) "piece_${piece//-/_}" ;;
 esac
+[ "$commands" -gt 0 ] || failed "its files are here and no command came of them"
 [ -n "$show" ] || [ "$rc" -ne 0 ] || echo "piece $piece: passed"
 exit "$rc"
