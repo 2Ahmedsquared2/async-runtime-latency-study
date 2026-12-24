@@ -67,6 +67,8 @@ class Split:
     def sources(self, words: list[str]) -> list[Path]:
         """The files whose tests a cargo command builds."""
         cargo = words[: words.index("--")] if "--" in words else words
+        if "--doc" in cargo:  # cargo takes no other target beside it
+            return []
         files = [self.root / "tests" / f"{t}.rs" for t in values(cargo, "--test")]
         src = sorted((self.root / "src").rglob("*.rs"))
         if "--lib" in cargo:
