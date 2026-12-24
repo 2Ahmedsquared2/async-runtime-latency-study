@@ -1,0 +1,8 @@
+# Tests that judge a duration or a count of parks, so a busy host fails them with nothing wrong in the code.
+# Blocking pieces skip exactly these; the piece `timing` runs exactly these, one at a time. scripts/ci/check_timing_split.py checks both.
+# <test target> <test name> # reason
+w2_knobs spinner_cuts_parks # counts voluntary context switches with a spinner against without; other load on the core adds switches
+w2_knobs spinner_stops # the same count for a short and a long spinner
+loadgen receiver_load_counts_work_and_not_waiting_in_poll # the busy share of a receiver thread must be at least 80%; a thread that is not scheduled falls below
+loadgen null_server_achieves_the_offered_rate_and_is_valid # rate within 0.5% and p99 below 5 ms at 5000 requests a second
+loadgen burst_step_is_not_invalid_because_a_window_is_sent_back_to_back # one thread must write 1000 requests in under 10 ms; on GitHub's runners a plain loop of 1000 writes takes 4 to 24 ms depending on the CPU, and at half the rate the check held in 15 of 15 runs

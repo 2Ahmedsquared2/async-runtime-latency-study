@@ -47,6 +47,8 @@ step cargo test --release --locked --features mini-knob --target-dir target/mini
 # rt2 is behind its own feature too; without these steps the gate never compiles or runs src/rt2.
 step cargo clippy --release --all-targets --locked --features rt2 --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2 --target-dir target/rt2
+# Once more without --release: the debug assertions of rt2 are on only there, and a release run cannot see one fail.
+step cargo test --locked --features rt2 --target-dir target/rt2 --lib --test rt2 --test rt2_net --test rt2_spawn --test rt2_timer --test rt2_owner_restore --test rt2_panic_hook
 # The throughput hosts build both features together.
 step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
 tmp="$(mktemp)"
@@ -57,7 +59,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=13
+EXPECTED=14
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
