@@ -3,7 +3,7 @@
 # no test of rt2 is outside the pieces, and the workflows (when there are any) call every piece once.
 # usage: tests/sh/ci_pieces.sh [folder with workflow files]      (default: all checks, and .github/workflows if a file there calls a piece)
 set -euo pipefail
-unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE   # a git hook sets the last three, and the commits below would go to the real repository
+unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE   # a git hook can set the last three, and the commit below would go to the real repository
 workflows="${1:+$(cd "$1" && pwd)}"
 cd "$(dirname "$0")/../.."
 p=scripts/ci/piece.sh
@@ -261,7 +261,7 @@ done
 # harness: targets without tests are right there, a suite without tests is not
 fake "0 200 130" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
 must_fail "0 0" 0 harness "no test ran"
-must_fail "0 40" 0 harness "most of the suite did not run"
+must_fail "0 300" 0 harness "a part of the suite did not run"
 must_fail "0/400" 0 harness "every test was ignored"
 must_fail "0 200 130" 101 harness "cargo fails"
 copy

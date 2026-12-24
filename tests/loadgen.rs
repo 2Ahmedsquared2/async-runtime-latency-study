@@ -259,14 +259,14 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
 }
 
 #[test]
-fn a_burst_window_gives_one_lag_sample_taken_at_its_start() {
-    // The rule of the check above at half its rate, without its limits on the host: 500 requests per 10 ms
-    // window leave a slow machine room to finish one window before the next. A sender that judged every
-    // request would give 25,000 samples, and its p50 would be about half the time a window takes to write.
-    let mut c = cfg(50_000, 500);
+fn a_burst_window_gives_one_lag_sample_near_its_start() {
+    // The rule of the check above with four times the room: 500 requests per 20 ms window, where the slowest
+    // machine measured needed 10 ms to write them. It has no limit on the single worst window. A sender that
+    // judged every request would give 25,000 samples; one that judged the last would show a whole window's writes.
+    let mut c = cfg(25_000, 1000);
     c.conns = 1;
     c.msg_len = 16;
-    c.burst_window = Some(Duration::from_millis(10));
+    c.burst_window = Some(Duration::from_millis(20));
     c.spin = Duration::from_millis(20);
     let r = run_step(echo_server(16, None), &c).unwrap();
     assert_eq!(r.sent, r.received);
