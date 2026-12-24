@@ -261,15 +261,20 @@ NOT_AHEAD = "not ahead: "   # how every text of held_back begins
 # A22 point 5, "Not given to the five" (2026-12-24): what a trial of another runtime lacks in this harness and rt2 has, so that a lead of rt2 over it cannot
 # be claimed, whatever the figures say. (workloads, the trial or, with a dash at the end, every trial of that runtime, what it was not given). The page has
 # the same rows, and tests/rt2_noahead_test.py compares the two.
-_AWAKE = "a way to stay awake that {} on every turn (with the harness's task {})"
 NOT_GIVEN = ((("timer1ms",), "tokio-", "a timer that does not round (tokio rounds the deadline of a sleep up to the next whole millisecond of its driver's clock, and no trial of tokio has "
                                        "the harness's timerfd setting)"),
              (("spawn", "echo64", "echo64r", "echo4kr"), "smol-", "a LocalExecutor for the tasks it spawns (the child task in spawn, the echo server in echo64 and the connections in "
                                                                   "echo64r and echo4kr run on smol's own executor thread and not on the thread that spawns them)"),
              (("wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst"), "smol-awake",
-              _AWAKE.format("takes an event", "smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns")),
-             (("timer1ms", "echo64"), "compio-awake",
-              _AWAKE.format("looks at sockets and timers", "and event_interval 256 compio looks at them once per 256 turns; a wake from another thread it takes after every task")))
+              "a way to stay awake that takes an event on every turn (with the harness's task smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is "
+              "ready waits up to 200 turns)"),
+             (("spawn", "timer1ms", "echo64"), "compio-awake",
+              "a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn its p99 was "
+              "4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task)"))
+# No bar, but said over every table of these two workloads: tokio's current_thread flavor, which no trial has, had the lower p99 there in A10 (the figures are those of the page).
+CURRENT_THREAD = {"wake": "3.67 and 4.17 us against 4.58 and 4.82", "echo64": "4.53 and 4.61 us against 5.17 and 5.39"}
+_CT = (" A lead of rt2 over tokio in {0} is a lead over tokio's multi-thread scheduler and is reported as that: no trial has its current_thread flavor, whose p99 in {0} was lower than "
+       "that of the setting of tokio-worker in the exploratory runs of A10 ({1}, two hosts).")
 
 def not_given(a, b, workload):
     """Why a lead of a, a trial of rt2, over b in that workload cannot be claimed: the first row of NOT_GIVEN that names b there. "" when none does."""
@@ -279,10 +284,10 @@ def not_given(a, b, workload):
     return ""
 
 def a22_not_given(wls):
-    """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them."""
+    """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them. In wake and echo64 it ends with the sentence on tokio's current_thread."""
     rows = [f"{'every trial of ' + who[:-1] if who.endswith('-') else who} in {', '.join(here)}: {what}" for ws, who, what in NOT_GIVEN if (here := [w for w in ws if w in wls])]
     return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
-            + "; ".join(rows) + " (A22, point 5).") if rows else ""
+            + "; ".join(rows) + " (A22, point 5)." + "".join(_CT.format(w, CURRENT_THREAD[w]) for w in wls if w in CURRENT_THREAD)) if rows else ""
 
 def a22_stage(wls):
     """The stage of the two with hosts of their own whose rule covers one of these workloads, "" when none does."""
