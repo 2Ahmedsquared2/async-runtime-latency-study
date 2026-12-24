@@ -10,6 +10,8 @@ credentials
 __pycache__/
 *.pyc
 .round2/
+# written by round2_launch.sh, with the bucket name in it
+*.state
 results/article2/
 # collected runs of every round, raw and unpacked; only the round-2 report folder is committed
 /results/round1/*/
@@ -20,3 +22,53 @@ results/article2/
 /results/comparison/*/
 /results/screening-next/*/
 !/results/round2/report/
+# the published comparison run is tracked; what `collect` and round2_all.sh leave beside the published files is not
+!/results/comparison/art2-rcmp-1797662893-4931/
+# (a .state file holds the bucket name): only the published names are let in
+/results/comparison/*/*
+!/results/comparison/*/NOTE.md
+!/results/comparison/*/SHA256SUMS
+!/results/comparison/*/hosts_launched
+# the rules for files fit folders too, so the folders are shut again
+/results/comparison/*/*/
+!/results/comparison/*/report/
+!/results/comparison/*/report-aa/
+/results/comparison/*/report*/*
+!/results/comparison/*/report*/PERCENTILES.md
+!/results/comparison/*/report*/VERDICTS.md
+!/results/comparison/*/report*/p99-host-*.svg
+/results/comparison/*/report*/*/
+!/results/comparison/*/host-*/
+/results/comparison/*/host-*/*
+!/results/comparison/*/host-*/phase*/
+/results/comparison/*/host-*/phase*/**
+!/results/comparison/*/host-*/phase*/**/
+!/results/comparison/*/host-*/phase*/index.csv
+!/results/comparison/*/host-*/phase*/status.txt
+!/results/comparison/*/host-*/phase*/env.txt
+!/results/comparison/*/host-*/phase*/tune.txt
+!/results/comparison/*/host-*/phase*/order-*.txt
+!/results/comparison/*/host-*/phase*/*/*/*/rep[0-9]*.json
+!/results/comparison/*/host-*/phase*/*/*/*/rep[0-9]*.err
+# a collected throughput run is committed by hand (docs/publishing-results.md), so only the names that are published are let in
+/results/throughput/*
+!/results/throughput/art2-rtput-*/
+/results/throughput/*/*
+!/results/throughput/*/SHA256SUMS
+!/results/throughput/*/hosts_launched
+!/results/throughput/*/*.md
+/results/throughput/*/*/
+!/results/throughput/*/report/
+/results/throughput/*/report/*
+!/results/throughput/*/report/*.md
+!/results/throughput/*/figures/
+/results/throughput/*/figures/*
+!/results/throughput/*/figures/c1[0-2]-*.svg
+!/results/throughput/*/figures/c1[0-2]-*.png
+!/results/throughput/*/host-*/
+/results/throughput/*/host-*/*
+!/results/throughput/*/host-*/host-*.jsonl
+!/results/throughput/*/host-*/env.txt
+!/results/throughput/*/host-*/status.txt
+!/results/throughput/*/host-*/order-tput-*.txt
+/results/throughput/*/*/*/

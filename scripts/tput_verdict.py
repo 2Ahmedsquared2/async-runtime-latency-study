@@ -207,6 +207,7 @@ class Cell:
         self.absent = [t for t in want if t not in self.trials and not (t.endswith(TWINS[0]) and twin_of(self.trials, t[:-5] + "-base"))]
         self.bases = [t for t in self.trials if t.endswith("-base")]
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
+        self.no_ahead = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("read_ahead") is False for r in rs)}   # rt2 only, on by default
         self.twins = {}
         for b in self.bases:
             t = twin_of(self.trials, b)
@@ -273,6 +274,29 @@ class Cell:
         m = self.segments(trial, point)
         return (med(m), *interval(m, f"{self.workload}|{trial}|{point}|segments")) if len(m) >= MIN_TEST else None
 
+    def counted(self, trial, point):
+        """"n of 20", the runs that segments() has a figure from, with the reasons for the rest. A step that timed out records no count."""
+        n, rs = len(self.segments(trial, point)), self.runs.get(trial, [])
+        late = sum(1 for p in (self.points(trial).get(point, []) if rs else []) if not p["achieved"] and p.get("data_segs") is None)
+        dropped = self.bad.get(trial, 0)
+        why = {"timed out": late, "dropped": dropped, "without a count": len(rs) - n - late, "with no record": self.need - len(rs) - dropped}
+        short = ", ".join(f"{k} {text}" for text, k in why.items() if k > 0)
+        return f"{n} of {self.need}" + (f" ({short})" if short else "")
+
+    def burst_p99(self, who, other):
+        """A20, point 7: the p99 at burst-common of the trial that gains, beside that of the other one. Medians as printed in the curve table, no test."""
+        a, b = (self.points(t).get("burst-common") for t in (who, other))
+        x, y = (latency(ps, "p99") if ps else "not measured" for ps in (a, b))
+        # (lowest value it can have, whether it can be higher). Lost requests make a median a lower bound; "no figure" is above any latency.
+        value = lambda s: (float("inf"), True) if s == "no figure" else (float(s.removeprefix(">= ")), s.startswith(">= "))
+        if not a or not b:
+            says = "cannot say"
+        else:
+            (u, u_open), (v, v_open) = value(x), value(y)
+            says = "cannot say" if (v_open if u > v else u_open) else "HIGHER" if u > v else "not higher"
+        unit = lambda s: s if s in ("no figure", "not measured") else f"{s} us"
+        return f"p99 at burst-common {unit(x)}, {other} {unit(y)}: {says}"
+
     def pairs(self):
         if self.fixed:
             return list(self.fixed)
@@ -298,7 +322,9 @@ class Cell:
     def note(self, a, b):
         """A17: the kernel may merge the echoes of a trial with TCP_NODELAY off, so its pairs with other trials say so."""
         off = [t for t in (a, b) if t in self.nagle]
-        return f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
+        note = f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
+        slow = [t for t in (a, b) if t in self.no_ahead]
+        return note + (f"; reading ahead is off in {slow[0]} only" if len(slow) == 1 else "")
 
     def ahead(self, a, b, c):
         """The trial that clears the bar on this host, or None."""
@@ -375,6 +401,8 @@ def print_runs(c, runs):
     if c.nagle:
         print(f"TCP_NODELAY is off in {', '.join(sorted(c.nagle, key=place))}: with an open loop several echoes can be under way on one connection, and the kernel may merge or")
         print("delay them. A gain of such a trial is a gain of the setup, not of the runtime, and is read with its latency curve.")
+    if c.no_ahead:
+        print(f"Reading ahead is off in {', '.join(sorted(c.no_ahead, key=place))}: a setup of its own, not the default of rt2.")
 
 
 def print_floor(c):
@@ -461,7 +489,8 @@ def print_segments(c):
 def print_merging(c0, c1):
     """The interval of the trial wholly under that of its base, on both hosts, where both have the same load: A20, point 6, and for the bursts A21."""
     def table(points, where):
-        print("| pair | point | host 0 | host 1 | reading |\n|---|---|---|---|---|")
+        print("| pair | point | host 0 | host 1 | runs with a count, host 0; host 1 | reading |\n|---|---|---|---|---|---|")
+        late = False
         for a, b in OWN_NAGLE:
             for name in points:
                 both = [(c.spread(a, name), c.spread(b, name)) for c in (c0, c1)]
@@ -470,7 +499,13 @@ def print_merging(c0, c1):
                     says = "not tested"
                 else:
                     says = f"shown{where}: fewer segments on both hosts" if all(x[2] < y[1] for x, y in both) else f"not shown{where}"
-                print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {says} |")
+                    if any(len(c.segments(t, name)) < c.need for c in (c0, c1) for t in (a, b)):
+                        says += f", on fewer runs than the {max(c0.need, c1.need)} registered"
+                runs = "; ".join(f"{c.counted(a, name)} / {c.counted(b, name)}" for c in (c0, c1))
+                late = late or "timed out" in runs
+                print(f"| {a} over {b} | {name} | {cols[0]} | {cols[1]} | {runs} | {says} |")
+        if late:
+            print("\nRuns are missing above because their step timed out. Such a step has no count, so the runs where the server was furthest behind are not in these medians.")
         print()
     print("Are echoes merged? Data segments per echo at the ladder rates, with TCP_NODELAY off / its base.\n")
     table(LADDER, "")
@@ -492,11 +527,19 @@ def print_pairs(c, scores):
         if r["ahead"] and scaling(r):
             says += ", scaling"
         says += c.note(a, b)
+        if c.fixed and r["ahead"]:
+            says += "; " + c.burst_p99(r["ahead"], b if r["ahead"] == a else a)
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
+def from_run(path):
+    """The path from the run folder on, or the file name alone: the rest can hold a user name, and a report may be published."""
+    m = re.search(r"(?:^|/)(art2-[a-z0-9]+-\d+-\d+/.+)$", os.path.abspath(path))
+    return m[1] if m else os.path.basename(path)
+
+
 def report_host(path, rows, want, runs, fixed=()):
-    print(f"# Throughput, host file {path}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
     for w, c in cells(rows, want, runs, fixed).items():
         print(f"## {w}\n")
@@ -530,16 +573,25 @@ def report_both(one, two):
             cols = ["-" if not r else f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" for r in rs]
             cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
-            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {reading(pair, rs, untested, (c0.floor, c1.floor))}{c0.note(*pair) or c1.note(*pair)} |")
+            says = reading(pair, rs, untested, (c0.floor, c1.floor)) + (c0.note(*pair) or c1.note(*pair))
+            if c0.fixed and (who := winner(rs)):
+                other = pair[1] if who == pair[0] else pair[0]
+                says += "".join(f"; host {i}: {c.burst_p99(who, other)}" for i, c in enumerate((c0, c1)))
+            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {says} |")
         print()
         if c0.fixed:
             print_merging(c0, c1)
 
 
+def winner(rs):
+    """The trial that is ahead on both hosts, or None."""
+    return rs[0]["ahead"] if all(rs) and rs[0]["ahead"] == rs[1]["ahead"] else None
+
+
 def reading(pair, rs, untested, floors):
-    if not all(rs) or not rs[0]["ahead"] or rs[0]["ahead"] != rs[1]["ahead"]:
+    who = winner(rs)
+    if not who:
         return unsure(rs, untested)
-    who = rs[0]["ahead"]
     fwd = who == pair[0]
     factors = [r["ratio"] if fwd else 1 / r["ratio"] for r in rs]
     low = min(r["lo"] if fwd else 1 / r["hi"] for r in rs)
@@ -555,7 +607,7 @@ def reading(pair, rs, untested, floors):
 
 
 def report_t0(path, rows, want):
-    print(f"# T0, host file {path}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    print(f"# T0, host file {from_run(path)}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     for w, c in cells(rows, want).items():
         print(f"## {w}\n")
         print_runs(c, RUNS["t0"])
@@ -588,7 +640,7 @@ def report_t0(path, rows, want):
 def report_cal(path, rows):
     """A14, point 6: on both workloads the null server and at least four of the five bases are neither capped nor generator-limited,
     and have an MST1ms above 0."""
-    print(f"# Calibration, host file {path}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
+    print(f"# Calibration, host file {from_run(path)}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
     print("Blocked ms (time the senders waited on a full socket) and receiver busy (0 to 1) are at the lowest step that did not pass. After such")
     print("a wait the senders catch up, which counts as their lag: with much blocked time a generator-limited run may be a slow server.")
     print("The blocked time of a step that timed out is not known, and no median counts it.\n")
