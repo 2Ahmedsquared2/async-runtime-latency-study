@@ -96,6 +96,9 @@ pub(crate) struct Io {
     /// Times the loop looked at the sockets.
     #[cfg(test)]
     pub(crate) looks: Cell<u64>,
+    /// Calls that sockets made into the kernel.
+    #[cfg(test)]
+    pub(crate) kernel_calls: Cell<u64>,
     /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
     calls: Cell<u32>,
     /// Reused by `retry_direct`.
@@ -197,6 +200,8 @@ impl Io {
             spare: RefCell::new(Vec::new()),
             #[cfg(test)]
             looks: Cell::new(0),
+            #[cfg(test)]
+            kernel_calls: Cell::new(0),
             calls: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
@@ -411,6 +416,8 @@ impl Reg {
         };
         if attempt {
             loop {
+                #[cfg(test)]
+                self.io.kernel_calls.set(self.io.kernel_calls.get() + 1);
                 match call() {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
