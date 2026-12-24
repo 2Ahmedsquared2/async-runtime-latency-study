@@ -64,14 +64,11 @@ pub struct Config {
     /// Take all that a socket holds with one call, up to 32 KB more than the task asked for. On by default. Each write
     /// is still a call of its own.
     pub read_ahead: bool,
-    /// Read ahead, and let answers to requests that arrived together leave together: see [`TcpStream`]. Off by
-    /// default. The study's other servers write once per message, so a run with this on is a setup of its own.
-    pub batch_io: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true, batch_io: false }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true }
     }
 }
 
@@ -88,6 +85,8 @@ pub(crate) struct Local {
     pub io: Rc<net::Io>,
     /// Nesting depth of children run inline from `JoinHandle::poll`.
     pub inline_depth: u32,
+    /// Where the stack was when `block_on` began.
+    pub stack_base: usize,
 }
 
 thread_local! {
@@ -258,7 +257,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
-        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, cfg.batch_io, epoll));
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -270,6 +269,7 @@ impl Runtime {
                 timers: timer::Timers::new(),
                 io,
                 inline_depth: 0,
+                stack_base: 0,
             }),
             shared,
             parks: Cell::new(0),
@@ -319,7 +319,10 @@ impl Runtime {
         // `guard` stays live so `Local` is not borrowed through the `RefCell`
         // again; the loop talks to `Local` only through the TLS pointer.
         let _guard = &guard;
-        with_local(|l| l.poll_main = true);
+        with_local(|l| {
+            l.poll_main = true;
+            l.stack_base = task::stack_now();
+        });
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
         let io = with_local(|l| l.io.clone());
@@ -922,7 +925,6 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
             }
             "read_ahead" => cfg.read_ahead = val.as_bool().ok_or_else(|| "read_ahead must be true or false".to_string())?,
-            "batch_io" => cfg.batch_io = val.as_bool().ok_or_else(|| "batch_io must be true or false".to_string())?,
             other => return Err(format!("unsupported setting {other}")),
         }
     }

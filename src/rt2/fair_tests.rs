@@ -221,3 +221,29 @@ fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
         });
     }
 }
+
+/// Eight messages that wait together are taken with one call, and the short read shows that the socket is empty: the
+/// ninth read asks nothing. Without reading ahead every message costs a call, and so does finding out that it was the last.
+#[test]
+fn reading_ahead_takes_all_that_waits_with_one_call() {
+    for (read_ahead, want) in [(true, 1), (false, 9)] {
+        let rt = Runtime::with_config(Config { idle: Idle::Park, read_ahead, ..Config::default() });
+        rt.block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (mut near, _) = l.accept().await.unwrap();
+            std::io::Write::write_all(&mut far, &[7; 8 * 64]).unwrap();
+            sleep(Duration::from_millis(50)).await;
+            let calls = || with_local_if_present(|l| l.io.kernel_calls.get()).unwrap();
+            let before = calls();
+            let mut b = [0; 64];
+            for left in (0..8).rev() {
+                near.read_exact(&mut b).await.unwrap();
+                assert_eq!(near.buffered(), if read_ahead { left * 64 } else { 0 });
+            }
+            let ninth = std::future::poll_fn(|cx| Poll::Ready(near.poll_read(cx, &mut b).is_pending())).await;
+            assert!(ninth, "nothing is left");
+            assert_eq!(calls() - before, want, "read_ahead {read_ahead}");
+        });
+    }
+}

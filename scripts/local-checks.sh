@@ -47,6 +47,8 @@ step cargo test --release --locked --features mini-knob --target-dir target/mini
 # rt2 is behind its own feature too; without these steps the gate never compiles or runs src/rt2.
 step cargo clippy --release --all-targets --locked --features rt2 --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2 --target-dir target/rt2
+# The throughput hosts build both features together.
+step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"

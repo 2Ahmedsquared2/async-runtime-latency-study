@@ -945,3 +945,36 @@ fn a_handle_polled_after_ready_once_the_generation_wraps_does_not_read_another_t
         assert!(panic_text(&*p).contains("after it returned Ready"), "{}", panic_text(&*p));
     });
 }
+
+/// More remote wakes than one trip of the loop takes, nearly all for a task that has ended: they queue nothing, so the
+/// runtime looks idle while the one that matters is still in the inbox.
+#[test]
+fn a_wake_behind_thousands_of_stale_ones_is_seen() {
+    for idle in [Idle::NeverPark, Idle::Park] {
+        if cfg!(miri) && idle == Idle::Park {
+            continue; // timerfd
+        }
+        with_timeout(20, move || {
+            Runtime::with_config(Config { idle, ..Config::default() }).block_on(async {
+                let ended = rt2::spawn(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone()))).await;
+                let mut woken = false;
+                std::future::poll_fn(|cx| {
+                    if std::mem::replace(&mut woken, true) {
+                        return Poll::Ready(());
+                    }
+                    let (stale, live) = (ended.clone(), cx.waker().clone());
+                    std::thread::spawn(move || {
+                        for _ in 0..5_000 {
+                            stale.wake_by_ref();
+                        }
+                        live.wake();
+                    })
+                    .join()
+                    .unwrap();
+                    Poll::Pending
+                })
+                .await;
+            });
+        });
+    }
+}
