@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The full run with the real release profile, which the jobs on GitHub do not use. Run before every PR/merge.
+# The checks with the real release profile, which the jobs on GitHub do not use. Run before every PR/merge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RAN=0
