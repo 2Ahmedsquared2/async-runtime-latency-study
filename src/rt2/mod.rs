@@ -3,6 +3,8 @@
 mod net;
 mod task;
 mod timer;
+#[cfg(test)]
+mod fair_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
@@ -23,8 +25,11 @@ pub use timer::{sleep, sleep_until, Sleep};
 
 const MAX_RUNTIMES: usize = 256;
 const INBOX_CAP: usize = 65_536;
-/// Task polls between two looks at the timers, the sockets and the inbox while tasks keep the queue full.
+/// Most tasks polled, and most timers fired, in one trip of the loop. Also the units of work after which the loop
+/// looks at the sockets, whatever kept it from being idle.
 const POLLS_PER_TURN: usize = 64;
+/// Most remote wakes taken from the inbox in one trip. Taking one is much cheaper than a poll: 16 count as one unit.
+const INBOX_PER_TURN: usize = 1024;
 
 /// Idle policy for [`Runtime::block_on`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,11 +321,12 @@ impl Runtime {
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
         let io = with_local(|l| l.io.clone());
-        let mut since_io = 0;
+        // Units of work since the last look at the sockets.
+        let mut since_look = 0;
         loop {
-            self.drain_inbox();
-            fire_timers();
-            // Bounded, so that a task that keeps waking itself cannot shut out the rest of the loop.
+            // Each kind of work has a bounded share of a trip, so none of them can shut out the others.
+            let drained = self.drain_inbox();
+            let fired = fire_timers();
             let mut polled = 0;
             while polled < POLLS_PER_TURN {
                 let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
@@ -337,24 +343,24 @@ impl Runtime {
                 }
                 polled += 1;
             }
-            if with_local(|l| l.queue.is_empty() && !l.poll_main) {
-                since_io = 0;
-                // The flag may be left over from a wake that `drain_inbox` already took: one more turn, no harm.
-                if !self.shared.ready.take() {
-                    self.wait(&io);
-                }
-            } else {
-                since_io += polled;
-                if since_io >= POLLS_PER_TURN {
-                    since_io = 0;
-                    io.poll_now();
-                }
+            // Counted before it is known whether there is more to do: a deadline that is always due or a flag that is
+            // always set brings the loop round without a wait, and so without a look. A trip counts even if it did nothing.
+            since_look += polled + fired + drained / 16 + 1;
+            if since_look >= POLLS_PER_TURN {
+                since_look = 0;
+                io.poll_now();
+            }
+            let idle = drained < INBOX_PER_TURN && with_local(|l| l.queue.is_empty() && !l.poll_main);
+            // The flag may be left over from a wake that `drain_inbox` already took: one more turn, no harm.
+            if idle && !self.shared.ready.take() && self.wait(&io) {
+                since_look = 0;
             }
         }
     }
 
     /// Nothing to run: spin or sleep until a wake, a deadline or a socket gives a reason to look again.
-    fn wait(&self, io: &net::Io) {
+    /// True if it looked at the sockets.
+    fn wait(&self, io: &net::Io) -> bool {
         let next = next_deadline();
         let park_until = match self.cfg.idle {
             Idle::NeverPark => return self.spin(io),
@@ -375,18 +381,26 @@ impl Runtime {
             return self.spin(io);
         }
         self.shared.parked.store(true, Ordering::SeqCst);
-        if !self.shared.ready.load() && !timer_due() {
+        let sleeps = !self.shared.ready.load() && !timer_due();
+        if sleeps {
             self.park(io, park_until);
             self.parks.set(self.parks.get() + 1);
         }
         self.shared.parked.store(false, Ordering::SeqCst);
+        sleeps
     }
 
     /// A remote wake sets `ready` last, so that one flag covers the inbox and the overflow flag too.
-    fn spin(&self, io: &net::Io) {
-        while !self.shared.ready.load() && !timer_due() && !io.poll_now() {
+    fn spin(&self, io: &net::Io) -> bool {
+        let mut looked = false;
+        while !self.shared.ready.load() && !timer_due() {
+            looked = true;
+            if io.poll_now() {
+                break;
+            }
             std::hint::spin_loop();
         }
+        looked
     }
 
     #[cfg(target_os = "linux")]
@@ -411,11 +425,15 @@ impl Runtime {
         }
     }
 
-    fn drain_inbox(&self) {
+    /// Queue the tasks that other threads woke, at most `INBOX_PER_TURN` of them. Returns how many it took.
+    fn drain_inbox(&self) -> usize {
         // Take the flag before draining: a wake dropped after this swap sets it again and
         // `ready`, so the next pass sees it. Everything dropped before it is covered below.
         let overflowed = self.shared.overflow.load(Ordering::SeqCst) && self.shared.overflow.swap(false, Ordering::SeqCst);
-        while let Some(v) = self.shared.inbox.pop() {
+        let mut taken = 0;
+        while taken < INBOX_PER_TURN {
+            let Some(v) = self.shared.inbox.pop() else { break };
+            taken += 1;
             let (generation, index) = unpack_inbox(v);
             with_local(|local| {
                 if index == MAIN {
@@ -444,8 +462,8 @@ impl Runtime {
                 local.poll_main = true;
             });
         }
+        taken
     }
-
 }
 
 impl Drop for Runtime {
@@ -509,15 +527,20 @@ fn timer_due() -> bool {
     next_deadline().is_some_and(|d| Instant::now() >= d)
 }
 
-/// Wake every task whose deadline has passed, earliest first. Reads the clock only if a timer is set.
-fn fire_timers() {
+/// Wake the tasks whose deadline has passed, earliest first and at most `POLLS_PER_TURN` of them. Reads the clock
+/// only if a timer is set. Returns how many it woke; those left over are still due on the next trip.
+fn fire_timers() -> usize {
     if next_deadline().is_none() {
-        return;
+        return 0;
     }
     let now = Instant::now();
-    while let Some(w) = with_local(|l| l.timers.pop_due(now)) {
+    let mut fired = 0;
+    while fired < POLLS_PER_TURN {
+        let Some(w) = with_local(|l| l.timers.pop_due(now)) else { break };
+        fired += 1;
         w.wake();
     }
+    fired
 }
 
 #[cfg(target_os = "linux")]

@@ -19,16 +19,18 @@ One `Runtime` owns one core. The thread that calls `block_on` is the owner. Task
 owner thread                          any other thread
 ------------                          ----------------
 block_on loop                         waker.wake()
-  drain inbox                           pack (generation, index)
-  fire due timers                       inbox.push
+  take up to 1024 remote wakes          pack (generation, index)
+  fire up to 64 due timers              inbox.push
   poll up to 64 queued tasks            ready = true
   poll main if it was woken             if parked: eventfd write
+  64 units of work since the last
+    look: look at the sockets
   nothing to run: spin, or park
-  otherwise: look at the sockets
-             every 64 polls
 ```
 
-The 64 is what keeps a task that always wakes itself from shutting out timers, sockets and remote wakes.
+Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 units.
+
+Within one poll a task may complete 128 socket calls and sleeps. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
 `ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false,"batch_io":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
