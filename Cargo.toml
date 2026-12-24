@@ -27,11 +27,15 @@ compio = { version = "0.13", features = ["time"] }
 libc = "0.2"
 io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
+# The standard read and write traits for rt2 streams (feature `rt2-io`). Not part of `rt2` alone.
+futures-io = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
 # and the default parser can land one ulp off on a 17-digit mean.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The extension traits (`read_exact`, `write_all`, `copy`) that tests/rt2_io.rs drives the streams with.
+futures-util = { version = "0.3", default-features = false, features = ["io"] }
 
 [profile.release]
 lto = "fat"
@@ -45,3 +49,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 mimalloc = ["dep:mimalloc"]
 mini-knob = []
 rt2 = []
+rt2-io = ["rt2", "dep:futures-io"]

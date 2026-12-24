@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
 pub use net::{TcpListener, TcpStream};
+#[cfg(feature = "rt2-io")]
+pub use net::std_io::{ReadHalf, ReuniteError, WriteHalf};
 pub use task::{spawn, JoinHandle};
 pub use timer::{sleep, sleep_until, Sleep};
 
