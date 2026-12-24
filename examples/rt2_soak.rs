@@ -1,8 +1,9 @@
 //! The long run: two public WebSocket streams and one HTTPS request a minute, for days, on one parked `rt2` thread.
 //!
-//! A stream that fails is connected again after a wait that grows from 1 s to 60 s. Nothing that a server or the
-//! network does ends the program. It prints JSON lines: first what was built and what it talks to, then a report
-//! every minute. No key, no account, no order.
+//! A stream that fails is connected again after a wait that grows from 1 s to 60 s. One that is quiet for 30 s, or
+//! gives no price for 60 s, has failed. Nothing that a server or the network does ends the program. It prints JSON
+//! lines: first what was built, what it talks to and its limits, then a report every minute. No key, no account, no
+//! order.
 //!
 //! ```sh
 //! RT2_SOAK_COMMIT=$(git rev-parse HEAD) cargo run --release --features rt2-hyper --example rt2_soak -- \
@@ -10,8 +11,9 @@
 //! ```
 //!
 //! A report counts what happened since the one before. `messages` and `bytes` are what the WebSocket library handed
-//! over, pings and the venue's heartbeats included. `longest_silence_ms` is the longest wait for a message that ended
-//! in this time or is still going on, and it includes the time without a connection. `http.ms` is the whole request,
+//! over, pings and the venue's heartbeats included; `prices` are the messages among them that are one.
+//! `longest_silence_ms` is the longest wait for a message that ended in this time or is still going on, and it includes
+//! the time without a connection. `longest_price_silence_ms` is the same for a price. `http.ms` is the whole request,
 //! from the host lookup to the last byte. `cpu_ms` is user and system time together.
 
 use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, Runtime, TcpStream};
@@ -38,39 +40,87 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-struct Feed {
-    name: &'static str,
-    host: &'static str,
-    path: &'static str,
-    subscribe: &'static str,
+/// Everything a run depends on. [`Setup::public`] is what `main` uses; a test puts servers of its own here.
+pub struct Setup {
+    pub feeds: [Feed; 2],
+    pub http: Target,
+    pub tls: TlsConnector,
+    pub limits: Limits,
 }
 
-const FEEDS: [Feed; 2] = [
-    Feed {
-        name: "coinbase",
-        host: "ws-feed.exchange.coinbase.com",
-        path: "/",
-        subscribe: r#"{"type":"subscribe","product_ids":["BTC-USD"],"channels":["ticker"]}"#,
-    },
-    Feed {
-        name: "kraken",
-        host: "ws.kraken.com",
-        path: "/v2",
-        subscribe: r#"{"method":"subscribe","params":{"channel":"ticker","symbol":["BTC/USD"],"event_trigger":"bbo"}}"#,
-    },
-];
-const HTTP_HOST: &str = "api.kraken.com";
-const HTTP_PATH: &str = "/0/public/Ticker?pair=XBTUSD";
-const HTTP_EVERY: Duration = Duration::from_secs(60);
-const LONGEST_BODY: usize = 1 << 20;
+pub struct Target {
+    pub host: &'static str,
+    pub port: u16,
+    pub path: &'static str,
+}
 
-const CONNECT_LIMIT: Duration = Duration::from_secs(15);
-/// A stream that sends nothing for this long is broken, whatever TCP thinks of it.
-const SILENCE_LIMIT: Duration = Duration::from_secs(30);
-const FIRST_WAIT: Duration = Duration::from_secs(1);
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
-/// After this much time with data, a failure is a new one and the wait starts small again.
-const GOOD_AFTER: Duration = Duration::from_secs(60);
+pub struct Feed {
+    pub name: &'static str,
+    pub target: Target,
+    pub subscribe: &'static str,
+    /// Whether a message is a price. Everything else still counts as a message.
+    pub is_price: fn(&Value) -> bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// For a connection up to and with the subscription, and for a whole HTTP request.
+    pub connect: Duration,
+    /// A stream that sends nothing for this long is broken, whatever TCP thinks of it.
+    pub silence: Duration,
+    /// So is one that sends no price for this long: it may have lost its subscription and still send heartbeats.
+    pub price_silence: Duration,
+    /// Before the first try to connect again. Each failure after it doubles the wait, up to `longest_wait`.
+    pub first_wait: Duration,
+    pub longest_wait: Duration,
+    /// After a connection that gave prices over this much time, a failure is a new one and the wait starts small again.
+    pub good_after: Duration,
+    /// From the start of one HTTP request to the start of the next.
+    pub http_every: Duration,
+}
+
+impl Setup {
+    /// The public feeds, and limits for a run of days.
+    pub fn public() -> Self {
+        let coinbase = Feed {
+            name: "coinbase",
+            target: Target { host: "ws-feed.exchange.coinbase.com", port: 443, path: "/" },
+            subscribe: r#"{"type":"subscribe","product_ids":["BTC-USD"],"channels":["ticker"]}"#,
+            is_price: |m| m["type"] == "ticker",
+        };
+        let kraken = Feed {
+            name: "kraken",
+            target: Target { host: "ws.kraken.com", port: 443, path: "/v2" },
+            subscribe: r#"{"method":"subscribe","params":{"channel":"ticker","symbol":["BTC/USD"],"event_trigger":"bbo"}}"#,
+            is_price: |m| m["channel"] == "ticker" && m["data"][0].is_object(),
+        };
+        let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let tls = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        Setup {
+            feeds: [coinbase, kraken],
+            http: Target { host: "api.kraken.com", port: 443, path: "/0/public/Ticker?pair=XBTUSD" },
+            tls: TlsConnector::from(Arc::new(tls)),
+            limits: Limits {
+                connect: Duration::from_secs(15),
+                silence: Duration::from_secs(30),
+                price_silence: Duration::from_secs(60),
+                first_wait: Duration::from_secs(1),
+                longest_wait: Duration::from_secs(60),
+                good_after: Duration::from_secs(60),
+                http_every: Duration::from_secs(60),
+            },
+        }
+    }
+}
+
+impl Target {
+    fn url(&self, scheme: &str) -> String {
+        let port = if self.port == 443 { String::new() } else { format!(":{}", self.port) };
+        format!("{scheme}://{}{port}{}", self.host, self.path)
+    }
+}
+
+const LONGEST_BODY: usize = 1 << 20;
 
 /// What went wrong, in words that are the same each time, so that they can be counted.
 type Kind = String;
@@ -78,9 +128,28 @@ type Kind = String;
 struct FeedStats {
     messages: u64,
     bytes: u64,
+    prices: u64,
     reconnects: u64,
-    longest_silence: Duration,
-    last_message: Instant,
+    silence: Silence,
+    price_silence: Silence,
+}
+
+/// The time since something was last heard, and the longest such time.
+struct Silence {
+    since: Instant,
+    longest: Duration,
+}
+
+impl Silence {
+    fn heard(&mut self, now: Instant) {
+        self.longest = self.longest.max(now - self.since);
+        self.since = now;
+    }
+
+    /// The longest so far in ms, the one still going on included. The next one asked for starts from nothing.
+    fn take(&mut self) -> u64 {
+        ms(std::mem::take(&mut self.longest).max(self.since.elapsed()))
+    }
 }
 
 /// Everything since the last report. All tasks are on one thread, so an `Rc<RefCell<_>>` is enough.
@@ -96,15 +165,20 @@ impl Stats {
     }
 
     /// The numbers as JSON, and a fresh start for all of them.
-    fn take(&mut self) -> Map<String, Value> {
+    fn take(&mut self, feeds: &[Feed; 2]) -> Map<String, Value> {
         let mut out = Map::new();
-        for (feed, s) in FEEDS.iter().zip(&mut self.feeds) {
-            let silence = s.longest_silence.max(s.last_message.elapsed());
+        for (feed, s) in feeds.iter().zip(&mut self.feeds) {
             out.insert(
                 feed.name.into(),
-                json!({"messages": s.messages, "bytes": s.bytes, "reconnects": s.reconnects, "longest_silence_ms": ms(silence)}),
+                json!({
+                    "messages": std::mem::take(&mut s.messages),
+                    "bytes": std::mem::take(&mut s.bytes),
+                    "prices": std::mem::take(&mut s.prices),
+                    "reconnects": std::mem::take(&mut s.reconnects),
+                    "longest_silence_ms": s.silence.take(),
+                    "longest_price_silence_ms": s.price_silence.take(),
+                }),
             );
-            *s = FeedStats { messages: 0, bytes: 0, reconnects: 0, longest_silence: Duration::ZERO, last_message: s.last_message };
         }
         out.insert("http".into(), self.http.take());
         out.insert("errors".into(), json!(std::mem::take(&mut self.errors)));
@@ -136,11 +210,11 @@ async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }
 
-async fn connect_tls(host: &'static str, tls: &TlsConnector) -> Result<TlsStream<TcpStream>, Kind> {
-    let addr = lookup(host, 443).await.map_err(|_| "host lookup")?;
+async fn connect_tls(to: &Target, tls: &TlsConnector) -> Result<TlsStream<TcpStream>, Kind> {
+    let addr = lookup(to.host, to.port).await.map_err(|_| "host lookup")?;
     let tcp = TcpStream::connect(addr).await.map_err(|e| format!("connect {:?}", e.kind()))?;
     tcp.set_nodelay(true).map_err(|e| format!("connect {:?}", e.kind()))?;
-    let name = ServerName::try_from(host).map_err(|_| "host name")?;
+    let name = ServerName::try_from(to.host).map_err(|_| "host name")?;
     tls.connect(name, tcp).await.map_err(|e| format!("tls {:?}", e.kind()))
 }
 
@@ -153,42 +227,51 @@ fn ws_kind(e: WsError) -> Kind {
     }
 }
 
-/// One connection, until it fails. `first_message` is set when data starts to come.
-async fn read_feed(i: usize, tls: &TlsConnector, stats: &RefCell<Stats>, first_message: &mut Option<Instant>) -> Result<(), Kind> {
-    let feed = &FEEDS[i];
+/// One connection, until it fails. `good` is set once it has given prices for long enough.
+async fn read_feed(i: usize, setup: &Setup, stats: &RefCell<Stats>, good: &mut bool) -> Result<(), Kind> {
+    let (feed, limits) = (&setup.feeds[i], &setup.limits);
     let connect = async {
-        let stream = connect_tls(feed.host, tls).await?;
-        let (mut ws, _response) =
-            async_tungstenite::client_async(format!("wss://{}{}", feed.host, feed.path), stream).await.map_err(ws_kind)?;
+        let stream = connect_tls(&feed.target, &setup.tls).await?;
+        let (mut ws, _response) = async_tungstenite::client_async(feed.target.url("wss"), stream).await.map_err(ws_kind)?;
         ws.send(Message::text(feed.subscribe)).await.map_err(ws_kind)?;
         Ok::<_, Kind>(ws)
     };
-    let mut ws = timeout(CONNECT_LIMIT, connect).await.ok_or("no connection in time")??;
+    let mut ws = timeout(limits.connect, connect).await.ok_or("no connection in time")??;
+    let mut first_price = None;
+    let mut last_price = Instant::now(); // or the subscription, before there is one
     loop {
-        let message = timeout(SILENCE_LIMIT, ws.next()).await.ok_or("silent")?.ok_or("closed by the server")?.map_err(ws_kind)?;
+        // Whichever limit comes first. Messages that are no price do not move the second one.
+        let for_price = limits.price_silence.saturating_sub(last_price.elapsed());
+        let (limit, kind) = if for_price < limits.silence { (for_price, "no price") } else { (limits.silence, "silent") };
+        let message = timeout(limit, ws.next()).await.ok_or(kind)?.ok_or("closed by the server")?.map_err(ws_kind)?;
         let now = Instant::now();
-        first_message.get_or_insert(now);
         let s = &mut stats.borrow_mut().feeds[i];
         s.messages += 1;
         s.bytes += message.len() as u64;
-        s.longest_silence = s.longest_silence.max(now - s.last_message);
-        s.last_message = now;
+        s.silence.heard(now);
+        if matches!(&message, Message::Text(t) if serde_json::from_str(t).is_ok_and(|m| (feed.is_price)(&m))) {
+            s.prices += 1;
+            s.price_silence.heard(now);
+            last_price = now;
+            *good |= now - *first_price.get_or_insert(now) >= limits.good_after;
+        }
     }
 }
 
 /// Keeps one stream going for ever.
-async fn keep_feed(i: usize, tls: TlsConnector, stats: Rc<RefCell<Stats>>) {
-    let mut wait = FIRST_WAIT;
+async fn keep_feed(i: usize, setup: Rc<Setup>, stats: Rc<RefCell<Stats>>) {
+    let limits = &setup.limits;
+    let mut wait = limits.first_wait;
     loop {
-        let mut first_message = None;
-        if let Err(kind) = read_feed(i, &tls, &stats, &mut first_message).await {
-            stats.borrow_mut().error(FEEDS[i].name, &kind);
+        let mut good = false;
+        if let Err(kind) = read_feed(i, &setup, &stats, &mut good).await {
+            stats.borrow_mut().error(setup.feeds[i].name, &kind);
         }
-        if first_message.is_some_and(|t| t.elapsed() >= GOOD_AFTER) {
-            wait = FIRST_WAIT;
+        if good {
+            wait = limits.first_wait;
         }
         rt2::sleep(wait).await;
-        wait = (wait * 2).min(LONGEST_WAIT);
+        wait = (wait * 2).min(limits.longest_wait);
         stats.borrow_mut().feeds[i].reconnects += 1;
     }
 }
@@ -207,15 +290,16 @@ where
 }
 
 /// One request on a connection of its own. Returns the status and the last price.
-async fn http_price(tls: &TlsConnector) -> Result<(u16, String), Kind> {
+async fn http_price(setup: &Setup) -> Result<(u16, String), Kind> {
     let http = |e: hyper::Error| format!("http, {e}");
-    let stream = connect_tls(HTTP_HOST, tls).await?;
+    let (target, limit) = (&setup.http, setup.limits.connect);
+    let stream = connect_tls(target, &setup.tls).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(stream)).await.map_err(http)?;
     // The connection does the reading and writing. An error in it also reaches the request. It ends with `sender`.
     drop(rt2::spawn(async move {
-        let _ = timeout(CONNECT_LIMIT, connection).await;
+        let _ = timeout(limit, connection).await;
     }));
-    let request = Request::get(HTTP_PATH).header(HOST, HTTP_HOST).header(USER_AGENT, "rt2-example").body(Empty::<Bytes>::new());
+    let request = Request::get(target.path).header(HOST, target.host).header(USER_AGENT, "rt2-example").body(Empty::<Bytes>::new());
     let response = sender.send_request(request.map_err(|_| "request")?).await.map_err(http)?;
     let status = response.status().as_u16();
     let body = read_body(response.into_body()).await?;
@@ -225,11 +309,11 @@ async fn http_price(tls: &TlsConnector) -> Result<(u16, String), Kind> {
     Ok((status, last.to_string()))
 }
 
-async fn keep_asking(tls: TlsConnector, stats: Rc<RefCell<Stats>>) {
+async fn keep_asking(setup: Rc<Setup>, stats: Rc<RefCell<Stats>>) {
     let mut next = Instant::now();
     loop {
         let start = Instant::now();
-        let result = timeout(CONNECT_LIMIT, http_price(&tls)).await.unwrap_or_else(|| Err("no answer in time".into()));
+        let result = timeout(setup.limits.connect, http_price(&setup)).await.unwrap_or_else(|| Err("no answer in time".into()));
         let took = ms(start.elapsed());
         let http = match result {
             Ok((status, last)) => json!({"ok": true, "status": status, "last": last, "ms": took}),
@@ -239,7 +323,7 @@ async fn keep_asking(tls: TlsConnector, stats: Rc<RefCell<Stats>>) {
             }
         };
         stats.borrow_mut().http = http;
-        next += HTTP_EVERY;
+        next += setup.limits.http_every;
         rt2::sleep_until(next).await;
     }
 }
@@ -265,31 +349,41 @@ fn resident_kb() -> Option<u64> {
 }
 
 /// Runs for `run_for`, or for ever if it is zero, and writes the lines to `out`. An error means that it could not start.
-pub fn run(report_every: Duration, run_for: Duration, out: &mut impl Write) -> Result<(), String> {
+pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut impl Write) -> Result<(), String> {
     if report_every.is_zero() {
         return Err("--report-secs must be more than 0".into());
     }
-    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let tls = TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()));
+    let setup = Rc::new(setup);
     let rt = Runtime::try_with_config(Config { idle: Idle::Park, ..Config::default() })?;
 
     let start = Instant::now();
-    let feed = || FeedStats { messages: 0, bytes: 0, reconnects: 0, longest_silence: Duration::ZERO, last_message: start };
+    let silence = || Silence { since: start, longest: Duration::ZERO };
+    let feed = || FeedStats { messages: 0, bytes: 0, prices: 0, reconnects: 0, silence: silence(), price_silence: silence() };
     let stats = Rc::new(RefCell::new(Stats { feeds: [feed(), feed()], http: Value::Null, errors: BTreeMap::new() }));
+    let limits = &setup.limits;
     let first = json!({
         "commit": option_env!("RT2_SOAK_COMMIT").unwrap_or("unknown"),
         "idle": "park",
-        "streams": FEEDS.each_ref().map(|f| format!("wss://{}{}", f.host, f.path)),
-        "http": format!("https://{HTTP_HOST}{HTTP_PATH}"),
+        "streams": setup.feeds.each_ref().map(|f| f.target.url("wss")),
+        "http": setup.http.url("https"),
         "report_secs": report_every.as_secs(),
+        "limits_ms": {
+            "connect": ms(limits.connect),
+            "silence": ms(limits.silence),
+            "price_silence": ms(limits.price_silence),
+            "first_wait": ms(limits.first_wait),
+            "longest_wait": ms(limits.longest_wait),
+            "good_after": ms(limits.good_after),
+            "http_every": ms(limits.http_every),
+        },
     });
     writeln!(out, "{first}").and_then(|()| out.flush()).map_err(|e| format!("cannot write: {e}"))?;
 
     rt.block_on(async {
-        for i in 0..FEEDS.len() {
-            drop(rt2::spawn(keep_feed(i, tls.clone(), stats.clone())));
+        for i in 0..setup.feeds.len() {
+            drop(rt2::spawn(keep_feed(i, setup.clone(), stats.clone())));
         }
-        drop(rt2::spawn(keep_asking(tls, stats.clone())));
+        drop(rt2::spawn(keep_asking(setup.clone(), stats.clone())));
 
         let end = (!run_for.is_zero()).then(|| start + run_for);
         let mut next = start;
@@ -302,7 +396,7 @@ pub fn run(report_every: Duration, run_for: Duration, out: &mut impl Write) -> R
             let mut line = Map::new();
             line.insert("time".into(), rfc3339(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())).into());
             line.insert("running_secs".into(), start.elapsed().as_secs().into());
-            line.append(&mut stats.borrow_mut().take());
+            line.append(&mut stats.borrow_mut().take(&setup.feeds));
             line.insert("resident_kb".into(), json!(resident_kb()));
             line.insert("cpu_ms".into(), async_runtime_latency::cpu_ms_between(cpu_before, cpu).into());
             cpu_before = cpu;
@@ -333,7 +427,7 @@ fn args() -> Result<(Duration, Duration), String> {
 }
 
 fn main() {
-    let ran = args().and_then(|(report, run_for)| run(report, run_for, &mut io::stdout().lock()));
+    let ran = args().and_then(|(report, run_for)| run(Setup::public(), report, run_for, &mut io::stdout().lock()));
     if let Err(e) = ran {
         eprintln!("rt2_soak: {e}");
         std::process::exit(2);
