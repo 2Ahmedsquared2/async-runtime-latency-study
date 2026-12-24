@@ -269,6 +269,51 @@ fn a_close_after_an_unnoticed_reset_is_remembered() {
     });
 }
 
+/// A stream whose peer went away with unread bytes. The reset is here, and no call has reported it.
+async fn reset_by_the_peer() -> TcpStream {
+    let (mut s, peer) = connect(|p| assert_eq!(p.peek(&mut [0u8; 1]).unwrap(), 1)).await;
+    AsyncWriteExt::write_all(&mut s, b"never read").await.unwrap();
+    peer.join().unwrap();
+    // The kernel forgets the peer when the reset arrives. Asking for the address leaves the error where it is.
+    while s.peer_addr().is_ok() {
+        rt2::sleep(Duration::from_millis(1)).await;
+    }
+    s
+}
+
+/// The first write is told of the reset, the second finds the connection gone. Neither may report bytes as written.
+async fn assert_writes_fail(s: &mut (impl AsyncWrite + Unpin), vectored: bool) {
+    for call in ["first", "second"] {
+        let r = once(|cx| {
+            let s = Pin::new(&mut *s);
+            if vectored { s.poll_write_vectored(cx, &[IoSlice::new(b"x"), IoSlice::new(b"y")]) } else { s.poll_write(cx, b"xy") }
+        })
+        .await;
+        let failed = matches!(&r, Poll::Ready(Err(e)) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe));
+        assert!(failed, "{call} write, vectored: {vectored}: {r:?}");
+    }
+}
+
+#[test]
+fn a_write_that_fails_on_an_open_stream_is_an_error() {
+    // One kind of write at a time, so that each is the one that is told of the reset.
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            assert_writes_fail(&mut traits_only(reset_by_the_peer().await), vectored).await;
+        });
+    }
+}
+
+#[test]
+fn a_write_that_fails_on_an_open_write_half_is_an_error() {
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            let (_r, mut w) = reset_by_the_peer().await.split();
+            assert_writes_fail(&mut w, vectored).await;
+        });
+    }
+}
+
 /// Both kinds of write must fail at once: not wait, and not report bytes as written.
 async fn assert_writes_are_refused(s: &mut (impl AsyncWrite + Unpin)) {
     let r = once(|cx| Pin::new(&mut *s).poll_write(cx, b"x")).await;
@@ -545,6 +590,37 @@ fn a_socket_that_always_has_room_lets_other_tasks_run() {
 }
 
 #[test]
+fn one_poll_completes_128_writes_and_the_next_poll_128_more() {
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            let (s, peer) = connect(|p| read_all(&p)).await;
+            let mut s = traits_only(s);
+            rt2::yield_now().await; // connecting used a part of this poll's share
+            let mut shares = Vec::new();
+            // Returns `Pending` only after a write did, so it is the write that has the task polled again.
+            poll_fn(|cx| {
+                let mut n = 0;
+                loop {
+                    let s = Pin::new(&mut s);
+                    let r = if vectored { s.poll_write_vectored(cx, &[IoSlice::new(b"x")]) } else { s.poll_write(cx, b"x") };
+                    match r {
+                        Poll::Ready(r) => assert_eq!(r.unwrap(), 1),
+                        Poll::Pending => break,
+                    }
+                    n += 1;
+                }
+                shares.push(n);
+                if shares.len() < 3 { Poll::Pending } else { Poll::Ready(()) }
+            })
+            .await;
+            assert_eq!(shares, [128; 3], "writes in each poll, vectored: {vectored}");
+            s.close().await.unwrap();
+            assert_eq!(peer.join().unwrap(), [b'x'; 3 * 128]);
+        });
+    }
+}
+
+#[test]
 fn the_halves_carry_a_megabyte_each_way_at_the_same_time() {
     in_every_mode(20, || async {
         const N: usize = 1 << 20;
@@ -690,6 +766,35 @@ fn dropping_the_write_half_ends_the_stream_and_the_read_half_goes_on() {
 }
 
 #[test]
+fn bytes_read_ahead_survive_the_split_and_the_end_of_the_write_half() {
+    for close in [true, false] {
+        in_every_mode(5, move || async move {
+            let (mut s, peer) = connect(|mut p| {
+                p.write_all(b"hello").unwrap();
+                read_all(&p)
+            })
+            .await;
+            // Through the trait. Where the runtime reads ahead, it holds the other four bytes from here on.
+            AsyncReadExt::read_exact(&mut s, &mut [0u8; 1]).await.unwrap();
+            let (mut r, mut w) = s.split();
+            let closed = if close {
+                w.close().await.unwrap();
+                Some(w)
+            } else {
+                drop(w);
+                None
+            };
+            let mut rest = [0u8; 4];
+            r.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"ello");
+            // The read half is still here, so it is the write half that ended the stream.
+            assert!(peer.join().unwrap().is_empty());
+            drop((r, closed));
+        });
+    }
+}
+
+#[test]
 fn the_write_half_works_after_the_read_half_is_gone() {
     in_every_mode(5, || async {
         let (s, peer) = connect(|p| read_all(&p)).await;
@@ -793,6 +898,23 @@ fn halves_of_two_streams_do_not_reunite_and_come_back() {
         }
         peer_a.join().unwrap();
         peer_b.join().unwrap();
+    });
+}
+
+#[test]
+fn write_halves_end_their_streams_after_a_reunite_that_failed() {
+    in_every_mode(5, || async {
+        let (a, peer_a) = connect(|p| read_all(&p)).await;
+        let (b, peer_b) = connect(|p| read_all(&p)).await;
+        let (ra, wa) = a.split();
+        let (rb, wb) = b.split();
+        let rt2::ReuniteError(ra, wb) = ra.reunite(wb).err().expect("they belong to two streams");
+        drop(wa);
+        drop(wb);
+        // Both read halves are still here, so only the write halves can have ended the streams.
+        assert!(peer_a.join().unwrap().is_empty());
+        assert!(peer_b.join().unwrap().is_empty());
+        drop((ra, rb));
     });
 }
 

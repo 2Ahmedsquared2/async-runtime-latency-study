@@ -29,6 +29,8 @@ io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
 # The standard read and write traits for rt2 streams (feature `rt2-io`). Not part of `rt2` alone.
 futures-io = { version = "0.3", optional = true }
+# hyper's own read and write traits for any stream with the standard ones (feature `rt2-hyper`).
+hyper = { version = "1.5", default-features = false, optional = true }
 
 [dev-dependencies]
 # Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
@@ -36,6 +38,27 @@ futures-io = { version = "0.3", optional = true }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The extension traits (`read_exact`, `write_all`, `copy`) that tests/rt2_io.rs drives the streams with.
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
+# Ordinary libraries, unchanged, for the proof that they run on rt2 (tests/rt2_ws_lib.rs, tests/rt2_http_lib.rs, examples/).
+async-tungstenite = "0.35"
+tungstenite = "0.30"
+futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1.5", default-features = false, features = ["client", "http1"] }
+http-body-util = "0.1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+webpki-roots = "1"
+
+# rt2 with ordinary libraries on public market data. No key, no account, no order.
+[[example]]
+name = "rt2_ws_prices"
+required-features = ["rt2-io"]
+
+[[example]]
+name = "rt2_http_price"
+required-features = ["rt2-hyper"]
+
+[[example]]
+name = "rt2_soak"
+required-features = ["rt2-hyper"]
 
 [profile.release]
 lto = "fat"
@@ -50,3 +73,4 @@ mimalloc = ["dep:mimalloc"]
 mini-knob = []
 rt2 = []
 rt2-io = ["rt2", "dep:futures-io"]
+rt2-hyper = ["rt2-io", "dep:hyper"]
