@@ -735,6 +735,34 @@ fn a_dropped_wait_leaves_nothing_in_the_stop_signal() {
     assert_eq!(Arc::strong_count(&two), 1, "a wait that is gone still holds its task");
 }
 
+/// A waker that gives the stop signal when it is cloned: the signal comes after a wait has seen that it is not there, and
+/// before the wait is in the list.
+fn waker_that_stops(stop: &Shutdown) -> std::mem::ManuallyDrop<std::task::Waker> {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    static TABLE: RawWakerVTable = RawWakerVTable::new(
+        |p| {
+            // SAFETY: `p` is the `Shutdown` below, which outlives every clone in the test.
+            unsafe { &*p.cast::<Shutdown>() }.trigger();
+            RawWaker::new(p, &TABLE)
+        },
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    // SAFETY: the table's functions keep the contract of `RawWaker`: nothing is owned, so there is nothing to free.
+    std::mem::ManuallyDrop::new(unsafe { Waker::from_raw(RawWaker::new(std::ptr::from_ref(stop).cast(), &TABLE)) })
+}
+
+#[test]
+fn a_stop_signal_between_the_look_and_the_list_is_seen() {
+    let stop = Shutdown::new();
+    let waker = waker_that_stops(&stop);
+    let mut wait = stop.wait();
+    let r = std::pin::Pin::new(&mut wait).poll(&mut std::task::Context::from_waker(&waker));
+    assert!(stop.is_triggered());
+    assert!(r.is_ready(), "the task waits for a signal that was given already");
+}
+
 #[test]
 fn a_stop_signal_given_while_a_task_begins_to_wait_is_seen() {
     on_each(|| async {
