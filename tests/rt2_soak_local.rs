@@ -517,37 +517,39 @@ fn the_public_feeds_say_what_a_price_is() {
     }
 }
 
-/// The example's own time limit, around a reading that has more each time it asks: the case of `rt2_deadline.rs`.
-/// The servers above cannot make it, because the WebSocket library waits between messages.
+/// The example's own time limit, around a reading that uses its whole share of calls in every poll: the case of
+/// `rt2_deadline.rs`. The servers above cannot make it, because the WebSocket library waits between messages.
 #[test]
 fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
-    use async_runtime_latency::rt2::{Runtime, TcpStream};
+    use async_runtime_latency::rt2::{self, Runtime, TcpStream};
+    /// 128 shares of 128 calls when it is read a byte at a time.
+    const N: usize = 128 * 128;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        while s.write_all(&[7; 4096]).is_ok() {}
+        let mut s = listener.accept().unwrap().0;
+        s.write_all(&[7; N]).unwrap();
+        // Holds its end open until the client goes.
+        let _ = s.read(&mut [0; 1]);
     });
     let (out, read) = with_timeout(20, move || {
         Runtime::new().block_on(async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
-            let read = std::cell::Cell::new(0u64);
-            // 64 bytes a call against 4096 a write: the socket is never empty.
+            rt2::sleep(ms(50)).await; // all of it is in the socket by now
+            let read = std::cell::Cell::new(0);
+            // Never has to wait for a byte. The pause after each makes the whole take 128 polls of 6 ms and more.
             let reading = async {
-                let mut buf = [0; 64];
-                loop {
-                    match stream.read(&mut buf).await.unwrap() {
-                        0 => break,
-                        n => read.set(read.get() + n as u64),
-                    }
+                while read.get() < N {
+                    assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 1);
+                    read.set(read.get() + 1);
+                    sleep(Duration::from_micros(50));
                 }
             };
-            (soak::timeout(ms(50), reading).await, read.get())
+            (soak::timeout(ms(20), reading).await, read.get())
         })
     });
-    assert_eq!(out, None, "the reading ended before the limit");
-    // More than one poll's share of calls, so the limit was seen behind a task that had used its share.
-    assert!(read > 128 * 64, "{read} bytes");
+    assert_eq!(out, None, "the reading went on to its end, past the limit");
+    assert!(read < N, "{read} reads");
     peer.join().unwrap();
 }
 
