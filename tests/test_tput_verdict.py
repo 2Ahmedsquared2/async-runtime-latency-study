@@ -1340,7 +1340,7 @@ def test_rt2_with_half_of_the_registered_runs_has_no_win(tmp_path):
     """All trials alike stop after 10 runs, as on a host that was cut off, so no trial is shorter than another one."""
     halves = []
     for h in (0, 1):
-        lines = open(rt2_file(tmp_path, f"h{h}.jsonl", {"rt2-base": 1.3, "rt2-twin": 1.3})).read().splitlines(keepends=True)
+        lines = open(rt2_file(tmp_path, f"h{h}.jsonl", {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3})).read().splitlines(keepends=True)
         p = tmp_path / f"half{h}.jsonl"
         p.write_text("".join(ln for i, ln in enumerate(lines) if i % 20 < 10))
         halves.append(str(p))
@@ -1349,7 +1349,10 @@ def test_rt2_with_half_of_the_registered_runs_has_no_win(tmp_path):
 
 
 def test_rt2_ahead_on_one_host_only_is_no_win(tmp_path):
-    fast = {"rt2-base": 1.3, "rt2-twin": 1.3}
-    for one, two in ((fast, {}), ({}, fast)):
+    """rt2-noahead is as fast as rt2-base, so the read-ahead rule of A22 point 5 holds nothing back and only the second host stands in the way."""
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3}
+    for h, (one, two) in enumerate(((fast, {}), ({}, fast))):
         o = run(rt2_file(tmp_path, "h0.jsonl", one), rt2_file(tmp_path, "h1.jsonl", two), "--rt2").stdout
         assert "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
+        ahead = pair_line(o.split("# Both hosts")[0].split("# Throughput, host file ")[h + 1], "rt2-base", "tokio-base")
+        assert "| rt2-base ahead" in ahead and "not ahead" not in ahead, ahead   # on the fast host the lead counts
