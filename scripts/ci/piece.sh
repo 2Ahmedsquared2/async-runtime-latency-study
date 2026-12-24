@@ -15,7 +15,7 @@ PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
 b       |test|rt2     |the timers of rt2
-b-asan  |asan|rt2     |the timers of rt2 under AddressSanitizer
+b-asan  |asan|rt2     |the timers of rt2 and the spawn shortcut under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
 d       |test|rt2     |channel, select, timeout, shutdown and host names
@@ -57,6 +57,7 @@ b       need  src/rt2/timer.rs
 b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
+b-asan  later tests/rt2_spawn.rs        PR-156
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
