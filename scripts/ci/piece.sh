@@ -148,14 +148,16 @@ say() { local s; s="$(printf '%q ' "$@")"; echo "+ ${s% }"; commands=$((commands
 failed() { echo "piece $piece: FAILED: $*"; rc=1; }
 run() { say "$@"; [ -n "$show" ] || "$@" < /dev/null || failed "$*"; }
 # tests <n> <cargo command>: the command must pass, in every target of it a test must pass, and all together at least n.
-# An ignored test does not count.
-tests() {
-  local want="$1" ran; shift
+# suite <n> <cargo command>: the same, but a target may be empty. An ignored test does not count in either.
+tests() { counted 'if ($4 == 0) z = 1' "in a target no test passed, or fewer than $1 did" "$@"; }
+suite() { counted '' "fewer than $1 tests passed" "$@"; }
+counted() { # <awk for a target> <what is wrong> <n> <cargo command>
+  local each="$1" wrong="$2" want="$3" ran; shift 3
   say "$@"
   [ -z "$show" ] || return 0
   "$@" < /dev/null | tee "$tmp/out" || { failed "$*"; return 0; }
-  ran="$(awk '/^test result: / {n += $4; if ($4 == 0) z = 1} END {print z ? 0 : n + 0}' "$tmp/out")"
-  [ "$ran" -ge "$want" ] || failed "in a target no test passed, or fewer than $want did: $*"
+  ran="$(awk "/^test result: / {n += \$4; $each} END {print z ? 0 : n + 0}" "$tmp/out")"
+  [ "$ran" -ge "$want" ] || failed "$wrong: $*"
 }
 # Several tests ask git about older commits, and so does the secret scan; without them some would pass unchecked.
 full_history() {
@@ -236,8 +238,9 @@ if libc.syscall(425, 1, ctypes.create_string_buffer(120)) < 0:  # io_uring_setup
     raise SystemExit(print(os.strerror(ctypes.get_errno())) or 1)')"; then
     die "this host has no io_uring ($err)"
   fi
-  # not `tests`: without the feature the test files of rt2 are empty targets, so "running 0 tests" is right here
-  run cargo test --release --locked --no-fail-fast -- "${skips[@]}"
+  # not `tests`: without the feature the test files of rt2 are empty targets, so "running 0 tests" is right here.
+  # 331 passed on 2026-12-24; fewer than 325 means that a part of the suite no longer runs. Raise it as the suite grows.
+  suite 325 cargo test --release --locked --no-fail-fast -- "${skips[@]}"
 }
 
 piece_timing() {
