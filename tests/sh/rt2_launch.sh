@@ -218,4 +218,8 @@ t "report: every table says who reads ahead, which trials are pinned and what wa
   [ "$(grep -Ec "^\| aws-(un)?pinned \| rt2-(base|noahead) \| smol-awake \| t2o-.* \| BETTER, not ahead \(last column\) \| .* \| not ahead: the lead over smol-awake cannot be claimed, because smol-awake was not given a way to stay awake " "$V")" = 24 ]'
 sed '/^# awake: busypoll/d' configs/rt2/t2o.trials > "$Q/silent.trials"
 t "CPU table: a trial that does not say it is refused" eval '! python3 scripts/rt2_table.py "$Q"/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv --trials "$Q/silent.trials" >/dev/null 2>"$Q/err" && grep -q "no awake line for busypoll" "$Q/err"'
+I=$Q/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv; mkdir -p "$Q/twice/host-0"; cp -R "$(dirname "$I")" "$Q/twice/host-0/a"
+sed -n 2p "$I" | awk -F, -v OFS=, '{$9 = $9 + 1; print}' >> "$Q/twice/host-0/a/index.csv"   # the first run once more, with another p99
+t "CPU table: a run that is there twice with different figures stops the table" eval '! python3 scripts/rt2_table.py "$Q/twice/host-0/a/index.csv" --trials configs/rt2/t2o.trials >/dev/null 2>"$Q/err" &&
+  grep -q "duplicate run .* with different data" "$Q/err"'
 exit $bad
