@@ -1,0 +1,8 @@
+# Amendment A22, stage t2o: the two A/A pairs, scored apart from the others.
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_T2O_CPU=2
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"};ARL_T2O_CPU=2
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+# contrast: tokio-aa|tokio-base
+# contrast: rt2-aa|rt2-base

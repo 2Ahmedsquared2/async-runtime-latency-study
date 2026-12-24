@@ -110,6 +110,17 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
             let mut b = vec![1u8; size];
             lp!(w, m, { let t = Instant::now(); c.write_all(&b).await.unwrap(); c.read_exact(&mut b).await.unwrap(); t.elapsed().as_nanos() as u64 })
         }
+        "t2o-steady" | "t2o-burst" => {
+            let x = crate::t2o::Exchange::start(wl, w, m)?;
+            let mut feed = glommio::net::TcpStream::connect(x.feed).await.map_err(|e| e.to_string())?;
+            let mut orders = glommio::net::TcpStream::connect(x.orders).await.map_err(|e| e.to_string())?;
+            for s in [&feed, &orders] { s.set_nodelay(true).map_err(|e| e.to_string())?; }
+            let (mut p, mut b) = (crate::t2o::Program::default(), [0u8; crate::t2o::MSG]);
+            while feed.read_exact(&mut b).await.is_ok() {
+                if let Some(o) = p.on_tick(&b) { if orders.write_all(&o).await.is_err() { break; } }
+            }
+            x.finish()?
+        }
         other => return Err(format!("glommio-knob: workload {other} not supported")),
     })
 }
@@ -202,6 +213,28 @@ async fn monoio_body(wl: &str, w: Duration, m: Duration, nd: bool, tfd: bool) ->
             lp!(w, m, { let t = Instant::now(); let (r, bb) = c.write_all(b.take().unwrap()).await; r.unwrap();
                 let (r, bb) = c.read_exact(bb).await; r.unwrap(); b = Some(bb); t.elapsed().as_nanos() as u64 })
         }
+        "t2o-steady" | "t2o-burst" => {
+            let x = crate::t2o::Exchange::start(wl, w, m)?;
+            let mut feed = monoio::net::TcpStream::connect(x.feed).await.map_err(|e| e.to_string())?;
+            let mut orders = monoio::net::TcpStream::connect(x.orders).await.map_err(|e| e.to_string())?;
+            for s in [&feed, &orders] { s.set_nodelay(true).map_err(|e| e.to_string())?; }
+            let mut p = crate::t2o::Program::default();
+            // These runtimes take the buffer and hand it back. One buffer each way, used again for every message.
+            let (mut b, mut o) = (vec![0u8; crate::t2o::MSG], vec![0u8; crate::t2o::MSG]);
+            loop {
+                let (r, bb) = feed.read_exact(b).await;
+                b = bb;
+                if r.is_err() { break; }
+                let t: &[u8; crate::t2o::MSG] = b[..].try_into().unwrap();
+                if let Some(order) = p.on_tick(t) {
+                    o.copy_from_slice(&order);
+                    let (r, bb) = orders.write_all(o).await;
+                    o = bb;
+                    if r.is_err() { break; }
+                }
+            }
+            x.finish()?
+        }
         other => return Err(format!("monoio-knob: workload {other} not supported")),
     })
 }
@@ -240,6 +273,17 @@ pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogr
             let mut b = vec![1u8; size];
             let h = lp!(w, m, { let t = Instant::now(); spin_write(&mut c, &b).unwrap(); spin_read(&mut c, &mut b).unwrap(); t.elapsed().as_nanos() as u64 });
             drop(c); srv.join().map_err(|_| "server panicked".to_string())??; h
+        }
+        "t2o-steady" | "t2o-burst" => {
+            let x = crate::t2o::Exchange::start(wl, w, m)?;
+            let mut feed = std::net::TcpStream::connect(x.feed).map_err(|e| e.to_string())?;
+            let mut orders = std::net::TcpStream::connect(x.orders).map_err(|e| e.to_string())?;
+            for s in [&feed, &orders] { prep(s, true, None)?; }
+            let (mut p, mut b) = (crate::t2o::Program::default(), [0u8; crate::t2o::MSG]);
+            while spin_read(&mut feed, &mut b).is_ok() {
+                if let Some(o) = p.on_tick(&b) { if spin_write(&mut orders, &o).is_err() { break; } }
+            }
+            x.finish()?
         }
         other => return Err(format!("busypoll: workload {other} not supported")),
     })
@@ -312,6 +356,28 @@ async fn compio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<His
             let mut b = Some(vec![1u8; size]);
             lp!(w, m, { let t = Instant::now(); let compio::BufResult(r, bb) = c.write_all(b.take().unwrap()).await; r.unwrap();
                 let compio::BufResult(r, bb) = c.read_exact(bb).await; r.unwrap(); b = Some(bb); t.elapsed().as_nanos() as u64 })
+        }
+        "t2o-steady" | "t2o-burst" => {
+            let x = crate::t2o::Exchange::start(wl, w, m)?;
+            let mut feed = compio::net::TcpStream::connect(x.feed).await.map_err(|e| e.to_string())?;
+            let mut orders = compio::net::TcpStream::connect(x.orders).await.map_err(|e| e.to_string())?;
+            for s in [&feed, &orders] { set_nodelay_fd(s, true)?; }
+            let mut p = crate::t2o::Program::default();
+            // These runtimes take the buffer and hand it back. One buffer each way, used again for every message.
+            let (mut b, mut o) = (vec![0u8; crate::t2o::MSG], vec![0u8; crate::t2o::MSG]);
+            loop {
+                let compio::BufResult(r, bb) = feed.read_exact(b).await;
+                b = bb;
+                if r.is_err() { break; }
+                let t: &[u8; crate::t2o::MSG] = b[..].try_into().unwrap();
+                if let Some(order) = p.on_tick(t) {
+                    o.copy_from_slice(&order);
+                    let compio::BufResult(r, bb) = orders.write_all(o).await;
+                    o = bb;
+                    if r.is_err() { break; }
+                }
+            }
+            x.finish()?
         }
         other => return Err(format!("compio-knob: workload {other} not supported")),
     })
