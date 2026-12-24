@@ -315,8 +315,9 @@ case "$how" in
   asan)
     nightly
     host="<host>"
+    # Tests keep sockets on purpose (leaks). The second option moves locals off the real stack, whose depth rt2 measures: docs/rt2.md.
     [ -n "$show" ] || host="$(rustc -vV | sed -n 's/^host: //p')"
-    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo "+$toolchain" test --locked --features "$features" --target "$host" --no-fail-fast ;;
+    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo "+$toolchain" test --locked --features "$features" --target "$host" --no-fail-fast ;;
   own) "piece_${piece//-/_}" ;;
 esac
 [ "$commands" -gt 0 ] || failed "its files are here and no command came of them"
