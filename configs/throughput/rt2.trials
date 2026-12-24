@@ -1,0 +1,33 @@
+# Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
+# tokio-final is not here: on one core it is tokio-base (A13, point 5). The pairs are in scripts/tput_verdict.py.
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
+# awake: tokio-base|never: sleeps when it has nothing to do
+# awake: tokio-twin|never: sleeps when it has nothing to do
+# awake: smol-base|never: sleeps when it has nothing to do
+# awake: smol-pin|never: sleeps when it has nothing to do
+# awake: monoio-base|never: sleeps when it has nothing to do
+# awake: monoio-final|never: sleeps when it has nothing to do
+# awake: glommio-base|never: sleeps when it has nothing to do
+# awake: glommio-final|at times: the runtime itself, 7 us before it sleeps
+# awake: glommio-awake|always: the runtime itself, a setting (it spins for 1 s before it sleeps)
+# awake: compio-base|never: sleeps when it has nothing to do
+# awake: compio-final|never: sleeps when it has nothing to do
+# awake: rt2-base|always: the runtime itself, its default
+# awake: rt2-twin|always: the runtime itself, its default
+# awake: rt2-noahead|always: the runtime itself, its default
+# awake: rt2-park|never: sleeps when it has nothing to do
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+smol-base|target/release/async-runtime-latency|smol|
+smol-pin|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3}
+monoio-base|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-final|target/release/async-runtime-latency|monoio|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-final|target/release/async-runtime-latency|glommio|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-awake|target/release/async-runtime-latency|glommio|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}
+compio-base|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-final|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":256,"pin_core":3}
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-twin|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
+rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}

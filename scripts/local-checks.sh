@@ -51,6 +51,12 @@ step cargo test --release --locked --features rt2 --target-dir target/rt2
 step cargo test --locked --features rt2 --target-dir target/rt2 --lib --test rt2 --test rt2_net --test rt2_spawn --test rt2_timer --test rt2_owner_restore --test rt2_panic_hook
 # The throughput hosts build both features together.
 step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
+# The standard read and write traits are behind rt2-io: tests/rt2_io.rs is empty without it. The socket tests
+# and the unit tests, some of which use the stream, run once more, because the feature adds a field to it.
+step cargo clippy --release --all-targets --locked --features rt2-io --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2-io --target-dir target/rt2 --lib --test rt2_net --test rt2_io
+# And without --release, as for rt2 above: the debug assertions of the stream are on only there.
+step cargo test --locked --features rt2-io --target-dir target/rt2 --lib --test rt2_net --test rt2_io
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -59,7 +65,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=14
+EXPECTED=17
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1

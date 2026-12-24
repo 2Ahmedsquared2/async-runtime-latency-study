@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--rounds", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--rt2", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -1194,7 +1194,7 @@ ROUNDS = {**{f"{r}-{k}": 1.0 for r in ("tokio", "smol", "monoio", "glommio", "co
           "tokio-ct": 1.3, "compio-ei1": 0.5}
 
 
-SETTINGS = settings("nagle") | settings("rounds")
+SETTINGS = settings("nagle") | settings("rounds") | settings("rt2")
 
 
 def rounds_file(tmp_path, name, factors=ROUNDS, change=lambda r, i: None):
@@ -1281,3 +1281,78 @@ def test_a_setting_that_no_record_holds_is_named_in_the_report(tmp_path):
 def test_rounds_takes_no_other_number_of_runs(tmp_path):
     o = run(rounds_file(tmp_path, "h0.jsonl"), "--rounds", "--runs", "10")
     assert o.returncode == 2 and "--runs is for T1" in o.stderr
+
+
+# ---- A22: stage rt2 ----
+def rt2_trials():
+    return [ln.split("|")[0] for ln in open(os.path.join(ROOT, "configs", "throughput", "rt2.trials")) if ln[0] not in "#\n"]
+
+
+def rt2_file(tmp_path, name, factors=(), change=lambda r, i: None):
+    """As T1 records: with the curve, without the burst of A20."""
+    f = {**dict.fromkeys(rt2_trials(), 1.0), **dict(factors)}
+    return nagle_file(tmp_path, name, f, change=lambda r, i: (r.update(points=[p for p in r["points"] if p["name"] != "burst-common"]), change(r, i)))
+
+
+def test_rt2_pairs_and_a_floor_from_its_two_twins(tmp_path):
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3, "smol-pin": 1.6}
+    o = run(rt2_file(tmp_path, "h0.jsonl", fast), rt2_file(tmp_path, "h1.jsonl", fast), "--rt2")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1]
+    pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
+    assert len(pairs) == len(set(pairs)) == 26 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
+    assert "Holm over 26 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
+    assert re.findall(r"Twin floor, (\S+) over", o.stdout) == ["tokio-twin", "rt2-twin"] * 2
+    assert "rt2-base: win, 1.3" in pair_line(both, "rt2-base", "glommio-awake")
+    assert "smol-pin: " in pair_line(both, "rt2-base", "smol-pin")   # a loss is printed as the other one's win
+    assert "could not tell" in pair_line(both, "rt2-park", "tokio-base")
+    assert "Curve and ladder" in o.stdout
+    for no in ("TCP segments", "Are echoes merged", "burst-common", "Null server"):
+        assert no not in o.stdout, no
+
+
+def test_every_trial_of_a22_has_tcp_nodelay_on():
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import rt2_trials as t
+    for stage in ("latency", "t2o", "tput"):
+        assert t.main(["check", stage]) == 0
+        for text in t.files(stage).values():
+            assert "TCP_NODELAY is on in every trial" in text and "NODELAY=0" not in text and "nodelay" not in text, stage
+    for env in ("ARL_SMOL_NODELAY=0", 'ARL_KNOBS={"nodelay":false}'):
+        try:
+            t.text(["head"], [("smol-x", "smol", env)], ())
+        except SystemExit as e:
+            assert "TCP_NODELAY is off in smol-x" in str(e)
+        else:
+            raise AssertionError(env)
+
+
+def test_rt2_makes_no_claim_without_a_twin_or_with_a_base_missing(tmp_path):
+    for gone in ("rt2-twin", "tokio-twin", "compio-base"):
+        f = {t: 1.0 for t in rt2_trials() if t != gone} | {"rt2-base": 1.3}
+        change = lambda r, i: r.update(points=[p for p in r["points"] if p["name"] != "burst-common"])
+        hosts = [nagle_file(tmp_path, f"h{h}-{gone}.jsonl", f, change=change) for h in (0, 1)]
+        o = run(*hosts, "--rt2").stdout
+        assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), gone
+
+
+def test_rt2_with_half_of_the_registered_runs_has_no_win(tmp_path):
+    """All trials alike stop after 10 runs, as on a host that was cut off, so no trial is shorter than another one."""
+    halves = []
+    for h in (0, 1):
+        lines = open(rt2_file(tmp_path, f"h{h}.jsonl", {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3})).read().splitlines(keepends=True)
+        p = tmp_path / f"half{h}.jsonl"
+        p.write_text("".join(ln for i, ln in enumerate(lines) if i % 20 < 10))
+        halves.append(str(p))
+    o = run(*halves, "--rt2").stdout
+    assert "Missing runs (20 expected a trial): tokio-base 10, " in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
+
+
+def test_rt2_ahead_on_one_host_only_is_no_win(tmp_path):
+    """rt2-noahead is as fast as rt2-base, so the read-ahead rule of A22 point 5 holds nothing back and only the second host stands in the way."""
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3}
+    for h, (one, two) in enumerate(((fast, {}), ({}, fast))):
+        o = run(rt2_file(tmp_path, "h0.jsonl", one), rt2_file(tmp_path, "h1.jsonl", two), "--rt2").stdout
+        assert "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
+        ahead = pair_line(o.split("# Both hosts")[0].split("# Throughput, host file ")[h + 1], "rt2-base", "tokio-base")
+        assert "| rt2-base ahead" in ahead and "not ahead" not in ahead, ahead   # on the fast host the lead counts

@@ -5,6 +5,7 @@ Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host,
        tput_verdict.py --t0 HOST.jsonl                  T0: twin floors and the ladder, no claim
        tput_verdict.py --nagle HOST.jsonl [OTHER_HOST.jsonl]    A20: TCP_NODELAY off on three runtimes, its own trials and pairs, 20 runs
        tput_verdict.py --rounds HOST.jsonl [OTHER_HOST.jsonl]   A23: settings of the latency rounds, each over its own base, 20 runs
+       tput_verdict.py --rt2 HOST.jsonl [OTHER_HOST.jsonl]      A22: rt2 over the five runtimes, 20 runs; a lead of rt2-base counts only where rt2-noahead has it too, one of rt2-park over another runtime never
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
@@ -18,7 +19,7 @@ A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
 import argparse, itertools, json, os, random, re, statistics, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from round2_verdict import ALPHA, SEED, boot_ci, holm, perm_p
+from round2_verdict import A22_READING, A22_RULE, ALPHA, SEED, VOUCHER, a22_not_given, boot_ci, held_back, holm, perm_p, ruled
 
 BAR, CPU_RATIO, MIN_TEST = 1.05, 1.25, 5
 SMALL = 1.20   # A17: a win is small below this, or below twice the distance of the twin floor from 1
@@ -49,6 +50,15 @@ NAGLE_RUNS = 20
 ROUNDS_PAIRS = tuple((f"{r}-{t}", f"{r}-base") for r, ts in (("tokio", ("ct", "workers4", "ei255", "gqi127")), ("smol", ("threads4",)),
                      ("monoio", ("legacy", "sqpoll", "defer", "entries4096")), ("glommio", ("preempt1ms", "spin10", "spin32")), ("compio", ("ei1", "ei512", "ei153"))) for t in ts)
 ROUNDS_RUNS = 20
+# A22: rt2 over the five runtimes, asleep and awake; and rt2 when it sleeps. TCP_NODELAY is on in every trial.
+RT2_ASLEEP = ("tokio-base", "smol-pin", "monoio-final", "glommio-final", "compio-final")   # tokio's final is its base on one core (A13, point 5)
+RT2_PAIRS = (*((a, b) for a in ("rt2-base", "rt2-noahead") for b in (*RT2_ASLEEP, "smol-base", "monoio-base", "glommio-base", "compio-base", "glommio-awake")),
+             *(("rt2-park", b) for b in RT2_ASLEEP), ("rt2-park", "rt2-base"))
+RT2_TWINNED = ("tokio-base", "rt2-base")   # the floor is the larger one of these two twins; the other bases have none in this stage
+RT2_RUNS = 20
+RT2_PINNED = ("Pinning: rt2-base, rt2-noahead and rt2-park are pinned to core 3, and in this stage so is the server of every other trial, the five defaults (-base) included: "
+              "the harness does it, and their lines in the trials file do not say so.")
+RT2_NOTES = f"{A22_READING['tput']}{A22_RULE['tput']}\n\n{RT2_PINNED}\n\n{a22_not_given(('echo64r', 'echo4kr'))}\n"
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
@@ -223,6 +233,7 @@ class Cell:
 
     def __init__(self, workload, rows, want=(), runs=RUNS["t1"], fixed=()):
         self.workload, self.fixed = workload, fixed   # fixed: the registered pairs of a stage that names them one by one
+        self.nodelay = fixed == NAGLE_PAIRS   # A20 and A21: the segments and the burst at one rate for all
         self.curve = fixed != ROUNDS_PAIRS   # A23 searches the highest rate only: no curve, no bursts, no segments
         self.cpu_at = "c90" if self.curve else "the highest step passed"
         self.trials = sorted({r["trial"] for r in rows}, key=place)
@@ -245,7 +256,8 @@ class Cell:
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
         self.no_ahead = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("read_ahead") is False for r in rs)}   # rt2 only, on by default
         self.twins = {}
-        for b in self.bases:
+        twinned = [b for b in self.bases if fixed != RT2_PAIRS or b in RT2_TWINNED]
+        for b in twinned:
             t = twin_of(self.trials, b)
             if t:
                 self.twins[b] = (t, compare(self.mst[t], self.mst[b], f"{workload}|{t}|{b}"))
@@ -253,7 +265,7 @@ class Cell:
         # A capped or generator-limited base or twin is a lower bound, so the floor from it could be too low: then there is none.
         # The same when one of the trials file is absent: its runtime may be the noisiest.
         loose = any(t.endswith(("-base", TWINS[0])) for t in self.absent) or any(self.limits(b, t) for b, (t, _) in self.twins.items())
-        self.floor = max(floors) if floors and len(floors) == len(self.bases) and not loose else None
+        self.floor = max(floors) if floors and len(floors) == len(twinned) and not loose else None
 
     def limits(self, *trials):
         """{"capped" or "generator-limited": those of the trials that have such runs}."""
@@ -357,13 +369,33 @@ class Cell:
                 c["cpu"] = c["c90"][0]
                 c["limits"] = self.limits(a, b)
                 c["ahead"] = self.ahead(a, b, c)
+        if self.fixed == RT2_PAIRS:
+            self.hold_back(out)
         return out
+
+    def hold_back(self, scores):
+        """A22, point 5: rt2-base is ahead of another runtime only where rt2-noahead is too, rt2-park never, and no trial of rt2 over a trial that was not
+        given what rt2 has. "led": the workload, when it was ahead before this rule."""
+        for (a, b), c in scores.items():
+            if c and c["ahead"] == a and ruled(a, b, self.workload):
+                twin = VOUCHER["tput"].get(a)   # none for rt2-park, and none is needed for a trial that was not given what rt2 has
+                other = scores[twin, b] if twin else None
+                c["led"], c["undecided"] = self.workload, self.undecided(twin, b, other) if twin else ""
+                c["held"] = held_back(a, b, self.workload, bool(other) and other["ahead"] == twin, [c["undecided"]] if c["undecided"] else [])
+                if c["held"]:
+                    c["ahead"] = None
+
+    def undecided(self, a, b, c):
+        """Why the pair could not be ahead whatever its figures are, or ""."""
+        if not c:
+            return self.untested(a, b)
+        return say(c["limits"]) or ("" if min(c["n"]) >= self.need else f"{min(c['n'])} of {self.need} usable runs")
 
     def note(self, a, b):
         """A17: the kernel may merge the echoes of a trial with TCP_NODELAY off, so its pairs with other trials say so."""
         off = [t for t in (a, b) if t in self.nagle]
         note = f"; TCP_NODELAY is off in {off[0]} only, see its latency curve" if len(off) == 1 else ""
-        slow = [t for t in (a, b) if t in self.no_ahead]
+        slow = [t for t in (a, b) if t in self.no_ahead and self.fixed != RT2_PAIRS]   # A22: the others read message by message too, and RT2_NOTES say it
         return note + (f"; reading ahead is off in {slow[0]} only" if len(slow) == 1 else "")
 
     def ahead(self, a, b, c):
@@ -563,11 +595,11 @@ def print_pairs(c, scores):
             print(f"| {a} over {b} | - | - | - | - | - | - | {unsure([], [c.untested(a, b)])} |")
             continue
         cpu = " | ".join(map(sides, r["c90"]))
-        says = f"{r['ahead']} ahead" if r["ahead"] else unsure([r])
+        says = f"{r['ahead']} ahead" if r["ahead"] else r.get("held") or unsure([r])
         if r["ahead"] and scaling(r):
             says += ", scaling"
         says += c.note(a, b)
-        if c.fixed and c.curve and r["ahead"]:
+        if c.nodelay and r["ahead"]:
             says += "; " + c.burst_p99(r["ahead"], b if r["ahead"] == a else a)
         print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
@@ -580,6 +612,8 @@ def from_run(path):
 
 def report_host(path, rows, want, runs, fixed=()):
     print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    if fixed == RT2_PAIRS:
+        print(RT2_NOTES)
     out = {}
     if unknown := not_recorded(rows, want):
         print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
@@ -588,10 +622,10 @@ def report_host(path, rows, want, runs, fixed=()):
         print_runs(c, runs)
         print()
         print_floor(c)
-        if not c.fixed:   # A20 and A23 have no null server
+        if not c.fixed:   # A20, A22 and A23 have no null server
             print_null(c)
         print_points(c)
-        if c.fixed and c.curve:
+        if c.nodelay:
             print_segments(c)
         scores = c.score()
         print_pairs(c, scores)
@@ -602,6 +636,8 @@ def report_host(path, rows, want, runs, fixed=()):
 
 def report_both(one, two):
     print("# Both hosts\n")
+    if any(c.fixed == RT2_PAIRS for c, _ in one.values()):
+        print(RT2_NOTES)
     for w in dict.fromkeys([*one, *two]):
         print(f"## {w}\n")
         if w not in one or w not in two:
@@ -616,12 +652,12 @@ def report_both(one, two):
             cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
             says = reading(pair, rs, untested, (c0.floor, c1.floor)) + (c0.note(*pair) or c1.note(*pair))
-            if c0.fixed and c0.curve and (who := winner(rs)):
+            if c0.nodelay and (who := winner(rs)):
                 other = pair[1] if who == pair[0] else pair[0]
                 says += "".join(f"; host {i}: {c.burst_p99(who, other)}" for i, c in enumerate((c0, c1)))
             print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {says} |")
         print()
-        if c0.fixed and c0.curve:
+        if c0.nodelay:
             print_merging(c0, c1)
 
 
@@ -633,6 +669,8 @@ def winner(rs):
 def reading(pair, rs, untested, floors):
     who = winner(rs)
     if not who:
+        if all(r and r.get("led") for r in rs):   # A22: ahead on both hosts, but for the rule of point 5
+            return held_back(*pair, rs[0]["led"], False, [f"host {i}: {r['undecided']}" for i, r in enumerate(rs) if r["undecided"]])
         return unsure(rs, untested)
     fwd = who == pair[0]
     factors = [r["ratio"] if fwd else 1 / r["ratio"] for r in rs]
@@ -719,10 +757,11 @@ def main():
     mode.add_argument("--cal", action="store_true")
     mode.add_argument("--nagle", action="store_true")
     mode.add_argument("--rounds", action="store_true")
-    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials, with --rounds rounds.trials)")
+    mode.add_argument("--rt2", action="store_true")
+    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials, with --rounds rounds.trials, with --rt2 rt2.trials)")
     ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds):
+    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds or a.rt2):
         ap.error("--runs is for T1")
     if a.cal and len(a.hosts) > 1:
         ap.error("the calibration is one host file")
@@ -731,7 +770,7 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "t1.trials"))
+    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "rt2.trials" if a.rt2 else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
     for path, rows in hosts:
@@ -743,7 +782,7 @@ def main():
         for path, rows in hosts:
             report_t0(path, rows, want)
         return
-    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (a.runs or RUNS["t1"], ())
+    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (RT2_RUNS, RT2_PAIRS) if a.rt2 else (a.runs or RUNS["t1"], ())
     done = [report_host(path, rows, want, runs, fixed) for path, rows in hosts]
     if len(done) == 2:
         report_both(*done)
