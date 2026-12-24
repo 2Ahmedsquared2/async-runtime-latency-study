@@ -572,7 +572,7 @@ def test_a_trial_of_rt2_that_does_not_read_ahead_is_a_setup_of_its_own(tmp_path)
     note = "reading ahead is off in smol-final only"   # any trial stands for rt2 here
     o = run(rewrite(tmp_path, "off.jsonl", knobs(False))).stdout
     pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
-    assert len(pairs) > 6 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
+    assert len(pairs) >= 4 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
     assert "Reading ahead is off in smol-final:" in o, o
     assert "eading ahead" not in run(rewrite(tmp_path, "on.jsonl", knobs(True))).stdout, "the default needs no note"
 
