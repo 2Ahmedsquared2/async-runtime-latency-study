@@ -42,6 +42,10 @@ lto = "fat"
 codegen-units = 1
 debug = false
 
+[[example]]
+name = "rt2_feeds"
+required-features = ["rt2-net"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
@@ -49,5 +53,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 mimalloc = ["dep:mimalloc"]
 mini-knob = []
 rt2 = []
-# TLS, WebSocket and HTTPS on top of `rt2`. Apart from it, so that the measured `rt2` binary stays as it is.
-rt2-net = ["rt2", "dep:httparse", "dep:sha1", "dep:webpki-roots"]
+# TLS, WebSocket, HTTPS and exchange feeds on top of `rt2`. Apart from it, so that the measured `rt2` binary stays as it is.
+rt2-net = ["rt2", "dep:httparse", "dep:sha1", "dep:webpki-roots", "serde_json/raw_value"]

@@ -6,6 +6,8 @@ mod channel;
 mod combine;
 mod dns;
 #[cfg(feature = "rt2-net")]
+pub mod feeds;
+#[cfg(feature = "rt2-net")]
 pub mod http;
 mod net;
 mod shutdown;
