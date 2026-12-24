@@ -428,7 +428,7 @@ fn a_book_of_the_last_connection_takes_no_changes_of_the_next() {
     let port = serve_forever(|i, mut s| {
         accept_ws(&mut s);
         assert_eq!(requests(&mut s, 3).len(), 3);
-        if i == 0 {
+        if i % 2 == 0 {
             s.write_all(&cb(0, "snapshot", "10")).unwrap();
             return;
         }
