@@ -118,3 +118,10 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **Tokio LIFO slot and local queue.** Tokio's current-thread and multi-thread schedulers keep a local FIFO and a LIFO slot for the just-woken task. `rt2` takes the local FIFO and leaves the LIFO slot for a later spawn-latency pass.
 - **`async-task` header layout.** State, vtable, and the future/output body in one allocation. `rt2` puts that header in a slab slot and drops the reference count: the waker is an index and a generation.
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.
+
+## Checks that are not in `local-checks.sh`
+
+- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
+- The sockets and the timers under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo +nightly test --features rt2 --target <host triple> --test rt2_net --test rt2_timer`. Leak detection is off because some tests keep sockets on purpose.
+
+A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first.
