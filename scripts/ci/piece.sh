@@ -62,13 +62,13 @@ c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
 c-asan  need  tests/rt2_net.rs
-c-asan  later tests/rt2_io.rs           the-traits
-c-asan  later src/rt2/hyper_io.rs       the-library-proof
-c-asan  later tests/rt2_ws_lib.rs       the-library-proof
-c-asan  later tests/rt2_http_lib.rs     the-library-proof
-c-asan  later tests/rt2_soak_local.rs   the-library-proof
-c-asan  later tests/rt2_channels.rs     the-library-proof
-c-asan  later tests/rt2_deadline.rs     the-library-proof
+c-asan  need  tests/rt2_io.rs
+c-asan  need  src/rt2/hyper_io.rs
+c-asan  need  tests/rt2_ws_lib.rs
+c-asan  need  tests/rt2_http_lib.rs
+c-asan  need  tests/rt2_soak_local.rs
+c-asan  need  tests/rt2_channels.rs
+c-asan  need  tests/rt2_deadline.rs
 d       later tests/rt2_program.rs      PR-161
 d-miri  later tests/rt2_program.rs      PR-161 channel
 e       later src/rt2/ws.rs             PR-161
@@ -76,28 +76,28 @@ e       later tests/rt2_ws.rs           PR-161
 f       later src/rt2/feeds/mod.rs      PR-163
 f       later src/rt2/feeds/kraken.rs   PR-163
 f       later tests/rt2_feeds.rs        PR-163
-g       later src/t2o.rs                PR-164
-g       later tests/t2o_cli.rs          PR-164
+g       need  src/t2o.rs
+g       need  tests/t2o_cli.rs
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
-i       later tests/rt2_io.rs           the-traits
-i       later tests/rt2_net.rs          the-traits
-i       later src/rt2/hyper_io.rs       the-library-proof
-i       later tests/rt2_ws_lib.rs       the-library-proof
-i       later tests/rt2_http_lib.rs     the-library-proof
-i       later tests/rt2_soak_local.rs   the-library-proof
-i       later tests/rt2_soak_heap.rs    the-library-proof
-i       later tests/rt2_channels.rs     the-library-proof
-i       later tests/rt2_deadline.rs     the-library-proof
-i       later docs/rt2-guide.md         the-library-proof
-live    later tests/rt2_live.rs         the-library-proof
+i       need  tests/rt2_io.rs
+i       need  tests/rt2_net.rs
+i       need  src/rt2/hyper_io.rs
+i       need  tests/rt2_ws_lib.rs
+i       need  tests/rt2_http_lib.rs
+i       need  tests/rt2_soak_local.rs
+i       need  tests/rt2_soak_heap.rs
+i       need  tests/rt2_channels.rs
+i       need  tests/rt2_deadline.rs
+i       need  docs/rt2-guide.md
+live    need  tests/rt2_live.rs
 live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
 lint    need  feature:mini-knob
 lint    need  feature:mimalloc
-lint    later feature:rt2-io            the-traits
-lint    later feature:rt2-hyper         the-library-proof
+lint    need  feature:rt2-io
+lint    need  feature:rt2-hyper
 lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
 python  need  requirements-dev.txt
@@ -282,8 +282,8 @@ if libc.syscall(425, 1, ctypes.create_string_buffer(120)) < 0:  # io_uring_setup
     die "this host has no io_uring ($err)"
   fi
   # not `tests`: without the feature the test files of rt2 are empty targets, so "running 0 tests" is right here.
-  # 331 passed on 2026-12-24; fewer than 325 means that a part of the suite no longer runs. Raise it as the suite grows.
-  suite 325 cargo test --release --locked --no-fail-fast -- "${skips[@]}"
+  # 347 passed on 2026-12-24; fewer than 341 means that a part of the suite no longer runs. Raise it as the suite grows.
+  suite 341 cargo test --release --locked --no-fail-fast -- "${skips[@]}"
 }
 
 piece_timing() {
