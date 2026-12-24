@@ -129,18 +129,42 @@ fn register(ep: RawFd, source: &mut Source, index: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Repeat `step` until it returns false. If a foreign waker panics in one step, the other steps are still made before
-/// the panic goes on: an edge or a waker that is dropped here would leave its task waiting for good.
-#[inline]
-fn to_the_end(step: impl FnMut() -> bool) {
-    struct Rest<F: FnMut() -> bool>(F);
-    impl<F: FnMut() -> bool> Drop for Rest<F> {
-        fn drop(&mut self) {
-            while std::thread::panicking() && catch_unwind(AssertUnwindSafe(&mut self.0)).unwrap_or(true) {}
+/// Wake what is left of a batch when a foreign waker panicked in the middle of it, before the panic goes on: a waker or
+/// an edge that is dropped here would leave its task waiting for good.
+#[cold]
+fn wake_all(wakers: impl Iterator<Item = Waker>) {
+    for w in wakers {
+        let _ = catch_unwind(AssertUnwindSafe(|| w.wake()));
+    }
+}
+
+/// Wakers that are being woken one after the other.
+struct Wakers<'a>(std::vec::Drain<'a, Waker>);
+
+impl Drop for Wakers<'_> {
+    fn drop(&mut self) {
+        if self.0.len() > 0 {
+            wake_all(&mut self.0);
         }
     }
-    let mut rest = Rest(step);
-    while (rest.0)() {}
+}
+
+/// What an `epoll_wait` returned and is not recorded yet, and the writer of a socket whose reader is woken first.
+#[cfg(target_os = "linux")]
+struct Events<'a> {
+    io: &'a Io,
+    left: &'a [libc::epoll_event],
+    writer: Option<Waker>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Events<'_> {
+    fn drop(&mut self) {
+        if !self.left.is_empty() || self.writer.is_some() {
+            let (io, left) = (self.io, self.left);
+            wake_all(self.writer.take().into_iter().chain(left.iter().flat_map(|ev| io.on_ready(ev.u64, ev.events).into_iter().flatten())));
+        }
+    }
 }
 
 impl Io {
@@ -244,8 +268,10 @@ impl Io {
         }
         self.waiting.set(0);
         {
-            let mut rest = wakers.drain(..);
-            to_the_end(|| rest.next().map(Waker::wake).is_some());
+            let mut batch = Wakers(wakers.drain(..));
+            for w in batch.0.by_ref() {
+                w.wake();
+            }
         }
         self.scratch.set(wakers);
     }
@@ -280,31 +306,26 @@ impl Io {
             assert!(e.kind() == io::ErrorKind::Interrupted, "rt2: epoll_wait: {e}");
             return seen;
         }
-        let mut evs = evs.iter().take(usize::try_from(n).expect("epoll_wait count"));
-        // The writer of a socket whose reader is woken first.
-        let mut second: Option<Waker> = None;
-        to_the_end(|| {
-            if let Some(w) = second.take() {
-                w.wake();
-                return true;
-            }
-            let Some(ev) = evs.next() else { return false };
+        let mut batch = Events { io: self, left: &evs[..usize::try_from(n).expect("epoll_wait count")], writer: None };
+        while let Some((ev, left)) = batch.left.split_first() {
+            batch.left = left;
             match ev.u64 {
                 TOKEN_WAKE => seen.woke = true,
                 TOKEN_TIMER => seen.timer = true,
                 token => {
                     let [reader, writer] = self.on_ready(token, ev.events);
                     seen.woke |= reader.is_some() || writer.is_some();
+                    batch.writer = writer;
                     if let Some(w) = reader {
-                        second = writer;
                         w.wake();
-                    } else if let Some(w) = writer {
+                    }
+                    if let Some(w) = batch.writer.take() {
                         w.wake();
                     }
                 }
             }
-            true
-        });
+        }
+        drop(batch);
         seen
     }
 
