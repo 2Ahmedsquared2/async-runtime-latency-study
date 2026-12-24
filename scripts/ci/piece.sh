@@ -44,7 +44,7 @@ a       need  src/rt2/task.rs
 a       need  tests/rt2.rs
 a       need  tests/rt2_owner_restore.rs
 a       need  tests/rt2_panic_hook.rs
-a       later tests/rt2_spawn.rs        PR-156
+a       need  tests/rt2_spawn.rs
 a       later tests/rt2_drop_panic.rs   the-drop-panic-fix
 a-miri  need  src/rt2/mod.rs
 a-miri  need  src/rt2/task.rs
@@ -52,12 +52,12 @@ a-miri  need  src/rt2/timer.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
-a-miri  later tests/rt2_spawn.rs        PR-156
+a-miri  need  tests/rt2_spawn.rs
 b       need  src/rt2/timer.rs
 b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
-b-asan  later tests/rt2_spawn.rs        PR-156
+b-asan  need  tests/rt2_spawn.rs
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
