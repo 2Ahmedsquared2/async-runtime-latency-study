@@ -110,6 +110,14 @@ def test_a_name_of_a_target_the_piece_does_not_build_is_no_matter(tmp_path):
     assert rc == 0, out
 
 
+def test_doc_tests_build_no_listed_test(tmp_path):
+    rc, out = check(tmp_path, i="+ cargo test --release --locked --features x --doc")
+    assert rc == 0, out
+    # after `--` the word is a filter, and the command still builds every target
+    rc, out = check(tmp_path, i="+ cargo test --release --locked -- --doc")
+    assert rc == 1 and "piece i" in out and "slow_clock" in out, out
+
+
 def test_a_skip_that_timing_does_not_run_fails(tmp_path):
     rc, out = check(tmp_path, harness=HARNESS + " --skip quick")
     assert rc == 1 and "harness" in out and "quick" in out, out

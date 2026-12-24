@@ -3,7 +3,7 @@
 #   piece.sh <piece>          run it
 #   piece.sh --list           every piece, one per line
 #   piece.sh --show <piece>   print its commands on this commit, run nothing
-#   piece.sh --table          the files the pieces need: piece, need or later, path, what a later one arrives with
+#   piece.sh --table          the files the pieces need: piece, need or later, path, what a later one arrives with, its own feature
 set -euo pipefail
 unset CDPATH
 cd "$(dirname "$0")/../.."
@@ -15,16 +15,16 @@ PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
 b       |test|rt2     |the timers of rt2
-b-asan  |asan|rt2     |the timers of rt2 under AddressSanitizer
+b-asan  |asan|rt2     |the timers of rt2 and the spawn shortcut under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
-c-asan  |asan|rt2     |the sockets of rt2 under AddressSanitizer
+c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
 d       |test|rt2     |channel, select, timeout, shutdown and host names
 d-miri  |miri|rt2     |the channel under Miri
 e       |test|rt2-net |TLS, WebSocket, HTTPS and reconnect
 f       |test|rt2-net |the example feeds on recorded data
 g       |test|rt2     |tick to order
 h       |test|rt2     |rt2 in the throughput harness
-i       |test|rt2-io  |the standard read and write traits
+i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
 lint    |own |        |clippy with every set of features
 harness |own |        |the Rust suite without rt2: the five runtimes, needs io_uring
@@ -36,7 +36,8 @@ timing  |own |        |the load-sensitive tests of timing-tests.txt, alone; does
 
 # piece, need or later, path, what a later one arrives with, test name filter
 #   need: absent fails the piece. later: absent is left out, and said. Turn a later into a need once it is on main.
-#   src/ files stand for the unit tests in them, tests/ files for a test target, feature: for a line in Cargo.toml.
+#   src/ files stand for the unit tests in them, tests/ files for a test target, docs/ files for the doc tests,
+#   feature: for a line in Cargo.toml.
 TABLE='
 a       need  src/rt2/mod.rs
 a       need  src/rt2/task.rs
@@ -56,10 +57,18 @@ b       need  src/rt2/timer.rs
 b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
+b-asan  later tests/rt2_spawn.rs        PR-156
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
 c-asan  need  tests/rt2_net.rs
+c-asan  later tests/rt2_io.rs           the-traits
+c-asan  later src/rt2/hyper_io.rs       the-library-proof
+c-asan  later tests/rt2_ws_lib.rs       the-library-proof
+c-asan  later tests/rt2_http_lib.rs     the-library-proof
+c-asan  later tests/rt2_soak_local.rs   the-library-proof
+c-asan  later tests/rt2_channels.rs     the-library-proof
+c-asan  later tests/rt2_deadline.rs     the-library-proof
 d       later tests/rt2_program.rs      PR-161
 d-miri  later tests/rt2_program.rs      PR-161 channel
 e       later src/rt2/ws.rs             PR-161
@@ -73,11 +82,20 @@ h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
 i       later tests/rt2_io.rs           the-traits
+i       later tests/rt2_net.rs          the-traits
+i       later src/rt2/hyper_io.rs       the-library-proof
+i       later tests/rt2_ws_lib.rs       the-library-proof
+i       later tests/rt2_http_lib.rs     the-library-proof
+i       later tests/rt2_soak_local.rs   the-library-proof
+i       later tests/rt2_channels.rs     the-library-proof
+i       later tests/rt2_deadline.rs     the-library-proof
+i       later docs/rt2-guide.md         the-library-proof
 live    later tests/rt2_live.rs         the-library-proof
 live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
 lint    need  feature:mini-knob
 lint    later feature:rt2-io            the-traits
+lint    later feature:rt2-hyper         the-library-proof
 lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
 python  need  requirements-dev.txt
@@ -86,6 +104,22 @@ shell   need  requirements-dev.txt
 secrets need  .gitleaks.toml
 secrets need  scripts/check_no_addresses.py
 timing  need  scripts/ci/timing-tests.txt
+'
+
+# piece, path, feature: rows that are built with another feature than their piece. Without that feature the row is not here.
+WITH='
+c-asan tests/rt2_io.rs         rt2-io
+c-asan tests/rt2_ws_lib.rs     rt2-io
+c-asan src/rt2/hyper_io.rs     rt2-hyper
+c-asan tests/rt2_http_lib.rs   rt2-hyper
+c-asan tests/rt2_soak_local.rs rt2-hyper
+i      tests/rt2_net.rs        rt2-io
+i      tests/rt2_channels.rs   rt2
+i      tests/rt2_deadline.rs   rt2
+i      src/rt2/hyper_io.rs     rt2-hyper
+i      tests/rt2_http_lib.rs   rt2-hyper
+i      tests/rt2_soak_local.rs rt2-hyper
+i      docs/rt2-guide.md       rt2-hyper
 '
 
 # gitleaks release archives, from gitleaks_8.30.1_checksums.txt of the same release
@@ -102,12 +136,14 @@ present() {
     *) [ -e "$1" ] ;;
   esac
 }
+with() { awk -v p="$1" -v f="$2" '$1 == p && $2 == f {print $3}' <<<"$WITH"; } # <piece> <path>: its own feature, or nothing
+here() { local w; w="$(with "$piece" "$1")"; present "$1" && { [ -z "$w" ] || present "feature:$w"; }; } # a row of this piece
 die() { echo "piece $piece: $*" >&2; exit 1; }
 
 show=""
 case "${1-}" in
   --list) pieces; exit 0 ;;
-  --table) awk 'NF {print $1, $2, $3, $4}' <<<"$TABLE"; exit 0 ;;
+  --table) while read -r a b c d _; do [ -z "$a" ] || echo "$a $b $c $d $(with "$a" "$c")"; done <<<"$TABLE"; exit 0 ;;
   --show) show=1; shift ;;
 esac
 piece="${1-}"
@@ -128,9 +164,9 @@ esac
 # ---- what of the piece is on this commit ----
 gone=0 found=0
 while read -r _ kind path _; do
-  if present "$path"; then found=$((found + 1))
+  if here "$path"; then found=$((found + 1))
   elif [ "$kind" = need ]; then echo "piece $piece: missing: $path"; gone=1
-  else echo "not on this commit: $path"; fi
+  else w="$(with "$piece" "$path")"; echo "not on this commit: $path${w:+ with $w}"; fi
 done < <(rows "$piece")
 [ "$gone" -eq 0 ] || exit 1
 if [ "$found" -eq 0 ]; then echo "piece $piece: not on this commit"; exit 0; fi
@@ -181,10 +217,12 @@ results_unchanged() {
 # ---- pieces a to i ----
 # src/rt2/net.rs -> rt2::net, src/rt2/mod.rs -> rt2::tests (its own tests, not those of its children)
 module() { local m="${1#src/}"; m="${m%.rs}"; m="${m%/mod}$([ "${m##*/}" = mod ] && echo /tests || true)"; echo "${m//\//::}"; }
-cargo_piece() { # <cargo command up to the target>...
-  local path filter target
+cargo_piece() { # <cargo command that ends in its features>...
+  local path filter target feature
   while read -r _ _ path _ filter; do
-    present "$path" || continue
+    here "$path" || continue
+    feature="$(with "$piece" "$path")"
+    set -- "${@:1:$#-1}" "${feature:-$features}"
     case "$path" in
       src/*)
         if grep -q '#\[test\]' "$path"; then tests 1 "$@" --lib -- "$(module "$path")"; else [ -n "$again" ] || echo "no unit tests in $path"; fi ;;
@@ -192,6 +230,7 @@ cargo_piece() { # <cargo command up to the target>...
         target="${path#tests/}"
         # shellcheck disable=SC2086  # the filter is a list of words
         tests 1 "$@" --test "${target%.rs}" ${filter:+-- $filter} ;;
+      docs/*) tests 1 "$@" --doc ;;
     esac
   done < <(rows "$piece")
 }
@@ -314,13 +353,13 @@ case "$how" in
       cargo_piece env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=$on CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=$on cargo test --release --locked --features "$features"
       again=1
     done ;;
-  miri) nightly; cargo_piece env MIRIFLAGS=-Zmiri-disable-isolation cargo "+$toolchain" miri test --locked --features "$features" --no-fail-fast ;;
+  miri) nightly; cargo_piece env MIRIFLAGS=-Zmiri-disable-isolation cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features" ;;
   asan)
     nightly
     host="<host>"
     # Tests keep sockets on purpose (leaks). The second option moves locals off the real stack, whose depth rt2 measures: docs/rt2.md.
     [ -n "$show" ] || host="$(rustc -vV | sed -n 's/^host: //p')"
-    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo "+$toolchain" test --locked --features "$features" --target "$host" --no-fail-fast ;;
+    cargo_piece env RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo "+$toolchain" test --locked --target "$host" --no-fail-fast --features "$features" ;;
   own) "piece_${piece//-/_}" ;;
 esac
 [ "$commands" -gt 0 ] || failed "its files are here and no command came of them"
