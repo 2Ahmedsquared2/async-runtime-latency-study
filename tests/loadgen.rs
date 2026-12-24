@@ -261,7 +261,7 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
 #[test]
 fn a_burst_window_gives_one_lag_sample_near_its_start() {
     // The rule of the check above with four times the room: 500 requests per 20 ms window, where the slowest
-    // machine measured needed 10 ms to write them. It has no limit on the single worst window. A sender that
+    // machine measured needed at most 10 ms to write them. It has no limit on the single worst window. A sender that
     // judged every request would give 25,000 samples; one that judged the last would show a whole window's writes.
     let mut c = cfg(25_000, 1000);
     c.conns = 1;
