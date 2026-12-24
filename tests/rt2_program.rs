@@ -235,6 +235,9 @@ fn shutdown_from_another_thread_ends_every_waiter() {
                 })
             })
             .collect();
+        // This one has no timer that polls it again by chance: only the signal can wake it.
+        let only = stop.clone();
+        let only = rt2::spawn(async move { only.wait().await });
         let from = stop.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(20 * MS);
@@ -243,6 +246,7 @@ fn shutdown_from_another_thread_ends_every_waiter() {
         });
         assert!(!stop.is_triggered());
         let done = timeout(LONG, join_all(tasks)).await.expect("a task did not stop");
+        timeout(LONG, only).await.expect("the signal did not wake a task that only waits");
         assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), [0, 1, 2]);
         assert!(done.iter().all(|d| d.1 > 0));
         // Later waiters see it at once.
@@ -258,7 +262,10 @@ fn a_signal_triggers_the_shutdown() {
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
         let stop = Shutdown::on_signals().unwrap();
         println!("ready");
-        let r = Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(timeout(Duration::from_secs(20), stop.wait()));
+        let r = Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+            // A task of its own, because `timeout` looks at its future once more at the end.
+            timeout(LONG, rt2::spawn(async move { stop.wait().await })).await
+        });
         println!("{}", if r.is_ok() { "clean end" } else { "no signal" });
         std::process::exit(0);
     }

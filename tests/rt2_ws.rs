@@ -5,12 +5,13 @@
 mod mock;
 
 use async_runtime_latency::rt2::http::{self, Limits, Url};
-use async_runtime_latency::rt2::tls::TlsConfig;
+use async_runtime_latency::rt2::tls::{Conn, TlsConfig, TlsStream};
 use async_runtime_latency::rt2::ws::{Config as WsConfig, Error, Message, Reconnector, WebSocket};
-use async_runtime_latency::rt2::{sleep, timeout, Backoff, Config, Idle, Runtime};
+use async_runtime_latency::rt2::{sleep, timeout, Backoff, Config, Idle, Runtime, TcpStream};
 use mock::{accept_ws, certs, frame, read_frame, read_request, serve, serve_tls, text, upgrade};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io::{ErrorKind, Read, Write};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const MS: Duration = Duration::from_millis(1);
@@ -333,26 +334,36 @@ fn a_peer_that_does_not_read_cannot_make_the_queue_grow() {
 }
 
 #[test]
-fn a_slow_reader_over_tls_still_gets_the_last_byte() {
-    // More than the kernel's buffers hold, so that encrypted records have to wait in the stream.
-    const SIZE: usize = 12 << 20;
+fn a_tls_flush_ends_only_when_the_kernel_has_everything() {
     on_each(|| async {
-        let port = serve_tls(&certs().good, 1, |_, mut s| {
-            accept_ws(&mut s);
-            std::thread::sleep(50 * MS);
-            let (first, payload) = read_frame(&mut s).unwrap();
-            assert!(first == 0x82 && payload.len() == SIZE && payload.iter().enumerate().all(|(i, b)| *b == i.to_le_bytes()[0]));
-            s.write_all(&text("all of it")).unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<usize>();
+        let (tell, got) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let port = serve_tls(&certs().good, 1, move |_, mut s| {
+            // Read nothing until the client's side is full.
+            s.write_all(b"!").unwrap();
             s.flush().unwrap();
-            assert_eq!(read_frame(&mut s), Some((0x88, vec![3, 0xe8])));
+            let size = wait.lock().unwrap().recv().unwrap();
+            let mut all = vec![0; size];
+            tell.send(s.read_exact(&mut all).is_ok() && all.iter().all(|b| *b == 7)).unwrap();
         });
-        let config = WsConfig { max_backlog: SIZE, ..WsConfig::default() };
-        let mut ws = WebSocket::connect(&format!("wss://localhost:{port}/"), &tls(), config).await.unwrap();
-        let data: Vec<u8> = (0..SIZE).map(|i| i.to_le_bytes()[0]).collect();
-        ws.queue_binary(&data).unwrap();
-        ws.flush().await.unwrap();
-        assert_eq!(timeout(Duration::from_secs(20), ws.next()).await.expect("the server waits for the rest").unwrap(), Message::Text("all of it"));
-        let _ = ws.close(1000, 100 * MS).await;
+        let tcp = TcpStream::connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        let mut conn = Conn::Tls(Box::new(TlsStream::connect(tcp, "localhost", &tls()).await.unwrap()));
+        let mut one = [0];
+        assert_eq!(poll_fn(|cx| conn.poll_read(cx, &mut one)).await.unwrap(), 1);
+        // Write until no more is accepted: now encrypted records wait in the stream.
+        let mut size = 0;
+        poll_fn(|cx| {
+            while let Poll::Ready(n) = conn.poll_write(cx, &[7; 16 * 1024]) {
+                size += n.unwrap();
+            }
+            Poll::Ready(())
+        })
+        .await;
+        go.send(size).unwrap();
+        timeout(Duration::from_secs(20), poll_fn(|cx| conn.poll_flush(cx))).await.expect("flush hangs").unwrap();
+        // The loop stands still from here on, so nothing can be sent later.
+        assert_eq!(got.recv_timeout(Duration::from_secs(5)), Ok(true), "flush ended too early");
     });
 }
 
