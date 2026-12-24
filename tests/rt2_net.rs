@@ -516,3 +516,33 @@ fn a_waker_that_panics_does_not_take_the_other_wakes_with_it() {
         });
     }
 }
+
+/// While it has unread input in hand a batching stream only copies its writes, so nothing in them makes the task wait.
+#[test]
+fn a_task_that_holds_all_its_writes_back_lets_the_others_run() {
+    for (name, cfg) in batching_modes() {
+        println!("mode: {name}");
+        with_timeout(20, move || {
+            Runtime::with_config(cfg).block_on(async {
+                let (mut client, mut server) = pair().await;
+                client.write_all(b"ab").await.unwrap();
+                rt2::sleep(Duration::from_millis(2)).await;
+                server.read_exact(&mut [0u8; 1]).await.unwrap();
+                assert_eq!(server.buffered(), 1);
+                let turns = Rc::new(Cell::new(0u32));
+                let t = turns.clone();
+                let other = rt2::spawn(async move {
+                    loop {
+                        t.set(t.get() + 1);
+                        rt2::yield_now().await;
+                    }
+                });
+                for _ in 0..60_000 {
+                    server.write_all(b"x").await.unwrap();
+                }
+                assert!(turns.get() >= 100, "the other task ran {} times during 60,000 writes", turns.get());
+                drop(other);
+            });
+        });
+    }
+}
