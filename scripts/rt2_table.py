@@ -10,18 +10,18 @@ is not in it. In the other workloads the harness's own helper threads are, for e
 table (A22, point 3), and VERDICTS.md gives its pairs no verdict there."""
 import csv, os, re, statistics, sys
 
-from round2_verdict import LAG, no_result, number, raw
+from round2_verdict import A22_READING, LAG, a22_pinned, explicit, no_result, number, raw
 
 
 def trials(path):
-    """[(name, who keeps a core awake)] in the order of the file."""
+    """([(name, who keeps a core awake)] in the order of the file, its pairs)."""
     with open(path) as f:
         lines = [l.strip() for l in f]
     said = dict(l[len("# awake: "):].split("|", 1) for l in lines if l.startswith("# awake: "))
     names = [l.split("|")[0] for l in lines if l and not l.startswith("#")]
     if silent := [n for n in names if n not in said]:
         sys.exit(f"error: {path}: no awake line for {', '.join(silent)}")
-    return [(n, said[n]) for n in names]
+    return [(n, said[n]) for n in names], explicit(lines)
 
 
 def median(xs, form):
@@ -37,7 +37,7 @@ def main(a):
     if "--trials" not in a or a[-1] == "--trials":
         sys.exit(__doc__)
     i = a.index("--trials")
-    names, cells = trials(a[i + 1]), {}
+    (names, pairs), cells = trials(a[i + 1]), {}
     for path in a[:i] + a[i + 2:]:
         host = re.search(r"/(host-\d+)/", os.path.abspath(path))
         with open(path, newline="") as f:
@@ -48,6 +48,9 @@ def main(a):
                     (float(r["p50_ns"]) / 1e3, float(r["p99_ns"]) / 1e3, float(r["p999_ns"]) / 1e3 if int(r["count"]) >= 100_000 else None,
                      None if cpu is None else cpu / 1e3 / float(r["measure_s"]), None if slept is None or not ops else slept / ops, late))
     print("# A22: every trial, who keeps a core awake, and its CPU time\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
+    for note in (A22_READING["t2o"] if any(wl.startswith("t2o-") for _, _, wl in cells) else "", a22_pinned(pairs)):
+        if note:
+            print(note + "\n")
     for (host, label, wl), by in sorted(cells.items()):
         print(f"## {host}, {label}, {wl}\n\n| trial | who keeps a core awake | runs | p50, us | p99, us | p99.9, us | cores used | sleeps per operation | sent late, us |\n|---|---|---|---|---|---|---|---|---|")
         for name, who in names:

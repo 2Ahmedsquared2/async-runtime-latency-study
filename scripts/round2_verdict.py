@@ -238,6 +238,35 @@ LAG, LATE_NS = "t2o_send_lag_p99_ns", 10_000
 A22_LATE = (" NO RESULT = the exchange sent the ticks of a trial of the pair late: the median over its runs of the p99 lateness is above 10 us, or a run did not record it (point 3). "
             "Such a pair has no verdict there and is not ranked; when the trial belongs to an A/A twin there is no floor, and no pair is ranked there.")
 
+# A22 point 5, the addition of 2026-12-24. rt2 reads all that waits on a socket with one call and the five others read one message per call, so where
+# messages wait a lead of rt2 can be its read buffer. Per stage: the trial without read_ahead that has to be ranked too before a trial of rt2 counts as ahead
+# of another runtime; None: there is no such trial, so it never counts. tput_verdict.py and rt2_table.py use the same functions.
+VOUCHER = {"t2o": {"rt2-base": "rt2-noahead", "rt2-park": "rt2-park-noahead"}, "tput": {"rt2-base": "rt2-noahead", "rt2-park": None}}
+RULED = {"t2o-steady": "t2o", "t2o-burst": "t2o", "echo64r": "tput", "echo4kr": "tput"}   # the workloads with the rule, and their stage
+_READING = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); tokio, smol, glommio, monoio and compio read one message "
+            "per call in this harness. rt2-noahead is rt2-base without read_ahead")
+A22_READING = {"t2o": _READING + ", and rt2-park-noahead is rt2-park without it.", "tput": _READING + ". This stage has no parked rt2 without it."}
+_RULE = " So a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
+A22_RULE = {"t2o": _RULE + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5).", "tput": _RULE + "rt2-park is never called ahead of another runtime here (A22, point 5)."}
+
+def ruled(a, b, workload):
+    """True when a lead of a over b in that workload does not count by itself."""
+    return workload in RULED and a in VOUCHER[RULED[workload]] and not b.startswith("rt2-")
+
+def held_back(a, b, workload, ranked, undecided):
+    """Why a lead of a over b does not count, "" when it does. ranked: the trial that vouches for a is ranked over b by the rule of the stage.
+    undecided: why that is not known, one text a host."""
+    twin = VOUCHER[RULED[workload]][a]
+    if not twin: return f"not ahead: the lead over {b} may be the read buffer, because {a} reads ahead and this stage has no parked rt2 without it"
+    if undecided: return f"not ahead: the read buffer cannot be ruled out, because {twin} over {b} is not decided: {'; '.join(undecided)}"
+    return "" if ranked else f"not ahead: the lead is the read buffer, because {twin} is not ranked over {b}"
+
+def a22_pinned(pairs):
+    """The line about the pin, "" when no trial of rt2 is paired with a default of the five. Not for throughput, where every server is on core 3."""
+    names = list(dict.fromkeys(a for a, b in pairs if a.startswith("rt2-") and b.endswith("-base") and not b.startswith("rt2-")))
+    if not names: return ""
+    return f"Pinning: {' and '.join(names)} {'are' if len(names) > 1 else 'is'} pinned to core 3; the five defaults (-base) are not pinned."
+
 def raw(index, row):
     """The raw record of one run, or {} when it cannot be read."""
     try:
@@ -323,7 +352,17 @@ def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts, sent):
                 bad = [x for x in out if out[x]["cells"][k][2] == "A/A failed"]
                 out[h]["hosts"][k] = f"A/A failed on {len(bad)} of {len(out)} host(s)" if bad else "no rank" if any(r["key"] == k and r["verdict"].startswith("NO RESULT") for x in out for r in out[x]["res"]) else "A/A stable"
             else: out[h]["hosts"][k] = a7_hosts([(next(r["verdict"] for r in out[x]["res"] if r["key"] == k), out[x]["cells"][k][2]) for x in out], whole, nhosts)
+    if A7_TWIN["one"] == "rt2":
+        for h in out: a22_hold_back(out, out[h]["hosts"])
     return out
+
+def a22_hold_back(out, reading):
+    """Take the rank from every pair in reading, {key: reading over all hosts}, whose lead the trial without read_ahead does not have too."""
+    for (lb, a, b, w), says in reading.items():
+        if says != "ranked BETTER" or not ruled(a, b, w): continue
+        k = (lb, VOUCHER[RULED[w]][a], b, w); undecided = [] if k in reading else ["the pair is not in the trials file"]
+        undecided += [f"{h or 'this host'} {r['verdict']}" for h in out for r in out[h]["res"] if r["key"] == k and (r["ratio"] is None or r["p_holm"] is None)]
+        reading[lb, a, b, w] = held_back(a, b, w, reading.get(k) == says, undecided) or says
 
 def report(runs, labels, act, nr, wls, pairs=False, a7=None):
     """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None."""
@@ -332,7 +371,11 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None):
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |" + (" floor | beyond | tie | hosts |" if a7 else ""),
          "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if a7 else "")]
-    if a7: L[4:4] = [A22_HEAD + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
+    if a7:
+        L[4:4] = [A22_HEAD + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
+        if A7_TWIN["one"] == "rt2":
+            notes = (A22_READING["t2o"] + A22_RULE["t2o"] if any(w.startswith("t2o-") for w in wls) else "", a22_pinned(act))
+            L[6:6] = [x for note in notes if note for x in (note, "")]
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
     for r in (a7["res"] if a7 else verdicts(fam)):
         lb, kn, bs, w = r["key"]

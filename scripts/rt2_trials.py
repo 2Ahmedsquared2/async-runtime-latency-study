@@ -10,13 +10,15 @@ setup without this part is called smol-pin."""
 import os, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+# rt2-base and rt2-park, reading one message per call as the five others do (A22, point 5)
+NOAHEAD = {"rt2-noahead": ["rt2", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'], "rt2-park-noahead": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}']}
 BIN = "target/release/async-runtime-latency"
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
 EXCHANGE_CPU = 2   # not CPU 3, where the pinned trials run, and not the core that the host keeps for itself
 NEVER = "never: sleeps when it has nothing to do"
 TASK = "always: a task of the harness that never lets the thread sleep"
 SELF = "always: the runtime itself, its default"
-AWAKE = {"tokio-awake": TASK, "smol-awake": TASK, "compio-awake": TASK, "rt2-base": SELF, "rt2-aa": SELF, "rt2-twin": SELF,
+AWAKE = {"tokio-awake": TASK, "smol-awake": TASK, "compio-awake": TASK, "rt2-base": SELF, "rt2-aa": SELF, "rt2-twin": SELF, "rt2-noahead": SELF,
          "glommio-awake": "always: the runtime itself, a setting (it spins for 1 s before it sleeps)",
          "glommio-final": "at times: the runtime itself, 7 us before it sleeps", "busypoll": "always: a plain loop, no runtime"}
 
@@ -40,18 +42,21 @@ def host_trials(stage):
           "compio-awake": ["compio-knob", m["compio-final"][1][:-1] + ',"spinner_us":"forever"}'],
           "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
           "busypoll": ["busypoll", 'ARL_KNOBS={"pin_core":3}']}
-    m["rt2-aa"] = m["rt2-base"]
+    m |= {"rt2-aa": m["rt2-base"], **NOAHEAD}
     order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", "smol-pin", "smol-awake", "glommio-base", "glommio-final",
-             "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-park", "busypoll")
+             "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead", "busypoll")
+    out = ("compio-awake",) if stage == "t2o" else tuple(NOAHEAD)
     cpu = f"ARL_T2O_CPU={EXCHANGE_CPU}" if stage == "t2o" else ""
-    return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order if (t, stage) != ("compio-awake", "t2o")]
+    return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order if t not in out]
 
 
 def host_pairs(stage):
     tuned = [f"{r}-final" if r != "smol" else "smol-pin" for r in FIVE]
     awake = [f"{r}-awake" for r in ("tokio", "smol", "glommio", "compio") if (r, stage) != ("compio", "t2o")]
-    return ([("rt2-base", x) for x in (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))]
-            + [("rt2-park", x) for x in ("tokio-worker", *tuned, "rt2-base")])
+    others = (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))
+    asleep = ("tokio-worker", *tuned)
+    pairs = [("rt2-base", x) for x in others] + [("rt2-park", x) for x in (*asleep, "rt2-base")]
+    return pairs + ([("rt2-noahead", x) for x in others] + [("rt2-park-noahead", x) for x in asleep] if stage == "t2o" else [])
 
 
 def tput_trials():
@@ -59,9 +64,9 @@ def tput_trials():
     m |= {"glommio-awake": ["glommio", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}'],
           "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
           "smol-pin": ["smol", m["smol-final"][1].replace(',"nodelay":false', "")]}
-    m["rt2-twin"] = m["rt2-base"]
+    m |= {"rt2-twin": m["rt2-base"], "rt2-noahead": NOAHEAD["rt2-noahead"]}
     order = ("tokio-base", "tokio-twin", "smol-base", "smol-pin", "monoio-base", "monoio-final", "glommio-base", "glommio-final", "glommio-awake",
-             "compio-base", "compio-final", "rt2-base", "rt2-twin", "rt2-park")
+             "compio-base", "compio-final", "rt2-base", "rt2-twin", "rt2-noahead", "rt2-park")
     return [(t, *m[t]) for t in order]
 
 
