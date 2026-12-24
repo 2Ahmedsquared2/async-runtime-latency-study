@@ -150,6 +150,9 @@ It takes about a minute for a host file of T1.
 and in `host-<i>/` the host file `host-<i>.jsonl`, `env.txt`, `status.txt` and `order-tput-*.txt`. The archives, logs, `.state` files and `unpacked/` that `collect` leaves there
 stay out. Never use `git add -f` on them.
 
+That list is what git would accept, not what is committed. The host files are too large for git: they go into a GitHub release, one for each run (`data-<run id>`), and the run's `NOTE.md` has their checksum
+and the steps to score them again. The rest stays on a public results branch (`results-article-data` for Article 2) and is not merged into `main`.
+
 A throughput report names each host file from its run folder on, and not by its full path. A report that was made before that has the full
 path, with a user name: score the run again, and do not commit the old one.
 

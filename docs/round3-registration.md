@@ -932,6 +932,50 @@ ladder rate while the kernel does merge echoes near the limit and in bursts. In 
 
 Trials, runs, pairs, the rule for a win, the outcomes of A20 point 7 and the money stay as they are.
 
+## Result of A20 and A21 (2026-12-24, scored with the script of 51f38c35, which has both amendments)
+Runs `art2-rtput-1798061132-29923` (`echo64r`) and `art2-rtput-1798061130-29820` (`echo4kr`), two hosts each, 220 of 220 runs a host, 20 a trial. No run was dropped. The reports and the data are on the branch
+`results-article-data`, under `results/throughput/<run id>/`. As registered, the round is exploratory and changes no verdict of T1.
+
+**1. Are echoes merged at steady load (A20, point 6)? Not shown**, for smol, tokio and glommio, on both workloads, at all four ladder rates. With the setting off and on alike there are 2.00 data segments per echo.
+
+**2. Are they merged in bursts (A21)? Shown in bursts**, for all three, on both workloads and both hosts. Data segments per echo at `burst-common`, off / on:
+
+| | `echo64r`, host 0 | host 1 | `echo4kr`, host 0 | host 1 |
+|---|---|---|---|---|
+| smol | 1.164 (1.162 to 1.180) / 1.999 | 1.170 (1.163 to 1.174) / 1.999 | 1.189 (1.177 to 1.194) / 2.000 | 1.188 (1.179 to 1.191) / 2.000 |
+| tokio | 1.185 (1.184 to 1.187) / 1.999 | 1.180 (1.177 to 1.182) / 1.999 | 1.195 (1.192 to 1.200) / 2.000 | 1.194 (1.192 to 1.196) / 2.000 |
+| glommio | 1.172 (1.171 to 1.173) / 1.999 | 1.170 (1.167 to 1.171) / 1.999 | 1.183 (1.181 to 1.185) / 2.000 | 1.183 (1.182 to 1.185) / 2.000 |
+
+**3. The highest rate with p99 at most 1 ms: all three gain**, on both workloads. Ratios with their 95% intervals:
+
+| pair | `echo64r`, host 0 | host 1 | `echo4kr`, host 0 | host 1 | reading |
+|---|---|---|---|---|---|
+| `smol-nagle` over `smol-base` | 2.496 (2.371 to 2.544) | 2.472 (2.369 to 2.583) | 1.548 (1.499 to 1.597) | 1.581 (1.523 to 1.628) | win on both |
+| `tokio-nagle` over `tokio-base` | 2.019 (2.012 to 2.026) | 1.999 (1.984 to 2.006) | 1.527 (1.513 to 1.535) | 1.530 (1.513 to 1.539) | win on both |
+| `glommio-nagle` over `glommio-base` | 2.528 (2.514 to 2.536) | 2.518 (2.489 to 2.585) | 1.733 (1.719 to 1.745) | 1.749 (1.728 to 1.793) | win on both |
+| `smol-pin` over `smol-base` | 0.999 (0.978 to 1.004) | 0.988 (0.978 to 1.002) | 0.984 (0.950 to 1.024) | 1.001 (0.965 to 1.041) | could not tell on both |
+| `smol-final` over `smol-base` | 2.528 (2.385 to 2.576) | 2.545 (2.425 to 2.602) | 1.533 (1.490 to 1.581) | 1.666 (1.578 to 1.690) | win on both |
+| `smol-final` over `smol-nagle` | 1.013 (0.957 to 1.069) | 1.030 (0.970 to 1.077) | 0.991 (0.974 to 1.003) | 1.053 (1.003 to 1.066) | could not tell on both |
+| `smol-final` over `smol-pin` | 2.531 (2.405 to 2.579) | 2.577 (2.457 to 2.619) | 1.558 (1.501 to 1.590) | 1.664 (1.572 to 1.693) | win on both |
+| `smol-nagle` over `tokio-nagle` | 1.137 (1.086 to 1.159) | 1.148 (1.100 to 1.198) | 0.950 (0.939 to 0.964) | 0.948 (0.939 to 0.975) | small win on `echo64r`; could not tell on `echo4kr` |
+| `smol-nagle` over `glommio-nagle` | 0.898 (0.858 to 0.916) | 0.899 (0.851 to 0.935) | 0.840 (0.829 to 0.854) | 0.833 (0.813 to 0.857) | small win for glommio on both |
+| `tokio-nagle` over `glommio-nagle` | 0.790 (0.787 to 0.795) | 0.783 (0.762 to 0.792) | 0.884 (0.877 to 0.891) | 0.879 (0.859 to 0.890) | win for glommio on `echo64r`, small win on `echo4kr` |
+
+Floor used, host 0 and host 1: 1.018 and 1.022 on `echo64r`, 1.049 and 1.043 on `echo4kr`.
+
+**4. The cost.** At `burst-common` p99 is HIGHER for every trial with the setting off, against its base: 10.26 to 10.38 ms against 3.6 to 4.05 ms, over all three runtimes, both workloads and both hosts.
+
+The 10 ms is the spacing of the groups (A20 point 5), not time the server works. With the setting off, part of the replies of a group is held until the next request on its connection,
+which comes with the next group; the server works for 1.6 to about 4 ms on a group and is idle until the next one. After the last group of a step the held replies took 46 to 48 ms (p99.9 in the report).
+So the figure follows the client's spacing and is not a fixed cost of the setting. Read from timing and segment counts; no packet capture was taken. (Added 2026-12-24, after the audit of Article 2.)
+
+**What may be said, by A20 point 7 and A21 point 4:**
+- The setting raises throughput for each of the three runtimes tested. T1's gain is then no sign that smol is the faster runtime: it comes with the setting, and tokio and glommio gain from it too.
+  The pin has no part in it that this round could show. monoio and compio were not tested.
+- Merging shows only in bursts, and the printed figures fall near the limit: at 90% of its own maximum, 1.22 to 1.60 for smol and 1.23 to 1.47 for glommio on the two workloads, and 1.40 for tokio on `echo64r`.
+  So the gain in the highest rate can come from merging, but equal steady loads below the limit do not show it.
+- One figure does not fit: `tokio-nagle` on `echo4kr` still has 2.00 at 90% of its maximum, although it gains 1.53 times. The figures at 90% have no registered reading, and this one is not explained here.
+
 ## Amendment A23: throughput of settings from the latency rounds (2026-12-23, written after T1 was read, while the runs of A20 were going on and unread, before any run of this round)
 Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed asked for latency and throughput to be shown for every round, and has not reviewed this page. A22 is left free for another part of the study.
 
@@ -987,3 +1031,108 @@ no rule, whatever it shows. Its figures are compared only inside this round.
    $50, and $300 for the whole article.
 8. **Commit.** The code has its own reviewed pull request: the stage, the trials file, the pairs, and tests that the settings arrive. The servers, the generator and the search do not change. The launched commit is tagged
    `launch/tput-rounds` and compared with `main`, as in A19. It is launched after the hosts of A20 have ended.
+
+## Amendment A22: rt2 beside the five runtimes, asleep and awake, and tick to order (2026-12-23, written before any run of it on a benchmark host)
+Chosen by the agent that builds `rt2` and the coordinating agent on 2026-12-23. Ahmed asked for `rt2` to be shown beside the other five in latency and throughput, and has not reviewed this page.
+
+**What `rt2` is, and why it needs its own round.** `rt2` is this study's own runtime: one thread, made for trading programs. By default it never sleeps: it asks the kernel for news again and again
+and so uses its whole core, also when nothing happens. The five others sleep by default. A runtime that never sleeps saves the time of waking up, so `rt2` against the defaults alone would measure mostly that choice. This round therefore has two
+comparisons, and any text that uses one shows the other: **awake against awake**, and **asleep against asleep** (`rt2-park`, which sleeps as the others do).
+`rt2` was written after the results of the other five were known, by the people who run this study, and it does less than they do. Any text that uses the results says so.
+
+**What was seen before this page.** Laptop figures of `rt2` and of the five in the same tests, from a machine that was doing other work. They are no result. They did decide which parts of `rt2` were worked on.
+
+1. **Stages.** Four launches, each with its own floor and its own tests. No figure of one is compared with a figure of another, of the comparison (cmp) or of T1.
+
+| launch | workloads | hosts | passes | trials | runs | limit |
+|---|---|---|---|---|---|---|
+| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 20 | 15 | $16 |
+| `ROUND=rt2 RT2_STAGE=t2o` | `t2o-steady`, `t2o-burst` (point 3) | 3 x c7i.2xlarge | the same two | 19 | 20 | $8 |
+| `ROUND=tput TPUT_STAGE=rt2`, `echo64r` | as in T1, with its curve and ladder | 2 x c7i.4xlarge | one, as T1 | 14 | 20 | $12.50 |
+| the same, `echo4kr` | as in T1 | 2 x c7i.4xlarge | one | 14 | 20 | $12.50 |
+
+   A run measures 10 s after 1 s of warm-up, and `timer1ms` 30 s, as in cmp. cmp had 30 runs; 15 are taken here for cost, and that makes "could not tell" more likely for small gaps.
+2. **Trials.** The defaults (`-base`) and tuned setups (`-final`) of the five are the lines of cmp, and in throughput those of T1, except smol's tuned setup (below). The others:
+
+| trial | what it is | who keeps a core awake |
+|---|---|---|
+| `rt2-base` | `rt2` as it comes, on core 3 as the tuned setups | the runtime, always |
+| `rt2-park` | `rt2` with `idle: park` | nobody |
+| `tokio-worker` | tokio's final, with the measured code on its worker thread and not on the main thread | nobody |
+| `tokio-awake` | the same, and a task that never lets the worker sleep | a task of the harness, always |
+| `smol-pin` | smol's tuned setup without the part that turns TCP_NODELAY off: pinned to core 3 | nobody |
+| `smol-awake`, `compio-awake` | `smol-pin`, compio's tuned setup, each with such a task | a task of the harness, always |
+| `glommio-awake` | pinned, `spin_before_park_us` 1,000,000 | the runtime, a setting of its own |
+| monoio awake | **does not exist**: it has no setting for it, and the harness's task works on it for one timer workload only | |
+| `busypoll` | a plain loop without a runtime, printed as the floor, in no pair | the loop, always |
+| `tokio-aa`, `rt2-aa` (throughput: `-twin`) | a second copy of `tokio-base` and of `rt2-base`, for the noise floor | as their base |
+
+   - **The harness's task is a poor way to keep two of them awake.** A10 measured it on smol: better on `timer1ms`, and worse than smol's own sleeping setup on `spawn`, `wake` and `echo64`. compio looks at its sockets once every 256 turns in its tuned
+     setup, and the task uses up turns: on a laptop it could not keep up with the ticks of point 3, so there is no `compio-awake` in tick to order. A win over one of these trials alone therefore says little, and point 5 does not count it.
+   - `glommio-final` spins for 7 us before it sleeps. It is counted with the sleeping trials, and the tables say "at times".
+   - In throughput the servers of tokio, smol, monoio and compio have no setting that keeps them awake, so `glommio-awake` is the only awake trial beside `rt2`. At its highest rate a server hardly sleeps anyway; the choice shows in the
+     latency at low load, on the curve. `tokio-final` is left out there, because on one core it is `tokio-base` (A13 point 5). There is no null server, to keep the cost down.
+   - **TCP_NODELAY is on in every trial of all four launches**, for the defaults, the tuned setups, the awake trials and `rt2`, on both ends of the connection. A20 showed why this has to be the same for all: in its runs of 2026-12-23,
+     turning the setting off alone gave tokio, smol and glommio 2.0 to 2.5 times the throughput in `echo64r` and 1.5 to 1.7 times in `echo4kr`, with a p99 of about 10 ms in bursts where the defaults had about 4 ms (the 10 ms is the spacing of the bursts: see the result of A20, point 4). Fewer TCP segments were shown in bursts only.
+     A trial with it off beside one with it on would measure the setting and not the runtime.
+     smol's tuned setup of cmp and T1 (`smol-final`) turns it off, so it is not in this round. `smol-pin` stands for it, and the figures of `smol-final` from cmp and T1 are not put beside `rt2`. The four other tuned setups never changed the setting.
+     `scripts/rt2_trials.py` refuses to write a trial with the setting off.
+   - **Not measured: all of them with the setting off.** It would take six more trials in each throughput launch and bring the four limits above $50. So this round says nothing about how `rt2` compares there.
+   - `rt2` reads all that waits on a socket with one call (`read_ahead`, on by default) and answers each message with a write of its own. It does not group replies.
+3. **Tick to order.** A mock exchange inside the test sends 64-byte price ticks over TCP on the same machine; the program reads each tick, updates a small book, and answers about one tick in seven with a 64-byte order on a second connection. The
+   time runs from just before the exchange hands the tick to the kernel until it has read the whole order. The exchange works out every order beforehand and compares every byte, so a lost, wrong or extra order fails the run.
+   - `t2o-steady`: a tick every 100 us. `t2o-burst`: 32 ticks at once every 3.2 ms, the same number a second. The schedule never waits for the program, so a slow program waits in its own figures.
+   - Every runtime gets the same ticks, the same decision code and the same socket options.
+   - The exchange thread never sleeps. It has CPU 2 for itself, and all threads of the program are kept off that CPU, as if the exchange were another machine. The program's pinned trials are on CPU 3. In the ordinary pass unpinned threads may still land on
+     the second half of the exchange's core (CPU 6).
+   - The exchange records how late it sent its ticks. If the median over the runs of its p99 is above 10 us for a trial in one pass on one host, that trial has no result there.
+   - **What it is not:** no real exchange, no encryption, no WebSocket, one feed and one order connection, loopback without a network card. The figure is not what a program would see against an exchange.
+4. **Pairs**, 22 in the latency stage and 21 in tick to order: `rt2-base` over the awake trials, `tokio-worker`, the five tuned setups and the five defaults; `rt2-park` over `tokio-worker`, the five tuned setups and `rt2-base`. In throughput 16: `rt2-base` over
+   `glommio-awake`, the four tuned setups, and the five bases; `rt2-park` over the four tuned setups, `tokio-base` and `rt2-base`. The five others are not compared with each other: cmp and T1 did that.
+5. **Rule for a win.** Latency and tick to order: the test, the margin of 10% and the tie rule of cmp and A7 on p99, Holm over all pairs and workloads of one pass on one host, and "ranked" only when all three hosts agree and the gap is beyond the noise floor. The
+   floor is the larger one of the two A/A pairs of that host, pass and workload. An A/A pair that is itself BETTER or WORSE ranks nothing there. Throughput: the rule of T1 with 20 runs, on both hosts, with the larger of the two twin floors; A14, A17 and A18 hold.
+   **`rt2` is called ahead of a runtime in a test only when it is ranked over every trial of that runtime there that it is paired with**, asleep or awake: `rt2-base` over all of them, `rt2-park` over the tuned setup (for tokio `tokio-worker` too).
+   Otherwise the text names the single pair. p50, p99.9 and CPU time are printed and not tested. In tick to order a run has about 14,000 orders, too few for a p99.9, so none is printed.
+6. **CPU time is part of every result.** Each table names who keeps a core awake and how many cores the trial used. A win of an awake trial over a sleeping one is always written with both CPU figures, and never as "faster" alone.
+7. **What each outcome would mean**, said before the data:
+
+| outcome | what may be said |
+|---|---|
+| `rt2-base` ranked over every trial of a runtime, one of them awake | At the same price, a core that never rests, `rt2` had the lower p99 in that test |
+| `rt2-base` ranked over sleeping trials only | It buys latency with a core. That is a choice any runtime could offer, and not a better runtime |
+| `rt2-park` ranked over a sleeping trial | `rt2` had the lower p99 in that test without spending more on waiting; the CPU figures show whether it is so |
+| `rt2` loses, or ties | It is printed in the same table and the same place as a win would be, with the change that could fix it, if one is known. A fix is a new version and needs a new run |
+| the passes disagree | both are reported, and the ordinary pass is the one a reader without a tuned machine would get |
+
+8. **Money.** The limits are $16, $8 and twice $12.50, **$49 for all four**. The launcher's estimates of the measuring time are $11.42, $4.97 and twice $9.55, $35.49 together, with builds and pauses to be added. A launch that fails is not
+   repeated when that would take the four above $50.
+9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
+   A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these.
+
+## How the article departs from this page (2026-12-24, written after every result was read)
+Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
+
+- **The order of the five runtimes.** The article shows all five in one order per workload (its Figure 12) and words its `wake` result with tokio's defaults against the tuned
+  thread-per-core runtimes, with the numbers of the pinned pass. This page said three things that this does not follow: runtimes are printed in two groups and a pair across the
+  groups is not ranked ("The comparison between runtimes"); a tuned runtime is never ranked against another one's defaults (the same section, and point 4 of 05:55Z); and tokio is
+  not ranked against glommio or compio at `wake` in the pinned pass (point 4 of 05:55Z).
+  - Tested: `tokio-final` against `compio-final`, `glommio-final` and `monoio-final` at `wake`. Each of the three is WORSE than tokio and beyond the floor on all three hosts in
+    both passes. The ratios, in that order: pinned 1.356, 1.431, 1.442 on host 0, 1.425, 1.482, 1.493 on host 1 and 1.343, 1.371, 1.397 on host 2; unpinned 1.411, 1.320, 1.479,
+    then 1.408, 1.337, 1.504, then 1.366, 1.256, 1.469. `tokio-final` against `tokio-base` at `wake` is a tie on all three hosts in both passes.
+  - Not tested: `tokio-base` against another runtime's final. It is not a contrast of `configs/comparison/trials`. In the pinned pass, which the article quotes, the median p99
+    of `tokio-base` is 2.9, 2.9 and 3.2 µs on the three hosts, against 3.9 to 4.1, 4.0 to 4.2 and 4.2 to 4.4 µs for the three finals. In the unpinned pass on host 2 it is 3.6 µs
+    against 4.2 µs for `glommio-final`: about 1.17 from the medians as printed, where the floor is 1.176. So tokio's defaults against tuned glommio would not be beyond the floor
+    on that host in that pass.
+  - Beside the order, the article says which three runtimes are thread per core and that much of tokio's gap at `spawn` and `echo64` is the trip between threads. It does not
+    print the registered note that the two groups "differ in design, not only in speed".
+- **What the article leaves to the reports.** The article is a short telling. The reports are on the branch `results-article-data`.
+  - Floors, p50, p99.9 and the second pass are in the reports and not beside each ratio in the article. From the comparison it gives p99 of the pinned pass, and the unpinned pass only for monoio's timer.
+  - It does not use the words "exploratory", "closed-loop service time" or "small win", and it does not print amendments A2 to A6 or the number of extra candidates per runtime.
+    Of glommio it says that the registered rule had stopped it after round 1 and that the search went on.
+  - Tied neighbours in Figure 12 are drawn in the order of their numbers. The caption says that neighbours within about 10% are a tie.
+  - Of `pin_core 3` on compio and monoio it says that pinning "gave both a small bonus at wake" in the search, where A7 asked for "kept by the search".
+  - It does not say that the A9 rounds were added after the earlier rounds were read. It says in one sentence that round 4 of tokio and smol (A15) came after the comparison.
+  - Its table of tokio on one worker is from round A of A10 (run art2-rnext-1797715736-55138, 10 runs on two hosts), which A16 calls exploratory. The article labels it
+    "Ordinary machine, 10 runs each" and uses it to explain tokio's gap at `spawn` and `echo64`.
+  - It gives smol's throughput gain with two points of its latency curve (p99 at half load and in a burst) and not with the full curve of A17 point 2. Its table says that the
+    first place belongs to the setting.

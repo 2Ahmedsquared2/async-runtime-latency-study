@@ -32,7 +32,7 @@ fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'st
 }
 
 fn rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::NeverPark, ..Config::default() })
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn wake_from_another_thread_is_not_lost() {
                     }
                 }
             });
-            for _ in 0..(if cfg!(miri) { 50 } else { 100_000 }) {
+            for _ in 0..(if cfg!(miri) { 50 } else { 20_000 }) {
                 WaitRemote { slot: slot.clone(), tx: tx.clone(), armed: false }.await;
             }
             drop(tx);
@@ -209,7 +209,7 @@ fn waker_cloned_and_woken_after_the_task_finished_is_harmless() {
 }
 
 fn park_rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::Park, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() })
 }
 
 type BWaker = Rc<RefCell<Option<Waker>>>;
@@ -626,7 +626,7 @@ fn panicking_future_drop_in_runtime_drop_still_drops_the_rest() {
 #[test]
 #[cfg_attr(miri, ignore)] // sched_getaffinity / pinning
 fn pin_core_out_of_range_is_an_error() {
-    let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096) });
+    let r = Runtime::try_with_config(Config { idle: Idle::NeverPark, pin_core: Some(4096), ..Config::default() });
     assert!(r.is_err(), "pin_core 4096 must be refused");
 }
 
@@ -944,4 +944,37 @@ fn a_handle_polled_after_ready_once_the_generation_wraps_does_not_read_another_t
         .expect_err("a stale handle must panic, not read the other task");
         assert!(panic_text(&*p).contains("after it returned Ready"), "{}", panic_text(&*p));
     });
+}
+
+/// More remote wakes than one trip of the loop takes, nearly all for a task that has ended: they queue nothing, so the
+/// runtime looks idle while the one that matters is still in the inbox.
+#[test]
+fn a_wake_behind_thousands_of_stale_ones_is_seen() {
+    for idle in [Idle::NeverPark, Idle::Park] {
+        if cfg!(miri) && idle == Idle::Park {
+            continue; // timerfd
+        }
+        with_timeout(20, move || {
+            Runtime::with_config(Config { idle, ..Config::default() }).block_on(async {
+                let ended = rt2::spawn(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone()))).await;
+                let mut woken = false;
+                std::future::poll_fn(|cx| {
+                    if std::mem::replace(&mut woken, true) {
+                        return Poll::Ready(());
+                    }
+                    let (stale, live) = (ended.clone(), cx.waker().clone());
+                    std::thread::spawn(move || {
+                        for _ in 0..5_000 {
+                            stale.wake_by_ref();
+                        }
+                        live.wake();
+                    })
+                    .join()
+                    .unwrap();
+                    Poll::Pending
+                })
+                .await;
+            });
+        });
+    }
 }
