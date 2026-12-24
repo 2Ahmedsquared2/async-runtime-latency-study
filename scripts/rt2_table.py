@@ -71,7 +71,7 @@ def main(a):
                 continue
             p50, p99, p999, cores, slept, late = zip(*v)
             tail = "n/a" if None in p999 else median(p999, ".2f")
-            print(f"| {name} | {who} | {len(v)} | {median(p50, '.2f')} | {median(p99, '.2f')} | {tail} | {median(cores, '.2f')} | {median(slept, '.3f')} | {lag(late) if wl.startswith("t2o-") else "-"} |")
+            print(f"| {name} | {who} | {len(v)} | {median(p50, '.2f')} | {median(p99, '.2f')} | {tail} | {median(cores, '.2f')} | {median(slept, '.3f')} | {lag(late) if wl.startswith('t2o-') else '-'} |")
         print()
 
 
