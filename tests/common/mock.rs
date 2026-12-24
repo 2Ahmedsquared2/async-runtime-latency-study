@@ -47,8 +47,10 @@ pub fn serve_forever(f: impl Fn(usize, TcpStream) + Send + 'static) -> u16 {
     std::thread::spawn(move || {
         for i in 0.. {
             let s = accept(&l);
-            if std::panic::catch_unwind(AssertUnwindSafe(|| f(i, s))).is_err() {
-                eprintln!("a mock server failed, see above");
+            if let Err(e) = std::panic::catch_unwind(AssertUnwindSafe(|| f(i, s))) {
+                let why = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
+                // Not `eprintln`, whose text the test harness keeps and `exit` throws away.
+                let _ = writeln!(std::io::stderr(), "a mock server failed: {why:?}");
                 std::process::exit(101);
             }
         }
