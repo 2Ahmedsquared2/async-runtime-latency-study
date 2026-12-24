@@ -167,25 +167,26 @@ impl Io {
         usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
     }
 
-    /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again
-    /// behind the others.
-    pub(crate) fn budget(&self, cx: &mut Context<'_>) -> bool {
-        let some_left = self.spend();
-        if !some_left {
-            cx.waker().wake_by_ref();
-        }
-        some_left
-    }
-
-    /// Take one from what is left of the running task's share. False: nothing is left.
+    /// False: the running task has had its share of this turn, and it is queued again behind the others.
     #[inline]
-    pub(crate) fn spend(&self) -> bool {
-        let calls = self.calls.get();
-        if calls == CALLS_PER_POLL {
+    pub(crate) fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
+        if self.is_full() {
+            cx.waker().wake_by_ref();
             return false;
         }
-        self.calls.set(calls + 1);
         true
+    }
+
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.calls.get() >= CALLS_PER_POLL
+    }
+
+    /// Count one call or sleep that is complete. One that has to wait is free: a task that waits for more sockets than
+    /// a share has calls must still get to the last of them.
+    #[inline]
+    pub(crate) fn count(&self) {
+        self.calls.set(self.calls.get() + 1);
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -351,7 +352,7 @@ impl Reg {
         if !self.io.is_current() {
             return Poll::Ready(Err(io::Error::other("rt2: a socket was used outside the runtime that opened it")));
         }
-        if !self.io.budget(cx) {
+        if !self.io.may_go_on(cx) {
             return Poll::Pending;
         }
         let attempt = {
@@ -365,7 +366,10 @@ impl Reg {
                 match call() {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    r => return Poll::Ready(r),
+                    r => {
+                        self.io.count();
+                        return Poll::Ready(r);
+                    }
                 }
             }
         }

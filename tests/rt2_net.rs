@@ -376,3 +376,37 @@ fn a_waker_that_panics_does_not_take_the_other_wakes_with_it() {
         });
     }
 }
+
+/// Only what a call completes counts against a poll's share. If waiting counted too, a task that waits for more
+/// sockets than a share has calls would never get to the last of them.
+#[test]
+fn a_task_that_waits_for_many_quiet_sockets_sees_the_one_with_data() {
+    in_every_mode(20, || async {
+        const QUIET: usize = 200;
+        let mut streams = Vec::new();
+        for _ in 0..=QUIET {
+            streams.push(pair().await);
+        }
+        let mut polls = 0;
+        for round in 0..20 {
+            let mut sent = false;
+            let n = std::future::poll_fn(|cx| {
+                polls += 1;
+                assert!(polls < 5_000, "round {round}: the task runs and never comes to its data");
+                for (_, server) in &mut streams {
+                    if let std::task::Poll::Ready(r) = server.poll_read(cx, &mut [0u8; 8]) {
+                        return std::task::Poll::Ready(r.unwrap());
+                    }
+                }
+                if !sent {
+                    sent = true;
+                    let mut write = std::pin::pin!(streams[QUIET].0.write_all(b"data"));
+                    assert!(write.as_mut().poll(cx).is_ready());
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            assert_eq!(n, 4);
+        }
+    });
+}
