@@ -186,7 +186,7 @@ t "CPU table: every trial says who keeps a core awake, and the cores used" eval 
 t "CPU table: a trial whose exchange was late has no result" eval '[ "$(grep -c "NO RESULT" "$Q/run/report/RT2.md")" = 12 ] && [ "$(grep "^| smol-pin" "$Q/run/report/RT2.md" | grep -c "12.0: NO RESULT |\$")" = 12 ]'
 t "report: no pair with that trial has a verdict or is ranked, and the others are" eval '[ "$(grep -c "| smol-pin | t2o-.* NO RESULT: smol-pin, ticks sent late | .* no rank | no rank |\$" "$V")" = 48 ] &&
   [ "$(grep -c "| smol-pin | t2o-" "$V")" = 48 ] && [ "$(grep -c "NO RESULT: " "$V")" = 48 ]'
-t "report: every table says who reads ahead and which trials are pinned, and here no lead is the read buffer" eval '[ "$(grep -c "^Reading: rt2-base and rt2-park " "$V")" = 3 ] && [ "$(grep -c "^Pinning: rt2-base and rt2-noahead are pinned to core 3; the five defaults (-base) are not pinned" "$V")" = 3 ] &&
+t "report: every table says who reads ahead and which trials are pinned, and here no lead is held back" eval '[ "$(grep -c "^Reading: rt2-base and rt2-park " "$V")" = 3 ] && [ "$(grep -c "^Pinning: rt2-base and rt2-noahead are pinned to core 3; the five defaults (-base) are not pinned" "$V")" = 3 ] &&
   [ "$(grep -Ec "^(Reading|Pinning): " "$Q/run/report/RT2.md")" = 2 ] && ! grep -q "not ahead: " "$V"'
 sed '/^# awake: busypoll/d' configs/rt2/t2o.trials > "$Q/silent.trials"
 t "CPU table: a trial that does not say it is refused" eval '! python3 scripts/rt2_table.py "$Q"/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv --trials "$Q/silent.trials" >/dev/null 2>"$Q/err" && grep -q "no awake line for busypoll" "$Q/err"'

@@ -15,12 +15,13 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import rt2_trials
 FIXED = os.path.join(ROOT, "tests", "fixtures")
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
-BUFFER = "not ahead: the lead is the read buffer, because {} is not ranked over {}"
-OPEN = "not ahead: the read buffer cannot be ruled out, because {} over {} is not decided: {}"
-NEVER = "not ahead: the lead over {} may be the read buffer, because rt2-park reads ahead and this stage has no parked rt2 without it"
-READS = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); tokio, smol, glommio, monoio and compio read one message "
+BUFFER = "not ahead: the lead cannot be told from the read buffer, because {} is not ranked over {}"
+OPEN = "not ahead: the lead cannot be told from the read buffer, because {} over {} is not decided: {}"
+NEVER = "not ahead: the lead over {} cannot be told from the read buffer, because rt2-park reads ahead and this stage has no parked rt2 without it"
+READS = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); {} read one message "
          "per call in this harness. rt2-noahead is rt2-base without read_ahead")
-READS_T2O, READS_TPUT = READS + ", and rt2-park-noahead is rt2-park without it.", READS + ". This stage has no parked rt2 without it."
+READS_T2O = READS.format("tokio, smol, glommio, monoio, compio and the plain loop (busypoll)") + ", and rt2-park-noahead is rt2-park without it."
+READS_TPUT = READS.format("tokio, smol, glommio, monoio and compio") + ". This stage has no parked rt2 without it."   # and no plain loop
 COUNTS = " So a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
 RULE_T2O = COUNTS + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5)."
 RULE_TPUT = COUNTS + "rt2-park is never called ahead of another runtime here (A22, point 5)."
@@ -207,7 +208,7 @@ def test_the_two_lines_are_in_the_throughput_report_and_not_in_that_of_earlier_r
 
 def test_the_page_on_tick_to_order_says_who_reads_ahead():
     with open(os.path.join(ROOT, "docs", "tick-to-order.md")) as f: text = " ".join(f.read().split())
-    assert "`rt2` takes all that waits on a socket with one `readv`" in text and "`rt2-noahead` is `rt2-base` without it, and `rt2-park-noahead` is `rt2-park` without it" in text
+    assert "`rt2` takes all that waits on a socket with one `readv`" in text and "compio and the plain loop (`busypoll`) read one message per call" in text and "`rt2-noahead` is `rt2-base` without it, and `rt2-park-noahead` is `rt2-park` without it" in text
 
 
 # ---- throughput ----
