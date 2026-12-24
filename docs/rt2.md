@@ -109,6 +109,17 @@ A socket belongs to the runtime that opened it. Using it on another one is an er
 
 Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
+### Standard read and write traits
+
+With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries that take any stream with those traits can then use an `rt2` socket as it is, if they do not ask for `Send`. Without the feature nothing here is compiled.
+
+- **Read** returns what is there, and 0 at the end of the stream. A read into an empty buffer returns 0 at once and does not touch the socket.
+- **Write** may take only a part of the bytes. A vectored write hands all its slices to the kernel in one call.
+- **Flush** is always ready: the stream keeps no written bytes back, so the kernel has them when the write returns.
+- **Close** ends the write side. The peer sees the end of the stream after everything written before, and what it still sends can be read. A second close does nothing, and a close after the peer has reset the connection is no error. A write after a close is a `BrokenPipe` error.
+- **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, and the socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
+- **Share**: calls through the traits count toward the 128 calls of a poll like all others. After that a call returns `Pending` and the task is queued again, also if there is more to read.
+
 ## `spawn` and `block_on`
 
 `spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output, and runs the child on the spot if it is still `fresh`. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes.
