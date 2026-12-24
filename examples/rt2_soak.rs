@@ -17,7 +17,8 @@
 //! from the host lookup to the last byte. `cpu_ms` is user and system time together. `parks` is how often the runtime
 //! went to sleep in the kernel. `reconnects` counts every try to connect again, failed ones included.
 //!
-//! After a stall longer than the time between two reports, the missed reports are printed one after the other.
+//! After a stall longer than the time between two reports, the missed reports are printed one after the other. Missed
+//! HTTP requests are skipped: one is made at once, and the next one after the usual time.
 //! The lines are written with blocking calls: a reader that stops reading stdout stops the run.
 //! A panic in a task ends the run.
 
@@ -84,7 +85,7 @@ pub struct Limits {
     pub longest_wait: Duration,
     /// After a connection that gave prices over this much time, a failure is a new one and the wait starts small again.
     pub good_after: Duration,
-    /// From the start of one HTTP request to the start of the next.
+    /// From the start of one HTTP request to the start of the next, at least. Requests missed in a stall are skipped.
     pub http_every: Duration,
 }
 
@@ -339,7 +340,6 @@ async fn http_price(setup: &Setup) -> Result<(u16, String), Kind> {
 }
 
 async fn keep_asking(setup: Rc<Setup>, stats: Rc<RefCell<Stats>>) {
-    let mut next = Instant::now();
     loop {
         let start = Instant::now();
         let result = timeout(setup.limits.connect, http_price(&setup)).await.unwrap_or_else(|| Err("no answer in time".into()));
@@ -352,8 +352,9 @@ async fn keep_asking(setup: Rc<Setup>, stats: Rc<RefCell<Stats>>) {
             }
         };
         stats.borrow_mut().http = http;
-        next += setup.limits.http_every;
-        rt2::sleep_until(next).await;
+        // Counted from this request and not from when it was due: after a stall of hours, for example on a laptop that
+        // slept, the missed requests must not all go to a public server at once.
+        rt2::sleep_until(start + setup.limits.http_every).await;
     }
 }
 

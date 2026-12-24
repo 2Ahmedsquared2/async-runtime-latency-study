@@ -48,7 +48,7 @@ Three things need care when you come from tokio, and each has its own section be
 
 ## One thread, and nothing is `Send`
 
-A `Runtime` belongs to the thread that calls `block_on`. Tasks never move, so a task may hold an `Rc` or a `RefCell` across an `await`, and no future has to be `Send`. A socket belongs to the runtime that opened it: used on another one it returns an error. For a second core, start a second thread with its own runtime and pass messages between them.
+A `Runtime` belongs to the thread that calls `block_on`. Tasks never move, so a task may hold an `Rc` or a `RefCell` across an `await`, and no future has to be `Send`. A socket belongs to the runtime that opened it: a read, a write or an accept on another one returns an error. For a second core, start a second thread with its own runtime and pass messages between them.
 
 ```rust
 use async_runtime_latency::rt2;
@@ -85,7 +85,7 @@ fn main() {
 
 ## Sockets with the standard traits
 
-With `rt2-io`, `TcpStream` has `AsyncRead` and `AsyncWrite`, so the extension methods of `futures-util` work on it. `flush` returns at once, because the stream holds no bytes back. `close` ends the write side: the peer sees the end of the stream after everything written before, and reading goes on until the peer ends too. A write after `close` is an error.
+With `rt2-io`, `TcpStream` has `AsyncRead` and `AsyncWrite`, so the extension methods of `futures-util` work on it. `flush` returns at once, because the stream holds no bytes back. `close` ends the write side: the peer sees the end of the stream after everything written before, and reading goes on until the peer ends too. Read to that end before you drop the stream. As with every TCP socket, one that is dropped while input is still unread in it resets the connection, also after a `close`, and the peer can lose bytes that were written before. A write after `close` is an error.
 
 ```rust
 use async_runtime_latency::rt2::{self, TcpListener, TcpStream};

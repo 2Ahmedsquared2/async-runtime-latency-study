@@ -77,9 +77,10 @@ static COUNTING: Counting = Counting;
 /// How far the last sample may be above the first. What is in flight differs from sample to sample: records of TLS and
 /// buffers of up to 64 KB on each side of each connection, and a connection that is just being made or taken down. That
 /// is some tens of kilobytes and some tens of allocations. Between the first and the last sample are 875 requests or
-/// connections, or millions of messages. One allocation left behind by each is 875 or more, one kilobyte is 875 KB.
+/// connections, or millions of messages. One allocation left behind by each is 875 or more, one kilobyte is 875 KB. The
+/// server that ends connections does it in three ways in turn ([`short`]), so one left behind by a single way is 291.
 const SLACK_BYTES: i64 = 256 << 10;
-const SLACK_ALLOCATIONS: i64 = 300;
+const SLACK_ALLOCATIONS: i64 = 100;
 
 /// Connections before the count starts, where connections are counted. The servers of these tests keep the last 256
 /// TLS sessions, three allocations for each, so that a client can take one up again. Until that store is full the
