@@ -89,25 +89,43 @@ fn select_takes_the_first_and_drops_the_other() {
 #[test]
 fn select_keeps_a_future_that_was_lent() {
     on_each(|| async {
+        // Its end stays where it was, however often it is lent.
         let mut tick = sleep(20 * MS);
         let t = Instant::now();
+        while let Either::Left(()) = select(sleep(MS), &mut tick).await {}
+        assert!(t.elapsed() >= 20 * MS);
+        // Counted in rounds and not in time, because a busy machine can take longer than any limit for one round.
+        let stop = Shutdown::new();
+        let mut wait = stop.wait();
         let mut rounds = 0;
-        while let Either::Left(()) = select(sleep(MS), &mut tick).await {
+        while let Either::Right(()) = select(&mut wait, sleep(MS)).await {
             rounds += 1;
+            if rounds == 3 {
+                stop.trigger();
+            }
         }
-        assert!(t.elapsed() >= 20 * MS && (rounds >= 2 || cfg!(miri)), "{rounds} rounds");
+        assert_eq!(rounds, 3);
     });
 }
 
 #[test]
 fn join_runs_its_futures_at_the_same_time() {
     on_each(|| async {
-        let t = Instant::now();
-        let r = join(async { sleep(30 * MS).await; 1 }, async { sleep(30 * MS).await; "a" }).await;
-        assert_eq!(r, (1, "a"));
-        let v = join_all((0..5u64).map(|i| async move { sleep((30 - i * 5) as u32 * MS).await; i })).await;
-        assert_eq!(v, [0, 1, 2, 3, 4], "results keep the order of the futures");
-        assert!(cfg!(miri) || t.elapsed() < 180 * MS, "ran one after the other: {:?}", t.elapsed());
+        // Every future has to begin before the first one ends.
+        let log = std::cell::RefCell::new(Vec::new());
+        let step = |i: u32| {
+            let log = &log;
+            async move {
+                log.borrow_mut().push("begin");
+                sleep((30 - i * 5) * MS).await;
+                log.borrow_mut().push("end");
+                i
+            }
+        };
+        assert_eq!(join(step(0), step(1)).await, (0, 1));
+        assert_eq!(log.take(), ["begin", "begin", "end", "end"]);
+        assert_eq!(join_all((0..5).map(step)).await, [0, 1, 2, 3, 4], "results keep the order of the futures");
+        assert_eq!(log.take(), [["begin"; 5], ["end"; 5]].concat());
         assert!(join_all(Vec::<std::future::Ready<()>>::new()).await.is_empty());
     });
 }
