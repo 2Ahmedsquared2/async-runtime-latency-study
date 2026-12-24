@@ -94,6 +94,7 @@ live    later tests/rt2_live.rs         the-library-proof
 live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
 lint    need  feature:mini-knob
+lint    need  feature:mimalloc
 lint    later feature:rt2-io            the-traits
 lint    later feature:rt2-hyper         the-library-proof
 lint    later feature:rt2-net           PR-161
@@ -319,6 +320,10 @@ piece_shell() {
   full_history
   need_tools cargo python3 git taskset
   [ -n "$show" ] || git rev-parse -q --verify origin/main > /dev/null || die "origin/main is missing: git fetch origin main:refs/remotes/origin/main"
+  # Before pip: it asks `rustc --version` and stops that after half a second. On a fresh host this call installs the
+  # toolchain of rust-toolchain.toml, and stopping it leaves half of one, which rustup cannot always repair.
+  run cargo --version
+  [ "$rc" -eq 0 ] || exit 1
   python_env
   keep_results
   for f in tests/sh/*.sh tests/round2_*_test.sh; do run bash "$f"; done

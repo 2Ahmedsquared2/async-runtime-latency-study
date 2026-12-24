@@ -115,14 +115,19 @@ landed() { # <repo>
   done < <(bash "$1/$p" --table | awk '$2 == "later"')
 }
 landed .
-# a row with a feature that nothing brings would be left out for good, and only its log would say so
+features() { awk '/^\[/ {f = $0 == "[features]"; next} f && /^[A-Za-z0-9_-]+ *=/ {sub(/ *=.*/, ""); print}' "$1"; } # <Cargo.toml>
+# a row with a feature that nothing brings would be left out for good, and only its log would say so;
+# a feature with no row in lint is never seen by clippy
 known() { # <repo>
   local x path with rc=0
   bash "$1/$p" --table > "$t/known"
   while read -r x _ path _ with; do
-    [ -z "$with" ] || grep -qE "^$with *=" "$1/Cargo.toml" || awk -v f="feature:$with" '$2 == "later" && $3 == f {ok = 1} END {exit !ok}' "$t/known" ||
+    [ -z "$with" ] || grep -qx -- "$with" <<<"$(features "$1/Cargo.toml")" || awk -v f="feature:$with" '$2 == "later" && $3 == f {ok = 1} END {exit !ok}' "$t/known" ||
       { echo "piece $x builds $path with $with, which is not in Cargo.toml and no later row brings it"; rc=1; }
   done < "$t/known"
+  while read -r x; do
+    awk -v f="feature:$x" '$1 == "lint" && $3 == f {ok = 1} END {exit !ok}' "$t/known" || { echo "the feature $x has no row in lint"; rc=1; }
+  done < <(features "$1/Cargo.toml")
   return "$rc"
 }
 out="$(known .)" || fail "$out"
@@ -167,7 +172,11 @@ while read -r x; do
 done < "$t/list"
 # a row may need another feature than its piece: tests of ordinary libraries on rt2, in i and under AddressSanitizer in c-asan
 runs() { grep -qE -- "^\\+ .*cargo .*test .*--features $2 .*$3" <<<"$(bash "$t/r/$p" --show "$1")" || fail "piece $1 does not run $3 with $2: $(bash "$t/r/$p" --show "$1")"; }
+# the start is a commit without any of it: its rows are later there, whatever they are by now
 copy; sed -i.bak -E '/^rt2-(io|hyper) *=/d' "$t/r/Cargo.toml"; mkdir -p "$t/r/docs"
+unlanded='tests/rt2_(io|spawn|ws_lib|http_lib|soak_local|channels|deadline)\.rs|src/rt2/hyper_io\.rs|docs/rt2-guide\.md|feature:rt2-(io|hyper)'
+sed -i.bak -E "s#^((i|a|a-miri|b-asan|c-asan|lint) +)need +($unlanded) *\$#\\1later \\3 x#; s#^(i +)need +(tests/rt2_net\.rs) *\$#\\1later \\2 x#" "$t/r/$p"
+rm -f "$t/r/tests/rt2_spawn.rs"
 for x in io ws_lib http_lib soak_local channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
 [ "$(bash "$t/r/$p" i | tail -1)" = "piece i: not on this commit" ] || fail "piece i runs the socket tests with a feature that is not there"
 before="$(bash "$t/r/$p" --show c-asan | grep '^+ ')"
@@ -180,10 +189,10 @@ for x in i c-asan; do
   runs "$x" rt2-hyper '--lib -- rt2::hyper_io$'; runs "$x" rt2-hyper '--test rt2_http_lib$'; runs "$x" rt2-hyper '--test rt2_soak_local$'
   runs "$x" rt2-io '--test rt2_ws_lib$'; runs "$x" rt2 '--test rt2_channels$'; runs "$x" rt2 '--test rt2_deadline$'
 done
-runs i rt2-hyper '--doc$'; runs c-asan rt2-io '--test rt2_io$'; runs b-asan rt2 '--test rt2_spawn$'
+runs i rt2-hyper '--doc$'; runs c-asan rt2-io '--test rt2_io$'; for x in a a-miri b-asan; do runs "$x" rt2 '--test rt2_spawn$'; done
 # clippy sees each feature that is there, whether its row is still later or a need by now
-lints() { [ "$(grep -cE -- "--features $1 -- " <<<"$(bash "$t/r/$p" --show lint)")" = 1 ] || fail "lint does not run clippy once with $1: $(bash "$t/r/$p" --show lint)"; }
-lints rt2; lints rt2-io; lints rt2-hyper
+lints() { [ "$(grep -cE -- "--features $1 -- " <<<"$(bash "$t/r/$p" --show lint | tr -d '\\')")" = 1 ] || fail "lint does not run clippy once with $1: $(bash "$t/r/$p" --show lint)"; }
+lints rt2; lints mini-knob,rt2; lints mimalloc; lints rt2-io; lints rt2-hyper
 sed -i.bak -E 's/^(lint +)later( feature:rt2-(io|hyper)) .*/\1need \2/' "$t/r/$p"
 grep -qE '^lint +need +feature:rt2-io$' "$t/r/$p" || fail "the copy still has the feature as a later row"
 lints rt2; lints rt2-io; lints rt2-hyper
@@ -191,7 +200,10 @@ lints rt2; lints rt2-io; lints rt2-hyper
 copy; sed -i.bak -E 's/^(i +tests\/rt2_net\.rs +)rt2-io$/\1rt2-oi/' "$t/r/$p"
 if out="$(known "$t/r")"; then fail "a row with a feature that nothing brings is accepted"; fi
 grep -qF 'piece i builds tests/rt2_net.rs with rt2-oi' <<<"$out" || fail "the row with the unknown feature is not named: $out"
-copy; sed -i.bak -E 's/^(i +later tests\/rt2_net\.rs) .*/\1/' "$t/r/$p"
+copy; printf '[features]\nnew = []\n' >> "$t/r/Cargo.toml"
+if out="$(known "$t/r")"; then fail "a feature that clippy never sees is accepted"; fi
+grep -qx 'the feature new has no row in lint' <<<"$out" || fail "the feature without a row is not named: $out"
+copy; sed -i.bak -E 's/^i +(need|later) +tests\/rt2_net\.rs.*/i later tests\/rt2_net.rs/' "$t/r/$p"
 grep -qx 'i later tests/rt2_net.rs - rt2-io' <<<"$(bash "$t/r/$p" --table)" || fail "a later row with no pull request shows its feature in that place"
 # files are there and no command came of it: that is no pass
 copy
@@ -269,6 +281,7 @@ copy; mkdir -p "$t/r/tests/sh" "$t/r/results"; cp requirements-dev.txt "$t/r/"; 
 printf '#!/bin/sh\nexit 0\n' > "$t/bin/taskset"
 cat > "$t/bin/python3" <<'C'
 #!/bin/sh
+echo "python3 $*" >> "$FAKE_CALLS.python"
 has_pytest=""      # as on the GitHub runner: only the virtual environment gets it
 case "$1 $2" in
   "-m venv") mkdir -p "$3/bin"; for x in python python3; do sed "s/^has_pytest=.*/has_pytest=$FAKE_PYTEST/" "$0" > "$3/bin/$x"; chmod +x "$3/bin/$x"; done ;;
@@ -292,11 +305,17 @@ for x in shell python; do
 done
 # a shell test calls `python3 -m pytest`: the piece brings it, and stops before the tests when it could not
 DIRT="" fake "" 0 shell || fail "piece shell does not bring pytest: $(cat "$t/out")"
-[ "$(wc -l < "$t/calls")" -eq 3 ] || fail "piece shell did not run its three tests: $(cat "$t/calls")"
+[ "$(wc -l < "$t/calls")" -eq 4 ] || fail "piece shell did not ask for cargo and run its three tests: $(cat "$t/calls")"
+# The first call of cargo installs the toolchain. pip calls `rustc --version` too and stops it after half a second, so a
+# pip that comes first can leave half a toolchain. When cargo fails, it is said, and neither pip nor a test runs.
+: > "$t/calls.python"
+DIRT="" must_fail "" 1 shell "cargo does not start"
+{ grep -q '^piece shell: FAILED: cargo --version' "$t/out" && [ "$(wc -l < "$t/calls")" -eq 1 ]; } || fail "piece shell runs tests without a toolchain: $(cat "$t/calls" "$t/out")"
+[ ! -s "$t/calls.python" ] || fail "piece shell calls python3 before the toolchain is there: $(cat "$t/calls.python")"
 for x in shell python; do
   if DIRT="" FAKE_PYTEST="" fake "" 0 "$x"; then fail "piece $x passes without pytest"; fi
   grep -q "^piece $x: .*pytest" "$t/out" || fail "piece $x does not say that pytest is missing: $(cat "$t/out")"
-  [ ! -s "$t/calls" ] || fail "piece $x runs its tests without pytest"
+  if grep -qv ' --version ' "$t/calls"; then fail "piece $x runs its tests without pytest"; fi
 done
 # harness: targets without tests are right there, a suite without tests is not
 fake "0 200 130" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
