@@ -254,6 +254,44 @@ fn close_is_ok_when_the_peer_has_reset_the_connection() {
     });
 }
 
+/// The peer reads only after everything here has happened. What `rt2` wrote before the close is more than fits into the
+/// peer's side, so some of it is still on this one.
+#[test]
+fn everything_written_before_a_close_arrives_unless_the_stream_is_dropped_with_unread_input() {
+    for (read_first, dropped) in [(true, true), (false, false), (false, true)] {
+        in_every_mode(5, move || async move {
+            let (sent, unread_is_here) = tokio::sync::oneshot::channel();
+            let (done, all_done) = mpsc::channel();
+            let (s, peer) = connect(move |mut p| {
+                p.write_all(b"unread").unwrap();
+                sent.send(()).unwrap();
+                all_done.recv().unwrap();
+                let mut got = Vec::new();
+                let end = p.read_to_end(&mut got).map_err(|e| e.kind());
+                (got.len(), end.map(drop))
+            })
+            .await;
+            unread_is_here.await.unwrap();
+            let mut s = traits_only(s);
+            let written = fill(&mut s).await;
+            s.close().await.unwrap();
+            if read_first {
+                s.read_exact(&mut [0u8; 6]).await.unwrap();
+            }
+            let kept = (!dropped).then_some(s);
+            done.send(()).unwrap();
+            let (got, end) = peer.join().unwrap();
+            drop(kept);
+            if read_first || !dropped {
+                assert_eq!((got, end), (written, Ok(())), "read first: {read_first}, dropped: {dropped}");
+            } else {
+                assert!(got < written, "{got} bytes of {written}");
+                assert_eq!(end, Err(ErrorKind::ConnectionReset));
+            }
+        });
+    }
+}
+
 #[test]
 fn a_close_after_an_unnoticed_reset_is_remembered() {
     in_every_mode(5, || async {

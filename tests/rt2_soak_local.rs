@@ -20,6 +20,7 @@ use soak::{Feed, Limits, Setup, Target};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -207,7 +208,17 @@ fn run_with(is_price: fn(&Value) -> bool, limits: Limits, run_for: Duration, a: 
 }
 
 /// The same with servers that are there already, for feed `a`, feed `b` and HTTP. `change` has the last word on the setup.
+/// Every try to connect again must reach its server.
 fn run_on(servers: [Server; 3], limits: Limits, run_for: Duration, change: impl FnOnce(&mut Setup) + Send + 'static) -> Ran {
+    let ran = run_unreached(servers, limits, run_for, change);
+    for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
+        assert_eq!(ran.sum(feed, "reconnects"), seen.len() as u64 - 1, "reconnects of {feed}");
+    }
+    ran
+}
+
+/// The same for a client that does not reach a server with every try.
+fn run_unreached(servers: [Server; 3], limits: Limits, run_for: Duration, change: impl FnOnce(&mut Setup) + Send + 'static) -> Ran {
     with_timeout(20, move || {
         let [a, b, http] = servers;
         let target = |s: &Server, path| Target { host: "localhost", port: s.port, path };
@@ -237,11 +248,7 @@ fn run_on(servers: [Server; 3], limits: Limits, run_for: Duration, change: impl 
         let reported: u64 = reports.iter().map(|r| r["cpu_ms"].as_u64().expect("a time")).sum();
         assert!(reported <= cpu, "{reported} ms of CPU in the reports, {cpu} ms used");
         let seen = |s: Server| s.thread.join().expect("a server thread");
-        let ran = Ran { start, first, reports, a: seen(a), b: seen(b), http: seen(http) };
-        for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
-            assert_eq!(ran.sum(feed, "reconnects"), seen.len() as u64 - 1, "reconnects of {feed}");
-        }
-        ran
+        Ran { start, first, reports, a: seen(a), b: seen(b), http: seen(http) }
     })
 }
 
@@ -630,6 +637,82 @@ fn an_http_request_without_an_answer_is_given_up_and_the_next_one_is_made() {
     assert_eq!((&seen[0]["ok"], &seen[0]["error"]), (&json!(false), &json!("no answer in time")));
     assert!(seen[0]["ms"].as_u64() >= Some(1_000), "{}", seen[0]);
     assert_eq!(seen[1]["ok"], true, "{}", seen[1]);
+}
+
+/// The two failures of an ordinary outage. The first three addresses of `a` refuse the connection. The first three
+/// lookups for `b` fail: two with an error, one with no address. Both servers are there all the time.
+#[test]
+fn a_refused_connection_and_a_failed_lookup_are_tried_again() {
+    static PORT_OF_A: AtomicU16 = AtomicU16::new(0);
+    static PORT_OF_B: AtomicU16 = AtomicU16::new(0);
+    static LOOKUPS_OF_A: AtomicU64 = AtomicU64::new(0);
+    static LOOKUPS_OF_B: AtomicU64 = AtomicU64::new(0);
+    fn lookup(_: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let at = |last| Ok(vec![SocketAddr::from(([127, 0, 0, last], port))]);
+        if port == PORT_OF_A.load(SeqCst) && LOOKUPS_OF_A.fetch_add(1, SeqCst) < 3 {
+            // Every server of these tests listens on 127.0.0.1 only, so nothing can take this port here.
+            return at(2);
+        }
+        if port == PORT_OF_B.load(SeqCst) {
+            match LOOKUPS_OF_B.fetch_add(1, SeqCst) {
+                0 | 1 => return Err(io::ErrorKind::NotFound.into()),
+                2 => return Ok(Vec::new()),
+                _ => {}
+            }
+        }
+        at(1)
+    }
+    let ran = run_unreached([server(vec![steady]), server(vec![steady]), server(vec![http_good])], LIMITS, ms(2_500), |setup| {
+        PORT_OF_A.store(setup.feeds[0].target.port, SeqCst);
+        PORT_OF_B.store(setup.feeds[1].target.port, SeqCst);
+        setup.lookup = lookup;
+    });
+    assert_eq!(ran.errors(), json!({"a: connect ConnectionRefused": 3, "b: host lookup": 3}));
+    for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
+        assert_eq!(ran.sum(feed, "reconnects"), 3, "reconnects of {feed}");
+        // The wait grows after these failures as after any other.
+        assert_gap(feed, ran.start, &seen[0], ms(50 + 100 + 200));
+        assert!(ran.sum(feed, "prices") > 0, "no price of {feed}");
+    }
+}
+
+/// The program stands still for 2 s, as on a machine that sleeps, and misses the time of four or five requests. It must
+/// not make up for them: one request at once, and the next one no sooner than `http_every` after it.
+#[test]
+fn requests_missed_in_a_stall_are_skipped() {
+    const EVERY: Duration = ms(400);
+    static HTTP_PORT: AtomicU16 = AtomicU16::new(0);
+    static PRICES: AtomicU64 = AtomicU64::new(0);
+    static STALL_ENDED: Mutex<Option<Instant>> = Mutex::new(None);
+    /// One for each request, because each looks the host up. It finds none, so a request takes no time.
+    static REQUESTS: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+    fn lookup(_: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        if port == HTTP_PORT.load(SeqCst) {
+            REQUESTS.lock().unwrap().push(Instant::now());
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    }
+    let limits = Limits { http_every: EVERY, ..LIMITS };
+    let ran = run_on([server(vec![steady]), server(vec![steady]), server(vec![])], limits, ms(4_500), |setup| {
+        HTTP_PORT.store(setup.http.port, SeqCst);
+        setup.lookup = lookup;
+        setup.feeds[0].is_price = |m| {
+            if PRICES.fetch_add(1, SeqCst) == 20 {
+                sleep(ms(2_000)); // on the runtime's thread, so nothing else runs
+                *STALL_ENDED.lock().unwrap() = Some(Instant::now());
+            }
+            m["type"] == "price"
+        };
+    });
+    let ended = STALL_ENDED.lock().unwrap().expect("a stall");
+    let after: Vec<Duration> = REQUESTS.lock().unwrap().iter().filter_map(|at| at.checked_duration_since(ended)).collect();
+    println!("after the stall: {after:?}");
+    let at_once = after.iter().filter(|d| **d < EVERY).count();
+    assert_eq!(at_once, 1, "requests in the first {EVERY:?} after the stall: {after:?}");
+    assert!(after.len() >= 3, "the requests did not go on: {after:?}");
+    let errors = ran.errors();
+    assert_eq!(errors.as_object().unwrap().keys().collect::<Vec<_>>(), ["http: host lookup"], "{errors}");
 }
 
 /// The client must refuse both certificates, say so to the server, and try again.
