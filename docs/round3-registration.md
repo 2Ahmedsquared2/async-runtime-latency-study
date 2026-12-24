@@ -965,6 +965,10 @@ Floor used, host 0 and host 1: 1.018 and 1.022 on `echo64r`, 1.049 and 1.043 on 
 
 **4. The cost.** At `burst-common` p99 is HIGHER for every trial with the setting off, against its base: 10.26 to 10.38 ms against 3.6 to 4.05 ms, over all three runtimes, both workloads and both hosts.
 
+The 10 ms is the spacing of the groups (A20 point 5), not time the server works. With the setting off, part of the replies of a group is held until the next request on its connection,
+which comes with the next group; the server works for 1.6 to about 4 ms on a group and is idle until the next one. After the last group of a step the held replies took 46 to 48 ms (p99.9 in the report).
+So the figure follows the client's spacing and is not a fixed cost of the setting. Read from timing and segment counts; no packet capture was taken. (Added 2026-12-24, after the audit of Article 2.)
+
 **What may be said, by A20 point 7 and A21 point 4:**
 - The setting raises throughput for each of the three runtimes tested. T1's gain is then no sign that smol is the faster runtime: it comes with the setting, and tokio and glommio gain from it too.
   The pin has no part in it that this round could show. monoio and compio were not tested.
@@ -1069,7 +1073,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
    - In throughput the servers of tokio, smol, monoio and compio have no setting that keeps them awake, so `glommio-awake` is the only awake trial beside `rt2`. At its highest rate a server hardly sleeps anyway; the choice shows in the
      latency at low load, on the curve. `tokio-final` is left out there, because on one core it is `tokio-base` (A13 point 5). There is no null server, to keep the cost down.
    - **TCP_NODELAY is on in every trial of all four launches**, for the defaults, the tuned setups, the awake trials and `rt2`, on both ends of the connection. A20 showed why this has to be the same for all: in its runs of 2026-12-23,
-     turning the setting off alone gave tokio, smol and glommio 2.0 to 2.5 times the throughput in `echo64r` and 1.5 to 1.7 times in `echo4kr`, with a p99 of about 10 ms in bursts where the defaults had about 4 ms. Fewer TCP segments were shown in bursts only.
+     turning the setting off alone gave tokio, smol and glommio 2.0 to 2.5 times the throughput in `echo64r` and 1.5 to 1.7 times in `echo4kr`, with a p99 of about 10 ms in bursts where the defaults had about 4 ms (the 10 ms is the spacing of the bursts: see the result of A20, point 4). Fewer TCP segments were shown in bursts only.
      A trial with it off beside one with it on would measure the setting and not the runtime.
      smol's tuned setup of cmp and T1 (`smol-final`) turns it off, so it is not in this round. `smol-pin` stands for it, and the figures of `smol-final` from cmp and T1 are not put beside `rt2`. The four other tuned setups never changed the setting.
      `scripts/rt2_trials.py` refuses to write a trial with the setting off.
