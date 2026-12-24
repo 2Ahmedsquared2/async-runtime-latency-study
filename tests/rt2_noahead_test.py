@@ -31,10 +31,12 @@ RULE_ECHO = (" In echo64 no message waits behind another, but a read that comes 
 RULE_TPUT = " So " + COUNTS + "rt2-park is never called ahead of another runtime here (A22, point 5)."
 PINNED = "Pinning: {} pinned to core 3; of the trials {} paired with, {} not pinned to a core by {} settings."
 # what the five were not given: the texts of A22, as the rows print them
-EXACT = "an exact timer (tokio's sleep rounds up to a whole millisecond, and no trial has its timerfd knob)"
-LOCAL = "a LocalExecutor (smol's spawned tasks and its echo server run on another thread than the measured code)"
-TURNS = "a way to stay awake that looks at sockets, timers and wakes on every turn (with the harness's task {})"
-SMOL_TURNS, COMPIO_TURNS = TURNS.format("smol looks once per 200 turns"), TURNS.format("and event_interval 256 compio looks once per 256 turns")
+EXACT = "a timer that does not round (tokio rounds the deadline of a sleep up to the next whole millisecond of its driver's clock, and no trial of tokio has the harness's timerfd setting)"
+LOCAL = "a LocalExecutor for the tasks it spawns (the child task in spawn, the echo server in echo64 and the connections in echo64r and echo4kr run on smol's own executor thread and not on the thread that spawns them)"
+SMOL_TURNS = ("a way to stay awake that takes an event on every turn (with the harness's task smol polls the "
+              "measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns)")
+COMPIO_TURNS = ("a way to stay awake that looks at sockets and timers on every turn (with the harness's task and event_interval 256 compio looks at them once per 256 turns; "
+                "a wake from another thread it takes after every task)")
 
 
 def gap(b, what): return f"not ahead: the lead over {b} cannot be claimed, because {b} was not given {what}"
@@ -271,11 +273,12 @@ def test_the_list_stops_these_leads_and_no_other():
     got = {(w, b): v.not_given(a, b, w) for w, a, b in every_pair() if v.not_given(a, b, w)}
     want = {("timer1ms", f"tokio-{x}"): EXACT for x in ("awake", "worker", "final", "base")}
     want |= {(w, f"smol-{x}"): LOCAL for w in ("spawn", "echo64") for x in ("awake", "pin", "base")} | {(w, f"smol-{x}"): LOCAL for w in ("echo64r", "echo4kr") for x in ("pin", "base")}
-    want |= {(w, "smol-awake"): SMOL_TURNS for w in ("wake", "timer1ms", "t2o-steady", "t2o-burst")} | {(w, "compio-awake"): COMPIO_TURNS for w in ("wake", "timer1ms", "echo64")}
+    want |= {(w, "smol-awake"): SMOL_TURNS for w in ("wake", "timer1ms", "t2o-steady", "t2o-burst")} | {(w, "compio-awake"): COMPIO_TURNS for w in ("timer1ms", "echo64")}
     assert got == {k: gap(k[1], what) for k, what in want.items()}
     for w, a, b in every_pair():   # for every trial of rt2 that stands over the trial alike, and never for rt2 with itself
         assert bool(v.not_given(a, b, w)) == ((w, b) in want), (w, a, b)
     assert not v.not_given("tokio-final", "tokio-base", "timer1ms") and not v.not_given("rt2-park", "rt2-base", "spawn")
+    assert not v.not_given("rt2-base", "compio-awake", "wake")   # compio takes a wake from another thread after every task: nothing is missing there
 
 
 def test_the_page_and_the_scorers_have_the_same_list():
@@ -291,12 +294,12 @@ def test_the_page_and_the_scorers_have_the_same_list():
 
 def test_the_line_about_what_was_not_given_stands_over_the_tables(tmp_path):
     import round2_verdict as v
-    for wl, n in (("timer1ms", 3), ("spawn", 1), ("echo64", 3), ("wake", 2), ("t2o-burst", 1)):
+    for wl, n in (("timer1ms", 3), ("spawn", 1), ("echo64", 3), ("wake", 1), ("t2o-burst", 1)):
         o = host_run(tmp_path, FAST, wl)
         line = [l for l in o.splitlines() if l.startswith("Not given: ")]
         assert len(line) == 3 and len(set(line)) == 1 and line[0] == v.a22_not_given([wl]) and line[0].count(f" in {wl}: ") == n, (wl, line[:1])
         assert host_run(tmp_path, FAST, wl, script=a7.TABLE).count("\n" + line[0] + "\n") == 1, wl
-    assert v.a22_not_given(["timer1ms"]).startswith("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has, and its row says so: "
+    assert v.a22_not_given(["timer1ms"]).startswith("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
                                                     "every trial of tokio in timer1ms: " + EXACT + "; smol-awake in timer1ms: " + SMOL_TURNS + "; compio-awake in timer1ms: " + COMPIO_TURNS + " (A22, point 5).")
     assert v.a22_not_given(["nothing"]) == ""
 

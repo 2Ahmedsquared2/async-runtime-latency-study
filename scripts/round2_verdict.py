@@ -261,11 +261,15 @@ NOT_AHEAD = "not ahead: "   # how every text of held_back begins
 # A22 point 5, "Not given to the five" (2026-12-24): what a trial of another runtime lacks in this harness and rt2 has, so that a lead of rt2 over it cannot
 # be claimed, whatever the figures say. (workloads, the trial or, with a dash at the end, every trial of that runtime, what it was not given). The page has
 # the same rows, and tests/rt2_noahead_test.py compares the two.
-_TURNS = "a way to stay awake that looks at sockets, timers and wakes on every turn (with the harness's task {})"
-NOT_GIVEN = ((("timer1ms",), "tokio-", "an exact timer (tokio's sleep rounds up to a whole millisecond, and no trial has its timerfd knob)"),
-             (("spawn", "echo64", "echo64r", "echo4kr"), "smol-", "a LocalExecutor (smol's spawned tasks and its echo server run on another thread than the measured code)"),
-             (("wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst"), "smol-awake", _TURNS.format("smol looks once per 200 turns")),
-             (("wake", "timer1ms", "echo64"), "compio-awake", _TURNS.format("and event_interval 256 compio looks once per 256 turns")))
+_AWAKE = "a way to stay awake that {} on every turn (with the harness's task {})"
+NOT_GIVEN = ((("timer1ms",), "tokio-", "a timer that does not round (tokio rounds the deadline of a sleep up to the next whole millisecond of its driver's clock, and no trial of tokio has "
+                                       "the harness's timerfd setting)"),
+             (("spawn", "echo64", "echo64r", "echo4kr"), "smol-", "a LocalExecutor for the tasks it spawns (the child task in spawn, the echo server in echo64 and the connections in "
+                                                                  "echo64r and echo4kr run on smol's own executor thread and not on the thread that spawns them)"),
+             (("wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst"), "smol-awake",
+              _AWAKE.format("takes an event", "smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns")),
+             (("timer1ms", "echo64"), "compio-awake",
+              _AWAKE.format("looks at sockets and timers", "and event_interval 256 compio looks at them once per 256 turns; a wake from another thread it takes after every task")))
 
 def not_given(a, b, workload):
     """Why a lead of a, a trial of rt2, over b in that workload cannot be claimed: the first row of NOT_GIVEN that names b there. "" when none does."""
@@ -277,7 +281,7 @@ def not_given(a, b, workload):
 def a22_not_given(wls):
     """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them."""
     rows = [f"{'every trial of ' + who[:-1] if who.endswith('-') else who} in {', '.join(here)}: {what}" for ws, who, what in NOT_GIVEN if (here := [w for w in ws if w in wls])]
-    return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has, and its row says so: "
+    return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
             + "; ".join(rows) + " (A22, point 5).") if rows else ""
 
 def a22_stage(wls):
