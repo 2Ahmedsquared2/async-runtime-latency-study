@@ -60,8 +60,10 @@ impl AsyncWrite for TcpStream {
 
 /// A stream that its two halves share. It is borrowed for the length of one call.
 ///
-/// A waker that uses or drops the other half from inside its own `wake`, `clone` or `drop` can meet that borrow, and
-/// then the `RefCell` panics. That is a bug in the waker. The wakers of `rt2` do none of this.
+/// A waker that uses the other half from inside its own `wake`, `clone` or `drop` can meet that borrow, and then the
+/// `RefCell` panics. That is a bug in the waker. The wakers of `rt2` do none of this. If such a waker drops the write
+/// half, the write side is not ended there and then, since a panic inside a drop can abort the process: it ends when
+/// the socket closes, with the read half.
 struct Shared {
     stream: RefCell<TcpStream>,
     /// The write half goes away because the stream is whole again, so it must not end the write side.
@@ -143,8 +145,10 @@ impl WriteHalf {
 impl Drop for WriteHalf {
     fn drop(&mut self) {
         if !self.shared.reunited.get() {
-            // Nobody is left to tell about an error.
-            let _ = self.shared.stream.borrow().shutdown(Shutdown::Write);
+            if let Ok(stream) = self.shared.stream.try_borrow() {
+                // Nobody is left to tell about an error.
+                let _ = stream.shutdown(Shutdown::Write);
+            }
         }
     }
 }
