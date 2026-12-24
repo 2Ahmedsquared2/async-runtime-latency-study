@@ -192,7 +192,7 @@ fn ms(d: Duration) -> u64 {
 
 /// `None` when `d` passes first. The sleep is polled first on purpose: after 128 socket calls in one poll a sleep
 /// answers `Pending` too, so behind a busy socket it might never be seen to end.
-async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T> {
+pub async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T> {
     match select(pin!(rt2::sleep(d)), pin!(work)).await {
         Either::Left(_) => None,
         Either::Right((out, _)) => Some(out),

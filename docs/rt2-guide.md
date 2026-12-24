@@ -246,7 +246,9 @@ HTTP/2 through `hyper` was not tried. It needs an executor type that is handed t
 
 ## A long run
 
-`examples/rt2_soak.rs` keeps two public WebSocket streams and one HTTP request a minute going through the three libraries, in `Idle::Park`, reconnects with a backoff, and prints one JSON line a minute with messages, bytes, reconnects, the longest silence, errors, memory and CPU time.
+`examples/rt2_soak.rs` keeps two public WebSocket streams and one HTTP request a minute going through the three libraries, in `Idle::Park`. A stream that fails is connected again after a wait that doubles from 1 s to 60 s, and that starts at 1 s again after a connection that gave prices for a minute. A stream that sends nothing for 30 s has failed. So has one that sends no price for 60 s: a stream that lost its subscription may still send heartbeats.
+
+It prints JSON lines. The first one names the commit, the hosts and the limits. Then one line a minute has, for each stream, `messages`, `prices`, `bytes`, `reconnects`, `longest_silence_ms` and `longest_price_silence_ms`, and for the whole program the last HTTP request, the errors by kind, the memory and the CPU time. `tests/rt2_soak_local.rs` runs the same code against servers on the same machine that cut the connection, go silent, send garbage or send heartbeats and no price.
 
 ```sh
 RT2_SOAK_COMMIT=$(git rev-parse HEAD) cargo run --release --features rt2-hyper --example rt2_soak

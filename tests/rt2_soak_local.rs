@@ -517,6 +517,40 @@ fn the_public_feeds_say_what_a_price_is() {
     }
 }
 
+/// The example's own time limit, around a reading that has more each time it asks: the case of `rt2_deadline.rs`.
+/// The servers above cannot make it, because the WebSocket library waits between messages.
+#[test]
+fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
+    use async_runtime_latency::rt2::{Runtime, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        while s.write_all(&[7; 4096]).is_ok() {}
+    });
+    let (out, read) = with_timeout(20, move || {
+        Runtime::new().block_on(async {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let read = std::cell::Cell::new(0u64);
+            // 64 bytes a call against 4096 a write: the socket is never empty.
+            let reading = async {
+                let mut buf = [0; 64];
+                loop {
+                    match stream.read(&mut buf).await.unwrap() {
+                        0 => break,
+                        n => read.set(read.get() + n as u64),
+                    }
+                }
+            };
+            (soak::timeout(ms(50), reading).await, read.get())
+        })
+    });
+    assert_eq!(out, None, "the reading ended before the limit");
+    // More than one poll's share of calls, so the limit was seen behind a task that had used its share.
+    assert!(read > 128 * 64, "{read} bytes");
+    peer.join().unwrap();
+}
+
 #[test]
 fn the_soak_gives_up_on_a_body_without_end() {
     use async_runtime_latency::rt2::Runtime;
