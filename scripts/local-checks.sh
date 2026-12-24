@@ -49,6 +49,10 @@ step cargo clippy --release --all-targets --locked --features rt2 --target-dir t
 step cargo test --release --locked --features rt2 --target-dir target/rt2
 # The throughput hosts build both features together.
 step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
+# The standard read and write traits are behind rt2-io: tests/rt2_io.rs is empty without it. The socket tests run
+# once more, because the feature adds a field to the stream.
+step cargo clippy --release --all-targets --locked --features rt2-io --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2-io --target-dir target/rt2 --test rt2_net --test rt2_io
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -57,7 +61,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=13
+EXPECTED=15
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
