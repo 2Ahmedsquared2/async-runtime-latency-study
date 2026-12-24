@@ -226,12 +226,12 @@ def test_a22_says_in_the_report_which_floor_it_used(tmp_path):
 
 # ---- A22 point 3: a tick-to-order trial whose exchange was late has no result, so none of its pairs has a verdict there ----
 TABLE = os.path.join(os.path.dirname(SCRIPT), "rt2_table.py")
-A22_TRIALS = ("tokio-base", "tokio-aa", "smol-base", "rt2-base", "rt2-aa", "rt2-park")
-MAIN, AA = ("rt2-park|rt2-base", "rt2-park|smol-base"), ("tokio-aa|tokio-base", "rt2-aa|rt2-base")
+A22_TRIALS = ("tokio-base", "tokio-aa", "smol-base", "rt2-base", "rt2-aa", "rt2-park", "rt2-park-noahead")
+MAIN, AA = ("rt2-park|rt2-base", "rt2-park|smol-base", "rt2-park-noahead|smol-base"), ("tokio-aa|tokio-base", "rt2-aa|rt2-base")
 
 
 def late_run(tmp, lag, pairs=MAIN, wls=("t2o-steady",), script=SCRIPT):
-    """What the script prints for three hosts, rt2-park at 0.8 of every other trial, all beyond the floor, with the raw file of each run beside the index.
+    """What the script prints for three hosts, rt2-park and rt2-park-noahead at 0.8 of every other trial, all beyond the floor, with the raw file of each run beside the index.
     lag: {(host, trial): p99 lateness in ns, a list of one per run, or None for a raw file without it}; 900 ns where it says nothing. A key may end in a workload."""
     fs = []
     for i in range(3):
@@ -240,7 +240,7 @@ def late_run(tmp, lag, pairs=MAIN, wls=("t2o-steady",), script=SCRIPT):
             for w in wls:
                 ns = lag.get((i, t, w), lag.get((i, t), 900)); ns = ns if isinstance(ns, list) else [ns] * 10
                 os.makedirs(os.path.join(d, "L", t, w), exist_ok=True)
-                for k, x in enumerate(runs(0.8 if t == "rt2-park" else 1.0)):
+                for k, x in enumerate(runs(0.8 if t.startswith("rt2-park") else 1.0)):
                     at = f"L/{t}/{w}/rep{k}.json"
                     with open(os.path.join(d, at), "w") as f: json.dump({"count": 14000} | ({} if ns[k] is None else {"t2o_send_lag_p99_ns": ns[k]}), f)
                     rows.append(["v1", "L", t, "r", w, k, "", 1, x, 1, 14000, "h", "c", "results/r/" + at, 10])

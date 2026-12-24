@@ -1295,13 +1295,13 @@ def rt2_file(tmp_path, name, factors=(), change=lambda r, i: None):
 
 
 def test_rt2_pairs_and_a_floor_from_its_two_twins(tmp_path):
-    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "smol-pin": 1.6}
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-noahead": 1.3, "smol-pin": 1.6}
     o = run(rt2_file(tmp_path, "h0.jsonl", fast), rt2_file(tmp_path, "h1.jsonl", fast), "--rt2")
     assert o.returncode == 0, o.stderr
     both = o.stdout.split("# Both hosts")[1]
     pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
-    assert len(pairs) == len(set(pairs)) == 16 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
-    assert "Holm over 16 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
+    assert len(pairs) == len(set(pairs)) == 26 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
+    assert "Holm over 26 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
     assert re.findall(r"Twin floor, (\S+) over", o.stdout) == ["tokio-twin", "rt2-twin"] * 2
     assert "rt2-base: win, 1.3" in pair_line(both, "rt2-base", "glommio-awake")
     assert "smol-pin: " in pair_line(both, "rt2-base", "smol-pin")   # a loss is printed as the other one's win

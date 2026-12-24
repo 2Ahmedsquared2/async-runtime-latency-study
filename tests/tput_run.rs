@@ -420,7 +420,7 @@ fn the_servers_of_the_rt2_stage_rest_or_stay_awake_as_their_trials_file_says() {
         assert_eq!(share > 0.5, says.starts_with("always"), "{trial} used {share:.2} of a core with nothing to do, and the file says {says}");
         seen += 1;
     }
-    assert_eq!(seen, if cfg!(feature = "rt2") { 14 } else { 11 });
+    assert_eq!(seen, if cfg!(feature = "rt2") { 15 } else { 11 });
 }
 
 /// A22: TCP_NODELAY is on in every trial. None of them names the setting, so this rests on the default of each server.
