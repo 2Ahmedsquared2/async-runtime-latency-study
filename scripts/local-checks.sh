@@ -49,10 +49,16 @@ step cargo clippy --release --all-targets --locked --features rt2 --target-dir t
 step cargo test --release --locked --features rt2 --target-dir target/rt2
 # The throughput hosts build both features together.
 step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
-# The standard read and write traits are behind rt2-io: tests/rt2_io.rs is empty without it. The socket tests run
-# once more, because the feature adds a field to the stream.
+# The standard read and write traits are behind rt2-io, and the adapter for hyper behind rt2-hyper, which turns on
+# rt2-io: the tests of both, and of ordinary libraries on rt2 sockets, are empty without them. The socket tests run
+# once more, because rt2-io adds a field to the stream. (tests/rt2_channels.rs and tests/rt2_deadline.rs run in
+# the rt2 step above.)
+# The doc tests are the Rust blocks of docs/rt2-guide.md.
 step cargo clippy --release --all-targets --locked --features rt2-io --target-dir target/rt2 -- -D warnings
-step cargo test --release --locked --features rt2-io --target-dir target/rt2 --test rt2_net --test rt2_io
+step cargo clippy --release --all-targets --locked --features rt2-hyper --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --lib rt2::hyper_io
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_live
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --doc
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -61,7 +67,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=15
+EXPECTED=18
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
