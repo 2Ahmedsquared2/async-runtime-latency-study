@@ -4,7 +4,7 @@
 use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpListener, TcpStream};
 use std::cell::Cell;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -41,7 +41,7 @@ fn batching_modes() -> Vec<(&'static str, Config)> {
 }
 
 /// Run `f` once in every mode, each on a fresh runtime with a time limit.
-fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: fn() -> Fut) {
+fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: impl Fn() -> Fut + Copy + Send + 'static) {
     for (name, cfg) in modes() {
         println!("mode: {name}");
         with_timeout(secs, move || Runtime::with_config(cfg).block_on(f()));
@@ -469,4 +469,54 @@ fn reads_of_any_size_see_every_byte_in_order() {
         assert_eq!(at, TOTAL);
         drop(writer.await);
     });
+}
+
+/// A client with one request under way sends nothing until it has the reply, so a socket event that the runtime loses
+/// stops its connection for good. Many connections, and messages of a size that arrives in one or in several pieces.
+#[test]
+fn no_event_is_lost_with_many_connections_that_each_wait_for_their_reply() {
+    const CONNECTIONS: usize = 64;
+    for size in [64usize, 4096, 40_000] {
+        let rounds = if size > 4096 { 40 } else { 300 };
+        in_every_mode(120, move || async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let clients: Vec<_> = (0..CONNECTIONS)
+                .map(|c| {
+                    std::thread::spawn(move || {
+                        let mut s = std::net::TcpStream::connect(addr).unwrap();
+                        s.set_nodelay(true).unwrap();
+                        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                        let (mut out, mut back) = (vec![0u8; size], vec![0u8; size]);
+                        for r in 0..rounds {
+                            out.fill(u8::try_from((c * 31 + r) % 251).unwrap());
+                            s.write_all(&out).unwrap();
+                            s.read_exact(&mut back).unwrap_or_else(|e| panic!("connection {c}, round {r} of {size} bytes: {e}"));
+                            assert!(back == out, "connection {c}, round {r}: other bytes came back");
+                        }
+                    })
+                })
+                .collect();
+            let mut servers = Vec::new();
+            for _ in 0..CONNECTIONS {
+                let (mut s, _) = listener.accept().await.unwrap();
+                servers.push(rt2::spawn(async move {
+                    s.set_nodelay(true).unwrap();
+                    let mut b = vec![0u8; size];
+                    let mut served = 0;
+                    while s.read_exact(&mut b).await.is_ok() {
+                        s.write_all(&b).await.unwrap();
+                        served += 1;
+                    }
+                    served
+                }));
+            }
+            for s in servers {
+                assert_eq!(s.await, rounds, "replies on one connection of {size} bytes");
+            }
+            for c in clients {
+                c.join().unwrap();
+            }
+        });
+    }
 }
