@@ -61,7 +61,8 @@ pub struct Config {
     /// `NeverPark` only: with at most this many sockets open, a waiting task's call is simply made again on
     /// every idle turn. One socket more and the runtime uses epoll from then on.
     pub direct_sockets: usize,
-    /// Read what a socket holds with one call, whatever size the task asks for. Off by default. Writes stay one each.
+    /// Take all that a socket holds with one call, up to 32 KB more than the task asked for. On by default. Each write
+    /// is still a call of its own.
     pub read_ahead: bool,
     /// Read ahead, and let answers to requests that arrived together leave together: see [`TcpStream`]. Off by
     /// default. The study's other servers write once per message, so a run with this on is a setup of its own.
@@ -70,7 +71,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: false, batch_io: false }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true, batch_io: false }
     }
 }
 

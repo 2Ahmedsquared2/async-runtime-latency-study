@@ -11,7 +11,9 @@
 //!
 //! A spinning runtime starts direct and changes to epoll, for good, when one socket too many is opened.
 //!
-//! With `Config::read_ahead` a stream reads what the socket holds into a buffer of its own, up to 32 KB at a time.
+//! A read offers the kernel the caller's buffer and, behind it, a spare one of the runtime (`Config::read_ahead`).
+//! What the caller asked for lands where it belongs without a second copy, and what came with it is served to the
+//! next reads without a call. A stream holds such a buffer only while it has unread bytes in it.
 //!
 //! With `Config::batch_io` it does that too, and holds a small write back only while it still has unread input in hand: the answers to requests that arrived together leave together. A write with no more input
 //! waiting goes out at once, and nothing is held past the end of the task's poll. There is no timer in this
@@ -19,9 +21,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-#[cfg(not(target_os = "linux"))]
-use std::io::Read;
-use std::io::{self, Write};
+use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::net::{Shutdown, SocketAddr};
@@ -31,7 +31,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-/// Read-ahead of a stream. A read of at least this size goes straight to the caller's buffer.
+/// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
 const READ_AHEAD: usize = 32 * 1024;
 /// Most bytes a stream holds back before it writes.
 const HOLD_MAX: usize = 64 * 1024;
@@ -170,6 +170,8 @@ pub(crate) struct Io {
     has_dirty: Cell<bool>,
     read_ahead: bool,
     batch: bool,
+    /// Read-ahead buffers that no stream holds. Never more than one above the most streams that had unread bytes at one time.
+    spare: RefCell<Vec<Box<[u8]>>>,
     /// Times the loop looked at the sockets.
     #[cfg(test)]
     pub(crate) looks: Cell<u64>,
@@ -273,6 +275,7 @@ impl Io {
             has_dirty: Cell::new(false),
             read_ahead: read_ahead || batch,
             batch,
+            spare: RefCell::new(Vec::new()),
             #[cfg(test)]
             looks: Cell::new(0),
             calls: Cell::new(0),
@@ -665,53 +668,6 @@ fn start_connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     }
 }
 
-/// One receive. Also tells how many bytes the socket still holds, if the kernel says so: Linux does once
-/// `TCP_INQ` is set, and then a message that fills `b` exactly needs no second call to learn that nothing is left.
-#[cfg(target_os = "linux")]
-fn recv(s: &std::net::TcpStream, b: &mut [u8]) -> io::Result<(usize, Option<libc::c_int>)> {
-    #[repr(C, align(8))]
-    struct Control([u8; 64]);
-    let mut control = Control([0; 64]);
-    let mut iov = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() };
-    // SAFETY: msghdr is a C struct of integers and pointers, for which zero is a valid value.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.0.as_mut_ptr().cast();
-    msg.msg_controllen = 64;
-    // SAFETY: `msg` points at one live buffer, `b`, and at a live control buffer of the length it names.
-    let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, 0) };
-    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-    // SAFETY: `msg` was filled by the kernel; the first header, if any, is inside `control`, which is aligned for it.
-    let left = unsafe {
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        if c.is_null() || (*c).cmsg_level != libc::IPPROTO_TCP || (*c).cmsg_type != TCP_CM_INQ {
-            None
-        } else {
-            Some(libc::CMSG_DATA(c).cast::<libc::c_int>().read_unaligned())
-        }
-    };
-    Ok((n, left))
-}
-
-/// `TCP_INQ` and `TCP_CM_INQ` of the kernel's `linux/tcp.h`.
-#[cfg(target_os = "linux")]
-const TCP_CM_INQ: libc::c_int = 36;
-
-#[cfg(target_os = "linux")]
-fn ask_for_inq(fd: RawFd) {
-    let on: libc::c_int = 1;
-    let len = libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("socklen");
-    // A kernel before 4.18 refuses. Reads then work as they do without it, so the result does not matter.
-    // SAFETY: `fd` is a live socket and `on` a live c_int of `len` bytes.
-    let _ = unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, TCP_CM_INQ, ptr::from_ref(&on).cast(), len) };
-}
-
-#[cfg(not(target_os = "linux"))]
-fn recv(mut s: &std::net::TcpStream, b: &mut [u8]) -> io::Result<(usize, Option<libc::c_int>)> {
-    Ok((s.read(b)?, None))
-}
-
 /// Async TCP listener. One task at a time may wait in [`TcpListener::accept`]: of two, only the last is woken.
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
@@ -753,7 +709,7 @@ pub struct TcpStream {
     reg: Reg,
     /// `None` only while dropping.
     inner: Option<std::net::TcpStream>,
-    /// Bytes read ahead of the caller: `ahead[from..to]`. Allocated by the first read that uses it.
+    /// Bytes read ahead of the caller: `ahead[from..to]`. Empty, without memory, when there are none.
     ahead: Box<[u8]>,
     from: usize,
     to: usize,
@@ -762,8 +718,6 @@ pub struct TcpStream {
 impl TcpStream {
     /// `s` must be non-blocking.
     fn from_std(s: std::net::TcpStream) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        ask_for_inq(s.as_raw_fd());
         Ok(TcpStream { reg: Reg::new(s.as_raw_fd())?, inner: Some(s), ahead: Box::default(), from: 0, to: 0 })
     }
 
@@ -818,16 +772,34 @@ impl TcpStream {
         self.to - self.from
     }
 
-    fn poll_socket_read(reg: &Reg, sock: &std::net::TcpStream, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
-        let (n, left) = match reg.poll(cx, false, || recv(sock, b)) {
-            Poll::Ready(Ok(r)) => r,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
-        };
-        if n < b.len() || left == Some(0) {
-            reg.emptied();
+    /// One call into the kernel, for `b` and for what waits behind it.
+    fn poll_socket_read(&mut self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut sock = self.inner.as_ref().expect("only drop takes the socket");
+        let io = &self.reg.io;
+        if !io.read_ahead || b.len() >= READ_AHEAD || b.is_empty() {
+            let r = self.reg.poll(cx, false, || sock.read(b));
+            if matches!(r, Poll::Ready(Ok(n)) if n < b.len()) {
+                self.reg.emptied();
+            }
+            return r;
         }
-        Poll::Ready(Ok(n))
+        let mut spare = io.spare.borrow_mut().pop().unwrap_or_else(|| vec![0; READ_AHEAD].into_boxed_slice());
+        let r = self.reg.poll(cx, false, || sock.read_vectored(&mut [IoSliceMut::new(b), IoSliceMut::new(&mut spare)]));
+        let more = match r {
+            Poll::Ready(Ok(n)) => {
+                if n < b.len() + READ_AHEAD {
+                    self.reg.emptied();
+                }
+                n.saturating_sub(b.len())
+            }
+            _ => 0,
+        };
+        if more > 0 {
+            (self.ahead, self.from, self.to) = (spare, 0, more);
+        } else {
+            io.spare.borrow_mut().push(spare);
+        }
+        r.map_ok(|n| n.min(b.len()))
     }
 
     pub fn poll_read(&mut self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -835,29 +807,30 @@ impl TcpStream {
             if let Some(e) = self.reg.take_error() {
                 return Poll::Ready(Err(e));
             }
-            let sock = self.inner.as_ref().expect("only drop takes the socket");
-            if !self.reg.io.read_ahead || b.len() >= READ_AHEAD || b.is_empty() {
-                return Self::poll_socket_read(&self.reg, sock, cx, b);
-            }
-            if self.ahead.is_empty() {
-                self.ahead = vec![0; READ_AHEAD].into_boxed_slice();
-            }
-            (self.from, self.to) = (0, 0);
-            match Self::poll_socket_read(&self.reg, sock, cx, &mut self.ahead) {
-                Poll::Ready(Ok(n)) => self.to = n,
-                r => return r,
-            }
-        } else if !self.reg.io.is_current() {
-            return Poll::Ready(Err(outside()));
-        } else if !self.reg.io.may_go_on(cx) {
-            return Poll::Pending;
-        } else {
-            self.reg.io.count();
+            return self.poll_socket_read(cx, b);
         }
+        if !self.reg.io.is_current() {
+            return Poll::Ready(Err(outside()));
+        }
+        if !self.reg.io.may_go_on(cx) {
+            return Poll::Pending;
+        }
+        self.reg.io.count();
         let n = b.len().min(self.buffered());
         b[..n].copy_from_slice(&self.ahead[self.from..self.from + n]);
         self.from += n;
+        if self.buffered() == 0 {
+            self.give_back();
+        }
         Poll::Ready(Ok(n))
+    }
+
+    /// The read-ahead buffer goes back to the runtime.
+    fn give_back(&mut self) {
+        if !self.ahead.is_empty() {
+            self.reg.io.spare.borrow_mut().push(std::mem::take(&mut self.ahead));
+            (self.from, self.to) = (0, 0);
+        }
     }
 
     pub fn poll_write(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
@@ -945,6 +918,7 @@ impl TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        self.give_back();
         if self.reg.held() == 0 {
             return;
         }

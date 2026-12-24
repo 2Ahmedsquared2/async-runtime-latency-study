@@ -4,7 +4,7 @@
 use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpListener, TcpStream};
 use std::cell::Cell;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ fn modes() -> Vec<(&'static str, Config)> {
         ("spin, epoll", Config { direct_sockets: 0, ..spin.clone() }),
         ("spin, changes to epoll on the way", Config { direct_sockets: 2, ..spin }),
         ("park", Config { idle: Idle::Park, ..Config::default() }),
-        ("spin, reading ahead", Config { read_ahead: true, ..Config::default() }),
-        ("park, reading ahead", Config { idle: Idle::Park, read_ahead: true, ..Config::default() }),
+        ("spin, not reading ahead", Config { read_ahead: false, ..Config::default() }),
+        ("park, not reading ahead", Config { idle: Idle::Park, read_ahead: false, ..Config::default() }),
         ("spin, direct, batching", Config { direct_sockets: 1024, batch_io: true, ..Config::default() }),
         ("spin, epoll, batching", Config { direct_sockets: 0, batch_io: true, ..Config::default() }),
         ("park, batching", Config { idle: Idle::Park, batch_io: true, ..Config::default() }),
@@ -41,7 +41,7 @@ fn batching_modes() -> Vec<(&'static str, Config)> {
 }
 
 /// Run `f` once in every mode, each on a fresh runtime with a time limit.
-fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: fn() -> Fut) {
+fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: impl Fn() -> Fut + Copy + Send + 'static) {
     for (name, cfg) in modes() {
         println!("mode: {name}");
         with_timeout(secs, move || Runtime::with_config(cfg).block_on(f()));
@@ -419,6 +419,106 @@ fn a_task_with_endless_input_lets_the_others_run() {
         assert!(ran >= 100, "the other task ran {ran} times during 30,000 reads");
         drop(other);
     });
+}
+
+/// Reads of every size against writes of every size, some of them larger than the read-ahead, with cancelled reads
+/// in between: the bytes come out once each and in order.
+#[test]
+fn reads_of_any_size_see_every_byte_in_order() {
+    in_every_mode(30, || async {
+        let (mut client, mut server) = pair().await;
+        const TOTAL: usize = 3_000_000;
+        let byte = |i: usize| u8::try_from(i % 251).unwrap();
+        let writer = rt2::spawn(async move {
+            let (mut at, mut k) = (0, 1usize);
+            while at < TOTAL {
+                k = (k * 7919 + 13) % 70_001;
+                let part: Vec<u8> = (at..(at + k + 1).min(TOTAL)).map(byte).collect();
+                client.write_all(&part).await.unwrap();
+                at += part.len();
+                if k % 3 == 0 {
+                    rt2::yield_now().await;
+                }
+            }
+            client.shutdown(Shutdown::Write).unwrap();
+            client
+        });
+        let mut b = vec![0u8; 80_000];
+        let (mut at, mut k) = (0, 1usize);
+        loop {
+            k = (k * 6101 + 7) % if at % 2 == 0 { 97 } else { 80_000 };
+            // Poll once and give up: what a timeout does.
+            let mut tried = None;
+            std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(r) = server.poll_read(cx, &mut b[..=k]) {
+                    tried = Some(r);
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let n = match tried {
+                Some(r) => r.unwrap(),
+                None => server.read(&mut b[..=k]).await.unwrap(),
+            };
+            if n == 0 {
+                break;
+            }
+            assert!(b[..n].iter().enumerate().all(|(i, x)| *x == byte(at + i)), "wrong bytes after {at}");
+            at += n;
+        }
+        assert_eq!(at, TOTAL);
+        drop(writer.await);
+    });
+}
+
+/// A client with one request under way sends nothing until it has the reply, so a socket event that the runtime loses
+/// stops its connection for good. Many connections, and messages of a size that arrives in one or in several pieces.
+#[test]
+fn no_event_is_lost_with_many_connections_that_each_wait_for_their_reply() {
+    const CONNECTIONS: usize = 64;
+    for size in [64usize, 4096, 40_000] {
+        let rounds = if size > 4096 { 40 } else { 300 };
+        in_every_mode(120, move || async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let clients: Vec<_> = (0..CONNECTIONS)
+                .map(|c| {
+                    std::thread::spawn(move || {
+                        let mut s = std::net::TcpStream::connect(addr).unwrap();
+                        s.set_nodelay(true).unwrap();
+                        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                        let (mut out, mut back) = (vec![0u8; size], vec![0u8; size]);
+                        for r in 0..rounds {
+                            out.fill(u8::try_from((c * 31 + r) % 251).unwrap());
+                            s.write_all(&out).unwrap();
+                            s.read_exact(&mut back).unwrap_or_else(|e| panic!("connection {c}, round {r} of {size} bytes: {e}"));
+                            assert!(back == out, "connection {c}, round {r}: other bytes came back");
+                        }
+                    })
+                })
+                .collect();
+            let mut servers = Vec::new();
+            for _ in 0..CONNECTIONS {
+                let (mut s, _) = listener.accept().await.unwrap();
+                servers.push(rt2::spawn(async move {
+                    s.set_nodelay(true).unwrap();
+                    let mut b = vec![0u8; size];
+                    let mut served = 0;
+                    while s.read_exact(&mut b).await.is_ok() {
+                        s.write_all(&b).await.unwrap();
+                        served += 1;
+                    }
+                    served
+                }));
+            }
+            for s in servers {
+                assert_eq!(s.await, rounds, "replies on one connection of {size} bytes");
+            }
+            for c in clients {
+                c.join().unwrap();
+            }
+        });
+    }
 }
 
 /// The byte is there before the reader waits for it to come, so the number of polls says how long the loop left it.
