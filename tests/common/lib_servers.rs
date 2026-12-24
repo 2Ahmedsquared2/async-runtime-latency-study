@@ -1,5 +1,5 @@
 //! Local servers for the tests that run ordinary libraries on `rt2` (`rt2_ws_lib.rs`, `rt2_http_lib.rs`), and what
-//! those files and `rt2_deadline.rs` share. Each server is one `std` thread that takes one connection with blocking calls, plain or
+//! those files, `rt2_deadline.rs` and `rt2_soak_local.rs` share. Each server is one `std` thread that takes one connection with blocking calls, plain or
 //! behind TLS. There is no async runtime on this side.
 #![allow(dead_code)]
 
@@ -68,6 +68,11 @@ fn tls() -> &'static Tls {
     })
 }
 
+/// A client that trusts the certificate of these servers and no other.
+pub fn client_tls() -> TlsConnector {
+    tls().client.clone()
+}
+
 /// The server's end of the one connection.
 pub enum Conn {
     Plain(std::net::TcpStream),
@@ -100,7 +105,19 @@ impl Write for Conn {
 }
 
 impl Conn {
-    fn tcp(&self) -> &std::net::TcpStream {
+    /// A connection just taken from a listener. No call on it waits for longer than [`PATIENCE`].
+    pub fn new(over_tls: bool, s: std::net::TcpStream) -> Self {
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        s.set_write_timeout(Some(PATIENCE)).unwrap();
+        if over_tls {
+            Conn::Tls(Box::new(StreamOwned::new(ServerConnection::new(tls().server.clone()).unwrap(), s)))
+        } else {
+            Conn::Plain(s)
+        }
+    }
+
+    pub fn tcp(&self) -> &std::net::TcpStream {
         match self {
             Conn::Plain(s) => s,
             Conn::Tls(s) => &s.sock,
@@ -108,7 +125,7 @@ impl Conn {
     }
 
     /// Ends the server's side the way the protocol wants it: the client sees everything, then the end.
-    fn end(&mut self) {
+    pub fn end(&mut self) {
         if let Conn::Tls(s) = self {
             s.conn.send_close_notify();
             let _ = s.flush();
@@ -141,14 +158,7 @@ impl<T: Send + 'static> Server<T> {
         let addr = listener.local_addr().unwrap();
         let thread = std::thread::spawn(move || {
             let s = listener.accept().unwrap().0;
-            s.set_nodelay(true).unwrap();
-            s.set_read_timeout(Some(PATIENCE)).unwrap();
-            s.set_write_timeout(Some(PATIENCE)).unwrap();
-            serve(if over_tls {
-                Conn::Tls(Box::new(StreamOwned::new(ServerConnection::new(tls().server.clone()).unwrap(), s)))
-            } else {
-                Conn::Plain(s)
-            })
+            serve(Conn::new(over_tls, s))
         });
         Server { addr, thread }
     }
@@ -221,7 +231,7 @@ pub fn ws_ping(payload: &'static [u8]) -> Server<WsEnd> {
 }
 
 /// Everything up to and with the empty line that ends a request head. `None` if the client ends before a request.
-fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
+pub fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -233,28 +243,33 @@ fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8(head).expect("a request head in ASCII")))
 }
 
+/// The server's part of the WebSocket handshake.
+pub fn ws_handshake(c: &mut Conn) {
+    let head = request_head(c).unwrap().expect("a handshake");
+    let key = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+        .map(|(_, v)| v.trim().to_string())
+        .expect("a key");
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    write!(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+}
+
 /// A WebSocket server without a library: after the handshake `serve` writes the bytes of the frames itself.
 fn ws_raw<T: Send + 'static>(serve: impl FnOnce(&mut Conn) -> T + Send + 'static) -> Server<T> {
     Server::start(false, |mut c| {
-        let head = request_head(&mut c).unwrap().expect("a handshake");
-        let key = head
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-            .map(|(_, v)| v.trim().to_string())
-            .expect("a key");
-        let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-        write!(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+        ws_handshake(&mut c);
         serve(&mut c)
     })
 }
 
 const CONTINUATION: u8 = 0;
-const TEXT: u8 = 1;
-const CLOSE: u8 = 8;
+pub const TEXT: u8 = 1;
+pub const CLOSE: u8 = 8;
 
 /// A frame of a server: not masked. Short payloads only.
-fn frame(last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+pub fn frame(last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() < 126);
     let mut f = vec![u8::from(last) << 7 | opcode, u8::try_from(payload.len()).unwrap()];
     f.extend_from_slice(payload);
@@ -262,7 +277,7 @@ fn frame(last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The opcode and the unmasked payload of one short frame of the client.
-fn client_frame(c: &mut Conn) -> io::Result<(u8, Vec<u8>)> {
+pub fn client_frame(c: &mut Conn) -> io::Result<(u8, Vec<u8>)> {
     let mut head = [0u8; 6];
     c.read_exact(&mut head)?;
     assert!(head[0] & 0x80 != 0 && head[1] & 0x80 != 0, "a client frame that is whole and masked: {head:?}");

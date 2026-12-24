@@ -47,9 +47,9 @@ fn the_http_price_parses() {
 
 #[test]
 #[ignore = "network"]
-fn the_soak_reports_messages_from_both_streams() {
+fn the_soak_reports_messages_and_prices_from_both_streams() {
     let mut out = Vec::new();
-    soak::run(Duration::from_secs(30), Duration::from_secs(90), &mut out).unwrap();
+    soak::run(soak::Setup::public(), Duration::from_secs(30), Duration::from_secs(90), &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
     println!("{out}");
     let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -61,6 +61,7 @@ fn the_soak_reports_messages_from_both_streams() {
         for feed in ["coinbase", "kraken"] {
             assert!(report[feed]["messages"].as_u64().unwrap() > 0, "{report}");
             assert!(report[feed]["bytes"].as_u64().unwrap() > 0, "{report}");
+            assert!(report[feed]["prices"].as_u64().unwrap() > 0, "{report}");
         }
         assert!(report["resident_kb"].as_u64().unwrap() > 0);
         assert!(report["cpu_ms"].is_u64() && report["errors"].is_object());

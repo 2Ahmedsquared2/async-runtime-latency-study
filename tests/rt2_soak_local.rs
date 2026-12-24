@@ -1,0 +1,516 @@
+//! `examples/rt2_soak.rs` against servers on this machine that fail in every way a feed can (`--features rt2-hyper`,
+//! no network). Each server is one `std` thread behind TLS that takes one connection after another. What it does with
+//! each is a function from a list, and it writes down when the connection came and what it sent.
+//!
+//! Every gap between two connections has an exact lower limit, taken from the server's clock before the client can
+//! know of the failure. Upper limits are generous, because the machine may be busy.
+#![cfg(feature = "rt2-hyper")]
+
+#[path = "common/lib_servers.rs"]
+mod servers;
+#[allow(dead_code)]
+#[path = "../examples/rt2_soak.rs"]
+mod soak;
+
+use serde_json::{json, Value};
+use servers::{client_frame, frame, request_head, with_timeout, ws_handshake, Conn, CLOSE, TEXT};
+use soak::{Feed, Limits, Setup, Target};
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::thread::{sleep, JoinHandle};
+use std::time::{Duration, Instant};
+
+const SUBSCRIBE: &str = r#"{"subscribe":"prices"}"#;
+const PRICE: &str = r#"{"type":"price","bid":1}"#;
+const HEARTBEAT: &str = r#"{"type":"heartbeat"}"#;
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Limits that no test reaches by accident. A test shortens those it is about.
+const LIMITS: Limits = Limits {
+    connect: ms(8_000),
+    silence: ms(8_000),
+    price_silence: ms(8_000),
+    first_wait: ms(50),
+    longest_wait: ms(400),
+    good_after: ms(8_000),
+    http_every: ms(60_000),
+};
+
+/// One connection as the server saw it.
+struct Session {
+    conn: Conn,
+    came: Instant,
+    /// Just before the server last sent something or ended its side: no later than the client can have seen it.
+    last: Instant,
+    last_price: Instant,
+    messages: u64,
+    bytes: u64,
+    prices: u64,
+}
+
+type Script = fn(&mut Session);
+
+impl Session {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.last = Instant::now();
+        self.conn.write_all(bytes)?;
+        self.conn.flush()
+    }
+
+    /// A text message. False when the client is gone.
+    fn text(&mut self, text: &str) -> bool {
+        let sent = self.send(&frame(true, TEXT, text.as_bytes())).is_ok();
+        if sent {
+            self.messages += 1;
+            self.bytes += text.len() as u64;
+        }
+        sent
+    }
+
+    fn prices(&mut self, n: u64) {
+        for _ in 0..n {
+            assert!(self.text(PRICE));
+            self.last_price = self.last;
+            self.prices += 1;
+        }
+    }
+
+    /// The handshake, and the subscription that must come with every connection.
+    fn subscribed(&mut self) {
+        ws_handshake(&mut self.conn);
+        let (opcode, text) = client_frame(&mut self.conn).unwrap();
+        assert_eq!((opcode, text.as_slice()), (TEXT, SUBSCRIBE.as_bytes()));
+    }
+
+    /// Ends the server's side.
+    fn end(&mut self) {
+        self.last = Instant::now();
+        self.conn.end();
+    }
+
+    /// Reads until the client goes away. An unread byte would turn the end of the connection into a reset.
+    fn until_client_goes(&mut self) {
+        while matches!(self.conn.read(&mut [0; 512]), Ok(n) if n > 0) {}
+    }
+}
+
+struct Server {
+    port: u16,
+    thread: JoinHandle<Vec<Session>>,
+}
+
+/// Takes one connection for each script. A connection after the last one is refused, which the example would count.
+fn server(scripts: Vec<Script>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve = move |script: Script| {
+        let s = listener.accept().unwrap().0;
+        let now = Instant::now();
+        let conn = Conn::new(true, s);
+        let mut session = Session { conn, came: now, last: now, last_price: now, messages: 0, bytes: 0, prices: 0 };
+        script(&mut session);
+        session.until_client_goes();
+        session
+    };
+    Server { port, thread: std::thread::spawn(move || scripts.into_iter().map(serve).collect()) }
+}
+
+/// A healthy feed until the client goes.
+fn steady(s: &mut Session) {
+    s.subscribed();
+    while s.text(PRICE) {
+        s.prices += 1;
+        sleep(ms(10));
+    }
+}
+
+fn http_good(s: &mut Session) {
+    let body = r#"{"error":[],"result":{"PAIR":{"c":["48215.7","1"]}}}"#;
+    http_answer(s, format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+}
+
+fn http_answer(s: &mut Session, answer: &[u8]) {
+    let head = request_head(&mut s.conn).unwrap().expect("a request");
+    assert!(head.starts_with("GET /price HTTP/1.1\r\n"), "{head}");
+    // The client may go before the end of an answer that it does not want.
+    let _ = s.send(answer);
+}
+
+/// What one run printed, and what its servers saw.
+struct Ran {
+    first: Value,
+    reports: Vec<Value>,
+    a: Vec<Session>,
+    b: Vec<Session>,
+    http: Vec<Session>,
+}
+
+impl Ran {
+    /// A count of one feed over all reports.
+    fn sum(&self, feed: &str, field: &str) -> u64 {
+        self.reports.iter().map(|r| r[feed][field].as_u64().expect("a count")).sum()
+    }
+
+    fn max(&self, feed: &str, field: &str) -> u64 {
+        self.reports.iter().map(|r| r[feed][field].as_u64().expect("a time")).max().unwrap()
+    }
+
+    /// The errors of all reports together.
+    fn errors(&self) -> Value {
+        let mut all = serde_json::Map::new();
+        for (kind, n) in self.reports.iter().flat_map(|r| r["errors"].as_object().expect("errors")) {
+            let before = all.get(kind).and_then(Value::as_u64).unwrap_or(0);
+            all.insert(kind.clone(), (before + n.as_u64().unwrap()).into());
+        }
+        all.into()
+    }
+}
+
+/// Runs the example with feeds `a` and `b`, every script to its end, under a time limit.
+fn run(limits: Limits, run_for: Duration, a: Vec<Script>, b: Vec<Script>, http: Vec<Script>) -> Ran {
+    with_timeout(20, move || {
+        let (a, b, http) = (server(a), server(b), server(http));
+        let target = |s: &Server, path| Target { host: "localhost", port: s.port, path };
+        let feed = |name, s| Feed { name, target: target(s, "/feed"), subscribe: SUBSCRIBE, is_price: |m| m["type"] == "price" };
+        let setup =
+            Setup { feeds: [feed("a", &a), feed("b", &b)], http: target(&http, "/price"), tls: servers::client_tls(), limits };
+        let mut out = Vec::new();
+        let start = Instant::now();
+        soak::run(setup, ms(50), run_for, &mut out).unwrap();
+        assert!(start.elapsed() >= run_for);
+        let out = String::from_utf8(out).unwrap();
+        println!("{out}");
+        let mut lines = out.lines().map(|l| serde_json::from_str::<Value>(l).expect("a line of JSON"));
+        let first = lines.next().unwrap();
+        let reports = lines.collect();
+        let seen = |s: Server| s.thread.join().expect("a server thread");
+        let ran = Ran { first, reports, a: seen(a), b: seen(b), http: seen(http) };
+        for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
+            assert_eq!(ran.sum(feed, "reconnects"), seen.len() as u64 - 1, "reconnects of {feed}");
+        }
+        ran
+    })
+}
+
+/// Connection `i + 1` came at least `limit` and `wait` after `from`, a time of connection `i`, and not much later.
+fn assert_gap(name: &str, from: Instant, next: &Session, least: Duration) {
+    let gap = next.came - from;
+    println!("{name}: {gap:?}, at least {least:?}");
+    assert!(gap >= least, "{name}: connected again after {gap:?}, not {least:?}");
+    assert!(gap < least + ms(3_000), "{name}: connected again only after {gap:?}, not {least:?}");
+}
+
+#[test]
+fn a_stream_that_ends_is_connected_again() {
+    let ran = run(
+        LIMITS,
+        ms(1_500),
+        vec![
+            |s| {
+                s.subscribed();
+                s.prices(3);
+                s.send(&frame(true, TEXT, PRICE.as_bytes())[..9]).unwrap();
+                s.end();
+            },
+            // The same, but TLS does not say that it ends.
+            |s| {
+                s.subscribed();
+                s.prices(4);
+                s.send(&frame(true, TEXT, PRICE.as_bytes())[..9]).unwrap();
+                s.last = Instant::now();
+                s.conn.tcp().shutdown(std::net::Shutdown::Write).unwrap();
+            },
+            steady,
+        ],
+        vec![
+            |s| {
+                s.subscribed();
+                s.prices(5);
+                s.send(&frame(true, CLOSE, &1001u16.to_be_bytes())).unwrap();
+                s.end();
+            },
+            steady,
+        ],
+        vec![http_good],
+    );
+    let wanted = json!({
+        "a: protocol, Connection reset without closing handshake": 1,
+        "a: io UnexpectedEof": 1,
+        "b: closed by the server": 1,
+    });
+    assert_eq!(ran.errors(), wanted);
+    assert_gap("cut", ran.a[0].last, &ran.a[1], ms(50));
+    assert_gap("cut, no close_notify", ran.a[1].last, &ran.a[2], ms(100));
+    assert_gap("closed", ran.b[0].last, &ran.b[1], ms(50));
+    // More than came before the last failure, so prices flow again.
+    assert!(ran.sum("a", "prices") > 3 + 4 + 5, "{}", ran.sum("a", "prices"));
+    assert!(ran.sum("b", "prices") > 5 + 5, "{}", ran.sum("b", "prices"));
+    assert!(ran.reports.last().unwrap()["a"]["prices"].as_u64() > Some(0));
+}
+
+#[test]
+fn a_silent_connection_is_ended_and_connected_again() {
+    let ran = run(
+        Limits { silence: ms(500), connect: ms(1_000), ..LIMITS },
+        ms(3_000),
+        vec![
+            |s| {
+                s.subscribed();
+                s.prices(3);
+            },
+            // Silent from the start.
+            Session::subscribed,
+            steady,
+        ],
+        // Takes the connection and never says a word, not even for TLS.
+        vec![|s| while matches!(s.conn.tcp().read(&mut [0; 512]), Ok(n) if n > 0) {}, steady],
+        vec![http_good],
+    );
+    assert_eq!(ran.errors(), json!({"a: silent": 2, "b: no connection in time": 1}));
+    assert_gap("prices, then silent", ran.a[0].last, &ran.a[1], ms(500 + 50));
+    assert_gap("silent", ran.a[1].came, &ran.a[2], ms(500 + 100));
+    // The client's time starts with the host lookup, a little before the connection comes.
+    assert_gap("no TLS", ran.b[0].came, &ran.b[1], ms(1_000 + 50 - 200));
+    assert!(ran.max("a", "longest_silence_ms") >= 500);
+    assert!(ran.sum("a", "prices") > 3 && ran.sum("b", "prices") > 0);
+}
+
+#[test]
+fn a_stream_with_heartbeats_and_no_price_is_connected_again() {
+    fn heartbeats(s: &mut Session) {
+        s.subscribed();
+        while s.text(HEARTBEAT) {
+            sleep(ms(10));
+        }
+    }
+    let ran = run(
+        // Heartbeats for longer than `good_after` do not make a connection a good one.
+        Limits { silence: ms(500), price_silence: ms(700), good_after: ms(200), ..LIMITS },
+        ms(4_000),
+        vec![
+            heartbeats,
+            |s| {
+                s.subscribed();
+                s.prices(1);
+                while s.text(HEARTBEAT) {
+                    sleep(ms(10));
+                }
+            },
+            // Prices for longer than the limit.
+            steady,
+        ],
+        vec![
+            // As many as the connection takes: the end of the limit must be seen beside a stream that always has more.
+            |s| {
+                s.subscribed();
+                while s.text(HEARTBEAT) {}
+            },
+            steady,
+        ],
+        vec![http_good],
+    );
+    assert_eq!(ran.errors(), json!({"a: no price": 2, "b: no price": 1}));
+    assert_gap("heartbeats", ran.a[0].came, &ran.a[1], ms(700 + 50));
+    assert_gap("a price, then heartbeats", ran.a[1].last_price, &ran.a[2], ms(700 + 100));
+    assert_gap("heartbeats without a pause", ran.b[0].came, &ran.b[1], ms(700 + 50));
+    // Up to its first price `b` had messages, and reports that say so.
+    let before = ran.reports.iter().take_while(|r| r["b"]["prices"] == 0);
+    let messages: Vec<u64> = before.map(|r| r["b"]["messages"].as_u64().unwrap()).collect();
+    assert!(messages.len() > 5 && messages.iter().sum::<u64>() > 100, "{messages:?}");
+    assert!(ran.sum("a", "prices") > 1 && ran.sum("b", "prices") > 0);
+    // The wait for a price goes on over the connections without one. The wait for a message does not.
+    let (any, price) = (ran.max("a", "longest_silence_ms"), ran.max("a", "longest_price_silence_ms"));
+    assert!(price >= 700 + 50 && any < price, "{any} ms without a message, {price} ms without a price");
+}
+
+#[test]
+fn garbage_is_an_error_of_the_connection_and_nothing_more() {
+    let ran = run(
+        LIMITS,
+        ms(1_500),
+        vec![
+            |s| {
+                s.subscribed();
+                s.prices(1);
+                s.send(&[0xff; 64]).unwrap();
+            },
+            steady,
+        ],
+        vec![
+            |s| {
+                request_head(&mut s.conn).unwrap();
+                s.send(b"\x00\x01 this is not HTTP\r\n\r\n").unwrap();
+            },
+            |s| {
+                s.subscribed();
+                s.text("{ not JSON");
+                s.text("");
+                s.prices(2);
+            },
+        ],
+        vec![http_good],
+    );
+    let errors = ran.errors();
+    let kinds: Vec<&String> = errors.as_object().unwrap().keys().collect();
+    assert_eq!(kinds.len(), 2, "{errors}");
+    assert!(kinds[0].starts_with("a: protocol, ") && errors[kinds[0]] == 1, "{errors}");
+    assert!(kinds[1].starts_with("b: protocol, httparse error") && errors[kinds[1]] == 1, "{errors}");
+    assert_gap("no frame", ran.a[0].last, &ran.a[1], ms(50));
+    assert_gap("no HTTP", ran.b[0].last, &ran.b[1], ms(50));
+    assert!(ran.sum("a", "prices") > 1);
+    // Text that is not JSON is a message, no price and no error.
+    assert_eq!((ran.sum("b", "messages"), ran.sum("b", "prices")), (4, 2));
+}
+
+#[test]
+fn the_wait_doubles_up_to_the_longest_and_starts_small_after_a_good_connection() {
+    /// A price and the end: data, but not for long enough to call the connection good.
+    fn short(s: &mut Session) {
+        s.subscribed();
+        s.prices(1);
+        s.end();
+    }
+    let ran = run(
+        Limits { first_wait: ms(100), longest_wait: ms(800), good_after: ms(200), ..LIMITS },
+        ms(6_000),
+        vec![
+            short,
+            short,
+            short,
+            short,
+            short,
+            |s| {
+                s.subscribed();
+                for _ in 0..50 {
+                    s.prices(1);
+                    sleep(ms(10));
+                }
+                s.end();
+            },
+            short,
+            steady,
+        ],
+        vec![steady],
+        vec![http_good],
+    );
+    let gaps: Vec<Duration> = ran.a.windows(2).map(|w| w[1].came - w[0].last).collect();
+    println!("{gaps:?}");
+    for (i, (gap, least)) in gaps.iter().zip([100, 200, 400, 800, 800, 100, 200]).enumerate() {
+        assert!(*gap >= ms(least), "gap {i} is under {least} ms: {gaps:?}");
+    }
+    // A wait that went on doubling would be 1600 ms here, and one that did not start small again 800 ms.
+    assert!(gaps[4] < ms(1_600), "longer than the longest wait: {gaps:?}");
+    assert!(gaps[5] < ms(800), "not the first wait after a good connection: {gaps:?}");
+    assert_eq!(ran.errors(), json!({"a: protocol, Connection reset without closing handshake": 7}));
+}
+
+#[test]
+fn http_failures_are_reported_and_the_next_request_is_made() {
+    let ran = run(
+        Limits { http_every: ms(400), ..LIMITS },
+        ms(2_200),
+        vec![steady],
+        vec![steady],
+        vec![
+            http_good,
+            |s| {
+                http_answer(s, b"\x00\x01 this is not HTTP\r\n\r\n");
+            },
+            |s| {
+                let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 << 20).into_bytes();
+                answer.resize(answer.len() + (2 << 20), b' ');
+                http_answer(s, &answer);
+            },
+            |s| {
+                http_answer(s, b"");
+                s.end();
+            },
+            http_good,
+            http_good,
+        ],
+    );
+    let seen: Vec<&Value> = ran.reports.iter().map(|r| &r["http"]).filter(|h| !h.is_null()).collect();
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    for i in [0, 4, 5] {
+        assert_eq!((&seen[i]["ok"], &seen[i]["status"], &seen[i]["last"]), (&json!(true), &json!(200), &json!("48215.7")));
+    }
+    for (i, kind) in [(1, "http, invalid HTTP"), (2, "http, body over 1 MB"), (3, "http, connection closed before")] {
+        assert_eq!(seen[i]["ok"], false);
+        assert!(seen[i]["error"].as_str().unwrap().starts_with(kind), "{} is not {kind}", seen[i]);
+    }
+    assert!(seen.iter().all(|h| h["ms"].is_u64()));
+    let errors = ran.errors();
+    assert_eq!(errors.as_object().unwrap().len(), 3, "{errors}");
+    for kind in ["http, invalid HTTP", "http, body over 1 MB", "http, connection closed before"] {
+        assert!(errors.as_object().unwrap().iter().any(|(k, n)| k.starts_with(&format!("http: {kind}")) && n == 1), "{errors}");
+    }
+    assert_eq!(ran.http.len(), 6);
+}
+
+#[test]
+fn every_message_is_counted_once_and_the_first_line_names_the_limits() {
+    /// Some of everything, then nothing: the connection stays open to the end of the run.
+    fn last(s: &mut Session) {
+        s.subscribed();
+        for i in 0..20 {
+            s.prices(i % 4);
+            s.text(HEARTBEAT);
+            sleep(ms(15));
+        }
+    }
+    let ran = run(
+        LIMITS,
+        ms(2_000),
+        vec![
+            |s| {
+                s.subscribed();
+                s.prices(200);
+                s.end();
+            },
+            |s| {
+                s.subscribed();
+                s.text(HEARTBEAT);
+                s.end();
+            },
+            last,
+        ],
+        vec![last],
+        vec![http_good],
+    );
+    for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
+        let sent = |count: fn(&Session) -> u64| seen.iter().map(count).sum::<u64>();
+        assert_eq!(ran.sum(feed, "prices"), sent(|s| s.prices), "prices of {feed}");
+        assert_eq!(ran.sum(feed, "messages"), sent(|s| s.messages), "messages of {feed}");
+        assert_eq!(ran.sum(feed, "bytes"), sent(|s| s.bytes), "bytes of {feed}");
+    }
+    let limits = json!({
+        "connect": 8_000, "silence": 8_000, "price_silence": 8_000, "first_wait": 50, "longest_wait": 400,
+        "good_after": 8_000, "http_every": 60_000,
+    });
+    assert_eq!(ran.first["limits_ms"], limits);
+    assert_eq!(ran.first["idle"], "park");
+    for report in &ran.reports {
+        assert!(report["time"].is_string() && report["running_secs"].is_u64() && report["cpu_ms"].is_u64(), "{report}");
+        assert!(report["resident_kb"].as_u64() > Some(0), "{report}");
+    }
+}
+
+#[test]
+fn the_public_feeds_say_what_a_price_is() {
+    let [coinbase, kraken] = Setup::public().feeds;
+    for (feed, text, wanted) in [
+        (&coinbase, r#"{"type":"ticker","product_id":"BTC-USD","best_bid":"1","best_ask":"2"}"#, true),
+        (&coinbase, r#"{"type":"subscriptions","channels":[{"name":"ticker"}]}"#, false),
+        (&coinbase, r#"{"type":"error","message":"Failed to subscribe"}"#, false),
+        (&kraken, r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD","bid":1.0,"ask":2.0}]}"#, true),
+        (&kraken, r#"{"channel":"ticker","type":"update","data":[]}"#, false),
+        (&kraken, r#"{"channel":"heartbeat"}"#, false),
+        (&kraken, r#"{"method":"subscribe","success":false,"error":"Currency pair not supported"}"#, false),
+        (&kraken, "[1]", false),
+    ] {
+        assert_eq!((feed.is_price)(&serde_json::from_str(text).unwrap()), wanted, "{}: {text}", feed.name);
+    }
+}

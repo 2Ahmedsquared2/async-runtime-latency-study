@@ -57,7 +57,7 @@ step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --ta
 step cargo clippy --release --all-targets --locked --features rt2-io --target-dir target/rt2 -- -D warnings
 step cargo clippy --release --all-targets --locked --features rt2-hyper --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --lib rt2::hyper_io
-step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_live
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_live
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --doc
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
