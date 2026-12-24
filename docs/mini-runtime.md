@@ -1,5 +1,7 @@
 # `mini`: our own minimal async runtime, one design choice per step (LOCAL)
 
+The runtime of the article's "My Runtime" section is `rt2` (`docs/rt2.md`), not this one. `mini` is the earlier one.
+
 All numbers here are **LOCAL**: a 2-vCPU Reason cloud VM (x86_64 Intel Xeon), not AWS, no AWS spend.
 They show direction and size of effects on this host; they are not the study's final numbers.
 
@@ -57,9 +59,10 @@ n = 5 runs per cell, so CIs are wide at p99.9.
 
 ## `mini-knob`: each mechanism as its own switch
 
-Status: **not yet measured.** Everything above is LOCAL and was measured before these switches existed. The registration for
-the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and no
-measured `mini-knob` run exists yet. The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
+Status: **measured in one throughput test; no round of A8 is reported here.** Everything above is LOCAL and was measured before these switches existed. The registration for
+the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and this
+page reports no round under it. `mini-knob` ran with its defaults in the first throughput test (T1, runs art2-rtput-1798021656-24936 and
+art2-rtput-1798021665-25084; the reports are on the branch `results-article-data`). The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
 
 Bench of this branch (run art2-r2-1797665980-93750, 10 reps per arm, spawn band ±2%): the default build equals main within noise
 at all four loads on every workload, so `mini` and every other runtime measure as before. The feature build's `mini-knob {}` is 4-6%
@@ -105,8 +108,8 @@ Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one s
 - `skip_idle_poll`: `true` — while the ready queue is non-empty, skip the non-blocking `epoll_wait(0)`, but at most `io_every` batches in a row so I/O is never starved. `io_every` defaults to 61, the same idea as tokio's `event_interval`. `io_every` without `skip_idle_poll`, or outside `1..=65536`, is refused with exit 2. `skip_idle_poll` together with `event_interval` is refused with exit 2 (`skip_idle_poll cannot act when event_interval is set`), because the interval path never reaches the skip.
 
 Limits: one thread, no work stealing, no fairness, no timer cancellation, and it was written after the four workloads
-(spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in the claude-cto repo
-(`projects/article-2/knowledge/own-runtime-design-2026-12-18.md`), not in this one.
+(spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in internal notes,
+not in this repo.
 
 Check: `src/mini.rs` is byte-identical to main (`tests/sh/mini_unchanged.sh`, and `mini_rs_matches_main` in `tests/mini.rs`). The default binary fails on `mini-knob` as an unknown runtime (`default_binary_refuses_mini_knob` in `tests/mini.rs`). `tests/mini.rs` cases for the switches run only with `--features mini-knob`. `tests/sh/mini_knob_smoke.sh [binary]` builds with `--features mini-knob` when no binary is given, then runs every workload for the base and for each single switch (0.1 s warmup, 0.2 s measure), and fails
 if any run exits non-zero, if the output JSON does not name the settings it ran with, if an unknown key is not refused with exit 2, or if `timer_slack_ns` is accepted as a switch. It needs Linux; `scripts/local-checks.sh` runs it with the other shell tests.

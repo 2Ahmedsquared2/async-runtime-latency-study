@@ -30,6 +30,8 @@ const BURST: usize = 32;
 const SYMBOLS: usize = 16;
 /// How long the exchange waits for the last orders.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How long it listens for a surplus order once the program's loop has ended. Nothing is timed any more by then.
+const QUIET: Duration = Duration::from_millis(20);
 
 /// Marks on a tick: the first and the last one of the measured part.
 const FIRST: u8 = 1;
@@ -205,25 +207,32 @@ fn exchange_cpu() -> Result<Option<usize>, String> {
     }
 }
 
-/// Every runtime gets the same socket options here, so a trial that turns `TCP_NODELAY` off is refused.
-fn refuse_nagle() -> Result<(), String> {
+/// Every runtime gets the same socket options here, so a trial that asks for others is refused.
+fn refuse_socket_options() -> Result<(), String> {
     let knobs = std::env::var("ARL_KNOBS").ok().and_then(|k| serde_json::from_str::<serde_json::Value>(&k).ok());
-    let off = knobs.is_some_and(|k| k["nodelay"] == false) || std::env::var("ARL_SMOL_NODELAY").is_ok_and(|v| v == "0");
-    if off { Err("nodelay=false is not a setting of the tick-to-order workloads: TCP_NODELAY is on for every runtime".into()) } else { Ok(()) }
+    let off = knobs.as_ref().is_some_and(|k| k["nodelay"] == false) || std::env::var("ARL_SMOL_NODELAY").is_ok_and(|v| v == "0");
+    if off {
+        return Err("nodelay=false is not a setting of the tick-to-order workloads: TCP_NODELAY is on for every runtime".into());
+    }
+    let other = ["ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"]
+        .into_iter()
+        .find(|v| std::env::var(v).is_ok_and(|x| x != "0"))
+        .or_else(|| knobs.is_some_and(|k| !k["busy_poll_us"].is_null()).then_some("busy_poll_us"));
+    other.map_or(Ok(()), |o| Err(format!("{o} is not a setting of the tick-to-order workloads: every runtime gets the same socket options")))
 }
 
 /// A running mock exchange.
 pub struct Exchange {
     pub feed: SocketAddr,
     pub orders: SocketAddr,
-    thread: std::thread::JoinHandle<Result<Histogram<u64>, String>>,
+    thread: std::thread::JoinHandle<Result<(Histogram<u64>, TcpStream), String>>,
 }
 
 impl Exchange {
     /// Listen, and send ticks for `warm` and then `measure` once the program has connected to `feed` and then to `orders`.
     pub fn start(wl: &str, warm: Duration, measure: Duration) -> Result<Self, String> {
         let burst = burst_of(wl).ok_or_else(|| format!("{wl} is not a tick-to-order workload"))?;
-        refuse_nagle()?;
+        refuse_socket_options()?;
         let cpu = exchange_cpu()?;
         let bind = || TcpListener::bind("127.0.0.1:0").and_then(|l| Ok((l.local_addr()?, l))).map_err(|e| e.to_string());
         let ((feed, feed_l), (orders, orders_l)) = (bind()?, bind()?);
@@ -244,14 +253,25 @@ impl Exchange {
             };
             let feed = accept(feed_l).map_err(|e| e.to_string())?;
             let orders = accept(orders_l).map_err(|e| e.to_string())?;
-            trade(&feed, &orders, &plan, burst, skip)
+            // The feed closes here, which ends the program's loop. The order connection stays open for `finish`.
+            Ok((trade(&feed, &orders, &plan, burst, skip)?, orders))
         });
         Ok(Exchange { feed, orders, thread })
     }
 
     /// The program's loop has ended. Err says why the run does not count.
     pub fn finish(self) -> Result<Histogram<u64>, String> {
-        self.thread.join().map_err(|_| "the exchange thread panicked".to_string())?
+        let (h, mut orders) = self.thread.join().map_err(|_| "the exchange thread panicked".to_string())??;
+        orders.set_nonblocking(false).and_then(|()| orders.set_read_timeout(Some(QUIET))).map_err(|e| e.to_string())?;
+        let surplus = match orders.read(&mut [0u8; MSG]) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => 0,
+            Err(e) => return Err(format!("orders: {e}")),
+        };
+        if surplus > 0 {
+            return Err("an order that no tick asked for, after the last one".into());
+        }
+        Ok(h)
     }
 }
 
@@ -269,7 +289,7 @@ fn others_cpu_us() -> (u64, u64) {
     (crate::proc_cpu_us().saturating_sub(own), own)
 }
 
-fn trade(feed: &TcpStream, orders: &TcpStream, plan: &[Planned], burst: usize, skip: usize) -> Result<Histogram<u64>, String> {
+fn trade(mut feed: impl Write, orders: &TcpStream, plan: &[Planned], burst: usize, skip: usize) -> Result<Histogram<u64>, String> {
     let mut out: Vec<u8> = Vec::with_capacity(plan.len() * MSG);
     out.extend(plan.iter().flat_map(|p| p.tick));
     let mut expected = plan.iter().enumerate().filter_map(|(i, p)| p.order.as_ref().map(|o| (i, o))).peekable();
@@ -299,7 +319,7 @@ fn trade(feed: &TcpStream, orders: &TcpStream, plan: &[Planned], burst: usize, s
         // What is due and not yet in the kernel. A full socket is the program's delay: `sent_at` stays.
         let due = told * burst * MSG;
         if sent < due {
-            match (&*feed).write(&out[sent..due]) {
+            match feed.write(&out[sent..due]) {
                 Ok(n) => sent += n,
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(format!("feed: {e}")),
@@ -340,7 +360,9 @@ fn trade(feed: &TcpStream, orders: &TcpStream, plan: &[Planned], burst: usize, s
     TICKS.store(u64::try_from(plan.len() - skip).expect("tick count"), Relaxed);
     LAG_P99.store(lag.value_at_quantile(0.99), Relaxed);
     USED.store(true, Relaxed);
-    // Dropping the connections, which the caller of this function does, ends the program's loop.
+    if have > 0 {
+        return Err("a piece of an order that no tick asked for".into());
+    }
     Ok(h)
 }
 
@@ -369,10 +391,26 @@ mod tests {
 
     /// Run a program that answers as `answer` says, given the tick's number and the right order.
     fn run_with(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static) -> Result<Histogram<u64>, String> {
+        run_and_end_with(answer, Vec::new())
+    }
+
+    /// The same, and the program writes `end` after the last tick.
+    fn run_and_end_with(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static, end: Vec<u8>) -> Result<Histogram<u64>, String> {
         crate::placement::remember_start_cpus();
         let x = Exchange::start("t2o-burst", Duration::from_millis(10), Duration::from_millis(100)).unwrap();
-        let (feed, orders) = (x.feed, x.orders);
-        let t = std::thread::spawn(move || {
+        let t = program(x.feed, x.orders, answer, end);
+        // As in the adapters: the exchange is asked for its result when the program's loop has ended.
+        let orders = t.join().unwrap();
+        let r = x.finish();
+        drop(orders);
+        r
+    }
+
+    /// A plain program on a thread of its own. It hands back its order connection, still open.
+    fn program(
+        feed: SocketAddr, orders: SocketAddr, answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + 'static, end: Vec<u8>,
+    ) -> std::thread::JoinHandle<TcpStream> {
+        std::thread::spawn(move || {
             let (mut f, mut o) = (TcpStream::connect(feed).unwrap(), TcpStream::connect(orders).unwrap());
             o.set_nodelay(true).unwrap();
             let (mut s, mut b, mut n) = (Strategy::default(), [0u8; MSG], 0);
@@ -384,10 +422,9 @@ mod tests {
                 }
                 n += 1;
             }
-        });
-        let r = x.finish();
-        t.join().unwrap();
-        r
+            let _ = o.write_all(&end);
+            o
+        })
     }
 
     #[test]
@@ -400,5 +437,65 @@ mod tests {
         assert!(e.contains("did not arrive"), "{e}");
         let e = run_with(|n, o| if n > 200 { [o, o].concat() } else { o.to_vec() }).unwrap_err();
         assert!(e.contains("wrong order"), "{e}");
+    }
+
+    #[test]
+    fn one_wrong_byte_anywhere_in_an_order_fails_the_run() {
+        for at in 0..MSG {
+            let e = run_with(move |n, mut o| { o[at] ^= u8::from(n > 40); o.to_vec() }).expect_err(&format!("byte {at} was not compared"));
+            assert!(e.contains("wrong order"), "byte {at}: {e}");
+        }
+    }
+
+    /// Bytes after the last order that the exchange waits for are still too many: a whole order, and a piece of one.
+    #[test]
+    fn an_extra_order_after_the_last_one_fails_the_run() {
+        for extra in [MSG, 1] {
+            let e = run_and_end_with(|_, o| o.to_vec(), vec![7; extra]).expect_err(&format!("{extra} extra bytes were not noticed"));
+            assert!(e.contains("no tick asked for"), "{e}");
+        }
+    }
+
+    /// Notes the size of every write, and takes `HAND_OVER` before the kernel gets it.
+    struct SlowFeed {
+        to: TcpStream,
+        sizes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+    const HAND_OVER: Duration = Duration::from_millis(2);
+
+    impl Write for SlowFeed {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.sizes.lock().unwrap().push(b.len());
+            std::thread::sleep(HAND_OVER);
+            self.to.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Two things that no order shows: the clock starts before the kernel gets the tick, and a burst is one write.
+    #[test]
+    fn the_time_includes_the_hand_over_and_a_burst_goes_out_at_once() {
+        for wl in WORKLOADS {
+            let burst = burst_of(wl).unwrap();
+            let (n, skip) = (burst * 30, burst * 3);
+            let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+            let (feed_l, orders_l) = (bind(), bind());
+            let t = program(feed_l.local_addr().unwrap(), orders_l.local_addr().unwrap(), |_, o| o.to_vec(), Vec::new());
+            let (to, orders) = (feed_l.accept().unwrap().0, orders_l.accept().unwrap().0);
+            for s in [&to, &orders] {
+                s.set_nodelay(true).unwrap();
+                s.set_nonblocking(true).unwrap();
+            }
+            let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let h = trade(SlowFeed { to, sizes: sizes.clone() }, &orders, &plan(n, skip), burst, skip).unwrap();
+            t.join().unwrap();
+            assert!(!h.is_empty() && h.min() >= 1_990_000, "{wl}: min {} ns is without the {HAND_OVER:?} of the hand-over", h.min());
+            // A machine that lags behind may owe two bursts at once, but never sends a part of one.
+            let sizes = sizes.lock().unwrap();
+            assert!(sizes.iter().all(|s| s % (if wl == "t2o-burst" { 32 } else { 1 } * MSG) == 0), "{wl}: {sizes:?}");
+            assert_eq!(sizes.iter().sum::<usize>(), n * MSG, "{wl}");
+        }
     }
 }

@@ -46,8 +46,8 @@ No host has run it. How it is launched is under "Launching the passes" at the en
 # Additions of 2026-12-18 (all exploratory)
 
 Each addition below was written on 2026-12-18, before any host ran it, from a mechanism in the researcher's notes of the same
-day. Source for all three: `projects/article-2/knowledge/round1-explanations-2026-12-18.md` of the claude-cto workspace, section
-numbers given per addition. The ratios it quotes are round 1's, picked for looking good, and so overstated. No ROUND=3 result
+day. Source for all three: internal notes of the same day, which are not in this repo; section
+numbers are given per addition. The ratios it quotes are round 1's, picked for looking good, and so overstated. No ROUND=3 result
 was opened. Each of these is exploratory and has no frozen test plan.
 
 ## Idea 1: compio `event_interval` 128, 512, 1024, 2048

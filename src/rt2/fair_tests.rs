@@ -225,6 +225,7 @@ fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
 /// Eight messages that wait together are taken with one call, and the short read shows that the socket is empty: the
 /// ninth read asks nothing. Without reading ahead every message costs a call, and so does finding out that it was the last.
 #[test]
+#[cfg_attr(miri, ignore)] // sockets
 fn reading_ahead_takes_all_that_waits_with_one_call() {
     for (read_ahead, want) in [(true, 1), (false, 9)] {
         let rt = Runtime::with_config(Config { idle: Idle::Park, read_ahead, ..Config::default() });
