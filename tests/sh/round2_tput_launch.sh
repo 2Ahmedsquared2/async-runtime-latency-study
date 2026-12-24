@@ -91,6 +91,51 @@ sed -i.bak 's#BIN#target/release/async-runtime-latency#' "$Q/want"
 t "nagle.trials: the eleven trials of A20 with their settings" cmp -s "$Q/want" "$Q/nagle"
 t "nagle.trials: a trial that T1 has too is the same line there" eval '[ "$(grep -cxFf configs/throughput/t1.trials "$Q/nagle")" = 7 ]'
 
+# ---- rounds (A23): 25 trials x 20 runs x 40 s = 20000 s; 2 hosts x 5.556 h x $0.714 = $7.93; the search only, so no ladder is needed ----
+cp "$Q/no-ladder" "$R/configs/throughput/ladder"
+for wl in echo64r echo4kr; do
+  rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=rounds WORKLOADS=$wl bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+  t "plan rounds $wl: 25 trials, 20 runs, 40 s a run, 2 hosts, \$10, no deviation, no ladder, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+    grep -q "^PLAN .* type=c7i.4xlarge hosts=2 .* cap=\$10 total .* runs/cell=20\$" "$Q/out" &&
+    grep -q "trials_file=configs/throughput/rounds.trials trials=25 workloads=\"$wl\" reps=20 phases=1 est_s_per_host=20000 est_cost_usd=7.93 .* max_run_min=378\$" "$Q/out"'
+done
+cp "$Q/ladder" "$R/configs/throughput/ladder"
+run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS="echo64r echo4kr"
+t "plan rounds: both workloads in one launch are refused" refused
+run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS=echo64r BUDGET_USD=10.01
+t "plan rounds: more than 10 dollars are refused" eval 'refused && grep -q "above the registered 10" "$Q/err"'
+grep -Ev '^(#|$)' configs/throughput/rounds.trials > "$Q/rounds" || true
+# trial, runtime, settings; the names are also those of the pairs in scripts/tput_verdict.py
+cat > "$Q/want" <<'N'
+tokio-base tokio ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin tokio ARL_KNOBS={"flavor":"multi_thread"}
+tokio-ct tokio ARL_KNOBS={"flavor":"current_thread"}
+tokio-workers4 tokio ARL_KNOBS={"flavor":"multi_thread","worker_threads":4}
+tokio-ei255 tokio ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+smol-base smol
+smol-twin smol
+smol-threads4 smol SMOL_THREADS=4
+monoio-base monoio ARL_KNOBS={}
+monoio-twin monoio ARL_KNOBS={}
+monoio-legacy monoio ARL_KNOBS={"driver":"legacy"}
+monoio-sqpoll monoio ARL_KNOBS={"sqpoll_idle_ms":0}
+glommio-base glommio ARL_KNOBS={}
+glommio-twin glommio ARL_KNOBS={}
+glommio-preempt1ms glommio ARL_KNOBS={"preempt_timer_us":1000}
+compio-base compio ARL_KNOBS={}
+compio-twin compio ARL_KNOBS={}
+compio-ei1 compio ARL_KNOBS={"event_interval":1}
+glommio-spin10 glommio ARL_KNOBS={"spin_before_park_us":10}
+tokio-gqi127 tokio ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
+monoio-defer monoio ARL_KNOBS={"defer_taskrun":true}
+glommio-spin32 glommio ARL_KNOBS={"spin_before_park_us":32}
+compio-ei512 compio ARL_KNOBS={"event_interval":512}
+monoio-entries4096 monoio ARL_KNOBS={"entries":4096}
+compio-ei153 compio ARL_KNOBS={"event_interval":153}
+N
+t "rounds.trials: the 25 trials of A23 with their settings" eval 'awk -F"|" "{print \$1, \$3 (\$4==\"\" ? \"\" : \" \" \$4)}" "$Q/rounds" | cmp -s "$Q/want" - && ! grep -qv "|target/release/async-runtime-latency|" "$Q/rounds"'
+t "rounds.trials: the bases and twins are the lines of T1" eval '[ "$(grep -cxFf configs/throughput/t1.trials "$Q/rounds")" = 10 ]'
+
 # ---- refusals: another instance type, another workload, another stage, unregistered words ----
 run plan ROUND=tput TPUT_STAGE=t0 WORKLOADS=echo64r INSTANCE_TYPE=c7i.2xlarge
 t "plan tput: another instance type is refused" eval 'refused && grep -q "INSTANCE_TYPE=c7i.2xlarge is not the registered c7i.4xlarge" "$Q/err"'
@@ -230,7 +275,7 @@ echo "$ARL_TPUT_MODE ${ARL_TPUT_LADDER:-none} ${ARL_TPUT_BURST-none}" >> stage
 shift 4; exec "$@"
 F
 chmod +x "$H/bin/timeout"
-printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/nagle.trials"
+printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/nagle.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/rounds.trials"
 cat > "$H/bin/fake" <<'F'
 #!/bin/sh
 case "$ARL_TRIAL:$(cat say 2>/dev/null)" in b:empty) ;; b:text) echo "no json" ;; b:two) echo '{"x":1}'; echo '{"x":2}' ;; b:cut) printf '{"x":' ;; b:number) echo 7 ;; *) echo '{"x":1}' ;; esac
@@ -238,10 +283,10 @@ F
 host() { rm -rf "$H/results" "$H/limits" "$H/stage" "$H/late" "$H/say"; [ -z "$2" ] || echo "$2" > "$H/$3"
   rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=$1 WORKLOADS=echo64r RUNS=1 SEED=1 \
     TRIALS_FILE=configs/throughput/$1.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?; S=$H/results/throughput/status.txt; J=$H/results/throughput/host-0.jsonl; }
-for c in t0:90 t1:180 nagle:180; do
+for c in t0:90 t1:180 nagle:180 rounds:90; do
   host ${c%:*} "" ""
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
-  case $c in t0*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
+  case $c in t0*|rounds*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
   t "host ${c%:*}: mode, ladder and common burst are '$want'" eval '[ "$(sort -u "$H/stage")" = "$want" ]'
 done
 cp "$H/configs/throughput/t0.trials" "$Q/t0.keep"
@@ -316,7 +361,7 @@ git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g con
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
 # A20 has to be on the page of the launched commit
 nag() { rm -f "$Q"/ud-*; rc=0; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" ROUND=tput TPUT_STAGE=nagle WORKLOADS=echo4kr AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b \
-  CONFIRM_LAUNCH=yes GIT_SHA="$(g rev-parse HEAD)" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+  CONFIRM_LAUNCH=yes GIT_SHA="$(g rev-parse HEAD)" "$@" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 nag
 t "launch nagle: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
   [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS\"")" = "nagle echo4kr 20" ]'
@@ -324,6 +369,14 @@ sed -i.bak 's/^## Amendment A20:/## A20:/' "$R/docs/round3-registration.md"; rm 
 nag
 t "launch nagle: refused while the page has no A20" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A20" "$Q/err"'
 cp docs/round3-registration.md "$R/docs/"; g commit -qam "A20"; g push -q origin HEAD:refs/heads/main
+# and A23 for the stage rounds
+nag TPUT_STAGE=rounds
+t "launch rounds: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
+  [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS\"")" = "rounds echo4kr 20" ]'
+sed -i.bak 's/^## Amendment A23:/## A23:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; g commit -qam "no A23"; g push -q origin HEAD:refs/heads/main
+nag TPUT_STAGE=rounds
+t "launch rounds: refused while the page has no A23" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A23" "$Q/err"'
+cp docs/round3-registration.md "$R/docs/"; g commit -qam "A23"; g push -q origin HEAD:refs/heads/main
 seed() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\${SEED:-none}\""; }
 for c in :1/2 40:40/41; do
   rm -f "$Q"/ud-*; rc=0

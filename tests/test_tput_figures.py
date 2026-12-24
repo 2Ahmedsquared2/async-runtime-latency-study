@@ -11,6 +11,10 @@ FIXTURE = os.path.join(ROOT, "tests/fixtures/tput/t1_host0.jsonl")
 RUN = "art2-rtput-1700000000-1"   # the form of a real one
 SPEED = {"tokio": 1.0, "smol": .94, "monoio": 1.6, "glommio": 1.4, "compio": 1.3, "mini-knob": 1.7, "null": .8}
 
+# {trial: its settings} of T1, as the binary records them.
+KNOBS = {t: json.loads(sets.removeprefix("ARL_KNOBS=") or "{}")
+         for t, _, _, sets in (ln.strip().split("|") for ln in open(os.path.join(ROOT, "configs/throughput/t1.trials")) if ln[0] not in "#\n")}
+
 
 def records(host):
     """All trials of T1, from the runs of tokio in the fixture, with one of each mark that the scorer prints."""
@@ -23,7 +27,7 @@ def records(host):
         for n, r in enumerate(source["aa" if kind == "twin" else "base"]):
             r = json.loads(json.dumps(r))
             f = 20 * SPEED[runtime] * (1.12 if kind == "final" and runtime != "tokio" else 1) * (1 + .01 * host)
-            r.update(trial=t, runtime=runtime, mst1ms=r["mst1ms"] * f, server_cpu=1 + host)
+            r.update(trial=t, runtime=runtime, mst1ms=r["mst1ms"] * f, server_cpu=1 + host, knobs=KNOBS[t])
             for s in r["steps"]:
                 s.update(offered_rate=s["offered_rate"] * f, achieved_rate=s["achieved_rate"] * f)
             for p in r["points"]:
@@ -32,8 +36,6 @@ def records(host):
                 p["server_cpu_ms"] = 3000 * p["offered"] / (r["mst1ms"] * 1.02) + 60
                 p["ops_per_cpu_s"] = p["achieved"] * 3 / (p["server_cpu_ms"] / 1000)
             late = next(p for p in r["points"] if p["name"] == "c90")
-            if t == "smol-final":
-                r["knobs"] = {"nodelay": False}
             if t == "monoio-final":
                 r["mst_capped"] = True
             if t == "glommio-base" and n < 2:   # A18: the server was the limit
