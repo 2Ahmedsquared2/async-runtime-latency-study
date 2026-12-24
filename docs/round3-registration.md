@@ -965,6 +965,10 @@ Floor used, host 0 and host 1: 1.018 and 1.022 on `echo64r`, 1.049 and 1.043 on 
 
 **4. The cost.** At `burst-common` p99 is HIGHER for every trial with the setting off, against its base: 10.26 to 10.38 ms against 3.6 to 4.05 ms, over all three runtimes, both workloads and both hosts.
 
+The 10 ms is the spacing of the groups (A20 point 5), not time the server works. With the setting off, part of the replies of a group is held until the next request on its connection,
+which comes with the next group; the server works for 1.6 to about 4 ms on a group and is idle until the next one. After the last group of a step the held replies took 46 to 48 ms (p99.9 in the report).
+So the figure follows the client's spacing and is not a fixed cost of the setting. Read from timing and segment counts; no packet capture was taken. (Added 2026-12-24, after the audit of Article 2.)
+
 **What may be said, by A20 point 7 and A21 point 4:**
 - The setting raises throughput for each of the three runtimes tested. T1's gain is then no sign that smol is the faster runtime: it comes with the setting, and tokio and glommio gain from it too.
   The pin has no part in it that this round could show. monoio and compio were not tested.
@@ -1069,7 +1073,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
    - In throughput the servers of tokio, smol, monoio and compio have no setting that keeps them awake, so `glommio-awake` is the only awake trial beside `rt2`. At its highest rate a server hardly sleeps anyway; the choice shows in the
      latency at low load, on the curve. `tokio-final` is left out there, because on one core it is `tokio-base` (A13 point 5). There is no null server, to keep the cost down.
    - **TCP_NODELAY is on in every trial of all four launches**, for the defaults, the tuned setups, the awake trials and `rt2`, on both ends of the connection. A20 showed why this has to be the same for all: in its runs of 2026-12-23,
-     turning the setting off alone gave tokio, smol and glommio 2.0 to 2.5 times the throughput in `echo64r` and 1.5 to 1.7 times in `echo4kr`, with a p99 of about 10 ms in bursts where the defaults had about 4 ms. Fewer TCP segments were shown in bursts only.
+     turning the setting off alone gave tokio, smol and glommio 2.0 to 2.5 times the throughput in `echo64r` and 1.5 to 1.7 times in `echo4kr`, with a p99 of about 10 ms in bursts where the defaults had about 4 ms (the 10 ms is the spacing of the bursts: see the result of A20, point 4). Fewer TCP segments were shown in bursts only.
      A trial with it off beside one with it on would measure the setting and not the runtime.
      smol's tuned setup of cmp and T1 (`smol-final`) turns it off, so it is not in this round. `smol-pin` stands for it, and the figures of `smol-final` from cmp and T1 are not put beside `rt2`. The four other tuned setups never changed the setting.
      `scripts/rt2_trials.py` refuses to write a trial with the setting off.
@@ -1104,3 +1108,31 @@ comparisons, and any text that uses one shows the other: **awake against awake**
    repeated when that would take the four above $50.
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
    A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these. (Added on 2026-12-24, before any run: with `rt2`'s share of 128 calls a poll, one `spawn` sample in 129 goes through the run queue and not through the fast path. That is under 1% of the samples, so a p99 hardly shows it and a p99.9 does.)
+
+## How the article departs from this page (2026-12-24, written after every result was read)
+Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
+
+- **The order of the five runtimes.** The article shows all five in one order per workload (its Figure 12) and words its `wake` result with tokio's defaults against the tuned
+  thread-per-core runtimes, with the numbers of the pinned pass. This page said three things that this does not follow: runtimes are printed in two groups and a pair across the
+  groups is not ranked ("The comparison between runtimes"); a tuned runtime is never ranked against another one's defaults (the same section, and point 4 of 05:55Z); and tokio is
+  not ranked against glommio or compio at `wake` in the pinned pass (point 4 of 05:55Z).
+  - Tested: `tokio-final` against `compio-final`, `glommio-final` and `monoio-final` at `wake`. Each of the three is WORSE than tokio and beyond the floor on all three hosts in
+    both passes. The ratios, in that order: pinned 1.356, 1.431, 1.442 on host 0, 1.425, 1.482, 1.493 on host 1 and 1.343, 1.371, 1.397 on host 2; unpinned 1.411, 1.320, 1.479,
+    then 1.408, 1.337, 1.504, then 1.366, 1.256, 1.469. `tokio-final` against `tokio-base` at `wake` is a tie on all three hosts in both passes.
+  - Not tested: `tokio-base` against another runtime's final. It is not a contrast of `configs/comparison/trials`. In the pinned pass, which the article quotes, the median p99
+    of `tokio-base` is 2.9, 2.9 and 3.2 µs on the three hosts, against 3.9 to 4.1, 4.0 to 4.2 and 4.2 to 4.4 µs for the three finals. In the unpinned pass on host 2 it is 3.6 µs
+    against 4.2 µs for `glommio-final`: about 1.17 from the medians as printed, where the floor is 1.176. So tokio's defaults against tuned glommio would not be beyond the floor
+    on that host in that pass.
+  - Beside the order, the article says which three runtimes are thread per core and that much of tokio's gap at `spawn` and `echo64` is the trip between threads. It does not
+    print the registered note that the two groups "differ in design, not only in speed".
+- **What the article leaves to the reports.** The article is a short telling. The reports are on the branch `results-article-data`.
+  - Floors, p50, p99.9 and the second pass are in the reports and not beside each ratio in the article. From the comparison it gives p99 of the pinned pass, and the unpinned pass only for monoio's timer.
+  - It does not use the words "exploratory", "closed-loop service time" or "small win", and it does not print amendments A2 to A6 or the number of extra candidates per runtime.
+    Of glommio it says that the registered rule had stopped it after round 1 and that the search went on.
+  - Tied neighbours in Figure 12 are drawn in the order of their numbers. The caption says that neighbours within about 10% are a tie.
+  - Of `pin_core 3` on compio and monoio it says that pinning "gave both a small bonus at wake" in the search, where A7 asked for "kept by the search".
+  - It does not say that the A9 rounds were added after the earlier rounds were read. It says in one sentence that round 4 of tokio and smol (A15) came after the comparison.
+  - Its table of tokio on one worker is from round A of A10 (run art2-rnext-1797715736-55138, 10 runs on two hosts), which A16 calls exploratory. The article labels it
+    "Ordinary machine, 10 runs each" and uses it to explain tokio's gap at `spawn` and `echo64`.
+  - It gives smol's throughput gain with two points of its latency curve (p99 at half load and in a burst) and not with the full curve of A17 point 2. Its table says that the
+    first place belongs to the setting.
