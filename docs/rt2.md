@@ -137,6 +137,30 @@ A feature of its own on top of `rt2`, so that the measured `rt2` binary stays as
 
 A TLS handshake runs on the runtime's thread, so while one connection comes back the others wait for its signature checks. How long that takes has not been measured.
 
+## Exchange feeds (feature `rt2-net`)
+
+`rt2::feeds` turns the public market data of an exchange into one kind of order book and one kind of trade. Market data only: nothing in it can log in, sign or place an order.
+
+An `Adapter` is what differs between exchanges: address, subscriptions, and how a message changes a book. `feeds::run` is the same for all: connect, subscribe, notice gaps and silence, start over. One `run` is one task, so several exchanges share a core.
+
+| Exchange | Book | How a loss is noticed | New snapshot |
+|---|---|---|---|
+| Coinbase (Advanced Trade) | whole book, then changes | every message has a number, one count per connection | subscribe again |
+| Kraken (spot, v2) | 25 levels, then changes | CRC-32 of the best ten levels in every message | subscribe again |
+| Binance.US | changes only, numbered; snapshot over HTTPS | numbers have to follow each other | fetch again |
+| Hyperliquid | best bid and ask, whole in every message | cannot lose a change, only fall silent | subscribe again |
+
+- **A book out of sync is empty.** Only a snapshot brings it back, so an old price cannot be read by mistake.
+- **Silence.** No message at all for 15 s, not even the answer to our ping, ends the connection. A book without a change for 60 s is out of sync and asked for again, even while heartbeats arrive. Both limits are settings (`Timing`); the second one has to be longer than the quietest symbol's pause.
+- **Gaps.** The book is emptied, the user is told, and a new snapshot is asked for. More than five gaps within a minute end the connection, and the waits of the reconnect apply.
+- **Numbers** are exact: whole numbers of 10^-12, never floats. A number that does not fit is an error, not a rounded value.
+- **A message that is not as documented** ends the connection, because a change may be lost.
+- **Trades** from before the subscription are left out. Trades during a gap or a reconnect are lost, and the events `Gap` and `Disconnected` say when that can be.
+
+Three things the documentation does not say, or says differently, seen on 2026-12-23: Coinbase counts its messages per connection, not per product. Coinbase's snapshot of BTC-USD has 4.2 MB, which the one core has to parse before it does anything else. Hyperliquid's `l2Book` came only every 17 s, so the adapter uses `bbo`.
+
+`cargo run --release --example rt2_feeds --features rt2-net` prints the best bid and ask of BTC and ETH on all four. `tests/rt2_feeds_live.rs` looks at each real exchange for 20 s and is ignored in a normal test run.
+
 ## What this step does not do
 
 There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring and no TSC deadline. A task cannot be aborted from outside: it waits for `Shutdown` next to its work, or it is dropped with the runtime. `fanout64` and `uneven` stay refused.
@@ -152,7 +176,7 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **Crossbeam / Vyukov MPSC.** Bounded queue with a sequence counter per cell, Release/Acquire publication, single consumer. Used for the remote inbox so a cross-thread wake does not take a mutex (`mini` takes one) and does not allocate a node.
 - **`tungstenite` and `fastwebsockets`.** One state machine that reads, answers pings and flushes in the same call, limits for message and backlog (tungstenite); a message that came in one frame is a view of the read buffer (fastwebsockets). Written from RFC 6455, no code copied (MIT or Apache-2.0, and Apache-2.0).
 - **`tokio-rustls`.** The shape of driving `rustls` with non-blocking calls that report `WouldBlock`. No code copied (MIT or Apache-2.0).
-- **NautilusTrader.** The waits start over only after a connection has proved stable. The idea only: its code is LGPL-3.0, and none of it is here.
+- **NautilusTrader.** The waits start over only after a connection has proved stable; Binance's changes are kept until a snapshot fits; Coinbase's numbers are checked once per connection, and a hole puts every book out of sync. Ideas only: its code is LGPL-3.0, and none of it is here.
 
 ## Checks that are not in `local-checks.sh`
 
