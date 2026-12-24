@@ -7,13 +7,14 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 fn rt() -> Runtime {
-    Runtime::with_config(Config { idle: Idle::NeverPark, pin_core: None })
+    Runtime::with_config(Config { idle: Idle::NeverPark, ..Config::default() })
 }
 
 // A runtime dropped outside any `block_on` must leave the thread a non-owner. If it did not, a
 // later runtime that reuses its id would lose a wake sent from this thread outside its `block_on`.
 #[test]
 #[cfg_attr(miri, ignore)] // 256 runtimes, each with an eventfd
+#[allow(clippy::async_yields_async, reason = "the handle is returned unawaited on purpose")]
 fn a_runtime_dropped_outside_block_on_leaves_the_thread_a_non_owner() {
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {

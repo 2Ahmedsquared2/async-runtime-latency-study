@@ -1,0 +1,412 @@
+//! Socket tests for the `rt2` runtime (`--features rt2`).
+#![cfg(feature = "rt2")]
+
+use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpListener, TcpStream};
+use std::cell::Cell;
+use std::future::Future;
+use std::io;
+use std::net::Shutdown;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(secs)).expect("rt2 net test timed out")
+}
+
+/// Every way a runtime reaches its sockets: direct calls, epoll while spinning, epoll while parked, and both.
+fn modes() -> Vec<(&'static str, Config)> {
+    let spin = Config { idle: Idle::NeverPark, ..Config::default() };
+    vec![
+        ("spin, direct", Config { direct_sockets: 1024, ..spin.clone() }),
+        ("spin, epoll", Config { direct_sockets: 0, ..spin.clone() }),
+        ("spin, changes to epoll on the way", Config { direct_sockets: 2, ..spin }),
+        ("park", Config { idle: Idle::Park, ..Config::default() }),
+        ("prewake", Config { idle: Idle::Prewake, ..Config::default() }),
+    ]
+}
+
+/// Run `f` once in every mode, each on a fresh runtime with a time limit.
+fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: fn() -> Fut) {
+    for (name, cfg) in modes() {
+        println!("mode: {name}");
+        with_timeout(secs, move || Runtime::with_config(cfg).block_on(f()));
+    }
+}
+
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = rt2::spawn(async move { listener.accept().await.unwrap().0 });
+    let client = TcpStream::connect(addr).await.unwrap();
+    (client, server.await)
+}
+
+#[test]
+fn echo_round_trip() {
+    in_every_mode(5, || async {
+        let (mut client, mut server) = pair().await;
+        client.set_nodelay(true).unwrap();
+        rt2::spawn(async move {
+            let mut buf = [0u8; 64];
+            while server.read_exact(&mut buf).await.is_ok() {
+                server.write_all(&buf).await.unwrap();
+            }
+        });
+        for i in 0..100u8 {
+            client.write_all(&[i; 64]).await.unwrap();
+            let mut back = [0u8; 64];
+            client.read_exact(&mut back).await.unwrap();
+            assert_eq!(back, [i; 64]);
+        }
+    });
+}
+
+#[test]
+fn a_transfer_larger_than_the_socket_buffers_arrives_whole() {
+    in_every_mode(20, || async {
+        const N: usize = 16 << 20;
+        let (mut client, mut server) = pair().await;
+        let echo = rt2::spawn(async move {
+            let mut buf = vec![0u8; N];
+            server.read_exact(&mut buf).await.unwrap();
+            server.write_all(&buf).await.unwrap();
+        });
+        let out: Vec<u8> = (0..N).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        client.write_all(&out).await.unwrap();
+        let mut back = vec![0u8; N];
+        client.read_exact(&mut back).await.unwrap();
+        assert!(back == out);
+        echo.await;
+    });
+}
+
+#[test]
+fn a_hundred_connections_at_once() {
+    in_every_mode(20, || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt2::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                rt2::spawn(async move {
+                    let mut b = [0u8; 8];
+                    while s.read_exact(&mut b).await.is_ok() {
+                        s.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        let clients: Vec<_> = (0..100u64)
+            .map(|i| {
+                rt2::spawn(async move {
+                    let mut c = TcpStream::connect(addr).await.unwrap();
+                    for k in 0..20 {
+                        let msg = (i * 1000 + k).to_le_bytes();
+                        c.write_all(&msg).await.unwrap();
+                        let mut b = [0u8; 8];
+                        c.read_exact(&mut b).await.unwrap();
+                        assert_eq!(b, msg);
+                    }
+                })
+            })
+            .collect();
+        for c in clients {
+            c.await;
+        }
+    });
+}
+
+#[test]
+fn the_end_of_the_stream_is_seen_when_it_comes_with_the_last_bytes() {
+    // The kernel reports data and close as one event; the short read must not make the reader forget the close.
+    in_every_mode(10, || async {
+        // A second waiting socket keeps the runtime looking at epoll, so the event is taken before the read.
+        let idle = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        drop(rt2::spawn(async move { idle.accept().await.map(drop) }));
+        for _ in 0..200 {
+            let (mut client, mut server) = pair().await;
+            client.write_all(b"last").await.unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            rt2::sleep(Duration::from_micros(50)).await;
+            let mut b = [0u8; 64];
+            let mut got = Vec::new();
+            loop {
+                match server.read(&mut b).await.unwrap() {
+                    0 => break,
+                    n => got.extend_from_slice(&b[..n]),
+                }
+            }
+            assert_eq!(got, b"last");
+            // The other direction still works.
+            server.write_all(b"bye").await.unwrap();
+            let mut r = [0u8; 3];
+            client.read_exact(&mut r).await.unwrap();
+            assert_eq!(&r, b"bye");
+        }
+    });
+}
+
+#[test]
+fn a_waiting_reader_sees_the_peer_close() {
+    in_every_mode(5, || async {
+        let (client, mut server) = pair().await;
+        let reader = rt2::spawn(async move { server.read_exact(&mut [0u8; 16]).await });
+        rt2::sleep(Duration::from_millis(1)).await;
+        drop(client);
+        assert_eq!(reader.await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    });
+}
+
+#[test]
+fn a_refused_connection_is_an_error() {
+    in_every_mode(5, || async {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let e = TcpStream::connect(addr).await.err().expect("nobody listens there");
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+    });
+}
+
+#[test]
+fn a_host_name_is_refused_by_bind() {
+    with_timeout(5, || {
+        Runtime::new().block_on(async {
+            let e = TcpListener::bind("localhost:0").await.err().expect("a name needs a blocking lookup");
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        });
+    });
+}
+
+#[test]
+fn sockets_are_served_while_prewake_spins_for_a_near_deadline() {
+    with_timeout(5, || {
+        // The guard covers the whole sleep, so the runtime spins from the start and never parks.
+        let r = Runtime::with_config(Config { idle: Idle::Prewake, prewake_us: 100_000, ..Config::default() });
+        r.block_on(async {
+            let t = Instant::now();
+            let sleeper = rt2::spawn(rt2::sleep(Duration::from_millis(90)));
+            let (mut client, mut server) = pair().await;
+            client.write_all(b"x").await.unwrap();
+            server.read_exact(&mut [0u8; 1]).await.unwrap();
+            let took = t.elapsed();
+            assert!(took < Duration::from_millis(60), "the socket waited for the timer: {took:?}");
+            sleeper.await;
+        });
+    });
+}
+
+#[test]
+fn a_task_that_never_stops_yielding_does_not_shut_out_timers_and_sockets() {
+    in_every_mode(5, || async {
+        let stop = Rc::new(Cell::new(false));
+        let s = stop.clone();
+        let busy = rt2::spawn(async move {
+            while !s.get() {
+                rt2::yield_now().await;
+            }
+        });
+        rt2::sleep(Duration::from_millis(2)).await;
+        let (mut client, mut server) = pair().await;
+        let reader = rt2::spawn(async move { server.read_exact(&mut [0u8; 1]).await });
+        rt2::sleep(Duration::from_millis(1)).await; // the reader is waiting by now
+        client.write_all(b"x").await.unwrap();
+        reader.await.unwrap();
+        stop.set(true);
+        busy.await;
+    });
+}
+
+#[test]
+fn a_socket_on_another_runtime_is_an_error_and_may_outlive_its_own() {
+    for (_, cfg) in modes() {
+        with_timeout(5, move || {
+            let a = Runtime::with_config(cfg.clone());
+            let (mut client, server) = a.block_on(pair());
+            let b = Runtime::with_config(cfg);
+            let e = b.block_on(client.read(&mut [0u8; 1])).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Other);
+            drop(server); // between two `block_on` calls
+            assert_eq!(a.block_on(client.read(&mut [0u8; 1])).unwrap(), 0, "back on its own runtime it works");
+            drop(a);
+            assert!(b.block_on(client.read(&mut [0u8; 1])).is_err());
+            drop(client);
+        });
+    }
+}
+
+#[test]
+fn a_dropped_read_leaves_the_socket_usable() {
+    in_every_mode(5, || async {
+        let (mut client, mut server) = pair().await;
+        for _ in 0..50 {
+            // Poll the read once, then drop it.
+            let mut b = [0u8; 4];
+            {
+                let mut read = std::pin::pin!(server.read(&mut b));
+                std::future::poll_fn(|cx| {
+                    assert!(read.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            client.write_all(b"ping").await.unwrap();
+            server.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+        }
+    });
+}
+
+#[test]
+fn a_parked_runtime_uses_almost_no_cpu() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    with_timeout(10, || {
+        let r = Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
+        r.block_on(async {
+            let (_client, mut server) = pair().await;
+            let reader = rt2::spawn(async move { server.read(&mut [0u8; 1]).await });
+            for _ in 0..20 {
+                rt2::sleep(Duration::from_millis(10)).await;
+            }
+            drop(reader);
+        });
+        // One park for each sleep and a few for the connection. A lost edge or a stale timer would spin here.
+        assert!((20..80).contains(&r.parks()), "parks = {}", r.parks());
+    });
+}
+
+/// The byte is there before the reader waits for it to come, so the number of polls says how long the loop left it.
+#[test]
+fn a_task_of_very_short_sleeps_does_not_shut_out_the_sockets() {
+    in_every_mode(20, || async {
+        let polls = Rc::new(Cell::new(0u64));
+        let (p, stop) = (polls.clone(), Rc::new(Cell::new(false)));
+        let s = stop.clone();
+        let busy = rt2::spawn(async move {
+            while !s.get() {
+                rt2::sleep(Duration::from_nanos(50)).await;
+                p.set(p.get() + 1);
+            }
+        });
+        let (mut client, mut server) = pair().await;
+        for _ in 0..200 {
+            let now = polls.clone();
+            let reader = rt2::spawn(async move {
+                server.read_exact(&mut [0u8; 1]).await.unwrap();
+                (server, now.get())
+            });
+            for _ in 0..3 {
+                rt2::yield_now().await; // the reader is waiting by now
+            }
+            let sent = polls.get();
+            client.write_all(b"x").await.unwrap();
+            let (back, read) = reader.await;
+            server = back;
+            assert!(read - sent < 1000, "{} sleeps ended between the byte and its reader", read - sent);
+        }
+        stop.set(true);
+        busy.await;
+    });
+}
+
+struct PanicWake;
+impl std::task::Wake for PanicWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        panic!("a waker that panics");
+    }
+}
+
+#[test]
+fn a_waker_that_panics_does_not_take_the_other_wakes_with_it() {
+    for (name, cfg) in modes() {
+        println!("mode: {name}");
+        with_timeout(20, move || {
+            let r = Runtime::with_config(cfg);
+            let done = Rc::new(Cell::new(0));
+            let d = done.clone();
+            let mut keep = Vec::new();
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                r.block_on(async {
+                    let mut clients = Vec::new();
+                    for i in 0..6 {
+                        let (client, mut server) = pair().await;
+                        clients.push(client);
+                        if i % 3 == 0 {
+                            let w = std::task::Waker::from(std::sync::Arc::new(PanicWake));
+                            {
+                                let mut b = [0u8; 4];
+                                let mut read = std::pin::pin!(server.read(&mut b));
+                                assert!(read.as_mut().poll(&mut std::task::Context::from_waker(&w)).is_pending());
+                            }
+                            keep.push(server);
+                        } else {
+                            let d = d.clone();
+                            drop(rt2::spawn(async move {
+                                server.read_exact(&mut [0u8; 4]).await.unwrap();
+                                d.set(d.get() + 1);
+                            }));
+                            rt2::yield_now().await;
+                        }
+                    }
+                    for c in &mut clients {
+                        c.write_all(b"1234").await.unwrap();
+                    }
+                    keep.append(&mut clients);
+                    rt2::sleep(Duration::from_secs(9)).await;
+                });
+            }));
+            assert!(e.is_err(), "the panic reaches the caller of block_on");
+            // The second panicking waker may still be waiting, and may stop this one too.
+            for _ in 0..3 {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    r.block_on(async {
+                        while done.get() < 4 {
+                            rt2::sleep(Duration::from_millis(1)).await;
+                        }
+                    });
+                }));
+            }
+            assert_eq!(done.get(), 4);
+        });
+    }
+}
+
+/// Only what a call completes counts against a poll's share. If waiting counted too, a task that waits for more
+/// sockets than a share has calls would never get to the last of them.
+#[test]
+fn a_task_that_waits_for_many_quiet_sockets_sees_the_one_with_data() {
+    in_every_mode(20, || async {
+        const QUIET: usize = 200;
+        let mut streams = Vec::new();
+        for _ in 0..=QUIET {
+            streams.push(pair().await);
+        }
+        let mut polls = 0;
+        for round in 0..20 {
+            let mut sent = false;
+            let n = std::future::poll_fn(|cx| {
+                polls += 1;
+                assert!(polls < 5_000, "round {round}: the task runs and never comes to its data");
+                for (_, server) in &mut streams {
+                    if let std::task::Poll::Ready(r) = server.poll_read(cx, &mut [0u8; 8]) {
+                        return std::task::Poll::Ready(r.unwrap());
+                    }
+                }
+                if !sent {
+                    sent = true;
+                    let mut write = std::pin::pin!(streams[QUIET].0.write_all(b"data"));
+                    assert!(write.as_mut().poll(cx).is_ready());
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            assert_eq!(n, 4);
+        }
+    });
+}

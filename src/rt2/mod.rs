@@ -1,36 +1,72 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
+mod net;
 mod task;
+mod timer;
+#[cfg(test)]
+mod fair_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
+pub use net::{TcpListener, TcpStream};
 pub use task::{spawn, JoinHandle};
+pub use timer::{sleep, sleep_until, Sleep};
 
 const MAX_RUNTIMES: usize = 256;
 const INBOX_CAP: usize = 65_536;
+/// Most tasks polled, and most timers fired, in one trip of the loop; fewer tasks if they make many socket calls.
+/// Also the units of work after which the loop
+/// looks at the sockets, whatever kept it from being idle.
+const POLLS_PER_TURN: usize = 64;
+/// Most remote wakes taken from the inbox in one trip. Taking one is much cheaper than a poll: 16 count as one unit.
+const INBOX_PER_TURN: usize = 1024;
 
 /// Idle policy for [`Runtime::block_on`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Idle {
-    /// Spin on the ready flag; never enter the kernel while idle.
+    /// Never sleep: spin on the ready flag, the next deadline and the sockets.
     #[default]
     NeverPark,
-    /// Park on eventfd + `epoll_wait` (Linux).
+    /// Park on eventfd + timerfd + `epoll_wait` (Linux).
     Park,
+    /// Park until `deadline - prewake_us`, then spin.
+    Prewake,
 }
 
+/// Default pre-wake guard: 300 µs, above a typical idle-state exit.
+pub const DEFAULT_PREWAKE_US: u64 = 300;
+/// Inclusive bounds for the `prewake_us` knob.
+pub const PREWAKE_US_MIN: u64 = 1;
+pub const PREWAKE_US_MAX: u64 = 100_000;
+/// Sockets a spinning runtime reads directly before it changes to epoll.
+pub const DEFAULT_DIRECT_SOCKETS: usize = 8;
+
 /// Runtime settings. Defaults match the harness arm with no `ARL_KNOBS`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub idle: Idle,
     pub pin_core: Option<usize>,
+    pub prewake_us: u64,
+    /// `NeverPark` only: with at most this many sockets open, a waiting task's call is simply made again on
+    /// every idle turn. One socket more and the runtime uses epoll from then on.
+    pub direct_sockets: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS }
+    }
 }
 
 /// Owner-only executor state. Not `Sync`: only the runtime thread touches it.
@@ -41,6 +77,9 @@ pub(crate) struct Local {
     /// Never reused, unlike `runtime_id`; `JoinHandle` checks it.
     pub uid: u64,
     pub poll_main: bool,
+    pub timers: timer::Timers,
+    /// Shared with every socket, which must be able to leave it when it is dropped after or outside `block_on`.
+    pub io: Rc<net::Io>,
 }
 
 thread_local! {
@@ -81,10 +120,9 @@ struct Shared {
     /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
     overflow: AtomicBool,
     idle: Idle,
+    /// The eventfd that ends a park. Registered edge-triggered, so every write is a new edge and nothing reads it.
     #[cfg(target_os = "linux")]
-    efd: i32,
-    #[cfg(target_os = "linux")]
-    epfd: i32,
+    efd: Option<OwnedFd>,
     #[cfg(not(target_os = "linux"))]
     owner_thread: std::thread::Thread,
 }
@@ -146,6 +184,12 @@ pub struct Runtime {
     cfg: Config,
     local: RefCell<Local>,
     shared: Arc<Shared>,
+    parks: Cell<u64>,
+    #[cfg(target_os = "linux")]
+    tfd: Option<OwnedFd>,
+    /// The deadline the timerfd is set to, if it has not fired yet.
+    #[cfg(target_os = "linux")]
+    armed: Cell<Option<Instant>>,
 }
 
 impl Runtime {
@@ -175,11 +219,14 @@ impl Runtime {
 
     fn build(cfg: Config) -> Self {
         #[cfg(target_os = "linux")]
-        let (efd, epfd) = if cfg.idle == Idle::Park {
-            open_parker()
+        let (epoll, efd, tfd) = if idle_parks(cfg.idle) {
+            let (epoll, efd, tfd) = open_parker().unwrap_or_else(|e| panic!("rt2: epoll, eventfd or timerfd: {e}"));
+            (Some(epoll), Some(efd), Some(tfd))
         } else {
-            (-1, -1)
+            (None, None, None)
         };
+        #[cfg(not(target_os = "linux"))]
+        let epoll = None;
         let shared = Arc::new(Shared {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
@@ -188,27 +235,39 @@ impl Runtime {
             idle: cfg.idle,
             #[cfg(target_os = "linux")]
             efd,
-            #[cfg(target_os = "linux")]
-            epfd,
             #[cfg(not(target_os = "linux"))]
             owner_thread: std::thread::current(),
         });
         let runtime_id = register(Arc::as_ptr(&shared));
+        let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
                 slab: Slab::new(),
                 queue: LocalQueue::new(),
                 runtime_id,
-                uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+                uid,
                 poll_main: false,
+                timers: timer::Timers::new(),
+                io,
             }),
             shared,
+            parks: Cell::new(0),
+            #[cfg(target_os = "linux")]
+            tfd,
+            #[cfg(target_os = "linux")]
+            armed: Cell::new(None),
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Times this runtime went to sleep in the kernel.
+    pub fn parks(&self) -> u64 {
+        self.parks.get()
     }
 
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {
@@ -244,53 +303,118 @@ impl Runtime {
         with_local(|l| l.poll_main = true);
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
+        let io = with_local(|l| l.io.clone());
+        // Units of work since the last look at the sockets.
+        let mut since_look = 0;
         loop {
-            self.drain_inbox();
-            loop {
-                let next = with_local(|l| l.queue.pop(&mut l.slab));
-                let Some(index) = next else { break };
+            // Each kind of work has a bounded share of a trip, so none of them can shut out the others.
+            let drained = self.drain_inbox();
+            let fired = fire_timers();
+            let mut polled = 0;
+            while polled < POLLS_PER_TURN {
+                let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
                 poll_slot(index, runtime_id);
+                polled += 1 + io.end_of_poll();
             }
-            let poll_main = with_local(|l| {
-                if l.poll_main {
-                    l.poll_main = false;
-                    true
-                } else {
-                    false
-                }
-            });
-            if poll_main {
+            if with_local(|l| std::mem::take(&mut l.poll_main)) {
                 let mut cx = Context::from_waker(&main_waker);
-                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                let done = f.as_mut().poll(&mut cx);
+                polled += 1 + io.end_of_poll();
+                if let Poll::Ready(v) = done {
                     return v;
                 }
             }
-            self.drain_inbox();
-            let idle = with_local(|l| l.queue.is_empty() && !l.poll_main);
-            if idle {
-                if self.shared.ready.take() {
-                    continue;
-                }
-                match self.cfg.idle {
-                    Idle::NeverPark => {
-                        while with_local(|l| l.queue.is_empty() && !l.poll_main) && !self.shared.ready.load() {
-                            if !self.shared.inbox.is_empty() || self.shared.overflow.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
-                    }
-                    Idle::Park => self.park(),
-                }
+            // Counted before it is known whether there is more to do: a deadline that is always due or a flag that is
+            // always set brings the loop round without a wait, and so without a look. A trip counts even if it did nothing.
+            since_look += polled + fired + drained / 16 + 1;
+            if since_look >= POLLS_PER_TURN {
+                since_look = 0;
+                io.poll_now();
+            }
+            let idle = drained < INBOX_PER_TURN && with_local(|l| l.queue.is_empty() && !l.poll_main);
+            // The flag may be left over from a wake that `drain_inbox` already took: one more turn, no harm.
+            if idle && !self.shared.ready.take() && self.wait(&io) {
+                since_look = 0;
             }
         }
     }
 
-    fn drain_inbox(&self) {
+    /// Nothing to run: spin or sleep until a wake, a deadline or a socket gives a reason to look again.
+    /// True if it looked at the sockets.
+    fn wait(&self, io: &net::Io) -> bool {
+        let next = next_deadline();
+        let park_until = match self.cfg.idle {
+            Idle::NeverPark => return self.spin(io),
+            Idle::Park => next,
+            Idle::Prewake => match next {
+                None => None,
+                Some(d) => {
+                    let guard = Duration::from_micros(self.cfg.prewake_us);
+                    if d.saturating_duration_since(Instant::now()) <= guard {
+                        return self.spin(io);
+                    }
+                    d.checked_sub(guard)
+                }
+            },
+        };
+        if !cfg!(target_os = "linux") && io.has_waiters() {
+            // No epoll here, so a sleep would miss the sockets.
+            return self.spin(io);
+        }
+        self.shared.parked.store(true, Ordering::SeqCst);
+        let sleeps = !self.shared.ready.load() && !timer_due();
+        if sleeps {
+            self.park(io, park_until);
+            self.parks.set(self.parks.get() + 1);
+        }
+        self.shared.parked.store(false, Ordering::SeqCst);
+        sleeps
+    }
+
+    /// A remote wake sets `ready` last, so that one flag covers the inbox and the overflow flag too.
+    fn spin(&self, io: &net::Io) -> bool {
+        let mut looked = false;
+        while !self.shared.ready.load() && !timer_due() {
+            looked = true;
+            if io.poll_now() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        looked
+    }
+
+    #[cfg(target_os = "linux")]
+    fn park(&self, io: &net::Io, until: Option<Instant>) {
+        // With no deadline an old setting may still fire: one turn for nothing, cheaper than a syscall to clear it.
+        if until.is_some() && self.armed.get() != until {
+            let tfd = self.tfd.as_ref().expect("a parking runtime has a timerfd");
+            arm_timerfd(tfd, until.expect("checked"));
+            self.armed.set(until);
+        }
+        if io.epoll_wait(-1).timer {
+            self.armed.set(None);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self, reason = "same signature as on Linux")]
+    fn park(&self, _io: &net::Io, until: Option<Instant>) {
+        match until {
+            Some(d) => std::thread::park_timeout(d.saturating_duration_since(Instant::now())),
+            None => std::thread::park(),
+        }
+    }
+
+    /// Queue the tasks that other threads woke, at most `INBOX_PER_TURN` of them. Returns how many it took.
+    fn drain_inbox(&self) -> usize {
         // Take the flag before draining: a wake dropped after this swap sets it again and
         // `ready`, so the next pass sees it. Everything dropped before it is covered below.
-        let overflowed = self.shared.overflow.swap(false, Ordering::SeqCst);
-        while let Some(v) = self.shared.inbox.pop() {
+        let overflowed = self.shared.overflow.load(Ordering::SeqCst) && self.shared.overflow.swap(false, Ordering::SeqCst);
+        let mut taken = 0;
+        while taken < INBOX_PER_TURN {
+            let Some(v) = self.shared.inbox.pop() else { break };
+            taken += 1;
             let (generation, index) = unpack_inbox(v);
             with_local(|local| {
                 if index == MAIN {
@@ -319,19 +443,7 @@ impl Runtime {
                 local.poll_main = true;
             });
         }
-    }
-
-    fn park(&self) {
-        self.shared.parked.store(true, Ordering::SeqCst);
-        let idle = with_local(|l| l.queue.is_empty() && !l.poll_main)
-            && !self.shared.ready.load()
-            && self.shared.inbox.is_empty()
-            && !self.shared.overflow.load(Ordering::SeqCst);
-        if idle {
-            park_wait(&self.shared);
-        }
-        self.shared.parked.store(false, Ordering::SeqCst);
-        drain_eventfd(&self.shared);
+        taken
     }
 }
 
@@ -367,8 +479,8 @@ impl Drop for Runtime {
         CURRENT.with(|c| *c.borrow_mut() = prev);
         IS_OWNER.with(|o| o.set(prev_is_owner));
         OWNER_ID.with(|o| o.set(prev_owner_id));
+        // Remote wakers are done with `Shared` when this returns, so its eventfd may close with it.
         unregister(runtime_id);
-        close_parker(&self.shared);
         // Re-raising while already unwinding would abort; the first panic is the one that counts.
         if let Some(p) = first_panic {
             if !std::thread::panicking() {
@@ -384,71 +496,93 @@ impl Default for Runtime {
     }
 }
 
+pub(crate) fn idle_parks(idle: Idle) -> bool {
+    matches!(idle, Idle::Park | Idle::Prewake)
+}
+
+fn next_deadline() -> Option<Instant> {
+    with_local(|l| l.timers.next_deadline())
+}
+
+fn timer_due() -> bool {
+    next_deadline().is_some_and(|d| Instant::now() >= d)
+}
+
+/// Wake the tasks whose deadline has passed, earliest first and at most `POLLS_PER_TURN` of them. Reads the clock
+/// only if a timer is set. Returns how many it woke; those left over are still due on the next trip.
+fn fire_timers() -> usize {
+    if next_deadline().is_none() {
+        return 0;
+    }
+    let now = Instant::now();
+    let mut fired = 0;
+    while fired < POLLS_PER_TURN {
+        let Some(w) = with_local(|l| l.timers.pop_due(now)) else { break };
+        fired += 1;
+        w.wake();
+    }
+    fired
+}
+
 #[cfg(target_os = "linux")]
-fn open_parker() -> (i32, i32) {
-    // SAFETY: plain syscalls creating fds owned by this runtime and closed in Drop.
-    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+fn owned(fd: i32) -> std::io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the caller passes the result of a syscall that made this descriptor; nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The epoll fd of a parking runtime, with the eventfd and the timerfd already in it.
+#[cfg(target_os = "linux")]
+fn open_parker() -> std::io::Result<(OwnedFd, OwnedFd, OwnedFd)> {
+    let epoll = net::epoll_create()?;
+    // SAFETY: plain syscalls that return a new descriptor or -1.
+    let efd = owned(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
     // SAFETY: as above.
-    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    assert!(efd >= 0 && epfd >= 0, "rt2: eventfd/epoll_create1 failed");
-    let mut ev = libc::epoll_event { events: u32::try_from(libc::EPOLLIN).expect("EPOLLIN fits in u32"), u64: 0 };
-    // SAFETY: `epfd` and `efd` are live descriptors we just created; `ev` is a live epoll_event.
-    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, efd, &mut ev) };
-    assert_eq!(rc, 0, "rt2: epoll_ctl ADD eventfd failed");
-    (efd, epfd)
+    let tfd = owned(unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) })?;
+    net::epoll_add(epoll.as_raw_fd(), efd.as_raw_fd(), libc::EPOLLIN, net::TOKEN_WAKE)?;
+    net::epoll_add(epoll.as_raw_fd(), tfd.as_raw_fd(), libc::EPOLLIN, net::TOKEN_TIMER)?;
+    Ok((epoll, efd, tfd))
 }
 
 #[cfg(target_os = "linux")]
-fn park_wait(shared: &Shared) {
-    let mut ev = libc::epoll_event { events: 0, u64: 0 };
-    // SAFETY: `epfd` is the runtime's epoll fd; `ev` is a live buffer of one event; timeout -1 waits.
-    let n = unsafe { libc::epoll_wait(shared.epfd, &mut ev, 1, -1) };
-    if n < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EINTR) {
-            panic!("rt2: epoll_wait: {e}");
-        }
-    }
+fn arm_timerfd(tfd: &OwnedFd, deadline: Instant) {
+    let its = libc::itimerspec {
+        it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+        it_value: instant_to_monotonic(deadline),
+    };
+    // SAFETY: `tfd` is a live timerfd on CLOCK_MONOTONIC and `its` a live itimerspec.
+    let rc = unsafe { libc::timerfd_settime(tfd.as_raw_fd(), libc::TFD_TIMER_ABSTIME, &its, ptr::null_mut()) };
+    assert_eq!(rc, 0, "rt2: timerfd_settime: {}", std::io::Error::last_os_error());
 }
 
-#[cfg(not(target_os = "linux"))]
-fn park_wait(_shared: &Shared) {
-    std::thread::park();
-}
-
+/// `Instant` does not give out its number, so go through the distance from now. `Instant` is read first: the
+/// time between the two reads then makes the result late by some nanoseconds, never early.
 #[cfg(target_os = "linux")]
-fn drain_eventfd(shared: &Shared) {
-    if shared.efd < 0 {
-        return;
-    }
-    let mut buf = 0u64;
-    // SAFETY: reading 8 bytes from our eventfd into a live `u64`.
-    let r = unsafe { libc::read(shared.efd, ptr::from_mut(&mut buf).cast(), 8) };
-    if r < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EAGAIN) {
-            panic!("rt2: eventfd read: {e}");
-        }
+fn instant_to_monotonic(deadline: Instant) -> libc::timespec {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes one timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    assert_eq!(rc, 0, "rt2: clock_gettime: {}", std::io::Error::last_os_error());
+    let nsec = now.tv_nsec + libc::c_long::from(wait.subsec_nanos().cast_signed());
+    let secs = libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX);
+    libc::timespec {
+        tv_sec: now.tv_sec.saturating_add(secs).saturating_add(nsec / 1_000_000_000),
+        tv_nsec: nsec % 1_000_000_000,
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-fn drain_eventfd(_shared: &Shared) {}
 
 #[cfg(target_os = "linux")]
 fn notify_parker(shared: &Shared) {
-    if shared.efd < 0 {
-        return;
-    }
+    let Some(efd) = &shared.efd else { return };
     let one = 1u64;
-    // SAFETY: writing 8 bytes from a live `u64` into our eventfd.
-    let r = unsafe { libc::write(shared.efd, ptr::from_ref(&one).cast(), 8) };
+    // SAFETY: writes 8 bytes from a live `u64` into a live eventfd.
+    let r = unsafe { libc::write(efd.as_raw_fd(), ptr::from_ref(&one).cast(), 8) };
     if r < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EAGAIN) {
-            eprintln!("rt2: eventfd write: {e}");
-            std::process::exit(2);
-        }
+        eprintln!("rt2: eventfd write: {}", std::io::Error::last_os_error());
+        std::process::exit(2);
     }
 }
 
@@ -456,20 +590,6 @@ fn notify_parker(shared: &Shared) {
 fn notify_parker(shared: &Shared) {
     shared.owner_thread.unpark();
 }
-
-#[cfg(target_os = "linux")]
-fn close_parker(shared: &Shared) {
-    if shared.epfd >= 0 {
-        // SAFETY: closing fds this runtime created.
-        unsafe {
-            libc::close(shared.epfd);
-            libc::close(shared.efd);
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn close_parker(_shared: &Shared) {}
 
 /// Intrusive FIFO of slot indices. Links live in the slots; no heap node, no lock.
 pub(crate) struct LocalQueue {
@@ -614,10 +734,6 @@ impl Inbox {
             None
         }
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
-    }
 }
 
 pub(crate) fn pack_inbox(generation: u32, index: u32) -> u64 {
@@ -676,7 +792,7 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
             shared.overflow.store(true, Ordering::SeqCst);
         }
         shared.ready.set();
-        if shared.idle == Idle::Park && shared.parked.load(Ordering::SeqCst) {
+        if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {
             notify_parker(shared);
         }
     });
@@ -718,15 +834,33 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 cfg.idle = match val.as_str() {
                     Some("never_park") => Idle::NeverPark,
                     Some("park") => Idle::Park,
-                    _ => return Err("idle must be \"never_park\" or \"park\"".into()),
+                    Some("prewake") => Idle::Prewake,
+                    _ => return Err("idle must be \"never_park\", \"park\", or \"prewake\"".into()),
                 };
             }
             "pin_core" => {
                 let n = val.as_u64().ok_or_else(|| "pin_core must be a non-negative integer".to_string())?;
                 cfg.pin_core = Some(usize::try_from(n).map_err(|_| "pin_core does not fit in usize".to_string())?);
             }
+            "prewake_us" => {
+                let n = val.as_u64().ok_or_else(|| "prewake_us must be an integer".to_string())?;
+                if !(PREWAKE_US_MIN..=PREWAKE_US_MAX).contains(&n) {
+                    return Err(format!("prewake_us must be in {PREWAKE_US_MIN}..={PREWAKE_US_MAX}"));
+                }
+                cfg.prewake_us = n;
+            }
+            "direct_sockets" => {
+                let n = val.as_u64().ok_or_else(|| "direct_sockets must be a non-negative integer".to_string())?;
+                cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
+            }
             other => return Err(format!("unsupported setting {other}")),
         }
+    }
+    if k.contains_key("direct_sockets") && cfg.idle != Idle::NeverPark {
+        return Err("direct_sockets is only valid when idle is \"never_park\"".into());
+    }
+    if k.contains_key("prewake_us") && cfg.idle != Idle::Prewake {
+        return Err("prewake_us is only valid when idle is \"prewake\"".into());
     }
     Ok(cfg)
 }
