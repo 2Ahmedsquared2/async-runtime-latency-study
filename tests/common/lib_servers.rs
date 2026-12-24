@@ -1,12 +1,11 @@
 //! Local servers for the tests that run ordinary libraries on `rt2` (`rt2_ws_lib.rs`, `rt2_http_lib.rs`), and what
-//! those two files share. Each server is one `std` thread that takes one connection with blocking calls, plain or
+//! those files and `rt2_deadline.rs` share. Each server is one `std` thread that takes one connection with blocking calls, plain or
 //! behind TLS. There is no async runtime on this side.
 #![allow(dead_code)]
 
 use async_runtime_latency::rt2::{Config, Idle, Runtime, TcpStream};
-use futures_rustls::client::TlsStream;
 use futures_rustls::TlsConnector;
-use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
@@ -160,8 +159,11 @@ impl<T: Send + 'static> Server<T> {
         s
     }
 
-    pub async fn connect_tls(&self) -> TlsStream<TcpStream> {
-        tls().client.connect(ServerName::try_from("localhost").unwrap(), self.connect().await).await.unwrap()
+    /// Needs the standard traits on the stream. The rest of this file does not.
+    #[cfg(feature = "rt2-io")]
+    pub async fn connect_tls(&self) -> futures_rustls::client::TlsStream<TcpStream> {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        tls().client.connect(name, self.connect().await).await.unwrap()
     }
 
     /// What the server saw. Blocks the thread, so the client must have done its part.
