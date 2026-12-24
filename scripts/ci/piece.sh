@@ -81,6 +81,7 @@ lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
 python  need  requirements-dev.txt
 shell   need  tests/sh
+shell   need  requirements-dev.txt
 secrets need  .gitleaks.toml
 secrets need  scripts/check_no_addresses.py
 timing  need  scripts/ci/timing-tests.txt
@@ -247,14 +248,24 @@ piece_timing() {
   done < <(timing_list | awk '!seen[$1]++ {print $1}')
 }
 
-piece_python() {
-  full_history
+# Python with requirements-dev.txt in a virtual environment, first on the PATH: shell tests call `python3 -m pytest` too.
+python_env() {
   run python3 -m venv "$tmp/venv"
   [ "$rc" -eq 0 ] || die "python3 cannot make a virtual environment (Debian and Ubuntu: the package python3-venv)"
   run "$tmp/venv/bin/python" -m pip install -q --disable-pip-version-check -r requirements-dev.txt
   [ "$rc" -eq 0 ] || exit 1
+  echo "$tmp/venv/bin is first on the PATH from here"
+  [ -z "$show" ] || return 0
+  export PATH="$tmp/venv/bin:$PATH"
+  python3 -m pytest --version > /dev/null 2>&1 || die "python3 has no pytest, though requirements-dev.txt is installed"
+}
+
+piece_python() {
+  full_history
+  need_tools python3 git
+  python_env
   keep_results
-  run "$tmp/venv/bin/python" -m pytest -q tests
+  run python3 -m pytest -q tests
   results_unchanged
 }
 
@@ -264,6 +275,7 @@ piece_shell() {
   full_history
   need_tools cargo python3 git taskset
   [ -n "$show" ] || git rev-parse -q --verify origin/main > /dev/null || die "origin/main is missing: git fetch origin main:refs/remotes/origin/main"
+  python_env
   keep_results
   for f in tests/sh/*.sh tests/round2_*_test.sh; do run bash "$f"; done
   results_unchanged
