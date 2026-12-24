@@ -166,6 +166,8 @@ The share counts calls, not messages and not time. One read can bring hundreds o
 
 The other way out is two tasks: a heartbeat in a task of its own is queued like any other and cannot be shut out by a busy socket. Code that never awaits anything of the runtime keeps the core for as long as it runs, as on every cooperative runtime.
 
+The share comes back only when the poll of the task ends. So do not run another library's blocking executor inside a task, for example `futures::executor::block_on` around code that reads a stream: once the 128 calls are used, every call answers `Pending` and wakes that executor at once, and it spins without ever going back to the runtime. Spawn a task instead.
+
 ## WebSocket over TLS
 
 `futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams.
