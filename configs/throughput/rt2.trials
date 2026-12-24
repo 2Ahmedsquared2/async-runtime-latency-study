@@ -1,10 +1,10 @@
 # Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
-# tokio-final is not here: on one core it is tokio-base (A13, point 5).
-# rt2-batch groups replies, which no other trial does, so it is a labelled trial of its own. The pairs are in scripts/tput_verdict.py.
+# tokio-final is not here: on one core it is tokio-base (A13, point 5). The pairs are in scripts/tput_verdict.py.
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
 # awake: tokio-base|never: sleeps when it has nothing to do
 # awake: tokio-twin|never: sleeps when it has nothing to do
 # awake: smol-base|never: sleeps when it has nothing to do
-# awake: smol-final|never: sleeps when it has nothing to do
+# awake: smol-pin|never: sleeps when it has nothing to do
 # awake: monoio-base|never: sleeps when it has nothing to do
 # awake: monoio-final|never: sleeps when it has nothing to do
 # awake: glommio-base|never: sleeps when it has nothing to do
@@ -15,11 +15,10 @@
 # awake: rt2-base|always: the runtime itself, its default
 # awake: rt2-twin|always: the runtime itself, its default
 # awake: rt2-park|never: sleeps when it has nothing to do
-# awake: rt2-batch|never: sleeps when it has nothing to do
 tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
 tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
 smol-base|target/release/async-runtime-latency|smol|
-smol-final|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+smol-pin|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3}
 monoio-base|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
 monoio-final|target/release/async-runtime-latency|monoio|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
 glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
@@ -30,4 +29,3 @@ compio-final|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_inter
 rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
 rt2-twin|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
 rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
-rt2-batch|target/release/async-runtime-latency|rt2|ARL_KNOBS={"batch_io":true,"pin_core":3}

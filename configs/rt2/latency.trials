@@ -1,12 +1,13 @@
 # Amendment A22, stage latency: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
 # monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only.
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
 # awake: tokio-base|never: sleeps when it has nothing to do
 # awake: tokio-aa|never: sleeps when it has nothing to do
 # awake: tokio-final|never: sleeps when it has nothing to do
 # awake: tokio-worker|never: sleeps when it has nothing to do
 # awake: tokio-awake|always: a task of the harness that never lets the thread sleep
 # awake: smol-base|never: sleeps when it has nothing to do
-# awake: smol-final|never: sleeps when it has nothing to do
+# awake: smol-pin|never: sleeps when it has nothing to do
 # awake: smol-awake|always: a task of the harness that never lets the thread sleep
 # awake: glommio-base|never: sleeps when it has nothing to do
 # awake: glommio-final|at times: the runtime itself, 7 us before it sleeps
@@ -26,8 +27,8 @@ tokio-final|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":
 tokio-worker|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true}
 tokio-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever"}
 smol-base|target/release/async-runtime-latency|smol|
-smol-final|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0
-smol-awake|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_KNOBS={"spinner_us":"forever"}
+smol-pin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3
+smol-awake|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"spinner_us":"forever"}
 glommio-base|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={}
 glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
 glommio-awake|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}
@@ -46,7 +47,7 @@ busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3}
 # contrast: rt2-base|compio-awake
 # contrast: rt2-base|tokio-worker
 # contrast: rt2-base|tokio-final
-# contrast: rt2-base|smol-final
+# contrast: rt2-base|smol-pin
 # contrast: rt2-base|glommio-final
 # contrast: rt2-base|monoio-final
 # contrast: rt2-base|compio-final
@@ -57,7 +58,7 @@ busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3}
 # contrast: rt2-base|compio-base
 # contrast: rt2-park|tokio-worker
 # contrast: rt2-park|tokio-final
-# contrast: rt2-park|smol-final
+# contrast: rt2-park|smol-pin
 # contrast: rt2-park|glommio-final
 # contrast: rt2-park|monoio-final
 # contrast: rt2-park|compio-final

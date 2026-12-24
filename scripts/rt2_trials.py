@@ -4,7 +4,9 @@
 Usage: rt2_trials.py make                            writes configs/rt2/{latency,t2o}.trials, their -aa.trials and configs/throughput/rt2.trials
        rt2_trials.py check latency|t2o|tput [FILE]   exit 1 unless FILE, and the -aa file beside it, are what make writes
 
-The defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here."""
+The defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here. One is
+not: smol's tuned setup turns TCP_NODELAY off, which alone doubles throughput on three runtimes (A20). Here it is on in every trial, and that
+setup without this part is called smol-pin."""
 import os, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -29,8 +31,7 @@ def measured(path):
 def host_trials(stage):
     """[(trial, runtime, settings)] of the latency stage or of tick to order."""
     m = measured("configs/comparison/trials")
-    smol = "smol-final" if stage == "latency" else "smol-pin"
-    pin = m["smol-final"][1] if stage == "latency" else m["smol-final"][1].replace(";ARL_SMOL_NODELAY=0", "")
+    pin = m["smol-final"][1].replace(";ARL_SMOL_NODELAY=0", "")
     m["smol-pin"] = ["smol", pin]
     worker = m["tokio-final"][1][:-1] + ',"driven":true}'
     m |= {"tokio-aa": m["tokio-base"], "tokio-worker": ["tokio-knob", worker], "tokio-awake": ["tokio-knob", worker[:-1] + ',"spinner_us":"forever"}'],
@@ -40,14 +41,14 @@ def host_trials(stage):
           "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
           "busypoll": ["busypoll", 'ARL_KNOBS={"pin_core":3}']}
     m["rt2-aa"] = m["rt2-base"]
-    order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", smol, "smol-awake", "glommio-base", "glommio-final",
+    order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", "smol-pin", "smol-awake", "glommio-base", "glommio-final",
              "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-park", "busypoll")
     cpu = f"ARL_T2O_CPU={EXCHANGE_CPU}" if stage == "t2o" else ""
     return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order if (t, stage) != ("compio-awake", "t2o")]
 
 
 def host_pairs(stage):
-    tuned = [f"{r}-final" if (r, stage) != ("smol", "t2o") else "smol-pin" for r in FIVE]
+    tuned = [f"{r}-final" if r != "smol" else "smol-pin" for r in FIVE]
     awake = [f"{r}-awake" for r in ("tokio", "smol", "glommio", "compio") if (r, stage) != ("compio", "t2o")]
     return ([("rt2-base", x) for x in (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))]
             + [("rt2-park", x) for x in ("tokio-worker", *tuned, "rt2-base")])
@@ -57,14 +58,18 @@ def tput_trials():
     m = measured("configs/throughput/t1.trials")
     m |= {"glommio-awake": ["glommio", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}'],
           "rt2-base": ["rt2", 'ARL_KNOBS={"pin_core":3}'], "rt2-park": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3}'],
-          "rt2-batch": ["rt2", 'ARL_KNOBS={"batch_io":true,"pin_core":3}']}
+          "smol-pin": ["smol", m["smol-final"][1].replace(',"nodelay":false', "")]}
     m["rt2-twin"] = m["rt2-base"]
-    order = ("tokio-base", "tokio-twin", "smol-base", "smol-final", "monoio-base", "monoio-final", "glommio-base", "glommio-final", "glommio-awake",
-             "compio-base", "compio-final", "rt2-base", "rt2-twin", "rt2-park", "rt2-batch")
+    order = ("tokio-base", "tokio-twin", "smol-base", "smol-pin", "monoio-base", "monoio-final", "glommio-base", "glommio-final", "glommio-awake",
+             "compio-base", "compio-final", "rt2-base", "rt2-twin", "rt2-park")
     return [(t, *m[t]) for t in order]
 
 
 def text(head, trials, pairs, awake=True):
+    off = [t for t, _, env in trials if "NODELAY=0" in env or '"nodelay":false' in env]
+    if off:
+        sys.exit(f"error: TCP_NODELAY is off in {', '.join(off)}, and A22 has it on in every trial")
+    head = [*head, "TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off."]
     out = [f"# {l}" for l in head]
     out += [f"# awake: {t}|{AWAKE.get(t, NEVER)}" for t, _, _ in trials] if awake else []
     out += [f"{t}|{BIN}|{rt}|{env}" for t, rt, env in trials]
@@ -76,13 +81,12 @@ def files(stage):
     built = "One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py."
     if stage == "tput":
         head = [f"Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. {built}",
-                "tokio-final is not here: on one core it is tokio-base (A13, point 5).",
-                "rt2-batch groups replies, which no other trial does, so it is a labelled trial of its own. The pairs are in scripts/tput_verdict.py."]
+                "tokio-final is not here: on one core it is tokio-base (A13, point 5). The pairs are in scripts/tput_verdict.py."]
         return {"configs/throughput/rt2.trials": text(head, tput_trials(), ())}
     head = [f"Amendment A22, stage {stage}: name|binary|runtime|ENV=VAL;ENV2=VAL2. {built}",
             "monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only."]
     if stage == "t2o":
-        head.append(f"TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU {EXCHANGE_CPU} for itself.")
+        head.append(f"The exchange has CPU {EXCHANGE_CPU} for itself.")
         head.append("compio has no always-awake trial here: with the harness's task it could not keep up with the ticks (A22, point 2).")
     trials = host_trials(stage)
     twins = [t for t in trials if t[0] in ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")]

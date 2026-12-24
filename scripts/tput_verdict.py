@@ -50,10 +50,10 @@ NAGLE_RUNS = 20
 ROUNDS_PAIRS = tuple((f"{r}-{t}", f"{r}-base") for r, ts in (("tokio", ("ct", "workers4", "ei255", "gqi127")), ("smol", ("threads4",)),
                      ("monoio", ("legacy", "sqpoll", "defer", "entries4096")), ("glommio", ("preempt1ms", "spin10", "spin32")), ("compio", ("ei1", "ei512", "ei153"))) for t in ts)
 ROUNDS_RUNS = 20
-# A22: rt2 over the five runtimes, asleep and awake; rt2 when it sleeps; and its labelled batch_io trial over itself.
-RT2_ASLEEP = ("tokio-base", "smol-final", "monoio-final", "glommio-final", "compio-final")   # tokio's final is its base on one core (A13, point 5)
+# A22: rt2 over the five runtimes, asleep and awake; and rt2 when it sleeps. TCP_NODELAY is on in every trial.
+RT2_ASLEEP = ("tokio-base", "smol-pin", "monoio-final", "glommio-final", "compio-final")   # tokio's final is its base on one core (A13, point 5)
 RT2_PAIRS = (*(("rt2-base", b) for b in (*RT2_ASLEEP, "smol-base", "monoio-base", "glommio-base", "compio-base", "glommio-awake")),
-             *(("rt2-park", b) for b in RT2_ASLEEP), ("rt2-park", "rt2-base"), ("rt2-batch", "rt2-base"))
+             *(("rt2-park", b) for b in RT2_ASLEEP), ("rt2-park", "rt2-base"))
 RT2_TWINNED = ("tokio-base", "rt2-base")   # the floor is the larger one of these two twins; the other bases have none in this stage
 RT2_RUNS = 20
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")

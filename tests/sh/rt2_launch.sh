@@ -27,8 +27,8 @@ t "plan t2o: 3 hosts, 20 runs, both passes, \$8, no deviation" eval '[ $rc = 0 ]
 t "plan t2o: half an hour is left for the builds and the reboot" fits
 for wl in echo64r echo4kr; do
   run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
-  t "plan throughput $wl: 2 hosts, 20 runs of 15 trials, \$12.50" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "type=c7i.4xlarge hosts=2 .* cap=.12.50 total .* runs/cell=20\$" "$Q/out" &&
-    grep -q "trials_file=configs/throughput/rt2.trials trials=15 .* est_s_per_host=25800 est_cost_usd=10.23 " "$Q/out"'
+  t "plan throughput $wl: 2 hosts, 20 runs of 14 trials, \$12.50" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "type=c7i.4xlarge hosts=2 .* cap=.12.50 total .* runs/cell=20\$" "$Q/out" &&
+    grep -q "trials_file=configs/throughput/rt2.trials trials=14 .* est_s_per_host=24080 est_cost_usd=9.55 " "$Q/out"'
   t "plan throughput $wl: half an hour is left for the build" fits
 done
 t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16+8+2*12.5<50)}"'
@@ -44,10 +44,11 @@ for s in latency t2o tput; do t "$s: the committed trials files are what scripts
 cp configs/rt2/t2o.trials configs/rt2/t2o-aa.trials "$Q/"; sed -i.bak 's/"pin_core":3/"pin_core":1/' "$Q/t2o.trials"
 t "check: a changed setting is refused" eval '! python3 scripts/rt2_trials.py check t2o "$Q/t2o.trials" 2>/dev/null'
 finals() { grep -E '^(tokio|smol|glommio|monoio|compio)-(base|final)\|' "$1" | sort; }
-t "latency: defaults and tuned setups are the lines of the comparison" eval '[ "$(finals configs/rt2/latency.trials)" = "$(finals configs/comparison/trials)" ]'
+t "latency: defaults and tuned setups are the lines of the comparison" eval '[ "$(finals configs/rt2/latency.trials)" = "$(finals configs/comparison/trials | grep -v "^smol-final")" ]'
 t "throughput: defaults and tuned setups are lines of T1" eval '[ -z "$(finals configs/throughput/rt2.trials | grep -vxFf configs/throughput/t1.trials)" ]'
-t "t2o: the exchange has its own CPU in every trial, and no trial turns TCP_NODELAY off" eval '
-  [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 19 ] && ! grep -Eq "NODELAY=0|nodelay" configs/rt2/t2o.trials'
+t "TCP_NODELAY is off in no trial of the four launches" eval '! grep -Eq "NODELAY=0|nodelay" configs/rt2/*.trials configs/throughput/rt2.trials'
+t "t2o: the exchange has its own CPU in every trial" eval '
+  [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 19 ]'
 
 # ---- the host, and the state of a run ----
 for s in latency t2o; do

@@ -1228,20 +1228,36 @@ def rt2_file(tmp_path, name, factors=(), change=lambda r, i: None):
 
 
 def test_rt2_pairs_and_a_floor_from_its_two_twins(tmp_path):
-    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "rt2-batch": 3.0, "smol-final": 1.6}
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3, "smol-pin": 1.6}
     o = run(rt2_file(tmp_path, "h0.jsonl", fast), rt2_file(tmp_path, "h1.jsonl", fast), "--rt2")
     assert o.returncode == 0, o.stderr
     both = o.stdout.split("# Both hosts")[1]
     pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
-    assert len(pairs) == len(set(pairs)) == 17 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
-    assert "Holm over 17 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
+    assert len(pairs) == len(set(pairs)) == 16 and {t for p in pairs for t in p} == set(rt2_trials()) - {"tokio-twin", "rt2-twin"}, pairs
+    assert "Holm over 16 tests" in o.stdout and "Missing runs" not in o.stdout and "Floor used: none" not in o.stdout
     assert re.findall(r"Twin floor, (\S+) over", o.stdout) == ["tokio-twin", "rt2-twin"] * 2
     assert "rt2-base: win, 1.3" in pair_line(both, "rt2-base", "glommio-awake")
-    assert "smol-final: " in pair_line(both, "rt2-base", "smol-final")   # a loss is printed as the other one's win
+    assert "smol-pin: " in pair_line(both, "rt2-base", "smol-pin")   # a loss is printed as the other one's win
     assert "could not tell" in pair_line(both, "rt2-park", "tokio-base")
     assert "Curve and ladder" in o.stdout
     for no in ("TCP segments", "Are echoes merged", "burst-common", "Null server"):
         assert no not in o.stdout, no
+
+
+def test_every_trial_of_a22_has_tcp_nodelay_on():
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import rt2_trials as t
+    for stage in ("latency", "t2o", "tput"):
+        assert t.main(["check", stage]) == 0
+        for text in t.files(stage).values():
+            assert "TCP_NODELAY is on in every trial" in text and "NODELAY=0" not in text and "nodelay" not in text, stage
+    for env in ("ARL_SMOL_NODELAY=0", 'ARL_KNOBS={"nodelay":false}'):
+        try:
+            t.text(["head"], [("smol-x", "smol", env)], ())
+        except SystemExit as e:
+            assert "TCP_NODELAY is off in smol-x" in str(e)
+        else:
+            raise AssertionError(env)
 
 
 def test_rt2_makes_no_claim_without_a_twin_or_with_a_base_missing(tmp_path):

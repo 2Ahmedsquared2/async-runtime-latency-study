@@ -1,7 +1,8 @@
 # Amendment A22, stage t2o: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
 # monoio has no always-awake trial: it has no setting for it, and the harness's spinner works on it for one timer workload only.
-# TCP_NODELAY is on for every runtime here, so smol-pin is smol's final without that part. The exchange has CPU 2 for itself.
+# The exchange has CPU 2 for itself.
 # compio has no always-awake trial here: with the harness's task it could not keep up with the ticks (A22, point 2).
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
 # awake: tokio-base|never: sleeps when it has nothing to do
 # awake: tokio-aa|never: sleeps when it has nothing to do
 # awake: tokio-final|never: sleeps when it has nothing to do
