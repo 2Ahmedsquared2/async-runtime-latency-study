@@ -2,17 +2,20 @@
 //! epoll_wait of the process.
 #![cfg(target_os = "linux")]
 use async_runtime_latency::tuned_rt;
+use std::time::{Duration, Instant};
 
 /// What the two intervals of tokio do, measured, because nothing in tokio reads them back: a chain of tasks on one worker, each
 /// starting the next, never leaves it idle. Returns the polls of the driver for each 1,000 links, and the median number of links a
-/// task from outside waits for.
-fn intervals(more: serde_json::Value) -> (f64, u64) {
+/// task from outside waits for. Each link is busy for `work`.
+fn intervals(more: serde_json::Value, work: Duration) -> (f64, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     static LINKS: AtomicU64 = AtomicU64::new(0);
     static STOP: AtomicBool = AtomicBool::new(false);
-    fn link() {
+    fn link(work: Duration) {
         LINKS.fetch_add(1, Relaxed);
-        if !STOP.load(Relaxed) { tokio::spawn(async { link() }); }
+        let t = Instant::now();
+        while t.elapsed() < work { std::hint::spin_loop(); }
+        if !STOP.load(Relaxed) { tokio::spawn(async move { link(work) }); }
     }
     let mut s = serde_json::json!({"flavor":"multi_thread","worker_threads":1});
     s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -20,10 +23,10 @@ fn intervals(more: serde_json::Value) -> (f64, u64) {
         "allocator": tuned_rt::linked_allocator(), "settings": s, "rationale": ""})).unwrap();
     let rt = tuned_rt::tokio_runtime(&c, 1).unwrap();
     STOP.store(false, Relaxed);
-    rt.spawn(async { link() });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    rt.spawn(async move { link(work) });
+    std::thread::sleep(Duration::from_millis(50));
     let (l0, p0) = (LINKS.load(Relaxed), EPOLLS.load(Relaxed));
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
     let polls = (EPOLLS.load(Relaxed) - p0) as f64 * 1000.0 / (LINKS.load(Relaxed) - l0) as f64;
     let mut waits: Vec<u64> = (0..101).map(|_| {
         let l0 = LINKS.load(Relaxed);
@@ -46,13 +49,17 @@ extern "C" fn epoll_wait(fd: libc::c_int, ev: *mut libc::epoll_event, n: libc::c
 
 #[test]
 fn the_intervals_of_the_rounds_stage_reach_tokio() {
-    let (base, _) = intervals(serde_json::json!({}));
-    let (rare, _) = intervals(serde_json::json!({"event_interval":255}));
-    let (_, q127) = intervals(serde_json::json!({"global_queue_interval":127}));
-    let (_, q8128) = intervals(serde_json::json!({"global_queue_interval":8128}));
-    println!("driver polls for 1,000 tasks: {base:.2} at the default 61, {rare:.2} at 255; median wait in tasks: {q127} at 127, {q8128} at 8128");
+    let (base, _) = intervals(serde_json::json!({}), Duration::ZERO);
+    let (rare, _) = intervals(serde_json::json!({"event_interval":255}), Duration::ZERO);
+    println!("driver polls for 1,000 tasks: {base:.2} at the default 61, {rare:.2} at 255");
     // tokio counts a tick for a task and up to 3 more that it runs from the LIFO slot (MAX_LIFO_POLLS_PER_TICK), and each link here goes
-    // to that slot: 4 tasks a tick. So 1000/(4*61) = 4.1 polls and 1000/(4*255) = 0.98; a wait is up to 4*127 = 508 tasks.
+    // to that slot: 4 tasks a tick. So 1000/(4*61) = 4.1 polls and 1000/(4*255) = 0.98.
     assert!((3.5..4.8).contains(&base) && (0.8..1.2).contains(&rare), "{base} {rare}");
-    assert!((1..=520).contains(&q127) && q8128 > 10 * q127, "{q127} {q8128}");
+    // Without the setting tokio picks the interval from the time a task takes, about 200 us between two looks at the global queue and at
+    // most 127 ticks. Tasks of 20 us make that short, so there 127 is not the default. A wait is up to 4*127 = 508 tasks.
+    let work = Duration::from_micros(20);
+    let (_, own) = intervals(serde_json::json!({}), work);
+    let (_, q127) = intervals(serde_json::json!({"global_queue_interval":127}), work);
+    println!("median wait in tasks of 20 us: {own} at tokio's own interval, {q127} at 127");
+    assert!(own < 100 && (150..=520).contains(&q127), "{own} {q127}");
 }
