@@ -19,18 +19,20 @@ One `Runtime` owns one core. The thread that calls `block_on` is the owner. Task
 owner thread                          any other thread
 ------------                          ----------------
 block_on loop                         waker.wake()
-  drain inbox                           pack (generation, index)
-  fire due timers                       inbox.push
+  take up to 1024 remote wakes          pack (generation, index)
+  fire up to 64 due timers              inbox.push
   poll up to 64 queued tasks            ready = true
   poll main if it was woken             if parked: eventfd write
+  64 units of work since the last
+    look: look at the sockets
   nothing to run: spin, or park
-  otherwise: look at the sockets
-             every 64 polls
 ```
 
-The 64 is what keeps a task that always wakes itself from shutting out timers, sockets and remote wakes.
+Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false,"batch_io":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
+Within one poll a task may complete 128 socket calls, sleeps and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
+
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -46,7 +48,7 @@ Dropping the runtime drops every unfinished future or unread output exactly once
 
 The ready queue is an intrusive FIFO of slot indices. The `next` link lives in the slot. Push and pop are plain writes on the owner thread: no lock, no allocation, no atomic. A `queued` flag stops a double enqueue. The flag is cleared *before* the poll, so a wake that lands during the poll can re-queue the slot (the same lost-wakeup rule as `src/tpc.rs`).
 
-The task that `spawn` just added is remembered as `fresh`. If its spawner awaits the handle before anything else is queued, the child runs right there, inside `JoinHandle::poll`, instead of going through the queue. It keeps its place in the order otherwise. Chains of such children are limited to 64 deep, after which they are queued, so recursion does not use up the stack.
+The task that `spawn` just added is remembered as `fresh`. If its spawner awaits the handle before anything else is queued, the child runs right there, inside `JoinHandle::poll`, instead of going through the queue. It keeps its place in the order otherwise. A child runs there only while its chain is less than 64 deep and less than 64 KB of stack is in use since `block_on`; otherwise it is queued. So recursion does not use up the stack, however much each level puts on it. Each such child also counts against the 128 calls of its spawner's poll, so a loop of spawn and await cannot hold the core.
 
 ## Wakers
 
@@ -85,7 +87,7 @@ Live timers sit in slots, their deadlines in a binary heap, so arming and firing
 The runtime reaches its sockets in one of two ways:
 
 - **Direct**, for a spinning runtime with at most `direct_sockets` of them open. On every idle turn each waiting task makes its call again. There is no epoll between the kernel's receive queue and the task, which is the shortest way for a handful of feeds.
-- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. A read that was filled exactly asks nothing more either: with `TCP_INQ` (Linux 4.18) the kernel tells with each read how much is left. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
+- **Epoll**, in every other case. Each socket is registered once, edge-triggered. Its readiness is cached, so a call that would only say `WouldBlock` is not made, and a read that returned less than it asked for counts as having emptied the socket. One `epoll_wait` covers every socket: with a zero timeout while spinning, blocking when parked.
 
 A spinning runtime starts direct and changes to epoll for good when one socket too many is opened. The cost of direct mode is one failed call for each socket on each turn, which is why it has a limit.
 
@@ -93,19 +95,15 @@ The peer's close can come in the same event as its last bytes. It is remembered 
 
 A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
-### `read_ahead` and `batch_io`
+### `read_ahead`
 
-Both are off by default. With `read_ahead`, a stream takes what the socket holds with one call, up to 32 KB, and serves the next reads from that. Every write still goes out by itself.
+On by default. A read hands the kernel two buffers in one `readv`: the caller's, and behind it a spare one of 32 KB that belongs to the runtime. What the caller asked for is written where it belongs, and what had arrived behind it is served to the next reads without a call.
 
-`batch_io` does the same, and the stream also holds a small write back while it still has unread input in hand. Requests that arrived together are then answered with one call as well. Three rules keep this from costing latency:
-
-- a write with no input left in hand goes out at once, so a single message is never held;
-- what is held goes out at the latest when the task's poll ends, and there is no timer;
-- at most 64 KB are held, and a write that finds no room waits for the socket.
-
-This is not Nagle's algorithm: it needs no acknowledgement from the peer, and `TCP_NODELAY` can stay on. The price is that `write_all` may return before the kernel has the bytes. A failure then shows up in the next call, `flush` waits until they are out, and a dropped stream still sends what it accepted.
-
-The study's servers write once per message (`tests/tput_echo_std.rs`), because a server that answers several with one write does less work for each. So the throughput server of `rt2` has both off, and a run with one of them on is a setup of its own, like a run with `TCP_NODELAY` off.
+- One message at a time costs what it did: one call, one copy. The read comes back short, so the runtime also knows that the socket is empty.
+- A stream holds a buffer only while it has unread bytes in it. Idle connections cost no memory, and a stream is at most 32 KB ahead of its caller, so a slow reader still pushes back on its peer.
+- Reads from the buffer count toward the 128 calls of a poll.
+- A read that is given up loses nothing: the bytes belong to the stream before the caller sees them.
+- Every write is still a call of its own.
 
 A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 
@@ -179,3 +177,10 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 - **`tungstenite` and `fastwebsockets`.** One state machine that reads, answers pings and flushes in the same call, limits for message and backlog (tungstenite); a message that came in one frame is a view of the read buffer (fastwebsockets). Written from RFC 6455, no code copied (MIT or Apache-2.0, and Apache-2.0).
 - **`tokio-rustls`.** The shape of driving `rustls` with non-blocking calls that report `WouldBlock`. No code copied (MIT or Apache-2.0).
 - **NautilusTrader.** The waits start over only after a connection has proved stable; Binance's changes are kept until a snapshot fits; Coinbase's numbers are checked once per connection, and a hole puts every book out of sync. Ideas only: its code is LGPL-3.0, and none of it is here.
+
+## Checks that are not in `local-checks.sh`
+
+- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
+- The sockets and the timers under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo +nightly test --features rt2 --target <host triple> --test rt2_net --test rt2_timer`. Leak detection is off because some tests keep sockets on purpose.
+
+A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first. A task that panicked is never polled again, and awaiting its handle panics too, so nobody waits for it without end.

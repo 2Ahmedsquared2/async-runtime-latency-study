@@ -931,3 +931,59 @@ ladder rate while the kernel does merge echoes near the limit and in bursts. In 
    steady loads below the limit do not show it. That sentence is then used, and not "merging was shown". If neither reading shows it, this round does not support merging as the explanation.
 
 Trials, runs, pairs, the rule for a win, the outcomes of A20 point 7 and the money stay as they are.
+
+## Amendment A23: throughput of settings from the latency rounds (2026-12-23, written after T1 was read, while the runs of A20 were going on and unread, before any run of this round)
+Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed asked for latency and throughput to be shown for every round, and has not reviewed this page. A22 is left free for another part of the study.
+
+**Why, and what it cannot do.** Rounds 1 to 4 measured latency only. Throughput was measured afterwards, for the defaults and the finals (T1). This round measures the throughput of settings that were tried on the way. It is
+exploratory. **It was run after the rounds and guided none of them**: every choice in them was made on latency, and any text that shows these figures beside a round says so. It changes no verdict of T1 or A20, no final and
+no rule, whatever it shows. Its figures are compared only inside this round.
+
+**The settings were chosen with the results of the rounds known**: from each round, what was carried forward or what failed most clearly. They are not a sample of all settings that were tried.
+
+1. **What this server can show.** In every trial all threads of the server run on core 3, and the server only echoes. So some settings of the rounds are the base here, or would measure something else:
+
+| setting of the rounds | here |
+|---|---|
+| `pin_core`, all runtimes | every server is pinned, so it is the base. No trial |
+| glommio spinning without the pin (round 1), where glommio ignores it | cannot be made on a pinned server. `glommio-spin10` stands for round 2's pin and spin together |
+| tokio with one worker (rounds 1, 3 and 4) | the default starts one worker for each core it may use, and that is one here. It is the base, and T1 has it as `tokio-final` |
+| monoio's `timerfd` (rounds 1 to 4) | the echo server sets no timer. No trial |
+| the kernel's submission thread, `sqpoll_idle_ms` (round 1) | the thread shares core 3 with the server, because Linux 6.2 and later keep it on the cores of the thread that made it; a test reads this. `monoio-sqpoll` stands for monoio and compio |
+| smol's buffer sizes (rounds 1, 3 and 4), busy polling and quick acknowledgement | the rounds set them on the client's socket. The client here is the load generator. No trial |
+| TCP_NODELAY off (round 1; smol also rounds 3 and 4) | A20 measures it for smol, tokio and glommio, T1 as part of `smol-final`. No trial |
+| `event_interval` 256 on compio, `coop_taskrun` on monoio, 7 us of spinning on glommio | T1 has them as finals. No trial |
+| the allocator, and settings that changed nothing in latency | left out for cost |
+
+2. **Trials**, 25, stage `rounds`: base and twin of each runtime as in T1, and 15 settings, each alone:
+
+| runtime | round 1 | round 2 | round 3 | round 4 |
+|---|---|---|---|---|
+| glommio | `glommio-preempt1ms` | `glommio-spin10` | `glommio-spin32` | in T1: 7 us |
+| monoio | `monoio-legacy`, `monoio-sqpoll` | in T1: the base, as only the timer changed | `monoio-defer` | `monoio-entries4096`; in T1: `coop_taskrun` |
+| compio | `compio-ei1`; in T1: 256 | in T1: 256 | `compio-ei512` | `compio-ei153` |
+| smol | `smol-threads4` | the base, as only the pin changed | in T1 and A20: TCP_NODELAY off | no setting that this server has |
+| tokio | `tokio-ct`, `tokio-workers4`, `tokio-ei255` | `tokio-ct` | `tokio-gqi127` | `tokio-gqi127`, as one worker is the base |
+
+   The rounds are counted as in `feedback-rounds.md`. In the rounds a setting often stood on top of others (the pin, the timer). Those others are the base here, so "alone" is the same server.
+   A number from T1 is shown as T1's own ratio to T1's base, never beside a rate of this round as if both came from one run.
+3. **Pairs**, 15: each setting over the base of its runtime. Holm within host and workload. No setting is compared with another, and no runtime with another.
+4. **Runs.** `echo64r` and `echo4kr`, one launch each, two hosts a launch, 20 runs a trial. Host type, server core, generator and the search for the highest rate with p99 at most 1 ms as in T0. As in T0 there is **no latency
+   curve**, no ladder and no burst. So this round says nothing about latency under load, and no trial has TCP_NODELAY off, for which A17 asks a curve.
+5. **Rule for a win**, that of T1 with 20 runs: 20 usable runs a side, Holm p under 0.05, and the low end above 1.05 and above the twin floor, on both hosts. The floor is this round's own, from its five twins. A14, A17 (small wins)
+   and A18 hold. A setting is **slower** when the base wins over it by the same rule. CPU figures are read at the highest step each run passed, because there is no point at 90%.
+6. **What each outcome would mean**, said before the data:
+
+| outcome | what may be said |
+|---|---|
+| a setting wins | It raised this server's highest rate on one core. It was found after the search, so it is a lead for a new test and no new final |
+| a setting is slower | It lowered this server's highest rate |
+| neither | "Could not tell", with the ratio and interval. It is not "no effect". With the interval inside 0.95 to 1.05 on both hosts, "within 5%" may be said |
+| nothing moves, in any round | "No setting tested here moved throughput by more than this test can see". This is what we expect for most of them, and it is reported in the same place as a win would be |
+| the workloads disagree | each is reported alone |
+
+   For `tokio-workers4`, `smol-threads4` and `monoio-sqpoll` the extra threads share one core. The result says what they cost there, and nothing about more cores.
+7. **Money.** The limit is $10 a launch, $20 for both. The estimate, at 40 s a run and $0.714 an hour for each host, is about $16 for both. It is inside the rule that Ahmed gave on 2026-12-23: no question for a run under
+   $50, and $300 for the whole article.
+8. **Commit.** The code has its own reviewed pull request: the stage, the trials file, the pairs, and tests that the settings arrive. The servers, the generator and the search do not change. The launched commit is tagged
+   `launch/tput-rounds` and compared with `main`, as in A19. It is launched after the hosts of A20 have ended.

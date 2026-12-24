@@ -50,6 +50,8 @@ step cargo test --release --locked --features rt2 --target-dir target/rt2
 # TLS, WebSocket and HTTPS on top of rt2. Only what the feature adds is run: the rest ran in the step before.
 step cargo clippy --release --all-targets --locked --features rt2-net --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2-net --target-dir target/rt2 --lib --test 'rt2*'
+# The throughput hosts build both features together.
+step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -58,7 +60,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=14
+EXPECTED=15
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
