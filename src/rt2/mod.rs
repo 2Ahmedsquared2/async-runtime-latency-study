@@ -1,5 +1,7 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
+#[cfg(feature = "rt2-hyper")]
+pub mod hyper_io;
 mod net;
 mod task;
 mod timer;
