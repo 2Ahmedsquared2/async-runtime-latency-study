@@ -15,7 +15,7 @@ PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
 b       |test|rt2     |the timers of rt2
-b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, channel, select and shutdown under AddressSanitizer
+b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select and shutdown, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
 d       |test|rt2     |channel, select, timeout, shutdown and host names
@@ -45,7 +45,7 @@ a       need  tests/rt2.rs
 a       need  tests/rt2_owner_restore.rs
 a       need  tests/rt2_panic_hook.rs
 a       need  tests/rt2_spawn.rs
-a       later tests/rt2_drop_panic.rs   the-drop-panic-fix
+a       need  tests/rt2_drop_panic.rs
 a-miri  need  src/rt2/mod.rs
 a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
@@ -59,6 +59,7 @@ b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
 b-asan  need  tests/rt2_spawn.rs
 b-asan  need  tests/rt2_program.rs
+b-asan  need  tests/rt2_drop_panic.rs
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
