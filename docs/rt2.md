@@ -28,7 +28,7 @@ block_on loop                         waker.wake()
   nothing to run: spin, or park
 ```
 
-Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 units.
+Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
 
 Within one poll a task may complete 128 socket calls and sleeps. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 

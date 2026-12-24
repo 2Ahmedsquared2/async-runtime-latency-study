@@ -160,10 +160,11 @@ impl Io {
         self.waiting.get() > 0
     }
 
-    /// To be called when a task's poll has ended.
+    /// To be called when a task's poll has ended. Returns the units of work in what it completed: four calls are one.
     #[inline]
-    pub(crate) fn end_of_poll(&self) {
-        self.calls_left.set(CALLS_PER_POLL);
+    pub(crate) fn end_of_poll(&self) -> usize {
+        let used = CALLS_PER_POLL - self.calls_left.replace(CALLS_PER_POLL);
+        usize::try_from(used / 4).expect("at most CALLS_PER_POLL")
     }
 
     /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again

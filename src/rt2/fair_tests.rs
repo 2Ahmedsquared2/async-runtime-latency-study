@@ -21,6 +21,8 @@ struct Gauge {
 }
 
 thread_local! {
+    /// Looks seen, calls since the last of them, most calls between two.
+    static CALLS: Cell<(u64, usize, usize)> = const { Cell::new((0, 0, 0)) };
     static GAUGE: Cell<Option<Gauge>> = const { Cell::new(None) };
 }
 
@@ -41,6 +43,16 @@ fn tick() {
     g.longest = g.longest.max(g.since);
     g.longest_time = g.longest_time.max(now - g.at);
     GAUGE.set(Some(g));
+}
+
+/// One socket call was made. It costs more than a poll, so there is a limit for calls too.
+fn calls() {
+    CALLS.with(|c| {
+        let Some(looks) = with_local_if_present(|l| l.io.looks.get()) else { return };
+        let (seen, n, longest) = c.get();
+        let n = if seen == looks { n + 1 } else { 1 };
+        c.set((looks, n, longest.max(n)));
+    });
 }
 
 /// Counts the polls of the future in it.
@@ -94,7 +106,7 @@ async fn load(kind: &str, stop: &Arc<AtomicBool>) {
             });
         }
     }
-    if all || kind == "a busy connection" {
+    for _ in 0..if all || kind == "a busy connection" { 1 } else if kind == "40 busy connections" { 40 } else { 0 } {
         let (mut out, mut input) = pair().await;
         out.set_nodelay(true).unwrap(); // or it waits for acknowledgements most of the time
         out.write_all(&[1; 4096]).await.unwrap();
@@ -104,7 +116,9 @@ async fn load(kind: &str, stop: &Arc<AtomicBool>) {
             while total() < UNITS / 10 {
                 // Never waits: what is read goes straight back in.
                 input.read_exact(&mut b).await.unwrap();
+                calls();
                 out.write_all(&b).await.unwrap();
+                calls();
             }
         });
     }
@@ -149,22 +163,24 @@ fn longest_gap(cfg: Config, what: String, body: impl AsyncFnOnce() + Send + 'sta
             drop(client);
         });
         let g = GAUGE.get().expect("the load ran");
-        println!("{what}: {} units of work and {:?} at most between two looks, {} units", g.longest, g.longest_time, g.total);
-        tx.send(g.longest).unwrap();
+        println!("{what}: {} units of work and {:?} at most between two looks, {} units, {} calls at most", g.longest, g.longest_time, g.total, CALLS.get().2);
+        tx.send((g.longest, CALLS.get().2)).unwrap();
     });
-    let longest = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("{name}: the loop does not come round"));
+    let (longest, calls) = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("{name}: the loop does not come round"));
     assert!(longest <= 2 * POLLS_PER_TURN, "{name}: {longest} units of work without a look at the sockets");
+    // 128 units of four calls, and the last poll of the trip and the main future with a full share each.
+    assert!(calls <= 4 * 2 * POLLS_PER_TURN + 2 * 128, "{name}: {calls} socket calls without a look at the sockets");
 }
 
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
 fn no_load_keeps_the_loop_from_its_sockets() {
     for (mode, cfg) in modes() {
-        for kind in ["very short sleeps", "sleeps that are over at once", "many ready tasks", "a busy connection", "wakes from another thread", "all of them"] {
+        for kind in ["very short sleeps", "sleeps that are over at once", "many ready tasks", "a busy connection", "40 busy connections", "wakes from another thread", "all of them"] {
             longest_gap(cfg.clone(), format!("{mode}, {kind}"), async move || {
                 let stop = Arc::new(AtomicBool::new(false));
                 load(kind, &stop).await;
-                while total() < if kind == "a busy connection" { UNITS / 10 } else { UNITS } {
+                while total() < if kind.contains("busy connection") { UNITS / 10 } else { UNITS } {
                     sleep(Duration::from_micros(200)).await;
                 }
                 stop.store(true, Ordering::SeqCst);
