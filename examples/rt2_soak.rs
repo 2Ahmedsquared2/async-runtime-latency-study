@@ -14,9 +14,16 @@
 //! over, pings and the venue's heartbeats included; `prices` are the messages among them that are one.
 //! `longest_silence_ms` is the longest wait for a message that ended in this time or is still going on, and it includes
 //! the time without a connection. `longest_price_silence_ms` is the same for a price. `http.ms` is the whole request,
-//! from the host lookup to the last byte. `cpu_ms` is user and system time together.
+//! from the host lookup to the last byte. `cpu_ms` is user and system time together. `parks` is how often the runtime
+//! went to sleep in the kernel. `reconnects` counts every try to connect again, failed ones included.
+//!
+//! After a stall longer than the time between two reports, the missed reports are printed one after the other.
+//! The lines are written with blocking calls: a reader that stops reading stdout stops the run.
+//! A panic in a task ends the run.
 
 use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, Runtime, TcpStream};
+use async_tungstenite::client_async_with_config;
+use async_tungstenite::tungstenite::protocol::WebSocketConfig;
 use async_tungstenite::tungstenite::{Error as WsError, Message};
 use futures_rustls::client::TlsStream;
 use futures_rustls::pki_types::ServerName;
@@ -46,6 +53,8 @@ pub struct Setup {
     pub http: Target,
     pub tls: TlsConnector,
     pub limits: Limits,
+    /// Finds the addresses of a host. It may block: it is called on a thread of its own.
+    pub lookup: fn(&str, u16) -> io::Result<Vec<SocketAddr>>,
 }
 
 pub struct Target {
@@ -109,6 +118,7 @@ impl Setup {
                 good_after: Duration::from_secs(60),
                 http_every: Duration::from_secs(60),
             },
+            lookup: |host, port| Ok((host, port).to_socket_addrs()?.collect()),
         }
     }
 }
@@ -120,7 +130,13 @@ impl Target {
     }
 }
 
+/// What one server can make this program hold: an HTTP body, and for a stream a message, a frame and what waits to be
+/// written to it. The WebSocket library's own limits are 64 MiB, 16 MiB and none, and what waits grows by an answer for
+/// every ping of a server that does not read. No message of these feeds comes near 1 MiB.
 const LONGEST_BODY: usize = 1 << 20;
+const LONGEST_MESSAGE: usize = 1 << 20;
+const LONGEST_FRAME: usize = 1 << 20;
+const LONGEST_WRITE_BUFFER: usize = 1 << 20;
 
 /// What went wrong, in words that are the same each time, so that they can be counted.
 type Kind = String;
@@ -201,27 +217,29 @@ pub async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T>
 
 /// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread. That one
 /// sends the result through a channel of tokio, which wakes this task and needs no tokio runtime.
-async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
+async fn lookup(to: &Target, setup: &Setup) -> io::Result<SocketAddr> {
     let (done, found) = oneshot::channel();
-    let work = move || done.send((host, port).to_socket_addrs().map(|all| all.collect::<Vec<_>>()));
+    let (host, port, find) = (to.host, to.port, setup.lookup);
+    let work = move || done.send(find(host, port));
     std::thread::Builder::new().spawn(work)?;
     let found = found.await.map_err(|_| io::Error::other("the lookup thread ended with no result"))??;
     // The next try may get another address. IPv4 works from more places.
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }
 
-async fn connect_tls(to: &Target, tls: &TlsConnector) -> Result<TlsStream<TcpStream>, Kind> {
-    let addr = lookup(to.host, to.port).await.map_err(|_| "host lookup")?;
+async fn connect_tls(to: &Target, setup: &Setup) -> Result<TlsStream<TcpStream>, Kind> {
+    let addr = lookup(to, setup).await.map_err(|_| "host lookup")?;
     let tcp = TcpStream::connect(addr).await.map_err(|e| format!("connect {:?}", e.kind()))?;
     tcp.set_nodelay(true).map_err(|e| format!("connect {:?}", e.kind()))?;
     let name = ServerName::try_from(to.host).map_err(|_| "host name")?;
-    tls.connect(name, tcp).await.map_err(|e| format!("tls {:?}", e.kind()))
+    setup.tls.connect(name, tcp).await.map_err(|e| format!("tls {:?}", e.kind()))
 }
 
 fn ws_kind(e: WsError) -> Kind {
     match e {
         WsError::Io(e) => format!("io {:?}", e.kind()),
         WsError::Protocol(e) => format!("protocol, {e}"),
+        WsError::Capacity(_) => "websocket, message over 1 MB".into(),
         WsError::Http(r) => format!("status {}", r.status().as_u16()),
         _ => "websocket, other".into(),
     }
@@ -230,9 +248,14 @@ fn ws_kind(e: WsError) -> Kind {
 /// One connection, until it fails. `good` is set once it has given prices for long enough.
 async fn read_feed(i: usize, setup: &Setup, stats: &RefCell<Stats>, good: &mut bool) -> Result<(), Kind> {
     let (feed, limits) = (&setup.feeds[i], &setup.limits);
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(LONGEST_MESSAGE))
+        .max_frame_size(Some(LONGEST_FRAME))
+        .max_write_buffer_size(LONGEST_WRITE_BUFFER);
     let connect = async {
-        let stream = connect_tls(&feed.target, &setup.tls).await?;
-        let (mut ws, _response) = async_tungstenite::client_async(feed.target.url("wss"), stream).await.map_err(ws_kind)?;
+        let stream = connect_tls(&feed.target, setup).await?;
+        let url = feed.target.url("wss");
+        let (mut ws, _response) = client_async_with_config(url, stream, Some(config)).await.map_err(ws_kind)?;
         ws.send(Message::text(feed.subscribe)).await.map_err(ws_kind)?;
         Ok::<_, Kind>(ws)
     };
@@ -299,7 +322,7 @@ where
 async fn http_price(setup: &Setup) -> Result<(u16, String), Kind> {
     let http = |e: hyper::Error| format!("http, {e}");
     let (target, limit) = (&setup.http, setup.limits.connect);
-    let stream = connect_tls(target, &setup.tls).await?;
+    let stream = connect_tls(target, setup).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(stream)).await.map_err(http)?;
     // The connection does the reading and writing. An error in it also reaches the request. It ends with `sender`.
     drop(rt2::spawn(async move {
@@ -360,7 +383,13 @@ pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut im
         return Err("--report-secs must be more than 0".into());
     }
     let setup = Rc::new(setup);
-    let rt = Runtime::try_with_config(Config { idle: Idle::Park, ..Config::default() })?;
+    let config = Config { idle: Idle::Park, ..Config::default() };
+    let idle = match config.idle {
+        Idle::Park => "park",
+        Idle::NeverPark => "never park",
+        Idle::Prewake => "prewake",
+    };
+    let rt = Runtime::try_with_config(config)?;
 
     let start = Instant::now();
     let silence = || Silence { since: start, longest: Duration::ZERO };
@@ -369,7 +398,7 @@ pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut im
     let limits = &setup.limits;
     let first = json!({
         "commit": option_env!("RT2_SOAK_COMMIT").unwrap_or("unknown"),
-        "idle": "park",
+        "idle": idle,
         "streams": setup.feeds.each_ref().map(|f| f.target.url("wss")),
         "http": setup.http.url("https"),
         "report_secs": report_every.as_secs(),
@@ -394,6 +423,7 @@ pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut im
         let end = (!run_for.is_zero()).then(|| start + run_for);
         let mut next = start;
         let mut cpu_before = async_runtime_latency::proc_cpu_us();
+        let mut parks_before = rt.parks();
         loop {
             next += report_every;
             let at = end.map_or(next, |end| next.min(end));
@@ -406,6 +436,9 @@ pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut im
             line.insert("resident_kb".into(), json!(resident_kb()));
             line.insert("cpu_ms".into(), async_runtime_latency::cpu_ms_between(cpu_before, cpu).into());
             cpu_before = cpu;
+            let parks = rt.parks();
+            line.insert("parks".into(), (parks - parks_before).into());
+            parks_before = parks;
             // A full disk behind stdout must not end the run: the next line that gets through says that one is missing.
             if let Err(e) = writeln!(out, "{}", Value::Object(line)).and_then(|()| out.flush()) {
                 stats.borrow_mut().error("output", &format!("{:?}", e.kind()));
@@ -418,9 +451,12 @@ pub fn run(setup: Setup, report_every: Duration, run_for: Duration, out: &mut im
     Ok(())
 }
 
-fn args() -> Result<(Duration, Duration), String> {
+/// A hundred years. A time near the end of `u64` cannot be added to the clock.
+const LONGEST_SECS: u64 = 100 * 365 * 86_400;
+
+/// The time between two reports and that of the whole run.
+pub fn args(mut args: impl Iterator<Item = String>) -> Result<(Duration, Duration), String> {
     let (mut report, mut run_for) = (60, 0);
-    let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let to = match name.as_str() {
             "--report-secs" => &mut report,
@@ -428,12 +464,15 @@ fn args() -> Result<(Duration, Duration), String> {
             _ => return Err(format!("unknown argument {name}; known: --report-secs N, --run-secs N")),
         };
         *to = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| format!("{name} needs a whole number"))?;
+        if *to > LONGEST_SECS {
+            return Err(format!("{name} must be at most {LONGEST_SECS}"));
+        }
     }
     Ok((Duration::from_secs(report), Duration::from_secs(run_for)))
 }
 
 fn main() {
-    let ran = args().and_then(|(report, run_for)| run(Setup::public(), report, run_for, &mut io::stdout().lock()));
+    let ran = args(std::env::args().skip(1)).and_then(|(report, run_for)| run(Setup::public(), report, run_for, &mut io::stdout().lock()));
     if let Err(e) = ran {
         eprintln!("rt2_soak: {e}");
         std::process::exit(2);

@@ -4,6 +4,9 @@
 
 #[path = "common/lib_servers.rs"]
 mod servers;
+#[allow(dead_code)]
+#[path = "../examples/rt2_ws_prices.rs"]
+mod ws_prices;
 
 use async_tungstenite::tungstenite::error::ProtocolError;
 use async_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -168,5 +171,27 @@ fn text_and_close_over_tls() {
         ws.get_mut().close().await.unwrap();
         assert_clean(server);
         drop(ws);
+    });
+}
+
+/// What `examples/rt2_ws_prices.rs` lets a server send. The tests of the long run do the same for its limits.
+#[test]
+fn the_prices_example_takes_no_message_over_the_limit() {
+    use servers::{frame, frame_head, ws_sends, TEXT};
+    const LIMIT: usize = 1 << 20;
+    in_every_mode(10, || async {
+        let one_frame = frame_head(true, TEXT, LIMIT + 1);
+        let two_frames = [frame(false, TEXT, &vec![b' '; LIMIT]), frame(true, 0, b" ")].concat();
+        for (bytes, fits) in [(frame(true, TEXT, &vec![b' '; LIMIT]), true), (one_frame, false), (two_frames, false)] {
+            let server = ws_sends(bytes);
+            let mut ws = ws_prices::open("ws://localhost/".into(), server.connect().await).await.unwrap();
+            assert_eq!(ws.get_config().max_write_buffer_size, LIMIT);
+            match ws.next().await.unwrap() {
+                Ok(m) => assert!(fits && m.len() == LIMIT, "{} bytes", m.len()),
+                Err(e) => assert!(!fits && matches!(e, Error::Capacity(_)), "{e}"),
+            }
+            drop(ws);
+            server.join();
+        }
     });
 }

@@ -5,11 +5,12 @@
 
 use async_runtime_latency::rt2::{Config, Idle, Runtime, TcpStream};
 use futures_rustls::TlsConnector;
-use rustls::pki_types::PrivatePkcs8KeyDer;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::{AlertDescription, ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -50,27 +51,48 @@ pub fn in_every_mode<Fut: Future<Output = ()> + 'static>(secs: u64, f: impl Fn()
 struct Tls {
     server: Arc<ServerConfig>,
     client: TlsConnector,
+    unknown_issuer: Arc<ServerConfig>,
+    wrong_name: Arc<ServerConfig>,
 }
 
-/// One certificate for `localhost`, made when the test process first needs it. The client trusts this one and no
-/// other. Neither it nor its key is ever written anywhere.
+/// A certificate that `issuer` signed for itself, and a server that shows it.
+fn certificate(issuer: &str, host: &str) -> (CertificateDer<'static>, Arc<ServerConfig>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new([host.to_string()]).unwrap();
+    params.distinguished_name.push(rcgen::DnType::CommonName, issuer);
+    let cert = params.self_signed(&key).unwrap().der().clone();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+    let server = ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.clone()], key.into()).unwrap();
+    (cert, Arc::new(server))
+}
+
+/// The certificates, made when the test process first needs one. The client trusts the one for `localhost` that all
+/// servers show, and one for another host, which it must refuse for its name. It does not know the third, which is for
+/// `localhost` too. No certificate and no key is ever written anywhere.
 fn tls() -> &'static Tls {
     static TLS: OnceLock<Tls> = OnceLock::new();
     TLS.get_or_init(|| {
-        let made = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
-        let cert = made.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        let server = ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.clone()], key.into()).unwrap();
+        let (good, server) = certificate("the tests", "localhost");
+        let (misnamed, wrong_name) = certificate("the tests, another host", "other.localhost");
+        let (_, unknown_issuer) = certificate("a stranger", "localhost");
         let mut roots = RootCertStore::empty();
-        roots.add(cert).unwrap();
+        roots.add(good).unwrap();
+        roots.add(misnamed).unwrap();
         let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-        Tls { server: Arc::new(server), client: TlsConnector::from(Arc::new(client)) }
+        Tls { server, client: TlsConnector::from(Arc::new(client)), unknown_issuer, wrong_name }
     })
 }
 
-/// A client that trusts the certificate of these servers and no other.
+/// A client that trusts the certificate of these servers.
 pub fn client_tls() -> TlsConnector {
     tls().client.clone()
+}
+
+/// What is wrong with a certificate that the client must refuse.
+#[derive(Clone, Copy)]
+pub enum Bad {
+    Issuer,
+    Name,
 }
 
 /// The server's end of the one connection.
@@ -115,6 +137,20 @@ impl Conn {
         } else {
             Conn::Plain(s)
         }
+    }
+
+    /// Shows a bad certificate on a connection on which nothing was sent yet, and waits for the client to refuse it
+    /// for the right reason.
+    pub fn is_refused(&mut self, bad: Bad) {
+        let (config, wanted) = match bad {
+            Bad::Issuer => (&tls().unknown_issuer, AlertDescription::UnknownCA),
+            Bad::Name => (&tls().wrong_name, AlertDescription::BadCertificate),
+        };
+        let Conn::Tls(s) = self else { panic!("a certificate needs TLS") };
+        s.conn = ServerConnection::new(config.clone()).unwrap();
+        let e = s.read(&mut [0; 1]).expect_err("the client took a bad certificate");
+        let said = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+        assert_eq!(said, Some(&rustls::Error::AlertReceived(wanted)), "{e}");
     }
 
     pub fn tcp(&self) -> &std::net::TcpStream {
@@ -230,6 +266,18 @@ pub fn ws_ping(payload: &'static [u8]) -> Server<WsEnd> {
     })
 }
 
+/// Keeps the kernel's buffers between the clients of `listener` and the server small, so that a client soon has to
+/// wait when the server does not read.
+pub fn small_buffers(listener: &TcpListener) {
+    for (level, option, value) in [(libc::SOL_SOCKET, libc::SO_RCVBUF, 32 << 10), (libc::IPPROTO_TCP, libc::TCP_MAXSEG, 1_000)] {
+        let value: libc::c_int = value;
+        let size = libc::socklen_t::try_from(std::mem::size_of_val(&value)).unwrap();
+        // SAFETY: the socket is open, and the option is a `c_int` that lives through the call.
+        let rc = unsafe { libc::setsockopt(listener.as_raw_fd(), level, option, std::ptr::from_ref(&value).cast(), size) };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
+}
+
 /// Everything up to and with the empty line that ends a request head. `None` if the client ends before a request.
 pub fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
     let mut head = Vec::new();
@@ -243,8 +291,8 @@ pub fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8(head).expect("a request head in ASCII")))
 }
 
-/// The server's part of the WebSocket handshake.
-pub fn ws_handshake(c: &mut Conn) {
+/// The server's part of the WebSocket handshake. Returns the head of the request.
+pub fn ws_handshake(c: &mut Conn) -> String {
     let head = request_head(c).unwrap().expect("a handshake");
     let key = head
         .lines()
@@ -254,6 +302,7 @@ pub fn ws_handshake(c: &mut Conn) {
         .expect("a key");
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     write!(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+    head
 }
 
 /// A WebSocket server without a library: after the handshake `serve` writes the bytes of the frames itself.
@@ -267,24 +316,46 @@ fn ws_raw<T: Send + 'static>(serve: impl FnOnce(&mut Conn) -> T + Send + 'static
 const CONTINUATION: u8 = 0;
 pub const TEXT: u8 = 1;
 pub const CLOSE: u8 = 8;
+pub const PING: u8 = 9;
+pub const PONG: u8 = 10;
 
-/// A frame of a server: not masked. Short payloads only.
-pub fn frame(last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
-    assert!(payload.len() < 126);
-    let mut f = vec![u8::from(last) << 7 | opcode, u8::try_from(payload.len()).unwrap()];
-    f.extend_from_slice(payload);
-    f
+/// The start of a frame of a server, which is not masked: everything before its `len` bytes of payload.
+pub fn frame_head(last: bool, opcode: u8, len: usize) -> Vec<u8> {
+    let mut head = vec![u8::from(last) << 7 | opcode];
+    match (u8::try_from(len), u16::try_from(len)) {
+        (Ok(n @ 0..=125), _) => head.push(n),
+        (_, Ok(n)) => {
+            head.push(126);
+            head.extend(n.to_be_bytes());
+        }
+        _ => {
+            head.push(127);
+            head.extend(u64::try_from(len).unwrap().to_be_bytes());
+        }
+    }
+    head
 }
 
-/// The opcode and the unmasked payload of one short frame of the client.
+pub fn frame(last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    [&frame_head(last, opcode, payload.len()), payload].concat()
+}
+
+/// The opcode and the unmasked payload of one frame of the client.
 pub fn client_frame(c: &mut Conn) -> io::Result<(u8, Vec<u8>)> {
-    let mut head = [0u8; 6];
+    let mut head = [0u8; 2];
     c.read_exact(&mut head)?;
     assert!(head[0] & 0x80 != 0 && head[1] & 0x80 != 0, "a client frame that is whole and masked: {head:?}");
-    let mut payload = vec![0; usize::from(head[1] & 0x7f)];
-    assert!(payload.len() < 126);
+    let mut len = [0u8; 8];
+    match head[1] & 0x7f {
+        126 => c.read_exact(&mut len[6..])?,
+        127 => c.read_exact(&mut len)?,
+        n => len[7] = n,
+    }
+    let mut mask = [0u8; 4];
+    c.read_exact(&mut mask)?;
+    let mut payload = vec![0; usize::try_from(u64::from_be_bytes(len)).unwrap()];
     c.read_exact(&mut payload)?;
-    for (b, mask) in payload.iter_mut().zip(head[2..].iter().cycle()) {
+    for (b, mask) in payload.iter_mut().zip(mask.iter().cycle()) {
         *b ^= mask;
     }
     Ok((head[0] & 0x0f, payload))
@@ -303,6 +374,14 @@ pub fn ws_fragments(parts: [&'static str; 3]) -> Server<io::Result<()>> {
         c.write_all(&frame(true, CLOSE, &payload)).unwrap();
         c.end();
         c.client_end()
+    })
+}
+
+/// Sends `bytes` after the handshake and waits for the client to go. The client may go before it has read them all.
+pub fn ws_sends(bytes: Vec<u8>) -> Server<()> {
+    ws_raw(move |c| {
+        let _ = c.write_all(&bytes);
+        while matches!(c.read(&mut [0; 512]), Ok(n) if n > 0) {}
     })
 }
 

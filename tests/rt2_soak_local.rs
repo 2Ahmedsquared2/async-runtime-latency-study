@@ -15,10 +15,11 @@ mod servers;
 mod soak;
 
 use serde_json::{json, Value};
-use servers::{client_frame, frame, request_head, with_timeout, ws_handshake, Conn, CLOSE, TEXT};
+use servers::{client_frame, frame, frame_head, request_head, with_timeout, ws_handshake, Bad, Conn, CLOSE, PING, PONG, TEXT};
 use soak::{Feed, Limits, Setup, Target};
 use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::SeqCst};
 use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -80,11 +81,31 @@ impl Session {
         }
     }
 
+    /// The handshake, for the path and the host that the client was given.
+    fn handshake(&mut self) {
+        let head = ws_handshake(&mut self.conn);
+        assert!(head.starts_with("GET /feed/v2 HTTP/1.1\r\n"), "{head}");
+        let host = format!("\r\nhost: localhost:{}\r\n", self.conn.tcp().local_addr().unwrap().port());
+        assert!(head.to_ascii_lowercase().contains(&host), "{head}");
+    }
+
     /// The handshake, and the subscription that must come with every connection.
     fn subscribed(&mut self) {
-        ws_handshake(&mut self.conn);
+        self.subscribed_with(SUBSCRIBE);
+    }
+
+    fn subscribed_with(&mut self, wanted: &str) {
+        self.handshake();
         let (opcode, text) = client_frame(&mut self.conn).unwrap();
-        assert_eq!((opcode, text.as_slice()), (TEXT, SUBSCRIBE.as_bytes()));
+        assert!((opcode, text.as_slice()) == (TEXT, wanted.as_bytes()), "opcode {opcode}, {} bytes", text.len());
+    }
+
+    /// A price every 10 ms until the client goes.
+    fn prices_until_client_goes(&mut self) {
+        while self.text(PRICE) {
+            self.prices += 1;
+            sleep(ms(10));
+        }
     }
 
     /// Ends the server's side.
@@ -106,7 +127,10 @@ struct Server {
 
 /// Takes one connection for each script. A connection after the last one is refused, which the example would count.
 fn server(scripts: Vec<Script>) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    server_on(TcpListener::bind("127.0.0.1:0").unwrap(), scripts)
+}
+
+fn server_on(listener: TcpListener, scripts: Vec<Script>) -> Server {
     let port = listener.local_addr().unwrap().port();
     let serve = move |script: Script| {
         let s = listener.accept().unwrap().0;
@@ -123,10 +147,7 @@ fn server(scripts: Vec<Script>) -> Server {
 /// A healthy feed until the client goes.
 fn steady(s: &mut Session) {
     s.subscribed();
-    while s.text(PRICE) {
-        s.prices += 1;
-        sleep(ms(10));
-    }
+    s.prices_until_client_goes();
 }
 
 fn http_good(s: &mut Session) {
@@ -137,12 +158,15 @@ fn http_good(s: &mut Session) {
 fn http_answer(s: &mut Session, answer: &[u8]) {
     let head = request_head(&mut s.conn).unwrap().expect("a request");
     assert!(head.starts_with("GET /price HTTP/1.1\r\n"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("\r\nhost: localhost\r\n"), "{head}");
     // The client may go before the end of an answer that it does not want.
     let _ = s.send(answer);
 }
 
 /// What one run printed, and what its servers saw.
 struct Ran {
+    /// Before the example was called.
+    start: Instant,
     first: Value,
     reports: Vec<Value>,
     a: Vec<Session>,
@@ -178,23 +202,42 @@ fn run(limits: Limits, run_for: Duration, a: Vec<Script>, b: Vec<Script>, http: 
 
 /// The same, with the test's own way to tell a price.
 fn run_with(is_price: fn(&Value) -> bool, limits: Limits, run_for: Duration, a: Vec<Script>, b: Vec<Script>, http: Vec<Script>) -> Ran {
+    let change = move |setup: &mut Setup| setup.feeds.iter_mut().for_each(|f| f.is_price = is_price);
+    run_on([server(a), server(b), server(http)], limits, run_for, change)
+}
+
+/// The same with servers that are there already, for feed `a`, feed `b` and HTTP. `change` has the last word on the setup.
+fn run_on(servers: [Server; 3], limits: Limits, run_for: Duration, change: impl FnOnce(&mut Setup) + Send + 'static) -> Ran {
     with_timeout(20, move || {
-        let (a, b, http) = (server(a), server(b), server(http));
+        let [a, b, http] = servers;
         let target = |s: &Server, path| Target { host: "localhost", port: s.port, path };
-        let feed = |name, s| Feed { name, target: target(s, "/feed"), subscribe: SUBSCRIBE, is_price };
-        let setup =
-            Setup { feeds: [feed("a", &a), feed("b", &b)], http: target(&http, "/price"), tls: servers::client_tls(), limits };
+        let is_price = |m: &Value| m["type"] == "price";
+        let feed = |name, s| Feed { name, target: target(s, "/feed/v2"), subscribe: SUBSCRIBE, is_price };
+        let mut setup = Setup {
+            feeds: [feed("a", &a), feed("b", &b)],
+            http: target(&http, "/price"),
+            tls: servers::client_tls(),
+            limits,
+            lookup: Setup::public().lookup,
+        };
+        change(&mut setup);
         let mut out = Vec::new();
+        let cpu = async_runtime_latency::proc_cpu_us();
         let start = Instant::now();
         soak::run(setup, ms(50), run_for, &mut out).unwrap();
         assert!(start.elapsed() >= run_for);
+        let cpu = async_runtime_latency::cpu_ms_between(cpu, async_runtime_latency::proc_cpu_us());
         let out = String::from_utf8(out).unwrap();
         println!("{out}");
         let mut lines = out.lines().map(|l| serde_json::from_str::<Value>(l).expect("a line of JSON"));
         let first = lines.next().unwrap();
-        let reports = lines.collect();
+        let reports: Vec<Value> = lines.collect();
+        // Each report has the CPU time since the one before, so together they cannot have more than there was. The
+        // time is that of the whole process, on both sides.
+        let reported: u64 = reports.iter().map(|r| r["cpu_ms"].as_u64().expect("a time")).sum();
+        assert!(reported <= cpu, "{reported} ms of CPU in the reports, {cpu} ms used");
         let seen = |s: Server| s.thread.join().expect("a server thread");
-        let ran = Ran { first, reports, a: seen(a), b: seen(b), http: seen(http) };
+        let ran = Ran { start, first, reports, a: seen(a), b: seen(b), http: seen(http) };
         for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
             assert_eq!(ran.sum(feed, "reconnects"), seen.len() as u64 - 1, "reconnects of {feed}");
         }
@@ -279,8 +322,8 @@ fn a_silent_connection_is_ended_and_connected_again() {
     assert_eq!(ran.errors(), json!({"a: silent": 2, "b: no connection in time": 1}));
     assert_gap("prices, then silent", ran.a[0].last, &ran.a[1], ms(500 + 50));
     assert_gap("silent", ran.a[1].came, &ran.a[2], ms(500 + 100));
-    // The client's time starts with the host lookup, a little before the connection comes.
-    assert_gap("no TLS", ran.b[0].came, &ran.b[1], ms(1_000 + 50 - 200));
+    // The client's time starts with the host lookup, before the connection comes and after the start of the run.
+    assert_gap("no TLS", ran.start, &ran.b[1], ms(1_000 + 50));
     assert!(ran.max("a", "longest_silence_ms") >= 500);
     assert!(ran.sum("a", "prices") > 3 && ran.sum("b", "prices") > 0);
 }
@@ -358,6 +401,7 @@ fn a_flood_on_one_stream_does_not_make_the_other_one_silent() {
     let (sent, handled) = (ran.b[0].messages, ran.sum("b", "messages"));
     println!("b: {sent} sent, {handled} handled; a: {} prices of {}", ran.sum("a", "prices"), ran.a[0].prices);
     assert!(handled > 500 && sent >= handled + 500, "{sent} sent, {handled} handled");
+    assert!(ran.reports.iter().any(|r| r["cpu_ms"].as_u64() > Some(0)), "no CPU time in any report");
     // `a` sends a price every 10 ms, and they were read while the flood went on.
     assert!(ran.sum("a", "prices") > 100, "{} prices", ran.sum("a", "prices"));
 }
@@ -446,8 +490,9 @@ fn the_wait_doubles_up_to_the_longest_and_starts_small_after_a_good_connection()
 #[test]
 fn http_failures_are_reported_and_the_next_request_is_made() {
     let ran = run(
-        Limits { http_every: ms(400), ..LIMITS },
-        ms(2_200),
+        // The sixth request starts after 5 s and has 900 ms.
+        Limits { http_every: ms(1_000), ..LIMITS },
+        ms(5_900),
         vec![steady],
         vec![steady],
         vec![
@@ -529,9 +574,271 @@ fn every_message_is_counted_once_and_the_first_line_names_the_limits() {
     assert_eq!(ran.first["limits_ms"], limits);
     assert_eq!(ran.first["idle"], "park");
     for report in &ran.reports {
-        assert!(report["time"].is_string() && report["running_secs"].is_u64() && report["cpu_ms"].is_u64(), "{report}");
+        assert!(report["time"].is_string() && report["running_secs"].is_u64() && report["parks"].is_u64(), "{report}");
         assert!(report["resident_kb"].as_u64() > Some(0), "{report}");
     }
+}
+
+#[test]
+fn a_websocket_handshake_that_does_not_end_is_given_up() {
+    /// More than the kernel holds between a client and a server that does not read.
+    const LONG: usize = 512 << 10;
+    fn long() -> &'static str {
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| "s".repeat(LONG))
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    servers::small_buffers(&listener);
+    let b: Vec<Script> = vec![
+        // Answers the upgrade and never reads the subscription.
+        |s| {
+            s.handshake();
+            s.last = Instant::now();
+            sleep(ms(1_500));
+        },
+        |s| {
+            s.subscribed_with(long());
+            s.prices_until_client_goes();
+        },
+    ];
+    // Finishes TLS, takes the upgrade request and never answers it.
+    let a: Vec<Script> = vec![|s| assert!(request_head(&mut s.conn).unwrap().is_some()), steady];
+    let ran = run_on(
+        [server(a), server_on(listener, b), server(vec![http_good])],
+        Limits { connect: ms(1_000), ..LIMITS },
+        ms(3_500),
+        |setup| setup.feeds[1].subscribe = long(),
+    );
+    assert_eq!(ran.errors(), json!({"a: no connection in time": 1, "b: no connection in time": 1}));
+    assert_gap("no answer to the upgrade", ran.start, &ran.a[1], ms(1_000 + 50));
+    assert!(ran.b[1].came - ran.start >= ms(1_000 + 50));
+    assert!(ran.sum("a", "prices") > 0 && ran.sum("b", "prices") > 0);
+}
+
+#[test]
+fn an_http_request_without_an_answer_is_given_up_and_the_next_one_is_made() {
+    let ran = run(
+        Limits { connect: ms(1_000), http_every: ms(1_500), ..LIMITS },
+        ms(2_900),
+        vec![steady],
+        vec![steady],
+        vec![|s| assert!(request_head(&mut s.conn).unwrap().is_some()), http_good],
+    );
+    assert_eq!(ran.errors(), json!({"http: no answer in time": 1}));
+    let seen: Vec<&Value> = ran.reports.iter().map(|r| &r["http"]).filter(|h| !h.is_null()).collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!((&seen[0]["ok"], &seen[0]["error"]), (&json!(false), &json!("no answer in time")));
+    assert!(seen[0]["ms"].as_u64() >= Some(1_000), "{}", seen[0]);
+    assert_eq!(seen[1]["ok"], true, "{}", seen[1]);
+}
+
+/// The client must refuse both certificates, say so to the server, and try again.
+#[test]
+fn a_bad_certificate_is_refused_and_nothing_is_read() {
+    fn refused(s: &mut Session, bad: Bad) {
+        s.last = Instant::now();
+        s.conn.is_refused(bad);
+    }
+    let ran = run(
+        LIMITS,
+        ms(1_500),
+        vec![|s| refused(s, Bad::Issuer), steady],
+        vec![|s| refused(s, Bad::Name), steady],
+        vec![|s| refused(s, Bad::Issuer)],
+    );
+    assert_eq!(ran.errors(), json!({"a: tls InvalidData": 1, "b: tls InvalidData": 1, "http: tls InvalidData": 1}));
+    for (feed, seen) in [("a", &ran.a), ("b", &ran.b)] {
+        assert_gap(feed, seen[0].last, &seen[1], ms(50));
+        // Every message came from the second connection.
+        assert!(ran.sum(feed, "messages") > 0 && ran.sum(feed, "messages") <= seen[1].messages);
+    }
+}
+
+#[test]
+fn a_message_over_the_limit_ends_the_connection() {
+    const LIMIT: usize = 1 << 20;
+    let ran = run(
+        Limits { silence: ms(1_000), ..LIMITS },
+        ms(3_500),
+        vec![
+            // The start of one frame that is too long. The client does not wait for the rest.
+            |s| {
+                s.subscribed();
+                s.send(&frame_head(true, TEXT, LIMIT + 1)).unwrap();
+            },
+            // Two frames, each within the limit for one.
+            |s| {
+                s.subscribed();
+                s.send(&frame(false, TEXT, &vec![b' '; LIMIT])).unwrap();
+                s.send(&frame(true, 0, b" ")).unwrap();
+            },
+            steady,
+        ],
+        vec![|s| {
+            s.subscribed();
+            assert!(s.text(&" ".repeat(LIMIT)));
+            s.prices_until_client_goes();
+        }],
+        vec![http_good],
+    );
+    assert_eq!(ran.errors(), json!({"a: websocket, message over 1 MB": 2}));
+    assert_gap("one long frame", ran.a[0].last, &ran.a[1], ms(50));
+    assert_gap("a long message in two frames", ran.a[1].last, &ran.a[2], ms(100));
+    // Only the last connection gave messages, and the message that is just within the limit is one.
+    assert_eq!(ran.sum("a", "messages"), ran.sum("a", "prices"));
+    assert!(ran.sum("a", "prices") > 0 && ran.sum("b", "prices") > 0);
+    assert!(ran.sum("b", "bytes") > LIMIT as u64);
+}
+
+/// The library answers every ping, also while the server does not read. When its write buffer is full it raises no
+/// error: it goes on reading and keeps the answer to the newest ping only. So the limit of the buffer bounds the
+/// memory, and the connection lives on.
+#[test]
+fn pings_from_a_server_that_does_not_read_fill_the_write_buffer_and_no_more() {
+    const PINGS: u32 = 60_000;
+    /// Whether the client has read everything up to the first price.
+    static PRICE_READ: AtomicBool = AtomicBool::new(false);
+    static ANSWERED: AtomicU64 = AtomicU64::new(0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    servers::small_buffers(&listener);
+    let a: Vec<Script> = vec![|s| {
+        s.subscribed();
+        for i in 0..PINGS {
+            let mut payload = [b'p'; 125];
+            payload[..4].copy_from_slice(&i.to_be_bytes());
+            s.send(&frame(true, PING, &payload)).unwrap();
+        }
+        s.prices(1);
+        let sent = Instant::now();
+        while !PRICE_READ.load(SeqCst) {
+            assert!(sent.elapsed() < ms(8_000), "the client does not read on");
+            sleep(ms(1));
+        }
+        // From here on the server reads. A price for each answer keeps the client at work.
+        let mut next = 0;
+        loop {
+            let (opcode, payload) = client_frame(&mut s.conn).unwrap();
+            assert_eq!((opcode, payload.len()), (PONG, 125));
+            let i = u32::from_be_bytes(payload[..4].try_into().unwrap());
+            if i == PINGS - 1 {
+                break;
+            }
+            assert_eq!(i, next, "an answer in the middle is missing");
+            next += 1;
+            s.prices(1);
+        }
+        ANSWERED.store(next.into(), SeqCst);
+        s.prices_until_client_goes();
+    }];
+    let ran = run_on([server_on(listener, a), server(vec![steady]), server(vec![http_good])], LIMITS, ms(6_000), |setup| {
+        setup.feeds[0].is_price = |m| {
+            PRICE_READ.store(true, SeqCst);
+            m["type"] == "price"
+        };
+    });
+    assert_eq!(ran.errors(), json!({}));
+    let answered = ANSWERED.load(SeqCst);
+    println!("{answered} answers of {PINGS} before the newest one");
+    // An answer has 131 bytes. The buffer was full, and much less than all of them was kept.
+    assert!(answered * 131 > (1 << 20) - 131, "{answered}");
+    assert!(answered < u64::from(PINGS) / 2, "{answered} answers were kept");
+}
+
+/// `a` says nothing for a while and then sends without a pause to the end.
+#[test]
+fn the_longest_silence_starts_again_with_every_report() {
+    let ran = run(
+        LIMITS,
+        ms(2_500),
+        vec![|s| {
+            s.subscribed();
+            s.prices(1);
+            sleep(ms(800));
+            s.prices_until_client_goes();
+        }],
+        vec![steady],
+        vec![http_good],
+    );
+    assert_eq!(ran.errors(), json!({}));
+    for field in ["longest_silence_ms", "longest_price_silence_ms"] {
+        let all: Vec<u64> = ran.reports.iter().map(|r| r["a"][field].as_u64().unwrap()).collect();
+        let long = all.iter().rposition(|n| *n >= 790).expect("the silence is in a report");
+        // Any one small value will do, so a stall of the machine does no harm.
+        assert!(all[long..].iter().any(|n| *n < 400), "{field}: {all:?}");
+    }
+}
+
+/// The lookup for `b` ends when the client has handled 50 prices of `a`. On the thread of the runtime it would wait
+/// in vain.
+#[test]
+fn a_slow_host_lookup_holds_up_only_its_own_stream() {
+    static PORT_OF_B: AtomicU16 = AtomicU16::new(0);
+    static PRICES_OF_A: AtomicU64 = AtomicU64::new(0);
+    static IN_TIME: AtomicBool = AtomicBool::new(false);
+    fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        assert_eq!(host, "localhost");
+        if port == PORT_OF_B.load(SeqCst) {
+            let start = Instant::now();
+            while PRICES_OF_A.load(SeqCst) < 50 && start.elapsed() < ms(5_000) {
+                sleep(ms(1));
+            }
+            IN_TIME.store(PRICES_OF_A.load(SeqCst) >= 50, SeqCst);
+        }
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    }
+    let ran = run_on([server(vec![steady]), server(vec![steady]), server(vec![http_good])], LIMITS, ms(4_000), |setup| {
+        PORT_OF_B.store(setup.feeds[1].target.port, SeqCst);
+        setup.lookup = lookup;
+        setup.feeds[0].is_price = |m| {
+            PRICES_OF_A.fetch_add(1, SeqCst);
+            m["type"] == "price"
+        };
+    });
+    assert!(IN_TIME.load(SeqCst), "the stream of `a` stood still during the lookup for `b`");
+    assert_eq!(ran.errors(), json!({}));
+    // 50 prices take 500 ms, and the reports went on too.
+    let meanwhile = ran.reports.iter().take_while(|r| r["b"]["messages"] == 0).filter(|r| r["a"]["prices"].as_u64() > Some(0));
+    assert!(meanwhile.count() >= 3);
+    assert!(ran.sum("b", "prices") > 0);
+}
+
+/// Prices come every 10 ms, and between them the thread sleeps in the kernel. A runtime that spins never does. When the
+/// prices stop, only the reports wake it, and a report counts its own time and not the whole run.
+#[test]
+fn the_long_run_parks_and_every_report_counts_anew() {
+    fn for_a_while(s: &mut Session) {
+        s.subscribed();
+        for _ in 0..40 {
+            s.prices(1);
+            sleep(ms(10));
+        }
+    }
+    let ran = run(LIMITS, ms(1_500), vec![for_a_while], vec![for_a_while], vec![http_good]);
+    let parks: Vec<u64> = ran.reports.iter().map(|r| r["parks"].as_u64().unwrap()).collect();
+    assert!(parks.iter().sum::<u64>() > 20, "{parks:?}");
+    let (busiest, last) = (parks.iter().max().unwrap(), parks.last().unwrap());
+    assert!(last * 2 < *busiest, "{parks:?}");
+}
+
+#[test]
+fn arguments_that_make_no_sense_are_an_error_and_no_panic() {
+    let args = |all: &[&str]| soak::args(all.iter().map(ToString::to_string));
+    let secs = Duration::from_secs;
+    assert_eq!(args(&[]), Ok((secs(60), secs(0))));
+    assert_eq!(args(&["--run-secs", "5", "--report-secs", "2"]), Ok((secs(2), secs(5))));
+    let longest = 100 * 365 * 86_400;
+    for name in ["--report-secs", "--run-secs"] {
+        for n in [longest + 1, u64::MAX] {
+            assert_eq!(args(&[name, &n.to_string()]), Err(format!("{name} must be at most {longest}")));
+        }
+        let (report, run_for) = args(&[name, &longest.to_string()]).unwrap();
+        assert!(Instant::now().checked_add(report).is_some() && Instant::now().checked_add(run_for).is_some());
+        for wrong in ["-1", "1.5", "", "18446744073709551616"] {
+            assert_eq!(args(&[name, wrong]), Err(format!("{name} needs a whole number")));
+        }
+        assert_eq!(args(&[name]), Err(format!("{name} needs a whole number")));
+    }
+    assert!(args(&["--days", "3"]).unwrap_err().starts_with("unknown argument --days"));
 }
 
 #[test]
@@ -560,16 +867,19 @@ fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
     const N: usize = 128 * 128;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let (written, all_there) = tokio::sync::oneshot::channel();
     let peer = std::thread::spawn(move || {
         let mut s = listener.accept().unwrap().0;
         s.write_all(&[7; N]).unwrap();
+        written.send(()).unwrap();
         // Holds its end open until the client goes.
         let _ = s.read(&mut [0; 1]);
     });
     let (out, read) = with_timeout(20, move || {
         Runtime::new().block_on(async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
-            rt2::sleep(ms(50)).await; // all of it is in the socket by now
+            all_there.await.unwrap();
+            rt2::yield_now().await; // the reading starts with a whole share
             let read = std::cell::Cell::new(0);
             // Never has to wait for a byte. The pause after each makes the whole take 128 polls of 6 ms and more.
             let reading = async {
@@ -583,7 +893,8 @@ fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
         })
     });
     assert_eq!(out, None, "the reading went on to its end, past the limit");
-    assert!(read < N, "{read} reads");
+    // The first poll takes a whole share, so the reading was one that always has more.
+    assert!((128..N).contains(&read), "{read} reads");
     peer.join().unwrap();
 }
 

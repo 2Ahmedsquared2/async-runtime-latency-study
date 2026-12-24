@@ -7,11 +7,14 @@
 //! ```
 
 use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpStream};
-use async_tungstenite::tungstenite::Message;
+use async_tungstenite::tungstenite::protocol::WebSocketConfig;
+use async_tungstenite::tungstenite::{Error as WsError, Message};
+use async_tungstenite::{client_async_with_config, WebSocketStream};
 use futures_rustls::pki_types::ServerName;
 use futures_rustls::rustls::{ClientConfig, RootCertStore};
 use futures_rustls::TlsConnector;
 use futures_util::future::{select, Either};
+use futures_util::io::{AsyncRead, AsyncWrite};
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::future::Future;
@@ -62,6 +65,13 @@ const VENUES: [Venue; 2] = [
     },
 ];
 
+/// What one server can make this program hold. The library's own limits are 64 MiB for a message and 16 MiB for a
+/// frame, and it has none for what waits to be written, which grows by an answer for every ping of a server that does
+/// not read. No message of these feeds comes near 1 MiB.
+const LONGEST_MESSAGE: usize = 1 << 20;
+const LONGEST_FRAME: usize = 1 << 20;
+const LONGEST_WRITE_BUFFER: usize = 1 << 20;
+
 #[derive(Debug)]
 pub struct Quote {
     pub venue: &'static str,
@@ -89,14 +99,22 @@ async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }
 
+/// The WebSocket handshake on a stream that is connected.
+pub async fn open<S: AsyncRead + AsyncWrite + Unpin>(url: String, stream: S) -> Result<WebSocketStream<S>, WsError> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(LONGEST_MESSAGE))
+        .max_frame_size(Some(LONGEST_FRAME))
+        .max_write_buffer_size(LONGEST_WRITE_BUFFER);
+    Ok(client_async_with_config(url, stream, Some(config)).await?.0)
+}
+
 /// Connects, subscribes, and sends every price to `out` until something fails.
 async fn prices(venue: &Venue, tls: TlsConnector, out: &mpsc::UnboundedSender<Result<Quote, String>>) -> Result<(), BoxError> {
     let connect = async {
         let tcp = TcpStream::connect(lookup(venue.host, 443).await?).await?;
         tcp.set_nodelay(true)?;
         let stream = tls.connect(ServerName::try_from(venue.host)?, tcp).await?;
-        let (ws, _response) = async_tungstenite::client_async(format!("wss://{}{}", venue.host, venue.path), stream).await?;
-        Ok::<_, BoxError>(ws)
+        Ok::<_, BoxError>(open(format!("wss://{}{}", venue.host, venue.path), stream).await?)
     };
     let mut ws = timeout(Duration::from_secs(10), connect).await.ok_or("no connection after 10 s")??;
     ws.send(Message::text(venue.subscribe)).await?;

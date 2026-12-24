@@ -4,6 +4,9 @@
 
 #[path = "common/lib_servers.rs"]
 mod servers;
+#[allow(dead_code)]
+#[path = "../examples/rt2_http_price.rs"]
+mod http_price;
 
 use async_runtime_latency::rt2::{self, hyper_io::HyperIo, JoinHandle};
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -145,4 +148,12 @@ fn bodies_and_the_shutdown_over_tls() {
         let server = servers::http(true);
         hypers_shutdown_reaches_the_server(server.connect_tls().await, server).await;
     });
+}
+
+#[test]
+fn the_price_example_gives_up_on_a_body_without_end() {
+    use http_body_util::Full;
+    let read = |len| rt2::Runtime::new().block_on(http_price::read_body(Full::new(Bytes::from(vec![b'x'; len]))));
+    assert_eq!(read(1 << 20).unwrap().len(), 1 << 20);
+    assert!(read((1 << 20) + 1).unwrap_err().is::<http_body_util::LengthLimitError>());
 }

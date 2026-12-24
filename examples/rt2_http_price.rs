@@ -11,8 +11,8 @@ use futures_rustls::pki_types::ServerName;
 use futures_rustls::rustls::{ClientConfig, RootCertStore};
 use futures_rustls::TlsConnector;
 use futures_util::future::{select, Either};
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::{Body, Bytes};
 use hyper::header::{HOST, USER_AGENT};
 use hyper::Request;
 use serde_json::Value;
@@ -29,6 +29,8 @@ pub type BoxError = Box<dyn std::error::Error>;
 const HOSTNAME: &str = "api.kraken.com";
 /// https://docs.kraken.com/api/docs/rest-api/get-ticker-information
 const PATH: &str = "/0/public/Ticker?pair=XBTUSD";
+
+const LONGEST_BODY: usize = 1 << 20;
 
 #[derive(Debug)]
 pub struct Price {
@@ -56,6 +58,15 @@ async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }
 
+/// The whole body, if it is not too long: a server that never stops sending must not fill the memory.
+pub async fn read_body<B>(body: B) -> Result<Bytes, BoxError>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    Ok(Limited::new(body, LONGEST_BODY).collect().await.map_err(|e| e as BoxError)?.to_bytes())
+}
+
 async fn get_price(tls: TlsConnector) -> Result<Price, BoxError> {
     let tcp = TcpStream::connect(lookup(HOSTNAME, 443).await?).await?;
     tcp.set_nodelay(true)?;
@@ -73,7 +84,7 @@ async fn get_price(tls: TlsConnector) -> Result<Price, BoxError> {
     if !response.status().is_success() {
         return Err(format!("status {}", response.status()).into());
     }
-    let body = response.into_body().collect().await?.to_bytes();
+    let body = read_body(response.into_body()).await?;
     let answer: Value = serde_json::from_slice(&body)?;
     // {"error":[],"result":{"XXBTZUSD":{"a":["<ask>",..],"b":["<bid>",..],..}}}: the pair has another name in here.
     let ticker = answer["result"].as_object().and_then(|r| r.values().next()).ok_or_else(|| format!("no price in {answer}"))?;
