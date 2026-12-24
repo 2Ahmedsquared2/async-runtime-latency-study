@@ -42,9 +42,13 @@ few configs/round1/screening.trials; few configs/round2/trials
 awk -F'|' '$1=="monoio-knob" && $2 ~ /^monoio-(sqpoll|coop|defer|legacy)$/ && $3 ~ /^monoio-(sqpoll|coop|defer|legacy)$/' configs/round3/incompatible > "$q/repo/configs/round3/incompatible"
 echo '# the mock has no glommio, so nothing to skip' > "$q/repo/configs/round3/skip"
 # The fake binary refuses as the code (2) and the kernel (3) do. $q/accept: it takes everything. $q/cut: the deadline comes at that run.
+# The first run of the allowed part waits until allowed.csv was uploaded once (10 s at most): the mock runs take 3 ms, not 1 s, so
+# the whole part can fit between two uploads. A probe that uploads only at the end sends nothing during the wait, and the check fails.
 cat > "$q/fake" <<S
 #!/bin/bash
 echo run >> "$q/runs"
+case "\${OUT:-}" in */allowed.csv) if [ ! -e "$q/h/waited" ]; then
+  touch "$q/h/waited"; for _ in {1..100}; do ! grep -qx allowed.csv "$q/uploads" || break; /bin/sleep 0.1; done; fi ;; esac
 if [ -e "$q/cut" ] && [ "\$(wc -l < "$q/runs")" -ge "\$(cat "$q/cut")" ]; then kill -TERM -- "-\$(cat "$q/pid")"; sleep 5; fi
 if [ ! -e "$q/accept" ]; then case "\${ARL_KNOBS:-}" in
   *legacy*sqpoll*|*sqpoll*legacy*|*legacy*taskrun*|*taskrun*legacy*|*sqpoll*defer*|*defer*sqpoll*|*sqpoll*coop*|*coop*sqpoll*) echo refused >&2; exit 2 ;;
