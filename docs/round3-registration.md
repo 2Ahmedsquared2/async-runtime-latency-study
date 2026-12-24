@@ -932,6 +932,46 @@ ladder rate while the kernel does merge echoes near the limit and in bursts. In 
 
 Trials, runs, pairs, the rule for a win, the outcomes of A20 point 7 and the money stay as they are.
 
+## Result of A20 and A21 (2026-12-24, scored with the script of 51f38c35, which has both amendments)
+Runs `art2-rtput-1798061132-29923` (`echo64r`) and `art2-rtput-1798061130-29820` (`echo4kr`), two hosts each, 220 of 220 runs a host, 20 a trial. No run was dropped. The reports and the data are on the branch
+`results-article-data`, under `results/throughput/<run id>/`. As registered, the round is exploratory and changes no verdict of T1.
+
+**1. Are echoes merged at steady load (A20, point 6)? Not shown**, for smol, tokio and glommio, on both workloads, at all four ladder rates. With the setting off and on alike there are 2.00 data segments per echo.
+
+**2. Are they merged in bursts (A21)? Shown in bursts**, for all three, on both workloads and both hosts. Data segments per echo at `burst-common`, off / on:
+
+| | `echo64r`, host 0 | host 1 | `echo4kr`, host 0 | host 1 |
+|---|---|---|---|---|
+| smol | 1.164 (1.162 to 1.180) / 1.999 | 1.170 (1.163 to 1.174) / 1.999 | 1.189 (1.177 to 1.194) / 2.000 | 1.188 (1.179 to 1.191) / 2.000 |
+| tokio | 1.185 (1.184 to 1.187) / 1.999 | 1.180 (1.177 to 1.182) / 1.999 | 1.195 (1.192 to 1.200) / 2.000 | 1.194 (1.192 to 1.196) / 2.000 |
+| glommio | 1.172 (1.171 to 1.173) / 1.999 | 1.170 (1.167 to 1.171) / 1.999 | 1.183 (1.181 to 1.185) / 2.000 | 1.183 (1.182 to 1.185) / 2.000 |
+
+**3. The highest rate with p99 at most 1 ms: all three gain**, on both workloads. Ratios with their 95% intervals:
+
+| pair | `echo64r`, host 0 | host 1 | `echo4kr`, host 0 | host 1 | reading |
+|---|---|---|---|---|---|
+| `smol-nagle` over `smol-base` | 2.496 (2.371 to 2.544) | 2.472 (2.369 to 2.583) | 1.548 (1.499 to 1.597) | 1.581 (1.523 to 1.628) | win on both |
+| `tokio-nagle` over `tokio-base` | 2.019 (2.012 to 2.026) | 1.999 (1.984 to 2.006) | 1.527 (1.513 to 1.535) | 1.530 (1.513 to 1.539) | win on both |
+| `glommio-nagle` over `glommio-base` | 2.528 (2.514 to 2.536) | 2.518 (2.489 to 2.585) | 1.733 (1.719 to 1.745) | 1.749 (1.728 to 1.793) | win on both |
+| `smol-pin` over `smol-base` | 0.999 (0.978 to 1.004) | 0.988 (0.978 to 1.002) | 0.984 (0.950 to 1.024) | 1.001 (0.965 to 1.041) | could not tell on both |
+| `smol-final` over `smol-base` | 2.528 (2.385 to 2.576) | 2.545 (2.425 to 2.602) | 1.533 (1.490 to 1.581) | 1.666 (1.578 to 1.690) | win on both |
+| `smol-final` over `smol-nagle` | 1.013 (0.957 to 1.069) | 1.030 (0.970 to 1.077) | 0.991 (0.974 to 1.003) | 1.053 (1.003 to 1.066) | could not tell on both |
+| `smol-final` over `smol-pin` | 2.531 (2.405 to 2.579) | 2.577 (2.457 to 2.619) | 1.558 (1.501 to 1.590) | 1.664 (1.572 to 1.693) | win on both |
+| `smol-nagle` over `tokio-nagle` | 1.137 (1.086 to 1.159) | 1.148 (1.100 to 1.198) | 0.950 (0.939 to 0.964) | 0.948 (0.939 to 0.975) | small win on `echo64r`; could not tell on `echo4kr` |
+| `smol-nagle` over `glommio-nagle` | 0.898 (0.858 to 0.916) | 0.899 (0.851 to 0.935) | 0.840 (0.829 to 0.854) | 0.833 (0.813 to 0.857) | small win for glommio on both |
+| `tokio-nagle` over `glommio-nagle` | 0.790 (0.787 to 0.795) | 0.783 (0.762 to 0.792) | 0.884 (0.877 to 0.891) | 0.879 (0.859 to 0.890) | win for glommio on `echo64r`, small win on `echo4kr` |
+
+Floor used, host 0 and host 1: 1.018 and 1.022 on `echo64r`, 1.049 and 1.043 on `echo4kr`.
+
+**4. The cost.** At `burst-common` p99 is HIGHER for every trial with the setting off, against its base: 10.26 to 10.38 ms against 3.6 to 4.05 ms, over all three runtimes, both workloads and both hosts.
+
+**What may be said, by A20 point 7 and A21 point 4:**
+- The setting raises throughput for each of the three runtimes tested. T1's gain is then no sign that smol is the faster runtime: it comes with the setting, and tokio and glommio gain from it too.
+  The pin has no part in it that this round could show. monoio and compio were not tested.
+- Merging shows only in bursts, and the printed figures fall near the limit: at 90% of its own maximum, 1.22 to 1.60 for smol and 1.23 to 1.47 for glommio on the two workloads, and 1.40 for tokio on `echo64r`.
+  So the gain in the highest rate can come from merging, but equal steady loads below the limit do not show it.
+- One figure does not fit: `tokio-nagle` on `echo4kr` still has 2.00 at 90% of its maximum, although it gains 1.53 times. The figures at 90% have no registered reading, and this one is not explained here.
+
 ## Amendment A23: throughput of settings from the latency rounds (2026-12-23, written after T1 was read, while the runs of A20 were going on and unread, before any run of this round)
 Chosen by the project lead agent and the coordinating agent on 2026-12-23. Ahmed asked for latency and throughput to be shown for every round, and has not reviewed this page. A22 is left free for another part of the study.
 
