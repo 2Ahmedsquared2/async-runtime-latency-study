@@ -109,9 +109,9 @@ while read -r x kind path from; do
 done < "$t/table"
 # a later row whose path has landed: said here, so that somebody makes it a need; not a failure
 landed() { # <repo>
-  local x path from
-  while read -r x _ path from; do
-    [ ! -e "$1/$path" ] || echo "ci_pieces: note: $path is on this commit and still \`later\` ($from) for piece $x in $p"
+  local x path from with
+  while read -r x _ path from with; do
+    [ ! -e "$1/$path" ] || { [ -n "$with" ] && ! grep -qE "^$with *=" "$1/Cargo.toml"; } || echo "ci_pieces: note: $path is on this commit and still \`later\` ($from) for piece $x in $p"
   done < <(bash "$1/$p" --table | awk '$2 == "later"')
 }
 landed .
@@ -154,7 +154,25 @@ done
 while read -r x; do
   [ "$x" = live ] || ! grep -qE -- '--test rt2_(feeds_)?live( |$)' <<<"$(bash "$t/r/$p" --show "$x")" || fail "piece $x runs a live test"
 done < "$t/list"
+# a row may need another feature than its piece: tests of ordinary libraries on rt2, in i and under AddressSanitizer in c-asan
+runs() { grep -qE -- "^\\+ .*cargo .*test .*--features $2 .*$3" <<<"$(bash "$t/r/$p" --show "$1")" || fail "piece $1 does not run $3 with $2: $(bash "$t/r/$p" --show "$1")"; }
+copy; sed -i.bak -E '/^rt2-(io|hyper) *=/d' "$t/r/Cargo.toml"; mkdir -p "$t/r/docs"
+for x in io ws_lib http_lib soak_local channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
+[ "$(bash "$t/r/$p" i | tail -1)" = "piece i: not on this commit" ] || fail "piece i runs the socket tests with a feature that is not there"
+before="$(bash "$t/r/$p" --show c-asan | grep '^+ ')"
+for x in ws_lib http_lib soak_local channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
+printf '[features]\nrt2-io = []\n' >> "$t/r/Cargo.toml"      # the traits have landed, the adapter for hyper has not
+runs i rt2-io '--test rt2_net$'; runs i rt2-io '--test rt2_ws_lib$'; runs i rt2 '--test rt2_channels$'
+if bash "$t/r/$p" --show i | grep -q '^+ .*rt2-hyper'; then fail "piece i uses a feature that is not there"; fi
+echo 'rt2-hyper = []' >> "$t/r/Cargo.toml"
+for x in i c-asan; do
+  runs "$x" rt2-hyper '--lib -- rt2::hyper_io$'; runs "$x" rt2-hyper '--test rt2_http_lib$'; runs "$x" rt2-hyper '--test rt2_soak_local$'
+  runs "$x" rt2-io '--test rt2_ws_lib$'; runs "$x" rt2 '--test rt2_channels$'; runs "$x" rt2 '--test rt2_deadline$'
+done
+runs i rt2-hyper '--doc$'
+[ "$(bash "$t/r/$p" --show c-asan | grep '^+ ' | head -n "$(wc -l <<<"$before")")" = "$before" ] || fail "the first commands of c-asan changed with the libraries"
 # files are there and no command came of it: that is no pass
+copy
 rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs"; echo '// no test' > "$t/r/src/t2o.rs"
 for how in "--show g" g; do
   # shellcheck disable=SC2086
