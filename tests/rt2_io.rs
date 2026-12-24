@@ -269,6 +269,51 @@ fn a_close_after_an_unnoticed_reset_is_remembered() {
     });
 }
 
+/// A stream whose peer went away with unread bytes. The reset is here, and no call has reported it.
+async fn reset_by_the_peer() -> TcpStream {
+    let (mut s, peer) = connect(|p| assert_eq!(p.peek(&mut [0u8; 1]).unwrap(), 1)).await;
+    AsyncWriteExt::write_all(&mut s, b"never read").await.unwrap();
+    peer.join().unwrap();
+    // The kernel forgets the peer when the reset arrives. Asking for the address leaves the error where it is.
+    while s.peer_addr().is_ok() {
+        rt2::sleep(Duration::from_millis(1)).await;
+    }
+    s
+}
+
+/// The first write is told of the reset, the second finds the connection gone. Neither may report bytes as written.
+async fn assert_writes_fail(s: &mut (impl AsyncWrite + Unpin), vectored: bool) {
+    for call in ["first", "second"] {
+        let r = once(|cx| {
+            let s = Pin::new(&mut *s);
+            if vectored { s.poll_write_vectored(cx, &[IoSlice::new(b"x"), IoSlice::new(b"y")]) } else { s.poll_write(cx, b"xy") }
+        })
+        .await;
+        let failed = matches!(&r, Poll::Ready(Err(e)) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe));
+        assert!(failed, "{call} write, vectored: {vectored}: {r:?}");
+    }
+}
+
+#[test]
+fn a_write_that_fails_on_an_open_stream_is_an_error() {
+    // One kind of write at a time, so that each is the one that is told of the reset.
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            assert_writes_fail(&mut traits_only(reset_by_the_peer().await), vectored).await;
+        });
+    }
+}
+
+#[test]
+fn a_write_that_fails_on_an_open_write_half_is_an_error() {
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            let (_r, mut w) = reset_by_the_peer().await.split();
+            assert_writes_fail(&mut w, vectored).await;
+        });
+    }
+}
+
 /// Both kinds of write must fail at once: not wait, and not report bytes as written.
 async fn assert_writes_are_refused(s: &mut (impl AsyncWrite + Unpin)) {
     let r = once(|cx| Pin::new(&mut *s).poll_write(cx, b"x")).await;
