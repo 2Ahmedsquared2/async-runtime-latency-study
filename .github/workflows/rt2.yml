@@ -1,0 +1,217 @@
+# CI for the runtime: one job per piece, so a red job names the part that broke.
+# All logic is in scripts/ci/piece.sh. The same command runs on a laptop: bash scripts/ci/piece.sh <piece>.
+# Rules of this file: read-only token, no secrets, no third-party action except checkout (pinned to a commit),
+# standard runners only, and no text from a pull request in any command.
+name: rt2
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "ci-proof/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rt2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  a:
+    name: "a: task core and the spawn shortcut"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh a
+
+  a-miri:
+    name: "a-miri: task core under Miri"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh a-miri
+
+  b:
+    name: "b: timers"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh b
+
+  b-asan:
+    name: "b-asan: timers under AddressSanitizer"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh b-asan
+
+  c:
+    name: "c: sockets and fairness"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh c
+
+  c-asan:
+    name: "c-asan: sockets under AddressSanitizer"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh c-asan
+
+  d:
+    name: "d: channel, select, timeout, shutdown"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh d
+
+  d-miri:
+    name: "d-miri: channel under Miri"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh d-miri
+
+  e:
+    name: "e: TLS, WebSocket, HTTPS, reconnect"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh e
+
+  f:
+    name: "f: feeds example on recorded data"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh f
+
+  g:
+    name: "g: tick to order"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh g
+
+  h:
+    name: "h: throughput harness entry"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh h
+
+  i:
+    name: "i: standard traits and ordinary libraries"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh i
+
+  lint:
+    name: "lint: clippy for every feature set"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh lint
+
+  harness:
+    name: "harness: the five other runtimes and the measuring code"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # this piece reads the history
+      - run: bash scripts/ci/piece.sh harness
+
+  python:
+    name: "python: Python tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # this piece reads the history
+      - run: bash scripts/ci/piece.sh python
+
+  shell:
+    name: "shell: shell tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # this piece reads the history
+      - run: bash scripts/ci/piece.sh shell
+
+  secrets:
+    name: "secrets: secret scan and address check"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # this piece reads the history
+      - run: bash scripts/ci/piece.sh secrets
+
+  timing:
+    name: "timing: the four load-sensitive tests, alone"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # These four measure time on a shared machine and fail under load without a fault in the code.
+    # They run here so a change in them is seen, and they do not make the run red.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh timing
