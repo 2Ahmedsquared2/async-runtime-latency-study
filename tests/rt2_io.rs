@@ -735,6 +735,35 @@ fn dropping_the_write_half_ends_the_stream_and_the_read_half_goes_on() {
 }
 
 #[test]
+fn bytes_read_ahead_survive_the_split_and_the_end_of_the_write_half() {
+    for close in [true, false] {
+        in_every_mode(5, move || async move {
+            let (mut s, peer) = connect(|mut p| {
+                p.write_all(b"hello").unwrap();
+                read_all(&p)
+            })
+            .await;
+            // Through the trait. Where the runtime reads ahead, it holds the other four bytes from here on.
+            AsyncReadExt::read_exact(&mut s, &mut [0u8; 1]).await.unwrap();
+            let (mut r, mut w) = s.split();
+            let closed = if close {
+                w.close().await.unwrap();
+                Some(w)
+            } else {
+                drop(w);
+                None
+            };
+            let mut rest = [0u8; 4];
+            r.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"ello");
+            // The read half is still here, so it is the write half that ended the stream.
+            assert!(peer.join().unwrap().is_empty());
+            drop((r, closed));
+        });
+    }
+}
+
+#[test]
 fn the_write_half_works_after_the_read_half_is_gone() {
     in_every_mode(5, || async {
         let (s, peer) = connect(|p| read_all(&p)).await;
