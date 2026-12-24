@@ -26,6 +26,7 @@ A record has the usual fields, and:
 
 A runtime that never sleeps answers sooner and uses a whole core for it, so each trial is read with its CPU time. By default `rt2` never sleeps, and tokio, smol, glommio, monoio and compio do. `rt2` with `{"idle":"park"}` sleeps as they do.
 glommio can be kept awake with its own `spin_before_park_us`, tokio and smol with a task of the harness (`spinner_us: "forever"`). compio takes that task too, but looks at its sockets less often because of it, and did not keep up with the ticks on a laptop. monoio has no such setting.
+(Changed on 2026-12-24, before any run of the round.) That task adds no bookkeeping to a tick when it never ends: such a trial pays one load of a flag per tick, as a trial without the task does. A finite `spinner_us`, which tokio, smol and compio accept here, also costs a clock read, a store and a notify per tick inside the timed path; no trial of the registered round has one.
 
 ## What it is not
 

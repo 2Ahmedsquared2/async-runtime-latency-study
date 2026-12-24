@@ -123,7 +123,7 @@ pub struct Program {
 
 impl Program {
     pub fn on_tick(&mut self, t: &[u8; MSG]) -> Option<[u8; MSG]> {
-        crate::w2::mark_wake();
+        crate::w2::mark_tick();
         if t[9] != 0 {
             if t[9] & FIRST != 0 {
                 self.vcsw = crate::thread_vcsw();
