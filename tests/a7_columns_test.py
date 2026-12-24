@@ -182,3 +182,43 @@ def test_without_the_flag_the_report_is_the_frozen_one(tmp_path):
     assert a.returncode == 0 and "floor" not in a.stdout and "hosts disagree" not in a.stdout
     assert all(l.count("|") == 10 for l in a.stdout.splitlines() if l.startswith("| L |")), a.stdout
     assert b.stdout.count("floor") > 0
+
+
+# ---- A22: the same columns with --a22, floors from the twins of tokio and rt2 ----
+def a22_run(tmp, twin_spread, trials=("rt2-park|rt2-base", "rt2-base|smol-base"), drop=()):
+    """Three hosts, rt2-park at 0.8 of every other trial. twin_spread: {runtime: spread of its twin}."""
+    fs, names = [], [t for t in ("tokio-base", "tokio-aa", "smol-base", "rt2-base", "rt2-aa", "rt2-park") if t not in drop]
+    for i in range(3):
+        d = os.path.join(tmp, "a22", f"host-{i}"); os.makedirs(d, exist_ok=True)
+        rows = []
+        for t in names:
+            xs = runs(0.8 if t == "rt2-park" else 1.0, 10, twin_spread[t[:-3]] if t.endswith("-aa") else 0.01)
+            rows += [["v1", "L", t, "r", "spawn", k, "", 1, x, 1, 1, "h", "c", "f"] for k, x in enumerate(xs[::-1] if t.endswith("-aa") else xs)]
+        fs.append(write(d, "index.csv", rows))
+    tf = os.path.join(tmp, "a22.trials")
+    with open(tf, "w") as f: f.write("".join(f"{t}|b|{t.split('-')[0]}|\n" for t in ("tokio-base", "smol-base", "rt2-base", "rt2-park")) + "".join(f"# contrast: {c}\n" for c in trials))
+    o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", tf, "--workloads", "spawn", "--a22"], capture_output=True, text=True, cwd=tempfile.gettempdir())
+    assert o.returncode == 0, o.stderr
+    return o.stdout
+
+
+def test_a22_holds_every_pair_to_the_larger_of_the_two_twins(tmp_path):
+    """A22 point 5: one floor for a host, pass and workload. The pair of rt2 with itself is no exception."""
+    for noisy, calm in (("tokio", "rt2"), ("rt2", "tokio")):
+        o = a22_run(str(tmp_path), {noisy: 0.5, calm: 0.01})
+        for h in range(3):
+            own, other = row(o, "rt2-park", "rt2-base", h), row(o, "rt2-base", "smol-base", h)
+            assert own[-4] == other[-4] and float(own[-4]) > 1.25, (noisy, own, other)
+            assert own[-5] == "BETTER" and own[-2] == "tie" and own[-1] == "tie", (noisy, own)
+    own = row(a22_run(str(tmp_path), {"tokio": 0.01, "rt2": 0.01}), "rt2-park", "rt2-base", 0)
+    assert own[-1] == "ranked BETTER", own
+
+
+def test_a22_ranks_nothing_without_both_twins(tmp_path):
+    for gone in ("tokio-aa", "rt2-aa"):
+        o = a22_run(str(tmp_path), {"tokio": 0.01, "rt2": 0.01}, drop=(gone,))
+        assert row(o, "rt2-park", "rt2-base", 0)[-2:] == ["no rank", "no rank"], (gone, o)
+
+
+def test_a22_says_in_the_report_which_floor_it_used(tmp_path):
+    assert "larger one of the two A/A twins, tokio and rt2" in a22_run(str(tmp_path), {"tokio": 0.01, "rt2": 0.01})

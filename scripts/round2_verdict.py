@@ -229,6 +229,8 @@ A7_ONE = {"compio", "glommio", "monoio", "uring"}               # one thread (re
 A7_HEAD = ("A7 columns (docs/round3-registration.md, amendment A7): floor = max(r, 1/r, hi, 1/lo) of the same-run A/A twin of the group; "
            "beyond = the pair's gap max(r, 1/r) is above it; tie = within it (printed even when the verdict says BETTER or WORSE); "
            "hosts = the reading over all hosts (ranked only when BETTER or WORSE and beyond the floor on all three hosts).")
+A22_HEAD = ("A22 columns (docs/round3-registration.md, amendment A22, point 5): floor = the larger one of the two A/A twins, tokio and rt2, of this host, pass and workload, each max(r, 1/r, hi, 1/lo); "
+            + A7_HEAD.split("group; ")[1])
 
 def a7_groups(lines):
     """{trial name: 'one' | 'two'}. A tokio trial follows its flavor; smol is always in the second group."""
@@ -259,7 +261,8 @@ def a7_cells(r, grp, floors):
     if kn.endswith("-aa") and bs == kn[:-3] + "-base":
         fl, bad = floors[lb, grp[kn], w]
         return ("-" if fl is None else f"{fl:.3f}"), "-", ("no floor" if fl is None else "A/A failed" if bad else "A/A stable")
-    fs = [floors[lb, g, w] for g in sorted({grp[kn], grp[bs]})]
+    # A22 point 5: the larger of the two twins for every pair, also for a pair of rt2 with itself
+    fs = [floors[lb, g, w] for g in (A7_TWIN if A7_TWIN["one"] == "rt2" else sorted({grp[kn], grp[bs]}))]
     if any(f is None for f, _ in fs): return "-", "-", "no rank"
     fl = max(f for f, _ in fs)
     if any(floors[lb, g, w][1] for g in A7_TWIN): return f"{fl:.3f}", "-", "no rank"
@@ -302,7 +305,7 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None):
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |" + (" floor | beyond | tie | hosts |" if a7 else ""),
          "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if a7 else "")]
-    if a7: L[4:4] = [A7_HEAD, ""]
+    if a7: L[4:4] = [A22_HEAD if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
     for r in (a7["res"] if a7 else verdicts(fam)):
         lb, kn, bs, w = r["key"]
