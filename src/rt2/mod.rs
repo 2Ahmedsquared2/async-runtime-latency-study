@@ -473,6 +473,35 @@ impl Runtime {
     }
 }
 
+/// Takes the thread and the registry entry back from a runtime that is being dropped. In a `Drop`, so that no unwind
+/// out of the teardown can leave either of them pointing at freed memory.
+struct EndTeardown {
+    runtime_id: u8,
+    current: *mut Local,
+    is_owner: bool,
+    owner_id: u8,
+}
+
+impl Drop for EndTeardown {
+    fn drop(&mut self) {
+        CURRENT.with(|c| c.set(self.current));
+        IS_OWNER.with(|o| o.set(self.is_owner));
+        OWNER_ID.with(|o| o.set(self.owner_id));
+        // Remote wakers are done with `Shared` when this returns, so its eventfd may close with it.
+        unregister(self.runtime_id);
+    }
+}
+
+type Payload = Box<dyn std::any::Any + Send>;
+
+/// Drop the payload of a panic that nobody will see. Its `Drop` is user code and may panic too; that second payload is
+/// leaked, because its own `Drop` may do the same again.
+fn discard(p: Payload) {
+    if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p))) {
+        std::mem::forget(again);
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
@@ -481,14 +510,17 @@ impl Drop for Runtime {
         // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
         // from the `RefMut` would alias it.
         let local_ptr: *mut Local = &mut *local;
-        let prev = CURRENT.with(|c| c.replace(local_ptr));
         // The owner flags must name this runtime too, or a teardown `Drop` that wakes a task of an
         // enclosing runtime takes the owner path into this runtime's slab and the wake is lost.
-        let prev_is_owner = IS_OWNER.with(|o| o.replace(true));
-        let prev_owner_id = OWNER_ID.with(|o| o.replace(runtime_id));
+        let end = EndTeardown {
+            runtime_id,
+            current: CURRENT.with(|c| c.replace(local_ptr)),
+            is_owner: IS_OWNER.with(|o| o.replace(true)),
+            owner_id: OWNER_ID.with(|o| o.replace(runtime_id)),
+        };
         // A task whose `Drop` panics must not stop the others from being dropped or leave the
         // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
-        let mut first_panic = None;
+        let mut first_panic: Option<Payload> = None;
         // A `Drop` may spawn a task, so repeat until nothing is live.
         loop {
             let live = with_local(|l| l.slab.live_indices());
@@ -498,18 +530,20 @@ impl Drop for Runtime {
             for index in live {
                 let r = std::panic::catch_unwind(|| drop_slot(index));
                 if let Err(p) = r {
-                    first_panic.get_or_insert(p);
+                    if first_panic.is_none() {
+                        first_panic = Some(p);
+                    } else {
+                        discard(p);
+                    }
                 }
             }
         }
-        CURRENT.with(|c| c.set(prev));
-        IS_OWNER.with(|o| o.set(prev_is_owner));
-        OWNER_ID.with(|o| o.set(prev_owner_id));
-        // Remote wakers are done with `Shared` when this returns, so its eventfd may close with it.
-        unregister(runtime_id);
-        // Re-raising while already unwinding would abort; the first panic is the one that counts.
+        drop(end);
         if let Some(p) = first_panic {
-            if !std::thread::panicking() {
+            if std::thread::panicking() {
+                // Re-raising while already unwinding would abort; the panic that is under way is the one that counts.
+                discard(p);
+            } else {
                 std::panic::resume_unwind(p);
             }
         }
