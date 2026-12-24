@@ -82,7 +82,7 @@ fn main() {
 
 ## Sockets with the standard traits
 
-With `rt2-io`, `TcpStream` has `AsyncRead` and `AsyncWrite`, so the extension methods of `futures-util` work on it. `flush` returns at once, because the stream holds no bytes back. `close` ends the write side: the peer sees the end of the stream after everything written before, and reading goes on until the peer ends too. A write after `close` is an error.
+With `rt2-io`, `TcpStream` has `AsyncRead` and `AsyncWrite`, so the extension methods of `futures-util` work on it. `flush` returns at once, because the stream holds no bytes back. `close` ends the write side: the peer sees the end of the stream after everything written before, and reading goes on until the peer ends too. Read to that end before you drop the stream. As with every TCP socket, one that is dropped while input is still unread in it resets the connection, also after a `close`, and the peer can lose bytes that were written before. A write after `close` is an error.
 
 ```rust
 use async_runtime_latency::rt2::{self, TcpListener, TcpStream};
