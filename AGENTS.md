@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Public benchmark repo for an async Rust runtime latency study (tokio multi-thread, tokio current-thread, smol).
+Public benchmark repo for a latency and throughput study of five async Rust runtimes (tokio, smol, monoio, glommio, compio).
 
 ## Hard rules
 - No secrets, ever. Credentials come from the environment (OIDC role / SSO) or a gitignored `.env`; `.env.example` lists names only.
@@ -11,7 +11,7 @@ Public benchmark repo for an async Rust runtime latency study (tokio multi-threa
 
 ## Layout
 - `src/lib.rs` histogram summary + base64; `src/main.rs` one binary: `<runtime> <workload> <warmup_s> <measure_s> <out.json>`, writes percentiles + base64 HdrHistogram V2.
-- `scripts/run_matrix.sh` randomized-order matrix, records CPU steal per run.
+- `scripts/run_matrix.sh` randomized-order matrix of the first study (of the five, only tokio and smol), records CPU steal per run.
 - `scripts/env_capture.sh` environment metadata.
 - `scripts/round2_launch.sh`, `scripts/round2_user_data.sh` AWS runs: launcher and host script.
 
