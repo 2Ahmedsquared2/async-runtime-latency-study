@@ -19,7 +19,7 @@ A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
 import argparse, itertools, json, os, random, re, statistics, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from round2_verdict import A22_READING, A22_RULE, ALPHA, SEED, VOUCHER, boot_ci, held_back, holm, perm_p, ruled
+from round2_verdict import A22_READING, A22_RULE, ALPHA, SEED, VOUCHER, a22_not_given, boot_ci, held_back, holm, perm_p, ruled
 
 BAR, CPU_RATIO, MIN_TEST = 1.05, 1.25, 5
 SMALL = 1.20   # A17: a win is small below this, or below twice the distance of the twin floor from 1
@@ -58,7 +58,7 @@ RT2_TWINNED = ("tokio-base", "rt2-base")   # the floor is the larger one of thes
 RT2_RUNS = 20
 RT2_PINNED = ("Pinning: rt2-base, rt2-noahead and rt2-park are pinned to core 3, and in this stage so is the server of every other trial, the five defaults (-base) included: "
               "the harness does it, and their lines in the trials file do not say so.")
-RT2_NOTES = f"{A22_READING['tput']}{A22_RULE['tput']}\n\n{RT2_PINNED}\n"
+RT2_NOTES = f"{A22_READING['tput']}{A22_RULE['tput']}\n\n{RT2_PINNED}\n\n{a22_not_given(('echo64r', 'echo4kr'))}\n"
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
@@ -374,10 +374,11 @@ class Cell:
         return out
 
     def hold_back(self, scores):
-        """A22, point 5: rt2-base is ahead of another runtime only where rt2-noahead is too, and rt2-park never. "led": the workload, when it was ahead before this rule."""
+        """A22, point 5: rt2-base is ahead of another runtime only where rt2-noahead is too, rt2-park never, and no trial of rt2 over a trial that was not
+        given what rt2 has. "led": the workload, when it was ahead before this rule."""
         for (a, b), c in scores.items():
             if c and c["ahead"] == a and ruled(a, b, self.workload):
-                twin = VOUCHER["tput"][a]
+                twin = VOUCHER["tput"].get(a)   # none for rt2-park, and none is needed for a trial that was not given what rt2 has
                 other = scores[twin, b] if twin else None
                 c["led"], c["undecided"] = self.workload, self.undecided(twin, b, other) if twin else ""
                 c["held"] = held_back(a, b, self.workload, bool(other) and other["ahead"] == twin, [c["undecided"]] if c["undecided"] else [])

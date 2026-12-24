@@ -17,12 +17,14 @@ fits() { [ $(( $(sed -n 's/.* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out") + 180
 # the estimate and the limit that the launcher itself printed for the plan
 cheap() { awk -v e="$(sed -n 's/.* est_cost_usd=\([0-9.]*\) .*/\1/p' "$Q/out")" -v c="$(sed -n 's/^PLAN .* cap=.\([0-9.]*\) total .*/\1/p' "$Q/out")" 'BEGIN { exit !(e > 0 && c > 0 && e <= .9 * c) }'; }
 
-# 20 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 38400 s;  21 x 20 x 2 x 2 x 11 s = 18480 s;  15 x 20 x 86 s = 25800 s
+# 22 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 42240 s;  21 x 20 x 2 x 2 x 11 s = 18480 s;  15 x 20 x 86 s = 25800 s
 run plan ROUND=rt2 RT2_STAGE=latency
-t "plan latency: 3 hosts, 15 runs, both passes, \$16, no deviation, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q DEVIATION "$Q/err" &&
-  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.16 total .* runs/cell=15\$" "$Q/out" &&
-  grep -q "trials_file=configs/rt2/latency.trials trials=20 workloads=\"spawn wake timer1ms echo64\" reps=15 phases=2 est_s_per_host=38400 est_cost_usd=11.42 " "$Q/out"'
+t "plan latency: 3 hosts, 15 runs, both passes, \$16.90, no deviation, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q DEVIATION "$Q/err" &&
+  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.16.90 total .* runs/cell=15\$" "$Q/out" &&
+  grep -q "trials_file=configs/rt2/latency.trials trials=22 workloads=\"spawn wake timer1ms echo64\" reps=15 phases=2 est_s_per_host=42240 est_cost_usd=12.57 .* max_run_min=852\$" "$Q/out"'
 t "plan latency: half an hour is left for the builds and the reboot" fits
+# a run takes about 2 s more than its nominal time (file times of an earlier launch), and the estimate leaves that out
+t "plan latency: with 2.1 s more for each of the 2,640 runs, 40 minutes are left" eval '[ $(( 42240 + 2640 * 21 / 10 + 40 * 60 )) -lt $(( 852 * 60 )) ]'
 t "plan latency: the estimate is at most 90% of the limit" cheap
 run plan ROUND=rt2 RT2_STAGE=t2o
 t "plan t2o: 3 hosts, 20 runs, both passes, \$8, no deviation" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "cap=.8 total .* runs/cell=20\$" "$Q/out" &&
@@ -36,11 +38,11 @@ for wl in echo64r echo4kr; do
   t "plan throughput $wl: half an hour is left for the build" fits
   t "plan throughput $wl: the estimate is at most 90% of the limit" cheap
 done
-t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16+8+2*12.5<50)}"'
-t "the registration has the estimates that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "estimates of the measuring time are .11.42, .5.50 and twice .10.23, .37.38 together"'
+t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16.90+8+2*12.5<50)}"'
+t "the registration has the estimates that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "estimates of the measuring time are .12.57, .5.50 and twice .10.23, .38.53 together"'
 for st in '' tput Latency; do run plan ROUND=rt2 RT2_STAGE="$st"; t "plan rt2: RT2_STAGE='$st' is refused" refused; done
 run plan ROUND=rt2 RT2_STAGE=t2o HOSTS=4; t "plan rt2: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
-run plan ROUND=rt2 RT2_STAGE=latency BUDGET_USD=16.01; t "plan latency: more than 16 dollars are refused" eval 'refused && grep -q "above the registered 16" "$Q/err"'
+run plan ROUND=rt2 RT2_STAGE=latency BUDGET_USD=16.91; t "plan latency: more than 16.90 dollars are refused" eval 'refused && grep -q "above the registered 16.90" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=t2o BUDGET_USD=8.01; t "plan t2o: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
 run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r BUDGET_USD=12.51; t "plan throughput: more than 12.50 are refused" eval 'refused && grep -q "above the registered 12.50" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=t2o RUNS=10; t "plan t2o: other runs are named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUNS=10 (registered: 20)" "$Q/err"
@@ -76,24 +78,27 @@ p, tokio, smol, compio = sys.argv[1:]
 s = open(p).read().replace("TOKIO_FINAL", tokio[:-1]).replace("COMPIO_FINAL", compio[:-1]).replace("SMOL_PIN", ";".join(x for x in smol.split(";") if x != "ARL_SMOL_NODELAY=0"))
 open(p, "w").write(s)
 P
-t "latency: the trials that cmp does not have are those of A22" eval 'settings configs/rt2/latency.trials | diff "$Q/want" - >&2'
 NOAHEAD='rt2-noahead rt2 ARL_KNOBS={"pin_core":3,"read_ahead":false}'
 PARKED='rt2-park-noahead rt2 ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}'
-t "t2o: the same trials without compio-awake and with the two that do not read ahead" eval 'settings configs/rt2/t2o.trials | diff <(awk -v n="$NOAHEAD" -v p="$PARKED" "!/^compio-awake/ {print} /^rt2-aa/ {print n} /^rt2-park/ {print p}" "$Q/want") - >&2'
+awk -v n="$NOAHEAD" -v p="$PARKED" '{print} /^rt2-aa/ {print n} /^rt2-park/ {print p}' "$Q/want" > "$Q/want-off"
+t "latency: the trials that cmp does not have are those of A22, with the two that do not read ahead" eval 'settings configs/rt2/latency.trials | diff "$Q/want-off" - >&2'
+t "t2o: the same trials without compio-awake" eval 'settings configs/rt2/t2o.trials | diff <(grep -v "^compio-awake" "$Q/want-off") - >&2'
 printf '%s\n' 'tokio-twin tokio ARL_KNOBS={"flavor":"multi_thread"}' 'smol-pin smol ARL_KNOBS={"pin_core":3}' 'glommio-awake glommio ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}' \
   'rt2-base rt2 ARL_KNOBS={"pin_core":3}' 'rt2-twin rt2 ARL_KNOBS={"pin_core":3}' "$NOAHEAD" 'rt2-park rt2 ARL_KNOBS={"idle":"park","pin_core":3}' > "$Q/want-tput"
 t "throughput: the trials that T1 does not have are those of A22" eval 'settings configs/throughput/rt2.trials | diff "$Q/want-tput" - >&2'
 says() { sed -n 's/^# awake: \([^|]*\)|\([a-z ]*\):.*/\1 \2/p' "$1" | grep -v ' never$' | sort | tr '\n' ','; }
 t "awake: who never rests, as A22 point 2 has it; all others sleep" eval '
-  [ "$(says configs/rt2/latency.trials)" = "busypoll always,compio-awake always,glommio-awake always,glommio-final at times,rt2-aa always,rt2-base always,smol-awake always,tokio-awake always," ] &&
+  [ "$(says configs/rt2/latency.trials)" = "busypoll always,compio-awake always,glommio-awake always,glommio-final at times,rt2-aa always,rt2-base always,rt2-noahead always,smol-awake always,tokio-awake always," ] &&
   [ "$(says configs/rt2/t2o.trials)" = "busypoll always,glommio-awake always,glommio-final at times,rt2-aa always,rt2-base always,rt2-noahead always,smol-awake always,tokio-awake always," ] &&
   [ "$(says configs/throughput/rt2.trials)" = "glommio-awake always,glommio-final at times,rt2-base always,rt2-noahead always,rt2-twin always," ]'
 { for x in tokio-awake smol-awake glommio-awake compio-awake tokio-worker tokio-final smol-pin glommio-final monoio-final compio-final {tokio,smol,glommio,monoio,compio}-base; do echo "rt2-base|$x"; done
   for x in tokio-worker tokio-final smol-pin glommio-final monoio-final compio-final rt2-base; do echo "rt2-park|$x"; done; } | sort > "$Q/pairs"
 pairs() { sed -n 's/^# contrast: //p' "$1" | sort; }
-t "pairs: the 22 of the latency stage and the 41 of tick to order (A22 point 4)" eval '[ "$(wc -l < "$Q/pairs")" -eq 22 ] &&
-  pairs configs/rt2/latency.trials | cmp -s "$Q/pairs" - && [ "$(pairs configs/rt2/t2o.trials | wc -l)" -eq 41 ] &&
-  pairs configs/rt2/t2o.trials | cmp -s <(grep -v "|compio-awake" "$Q/pairs" | sed "p; /|rt2-base/d; s/^rt2-base/rt2-noahead/; s/^rt2-park/rt2-park-noahead/" | sort) -'
+# each trial without read_ahead stands over every trial of another runtime that its twin stands over
+off() { sed "p; /|rt2-base/d; s/^rt2-base/rt2-noahead/; s/^rt2-park/rt2-park-noahead/" | sort; }
+t "pairs: the 43 of the latency stage and the 41 of tick to order (A22 point 4)" eval '[ "$(wc -l < "$Q/pairs")" -eq 22 ] &&
+  [ "$(pairs configs/rt2/latency.trials | wc -l)" -eq 43 ] && pairs configs/rt2/latency.trials | cmp -s <(off < "$Q/pairs") - &&
+  [ "$(pairs configs/rt2/t2o.trials | wc -l)" -eq 41 ] && pairs configs/rt2/t2o.trials | cmp -s <(grep -v "|compio-awake" "$Q/pairs" | off) -'
 t "pairs: the A/A files hold the two twins" eval '(for s in latency t2o; do [ "$(pairs configs/rt2/$s-aa.trials | tr "\n" ,)" = "rt2-aa|rt2-base,tokio-aa|tokio-base," ] || exit 1; done)'
 t "t2o: the exchange has its own CPU in every trial" eval '
   [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 21 ]'
@@ -130,8 +135,8 @@ hosts() { ls "$Q" | grep -c '^ud-' || true; }
 gets() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\$ROUND/\${RT2_STAGE:-}\${TPUT_STAGE:-}/\$WORKLOADS/\$RUNS/\$PHASES/\$MAX_RUN_MIN/\$HOST_INDEX/\$SEED/\${MEASURE_S:-}/\${MEASURE_S_timer1ms:-}\""; }
 no_host() { [ $rc != 0 ] && [ "$(hosts)" = 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 launch ROUND=rt2 RT2_STAGE=latency
-t "launch latency: three hosts, each with the stage, its own seed and the deadline of \$16" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
-  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/latency/spawn wake timer1ms echo64/15/2/806/$i/$((i+1))/10/30" ] || exit 1; done)'
+t "launch latency: three hosts, each with the stage, its own seed and the deadline of \$16.90" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/latency/spawn wake timer1ms echo64/15/2/852/$i/$((i+1))/10/30" ] || exit 1; done)'
 launch ROUND=rt2 RT2_STAGE=t2o
 t "launch t2o: three hosts, each with the stage, its own seed and the deadline of \$8" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
   (for i in 0 1 2; do [ "$(gets $i)" = "rt2/t2o/t2o-steady t2o-burst/20/2/403/$i/$((i+1))/10/30" ] || exit 1; done)'
@@ -153,6 +158,20 @@ for f in configs/rt2/t2o.trials configs/rt2/t2o-aa.trials configs/throughput/rt2
   cp "$f" "$R/$f"
 done
 save "as before"
+# other numbers than the registered ones, which the page does not name, and files that are not those of the commit: no host
+launch ROUND=rt2 RT2_STAGE=t2o RUNS=10
+t "launch t2o: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 20)"
+launch ROUND=rt2 RT2_STAGE=latency RUNS=14
+t "launch latency: 14 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=14 (registered: 15)"
+launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r RUNS=10
+t "launch throughput: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
+for f in scripts/knob_sweep.sh scripts/round2_verdict.py scripts/round2_tput_run.sh; do
+  echo "# changed and not committed" >> "$R/$f"
+  case $f in *tput*) launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r ;; *) launch ROUND=rt2 RT2_STAGE=t2o ;; esac
+  t "launch: refused with a $f that is not the one in the commit" no_host "REFUSED: $f is not the one in "
+  g checkout -q -- "$f"
+done
+launch ROUND=rt2 RT2_STAGE=t2o; t "launch t2o: with the files of the commit again, three hosts" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ]'
 
 # ---- the report, from made-up runs in which rt2 is twice as fast ----
 python3 - "$Q" <<'P'
@@ -162,18 +181,19 @@ names = [l.split("|") for l in open("configs/rt2/t2o.trials") if l.strip() and l
 head = "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed".split(",")
 for h in range(3):
     os.makedirs(f"{q}/run/host-{h}")
+    d = f"{q}/tmp/{h}/results/rt2-t2o"; os.makedirs(d)   # a host packs its whole results folder after each pass, so phase2.tgz holds the first pass again
+    with open(f"{d}/index.csv", "w", newline="") as f: csv.writer(f).writerow(head)
     for p, label in ((1, "aws-unpinned"), (2, "aws-pinned")):
-        d = f"{q}/tmp/{h}{p}/results/rt2-t2o"; os.makedirs(d)
-        with open(f"{d}/index.csv", "w", newline="") as f:
-            w = csv.writer(f); w.writerow(head)
+        with open(f"{d}/index.csv", "a", newline="") as f:
+            w = csv.writer(f)
             for t, _, rt, _ in names:
                 for wl in ("t2o-steady", "t2o-burst"):
                     for r in range(1, 21):
                         x = (5000 if rt == "rt2" else 10000) * rng.uniform(0.99, 1.01); at = f"{label}/{t}/{wl}/rep{r}.json"
                         os.makedirs(os.path.dirname(f"{d}/{at}"), exist_ok=True)
-                        json.dump({"cpu_ms": 10000 if "awake" in t or rt == "rt2" else 2500, "count": 14000, "measured_thread_vcsw": 7000, "t2o_send_lag_p99_ns": 12000 if t == "smol-pin" else 900}, open(f"{d}/{at}", "w"))
+                        json.dump({"cpu_ms": 10000 if "awake" in t or rt == "rt2" else 2500, "count": 14000, "t2o_ticks": 100000, "measured_thread_vcsw": 7000, "t2o_send_lag_p99_ns": 12000 if t == "smol-pin" else 900}, open(f"{d}/{at}", "w"))
                         w.writerow(["rt2-t2o", label, t, rt, wl, r, "", x / 2, x, x * 2, 14000, "h", "c", f"results/rt2-t2o/{at}", 10, "b", 0, r, 1 + h])
-        with tarfile.open(f"{q}/run/host-{h}/phase{p}.tgz", "w:gz") as z: z.add(f"{q}/tmp/{h}{p}/results", "results")
+        with tarfile.open(f"{q}/run/host-{h}/phase{p}.tgz", "w:gz") as z: z.add(f"{q}/tmp/{h}/results", "results")
     open(f"{q}/run/host-{h}/DONE", "w").close()
 open(f"{q}/run/hosts_launched", "w").write("3\n")
 P
@@ -184,14 +204,18 @@ t "report: rt2 is ranked over a sleeping and an always-awake trial on three host
   [ "$(grep -c "| aws-pinned | rt2-base | tokio-final | t2o-steady | .* BETTER .* ranked BETTER |" "$V")" = 3 ] && [ "$(grep -c "| rt2-base | tokio-awake | t2o-burst | .* ranked BETTER |" "$V")" = 6 ]'
 t "report: rt2 asleep and awake have the same made-up numbers, so that pair is a tie" eval '[ "$(grep -c "| rt2-park | rt2-base | .* tie |\$" "$V")" -ge 1 ] && ! grep -Eq "\| rt2-park \| rt2-base .*ranked" "$V"'
 t "report: the A/A pairs are apart from the others" eval 'grep -q "| tokio-aa | tokio-base |" "$Q/run/report-aa/VERDICTS.md" && ! grep -q "tokio-aa" "$V"'
-t "CPU table: every trial says who keeps a core awake, and the cores used" eval '
-  grep -q "^| rt2-base | always: the runtime itself, its default | 20 | .* | 1.00 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" && grep -q "^| tokio-final | never: .* | 0.25 | 0.500 | 0.9 |\$" "$Q/run/report/RT2.md" &&
-  [ "$(grep -c "^| .* | 20 | " "$Q/run/report/RT2.md")" = 252 ]'
+t "CPU table: every trial says who keeps a core awake, the cores used, and the sleeps per tick" eval '
+  grep -q "^| rt2-base | always: the runtime itself, its default | 20 | .* | 1.00 | 0.070 | 0.9 |\$" "$Q/run/report/RT2.md" && grep -q "^| tokio-final | never: .* | 0.25 | 0.070 | 0.9 |\$" "$Q/run/report/RT2.md"'
+t "CPU table: the first pass, which the second archive of a host holds again, is counted once: 20 runs in all 252 rows, as in the verdicts" eval '
+  [ "$(grep -c "^| .* | 20 | " "$Q/run/report/RT2.md")" = 252 ] && [ "$(grep -c "^| [a-z0-9-]* | [a-z].* | [0-9]* | " "$Q/run/report/RT2.md")" = 252 ] &&
+  [ "$(grep -c "| aws-unpinned | rt2-base | tokio-final | t2o-steady | 20/20 | " "$V")" = 3 ]'
 t "CPU table: a trial whose exchange was late has no result" eval '[ "$(grep -c "NO RESULT" "$Q/run/report/RT2.md")" = 12 ] && [ "$(grep "^| smol-pin" "$Q/run/report/RT2.md" | grep -c "12.0: NO RESULT |\$")" = 12 ]'
 t "report: no pair with that trial has a verdict or is ranked, and the others are" eval '[ "$(grep -c "| smol-pin | t2o-.* NO RESULT: smol-pin, ticks sent late | .* no rank | no rank |\$" "$V")" = 48 ] &&
   [ "$(grep -c "| smol-pin | t2o-" "$V")" = 48 ] && [ "$(grep -c "NO RESULT: " "$V")" = 48 ]'
-t "report: every table says who reads ahead and which trials are pinned, and here no lead is held back" eval '[ "$(grep -c "^Reading: rt2-base and rt2-park " "$V")" = 3 ] && [ "$(grep -c "^Pinning: rt2-base and rt2-noahead are pinned to core 3; the five defaults (-base) are not pinned" "$V")" = 3 ] &&
-  [ "$(grep -Ec "^(Reading|Pinning): " "$Q/run/report/RT2.md")" = 2 ] && ! grep -q "not ahead: " "$V"'
+t "report: every table says who reads ahead, which trials are pinned and what was not given; the one lead held back is the one over smol-awake" eval '[ "$(grep -c "^Reading: rt2-base and rt2-park " "$V")" = 3 ] && [ "$(grep -c "^Pinning: rt2-base, rt2-park, rt2-noahead and rt2-park-noahead are pinned to core 3; of the trials they are paired with, tokio-awake, tokio-worker, tokio-final, tokio-base, smol-base, glommio-base, monoio-base and compio-base are not pinned to a core by their settings\.\$" "$V")" = 3 ] &&
+  [ "$(grep -Ec "^(Reading|Pinning|Not given): " "$Q/run/report/RT2.md")" = 3 ] && [ "$(grep -c "^Not given: .*smol-awake in t2o-steady, t2o-burst: " "$V")" = 3 ] &&
+  [ "$(grep -c "not ahead: " "$V")" = 24 ] && ! grep -q "read buffer" "$V" &&
+  [ "$(grep -Ec "^\| aws-(un)?pinned \| rt2-(base|noahead) \| smol-awake \| t2o-.* \| BETTER, not ahead \(last column\) \| .* \| not ahead: the lead over smol-awake cannot be claimed, because smol-awake was not given a way to stay awake " "$V")" = 24 ]'
 sed '/^# awake: busypoll/d' configs/rt2/t2o.trials > "$Q/silent.trials"
 t "CPU table: a trial that does not say it is refused" eval '! python3 scripts/rt2_table.py "$Q"/run/unpacked/host-0/phase1/results/rt2-t2o/index.csv --trials "$Q/silent.trials" >/dev/null 2>"$Q/err" && grep -q "no awake line for busypoll" "$Q/err"'
 exit $bad

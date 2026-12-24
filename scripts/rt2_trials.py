@@ -10,7 +10,7 @@ setup without this part is called smol-pin."""
 import os, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-# rt2-base and rt2-park, reading one message per call as the five others do (A22, point 5)
+# rt2-base and rt2-park, reading one message per call as the five others do (A22, point 5). In the latency stage and in tick to order both, in throughput the first
 NOAHEAD = {"rt2-noahead": ["rt2", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'], "rt2-park-noahead": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}']}
 BIN = "target/release/async-runtime-latency"
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
@@ -45,7 +45,7 @@ def host_trials(stage):
     m |= {"rt2-aa": m["rt2-base"], **NOAHEAD}
     order = ("tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", "smol-pin", "smol-awake", "glommio-base", "glommio-final",
              "glommio-awake", "monoio-base", "monoio-final", "compio-base", "compio-final", "compio-awake", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead", "busypoll")
-    out = ("compio-awake",) if stage == "t2o" else tuple(NOAHEAD)
+    out = ("compio-awake",) if stage == "t2o" else ()
     cpu = f"ARL_T2O_CPU={EXCHANGE_CPU}" if stage == "t2o" else ""
     return [(t, m[t][0], ";".join(x for x in (m[t][1], cpu) if x)) for t in order if t not in out]
 
@@ -56,7 +56,7 @@ def host_pairs(stage):
     others = (*awake, "tokio-worker", *tuned, *(f"{r}-base" for r in FIVE))
     asleep = ("tokio-worker", *tuned)
     pairs = [("rt2-base", x) for x in others] + [("rt2-park", x) for x in (*asleep, "rt2-base")]
-    return pairs + ([("rt2-noahead", x) for x in others] + [("rt2-park-noahead", x) for x in asleep] if stage == "t2o" else [])
+    return pairs + [("rt2-noahead", x) for x in others] + [("rt2-park-noahead", x) for x in asleep]
 
 
 def tput_trials():

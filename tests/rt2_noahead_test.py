@@ -1,8 +1,9 @@
-"""A22, the addition of 2026-12-24: rt2-noahead and rt2-park-noahead, which are rt2-base and rt2-park without read_ahead, and the rule that needs them.
+"""A22, the additions of 2026-12-24: rt2-noahead and rt2-park-noahead, which are rt2-base and rt2-park without read_ahead, and the rule that needs them;
+and the leads that cannot be claimed because the other runtime was not given something that rt2 has.
 
-rt2 reads all that waits on a socket with one call, and the five other runtimes read one message per call. In both tick-to-order workloads rt2-base and
-rt2-park are ahead of another runtime's trial only if their own trial without read_ahead is ranked ahead of it too. In throughput the same holds for
-rt2-base, and rt2-park is never ahead of another runtime, because that stage has no parked rt2 without read_ahead."""
+rt2 reads all that waits on a socket with one call, and the five other runtimes read one message per call. In echo64 and in both tick-to-order workloads
+rt2-base and rt2-park are ahead of another runtime's trial only if their own trial without read_ahead is ranked ahead of it too. In throughput the same holds
+for rt2-base, and rt2-park is never ahead of another runtime, because that stage has no parked rt2 without read_ahead."""
 import json, os, re, subprocess, sys
 import pytest
 sys.path.insert(0, os.path.dirname(__file__))
@@ -22,10 +23,21 @@ READS = ("Reading: rt2-base and rt2-park read all that waits on a socket with on
          "per call in this harness. rt2-noahead is rt2-base without read_ahead")
 READS_T2O = READS.format("tokio, smol, glommio, monoio, compio and the plain loop (busypoll)") + ", and rt2-park-noahead is rt2-park without it."
 READS_TPUT = READS.format("tokio, smol, glommio, monoio and compio") + ". This stage has no parked rt2 without it."   # and no plain loop
-COUNTS = " So a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
-RULE_T2O = COUNTS + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5)."
-RULE_TPUT = COUNTS + "rt2-park is never called ahead of another runtime here (A22, point 5)."
-PINNED = "Pinning: {} pinned to core 3; the five defaults (-base) are not pinned."
+COUNTS = "a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
+CELL = ' A lead that does not count says "not ahead" in the verdict column and in the last one.'
+RULE_T2O = " So " + COUNTS + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5)." + CELL
+RULE_ECHO = (" In echo64 no message waits behind another, but a read that comes back short tells rt2 that the socket is empty, and it saves the read that fails for tokio, smol and glommio. "
+             "So in echo64 " + COUNTS + "a lead of rt2-park only if rt2-park-noahead is; spawn, wake and timer1ms read no socket and have no such rule (A22, point 5)." + CELL)
+RULE_TPUT = " So " + COUNTS + "rt2-park is never called ahead of another runtime here (A22, point 5)."
+PINNED = "Pinning: {} pinned to core 3; of the trials {} paired with, {} not pinned to a core by {} settings."
+# what the five were not given: the texts of A22, as the rows print them
+EXACT = "an exact timer (tokio's sleep rounds up to a whole millisecond, and no trial has its timerfd knob)"
+LOCAL = "a LocalExecutor (smol's spawned tasks and its echo server run on another thread than the measured code)"
+TURNS = "a way to stay awake that looks at sockets, timers and wakes on every turn (with the harness's task {})"
+SMOL_TURNS, COMPIO_TURNS = TURNS.format("smol looks once per 200 turns"), TURNS.format("and event_interval 256 compio looks once per 256 turns")
+
+
+def gap(b, what): return f"not ahead: the lead over {b} cannot be claimed, because {b} was not given {what}"
 PINNED_TPUT = ("Pinning: rt2-base, rt2-noahead and rt2-park are pinned to core 3, and in this stage so is the server of every other trial, the five defaults (-base) included: "
                "the harness does it, and their lines in the trials file do not say so.")
 
@@ -41,7 +53,7 @@ OFF = {"rt2-noahead": "rt2-base", "rt2-park-noahead": "rt2-park"}
 
 
 def test_the_trials_without_read_ahead_differ_from_their_twins_in_that_alone_and_stand_where_a22_has_them():
-    for stage, path, n, new in (("t2o", "configs/rt2/t2o.trials", 21, list(OFF)), ("tput", "configs/throughput/rt2.trials", 15, ["rt2-noahead"]), ("latency", "configs/rt2/latency.trials", 20, [])):
+    for stage, path, n, new in (("t2o", "configs/rt2/t2o.trials", 21, list(OFF)), ("tput", "configs/throughput/rt2.trials", 15, ["rt2-noahead"]), ("latency", "configs/rt2/latency.trials", 22, list(OFF))):
         assert rt2_trials.main(["check", stage]) == 0
         t, _ = committed(path); assert len(t) == n, (stage, len(t))
         assert [x for x in t if "read_ahead" in t[x][1]] == [x for x in t if "noahead" in x] == new, stage
@@ -56,7 +68,7 @@ def test_the_trials_without_read_ahead_differ_from_their_twins_in_that_alone_and
 def test_each_of_them_has_every_partner_of_its_twin_that_is_not_rt2():
     import tput_verdict
     for name, pairs, n, new in (("t2o", committed("configs/rt2/t2o.trials")[1], 41, {"rt2-noahead": 14, "rt2-park-noahead": 6}), ("tput", list(tput_verdict.RT2_PAIRS), 26, {"rt2-noahead": 10}),
-                                ("latency", committed("configs/rt2/latency.trials")[1], 22, {})):
+                                ("latency", committed("configs/rt2/latency.trials")[1], 43, {"rt2-noahead": 15, "rt2-park-noahead": 6})):
         of = lambda who: {b for a, b in pairs if a == who}
         assert len(pairs) == len(set(pairs)) == n and {a for a, _ in pairs if "noahead" in a} == set(new), (name, len(pairs))
         assert not any("noahead" in b for _, b in pairs), name
@@ -68,6 +80,16 @@ def test_what_the_pinning_line_says_is_what_the_trials_files_say():
         t, _ = committed(path)
         for x in ("rt2-base", "rt2-noahead", "rt2-park", "rt2-park-noahead"): assert x not in t or '"pin_core":3' in t[x][1], (path, x)
         for r in FIVE: assert "pin" not in t[f"{r}-base"][1].lower(), (path, r)
+    import round2_verdict as v
+    loose = "tokio-awake, tokio-worker, tokio-final, tokio-base, smol-base, glommio-base, monoio-base and compio-base are"   # tokio's tuned setups are not pinned either
+    for stage in ("latency", "t2o"):
+        with open(os.path.join(ROOT, f"configs/rt2/{stage}.trials")) as f: lines = f.read().splitlines()
+        t, pairs = committed(f"configs/rt2/{stage}.trials")
+        assert v.a22_pinned(pairs, lines) == PINNED.format("rt2-base, rt2-park, rt2-noahead and rt2-park-noahead are", "they are", loose, "their"), stage
+        free = {x for x in t if not re.search(r'"pin_core":|_PIN_CORE=', t[x][1])}   # read here from the file, not by the function
+        assert free == {"tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-awake", "smol-base", "glommio-base", "monoio-base", "compio-base"}, (stage, free)
+    assert v.a22_pinned([("rt2-park", "rt2-base"), ("rt2-base", "glommio-final")], lines) == ""   # nobody without a pin
+    assert v.a22_pinned([("rt2-base", "smol-base")], lines) == PINNED.format("rt2-base is", "it is", "smol-base is", "its")
     # Throughput alone: the host gives every server core 3, so there the defaults are pinned too.
     with open(os.path.join(ROOT, "scripts", "round2_tput_run.sh")) as f: assert "ARL_TPUT_SERVER_CPU=3 " in f.read()
     with open(os.path.join(ROOT, "src", "tput", "mod.rs")) as f: assert "core: Some(server_cpu)," in f.read()
@@ -75,6 +97,7 @@ def test_what_the_pinning_line_says_is_what_the_trials_files_say():
 
 # ---- latency and tick to order ----
 TRIALS = ("tokio-base", "tokio-aa", "tokio-final", "smol-base", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
+SET = committed("configs/rt2/latency.trials")[0]   # their settings, for the line about the pin
 PAIRS = ("rt2-base|tokio-final", "rt2-base|smol-base", "rt2-noahead|tokio-final", "rt2-noahead|smol-base", "rt2-park|tokio-final", "rt2-park-noahead|tokio-final", "rt2-park|rt2-base")
 OLD_PAIRS = [p for p in PAIRS if "park-noahead" not in p]
 FAST = {"rt2-base": 0.7, "rt2-aa": 0.7, "rt2-park": 0.5}
@@ -94,7 +117,7 @@ def host_run(tmp, p99, wl="t2o-burst", lag=(), pairs=PAIRS, script=SCRIPT, few=(
                 rows.append(["v1", "L", t, "r", wl, k, "", 1, x, 1, 14000, "h", "c", "results/r/" + at, 10])
         fs.append(write(d, "index.csv", rows, H + ["measure_s"]))
     os.makedirs(os.path.join(str(tmp), "a22"), exist_ok=True); tf = os.path.join(str(tmp), "a22", "x.trials")
-    with open(tf, "w") as f: f.write("".join(f"{t}|b|{t.split('-')[0]}|\n# awake: {t}|never\n" for t in TRIALS) + "".join(f"# contrast: {c}\n" for c in pairs))
+    with open(tf, "w") as f: f.write("".join(f"{t}|b|{t.split('-')[0]}|{SET[t][1]}\n# awake: {t}|never\n" for t in TRIALS) + "".join(f"# contrast: {c}\n" for c in pairs))
     o = subprocess.run([sys.executable, script, *fs, "--trials", tf, *(["--workloads", wl, "--a22"] if script == SCRIPT else [])], capture_output=True, text=True)
     assert o.returncode == 0, o.stderr
     return o.stdout
@@ -108,27 +131,42 @@ def says(o, a, b):
 
 
 BOTH = pytest.mark.parametrize("wl", ["t2o-steady", "t2o-burst"])
+RULED = pytest.mark.parametrize("wl", ["t2o-steady", "t2o-burst", "echo64"])   # echo64: the latency stage, where smol has one more reason (below)
 
 
-@BOTH
-def test_t2o_a_lead_that_the_twin_has_too_is_ranked(tmp_path, wl):
+@RULED
+def test_a_lead_that_the_twin_has_too_is_ranked(tmp_path, wl):
     o = host_run(tmp_path, FAST | {"rt2-noahead": 0.8, "rt2-park-noahead": 0.8}, wl)
-    for a, b in (p.split("|") for p in PAIRS): assert says(o, a, b) == "ranked BETTER", (a, b)
+    for a, b in (p.split("|") for p in PAIRS): assert says(o, a, b) == (gap(b, LOCAL) if (wl, b) == ("echo64", "smol-base") else "ranked BETTER"), (a, b)
+    assert o.count(", not ahead (last column)") == (6 if wl == "echo64" else 0)   # echo64: rt2-base and rt2-noahead over smol-base, on three hosts
 
 
-@BOTH
-def test_t2o_a_lead_that_the_twin_does_not_have_is_the_read_buffer(tmp_path, wl):
+@RULED
+def test_a_lead_that_the_twin_does_not_have_is_the_read_buffer(tmp_path, wl):
     """The twins tie, are slower, or are ahead on two hosts of three."""
     for f in (1.0, 1.2, (0.7, 0.7, 1.0)):
         o = host_run(tmp_path, FAST | {"rt2-noahead": f, "rt2-park-noahead": f}, wl)
         for a, twin, b in (("rt2-base", "rt2-noahead", "tokio-final"), ("rt2-base", "rt2-noahead", "smol-base"), ("rt2-park", "rt2-park-noahead", "tokio-final")):
-            assert says(o, a, b) == BUFFER.format(twin, b), (f, a, b)
+            assert says(o, a, b) == (gap(b, LOCAL) if (wl, b) == ("echo64", "smol-base") else BUFFER.format(twin, b)), (f, a, b)
+            # one cell copied alone must not read as a lead: the verdict column says it too, on every host
+            for h in range(3): assert a7.row(o, a, b, h)[8] == "BETTER, not ahead (last column)", (f, a, b, h)
         assert says(o, "rt2-park", "rt2-base") == "ranked BETTER"   # rt2 with itself: both read ahead
-        assert o.count("ranked BETTER") == 3, f
+        assert o.count("ranked BETTER") == 3 and o.count(", not ahead (last column)") == 9, f
+        for h in range(3): assert a7.row(o, "rt2-park", "rt2-base", h)[8] == "BETTER"
 
 
-@BOTH
-def test_t2o_each_setup_needs_its_own_twin(tmp_path, wl):
+@pytest.mark.parametrize("wl", ["spawn", "wake", "timer1ms"])
+def test_the_workloads_that_read_no_socket_have_no_such_rule(tmp_path, wl):
+    """Leads that the trials without read_ahead do not have. What stops a lead there is another list: what the five were not given."""
+    o = host_run(tmp_path, FAST, wl)
+    out = {"spawn": {"smol-base": LOCAL}, "timer1ms": {"tokio-final": EXACT}}.get(wl, {})
+    for a, b in (("rt2-base", "tokio-final"), ("rt2-base", "smol-base"), ("rt2-park", "tokio-final"), ("rt2-park", "rt2-base")):
+        assert says(o, a, b) == (gap(b, out[b]) if b in out else "ranked BETTER"), (a, b)
+    assert "Reading:" not in o and "read buffer" not in o
+
+
+@RULED
+def test_each_setup_needs_its_own_twin(tmp_path, wl):
     """A trial that never sleeps does not vouch for a sleeping one, nor the other way round."""
     o = host_run(tmp_path, FAST | {"rt2-noahead": 0.7}, wl)
     assert says(o, "rt2-base", "tokio-final") == "ranked BETTER" and says(o, "rt2-park", "tokio-final") == BUFFER.format("rt2-park-noahead", "tokio-final")
@@ -175,28 +213,106 @@ def old(name):
     with open(os.path.join(FIXED, name)) as f: return f.read()
 
 
-def without_notes(o): return re.sub(r"^(Reading|Pinning): .*\n\n", "", o, flags=re.M)
+def without_notes(o): return re.sub(r"^(Reading|Pinning|Not given): .*\n\n", "", o, flags=re.M)
 
 
-def test_the_latency_stage_reads_as_before_the_rule(tmp_path):
-    """The file is what the script printed at 647373ad for these runs, in which no trial without read_ahead has a lead. Only the line about the pin is new."""
+def test_echo64_has_the_numbers_of_before_the_rules_and_only_the_cells_of_a_lead_that_does_not_count_differ(tmp_path):
+    """The file is what the script printed at 647373ad for these runs, in which no trial without read_ahead has a lead. echo64 has the rule since the second
+    addition, so the leads of then do not count now. Every figure, test and floor is as it was."""
     o = host_run(tmp_path, FAST, wl="echo64", pairs=OLD_PAIRS)
-    assert "Reading: " not in o and without_notes(o) == old("round2_verdict/before_read_ahead_echo64.md")
-    assert says(o, "rt2-base", "tokio-final") == "ranked BETTER"
+    assert says(o, "rt2-base", "tokio-final") == BUFFER.format("rt2-noahead", "tokio-final") and says(o, "rt2-base", "smol-base") == gap("smol-base", LOCAL)
+    assert says(o, "rt2-park", "tokio-final") == OPEN.format("rt2-park-noahead", "tokio-final", "the pair is not in the trials file")
+    assert says(o, "rt2-park", "rt2-base") == "ranked BETTER"
+    as_then, n = re.subn(r"\| BETTER, not ahead \(last column\) \|(.*)\| not ahead: [^|]* \|$", r"| BETTER |\1| ranked BETTER |", without_notes(o), flags=re.M)
+    assert n == 9 and as_then == old("round2_verdict/before_read_ahead_echo64.md")
+
+
+# ---- what the five were not given ----
+ALL_FAST = FAST | {"rt2-noahead": 0.7, "rt2-park-noahead": 0.5}
+
+
+def test_a_lead_over_a_trial_that_lacks_what_rt2_has_cannot_be_claimed(tmp_path):
+    o = host_run(tmp_path, ALL_FAST, "timer1ms")
+    for a in ("rt2-base", "rt2-noahead", "rt2-park", "rt2-park-noahead"):
+        assert says(o, a, "tokio-final") == gap("tokio-final", EXACT), a
+        for h in range(3):
+            r = a7.row(o, a, "tokio-final", h)
+            assert r[8] == "BETTER, not ahead (last column)" and re.fullmatch(r"0\.[0-9]{3} \[0\.[0-9]{3}, 0\.[0-9]{3}\]", r[5]), r   # the numbers are printed all the same
+    assert says(o, "rt2-base", "smol-base") == says(o, "rt2-noahead", "smol-base") == says(o, "rt2-park", "rt2-base") == "ranked BETTER"
+    for wl in ("spawn", "echo64"):
+        o = host_run(tmp_path, ALL_FAST, wl)
+        assert says(o, "rt2-base", "smol-base") == says(o, "rt2-noahead", "smol-base") == gap("smol-base", LOCAL), wl
+        for a in ("rt2-base", "rt2-noahead", "rt2-park", "rt2-park-noahead"): assert says(o, a, "tokio-final") == "ranked BETTER", (wl, a)
+    for wl in ("wake", "t2o-steady", "t2o-burst"):
+        o = host_run(tmp_path, ALL_FAST, wl)
+        assert "the lead over" not in o, wl   # the words of such a row
+        for p in PAIRS: assert says(o, *p.split("|")) == "ranked BETTER", (wl, p)
+
+
+def test_a_loss_and_a_tie_stay_what_they_are(tmp_path):
+    o = host_run(tmp_path, {"rt2-base": 1.5, "rt2-aa": 1.5, "rt2-noahead": 1.5, "rt2-park": 1.5, "rt2-park-noahead": 1.5}, "timer1ms")
+    assert says(o, "rt2-base", "tokio-final") == says(o, "rt2-park", "tokio-final") == "ranked WORSE" and "not ahead" not in o.split("\n| label |")[1]
+    o = host_run(tmp_path, {}, "spawn")
+    assert says(o, "rt2-base", "smol-base") == "tie" and "not ahead" not in o.split("\n| label |")[1]
+
+
+def every_pair():
+    """(workload, A, B) of all four launches, from the committed trials files and the throughput scorer."""
+    import tput_verdict
+    for stage, wls in (("latency", ("spawn", "wake", "timer1ms", "echo64")), ("t2o", ("t2o-steady", "t2o-burst"))):
+        for a, b in committed(f"configs/rt2/{stage}.trials")[1]:
+            for w in wls: yield w, a, b
+    for a, b in tput_verdict.RT2_PAIRS:
+        for w in ("echo64r", "echo4kr"): yield w, a, b
+
+
+def test_the_list_stops_these_leads_and_no_other():
+    import round2_verdict as v
+    got = {(w, b): v.not_given(a, b, w) for w, a, b in every_pair() if v.not_given(a, b, w)}
+    want = {("timer1ms", f"tokio-{x}"): EXACT for x in ("awake", "worker", "final", "base")}
+    want |= {(w, f"smol-{x}"): LOCAL for w in ("spawn", "echo64") for x in ("awake", "pin", "base")} | {(w, f"smol-{x}"): LOCAL for w in ("echo64r", "echo4kr") for x in ("pin", "base")}
+    want |= {(w, "smol-awake"): SMOL_TURNS for w in ("wake", "timer1ms", "t2o-steady", "t2o-burst")} | {(w, "compio-awake"): COMPIO_TURNS for w in ("wake", "timer1ms", "echo64")}
+    assert got == {k: gap(k[1], what) for k, what in want.items()}
+    for w, a, b in every_pair():   # for every trial of rt2 that stands over the trial alike, and never for rt2 with itself
+        assert bool(v.not_given(a, b, w)) == ((w, b) in want), (w, a, b)
+    assert not v.not_given("tokio-final", "tokio-base", "timer1ms") and not v.not_given("rt2-park", "rt2-base", "spawn")
+
+
+def test_the_page_and_the_scorers_have_the_same_list():
+    """A22, "Not given to the five": every row of its table is a rule of the scorers, and every rule is a row."""
+    import round2_verdict as v
+    with open(os.path.join(ROOT, "docs", "round3-registration.md")) as f: page = f.read()
+    part = page.split("**Not given to the five")[1].split("\n   - ")[0]
+    rows = re.findall(r"^\s*\| ((?:`[a-z0-9-]+`(?:, )?)+) \| `([a-z-]+)`[^|]*\| ([^|]+?) \|$", part, re.M)
+    assert len(rows) == len(v.NOT_GIVEN) == 4, rows
+    assert {(tuple(re.findall("`([^`]+)`", w)), who, what) for w, who, what in rows} == set(v.NOT_GIVEN)
+    for fact in ("current_thread", "allocat"): assert fact in part, fact   # two more differences, stated beside the table as facts
+
+
+def test_the_line_about_what_was_not_given_stands_over_the_tables(tmp_path):
+    import round2_verdict as v
+    for wl, n in (("timer1ms", 3), ("spawn", 1), ("echo64", 3), ("wake", 2), ("t2o-burst", 1)):
+        o = host_run(tmp_path, FAST, wl)
+        line = [l for l in o.splitlines() if l.startswith("Not given: ")]
+        assert len(line) == 3 and len(set(line)) == 1 and line[0] == v.a22_not_given([wl]) and line[0].count(f" in {wl}: ") == n, (wl, line[:1])
+        assert host_run(tmp_path, FAST, wl, script=a7.TABLE).count("\n" + line[0] + "\n") == 1, wl
+    assert v.a22_not_given(["timer1ms"]).startswith("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has, and its row says so: "
+                                                    "every trial of tokio in timer1ms: " + EXACT + "; smol-awake in timer1ms: " + SMOL_TURNS + "; compio-awake in timer1ms: " + COMPIO_TURNS + " (A22, point 5).")
+    assert v.a22_not_given(["nothing"]) == ""
 
 
 # ---- the two lines ----
 def test_the_two_lines_stand_over_every_table_of_the_two_host_stages(tmp_path):
-    pinned = PINNED.format("rt2-base and rt2-noahead are")   # rt2-park has no default as partner in these stages
-    for wl in ("t2o-steady", "t2o-burst"):
+    pinned = PINNED.format("rt2-base, rt2-noahead, rt2-park and rt2-park-noahead are", "they are", "tokio-final and smol-base are", "their")
+    for wl, rule in (("t2o-steady", RULE_T2O), ("t2o-burst", RULE_T2O), ("echo64", RULE_ECHO)):
         o = host_run(tmp_path, FAST, wl)
-        assert o.count(f"\n{READS_T2O}{RULE_T2O}\n") == o.count(f"\n{pinned}\n") == o.count("\n| label |") == 3, o
-    t = host_run(tmp_path, FAST, script=a7.TABLE)
-    assert t.count(f"\n{READS_T2O}\n") == t.count(f"\n{pinned}\n") == 1 and "counts only if" not in t, t   # this table makes no test
+        assert o.count(f"\n{READS_T2O}{rule}\n") == o.count(f"\n{pinned}\n") == o.count("\n| label |") == 3, o
+        t = host_run(tmp_path, FAST, wl, script=a7.TABLE)
+        assert t.count(f"\n{READS_T2O}\n") == t.count(f"\n{pinned}\n") == 1 and "counts only if" not in t, t   # this table makes no test
     for script, n in ((SCRIPT, 3), (a7.TABLE, 1)):
         o = host_run(tmp_path, FAST, wl="wake", pairs=("rt2-base|smol-base", "rt2-park|rt2-base"), script=script)
-        assert "Reading:" not in o and o.count("\n" + PINNED.format("rt2-base is") + "\n") == n, o
-        o = host_run(tmp_path, FAST, wl="wake", pairs=("rt2-base|tokio-final", "rt2-park|rt2-base"), script=script)
+        assert "Reading:" not in o and o.count("\n" + PINNED.format("rt2-base is", "it is", "smol-base is", "its") + "\n") == n, o
+        o = host_run(tmp_path, FAST, wl="wake", pairs=("rt2-park|rt2-base",), script=script)
         assert "Pinning:" not in o, o
 
 
@@ -249,6 +365,19 @@ def test_throughput_rt2_base_needs_noahead_and_rt2_park_never_counts(tmp_path, w
         assert len(others) == 3 * 15 and not any(re.search(r"rt2-park( ahead|: )" if f == 1.3 else r"rt2-(base|park)( ahead|: )", l) for l in others), others
         assert "1.6" in tput.pair_line(o, "rt2-park", "tokio-base")   # the ratio is printed all the same
         assert reads(o, "rt2-park", "rt2-base").startswith("rt2-park: ") and on_host(o, 0, "rt2-park", "rt2-base").startswith("rt2-park ahead")
+
+
+def test_throughput_a_lead_over_smol_cannot_be_claimed(tmp_path):
+    o = rt2_both(tmp_path, QUICK | {"rt2-noahead": 1.3})
+    for b in ("smol-pin", "smol-base"):
+        for a in ("rt2-base", "rt2-noahead"):
+            for where in (reads, *(lambda o, a, b, h=h: on_host(o, h, a, b) for h in (0, 1))): assert where(o, a, b) == gap(b, LOCAL), (a, b)
+            assert re.search(r"\| 1\.[34]", tput.pair_line(o, a, b)), tput.pair_line(o, a, b)   # the ratio is printed all the same
+    assert reads(o, "rt2-park", "smol-pin") == gap("smol-pin", LOCAL)
+    assert reads(o, "rt2-base", "tokio-base").startswith("rt2-base: win, 1.4") and reads(o, "rt2-base", "monoio-final").startswith("rt2-base: win, 1.4")
+    assert o.count("\nNot given: ") == 3 and "every trial of smol in echo64r, echo4kr: " + LOCAL in o
+    o = rt2_both(tmp_path, {"smol-pin": 1.5, "smol-base": 1.5})   # a loss stays a loss
+    assert reads(o, "rt2-base", "smol-pin").startswith("smol-pin: win, 1.5") and reads(o, "rt2-park", "smol-pin").startswith("smol-pin: win, 1.5")
 
 
 def test_throughput_noahead_ahead_on_one_host_only_is_not_ranked(tmp_path):

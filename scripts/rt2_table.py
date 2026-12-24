@@ -6,11 +6,12 @@ Usage: rt2_table.py INDEX_CSV... --trials configs/rt2/<stage>.trials
 Medians over the runs of the runs' own p50, p99 and p99.9. No test is made here: the verdicts are in VERDICTS.md. p99.9 only when every run has 100,000 operations.
 Cores: CPU time of the process in the measured part over the length of that part, from the raw file of each run. In the tick-to-order workloads the exchange's thread
 is not in it. In the other workloads the harness's own helper threads are, for every trial alike. Sleeps: how often the runtime's thread gave up its core by itself
-(voluntary context switches), per operation. Sent late: p99 of how late the exchange sent its ticks, tick to order only; above 10 us the trial has no result in that
-table (A22, point 3), and VERDICTS.md gives its pairs no verdict there."""
+(voluntary context switches), per operation; in tick to order an operation is a tick, and about one tick in seven leads to an order. Sent late: p99 of how late the exchange sent its ticks, tick to order only; above 10 us the trial has no result in that
+table (A22, point 3), and VERDICTS.md gives its pairs no verdict there.
+A host packs its whole results folder after each pass, so its second index file holds the rows of the first pass again: a row that is the same is counted once."""
 import csv, os, re, statistics, sys
 
-from round2_verdict import A22_READING, LAG, a22_pinned, explicit, no_result, number, raw
+from round2_verdict import A22_READING, LAG, a22_not_given, a22_pinned, a22_stage, explicit, no_result, number, raw
 
 
 def trials(path):
@@ -21,7 +22,7 @@ def trials(path):
     names = [l.split("|")[0] for l in lines if l and not l.startswith("#")]
     if silent := [n for n in names if n not in said]:
         sys.exit(f"error: {path}: no awake line for {', '.join(silent)}")
-    return [(n, said[n]) for n in names], explicit(lines)
+    return [(n, said[n]) for n in names], explicit(lines), lines
 
 
 def median(xs, form):
@@ -37,18 +38,26 @@ def main(a):
     if "--trials" not in a or a[-1] == "--trials":
         sys.exit(__doc__)
     i = a.index("--trials")
-    (names, pairs), cells = trials(a[i + 1]), {}
+    (names, pairs, lines), cells, seen = trials(a[i + 1]), {}, {}
     for path in a[:i] + a[i + 2:]:
-        host = re.search(r"/(host-\d+)/", os.path.abspath(path))
+        host = re.search(r"/(host-\d+)/", os.path.abspath(path)); host = host[1] if host else "one host"
         with open(path, newline="") as f:
-            for r in csv.DictReader(f):
+            rd = csv.DictReader(f)
+            for r in rd:
+                k = (host, r["label"], r["trial"], r["workload"], r["rep"]); at = f"{path}:{rd.line_num}"
+                if k in seen:   # the same rule as round2_verdict.py: the second archive of a host repeats the rows of its first pass
+                    if seen[k][0] == r: continue
+                    sys.exit(f"error: duplicate run {k[1:]} with different data: {seen[k][1]} and {at}")
+                seen[k] = (r, at)
                 d = raw(path, r)
-                cpu, ops, slept, late = (number(d, k) for k in ("cpu_ms", "count", "measured_thread_vcsw", LAG))
-                cells.setdefault((host[1] if host else "one host", r["label"], r["workload"]), {}).setdefault(r["trial"], []).append(
+                cpu, slept, late = (number(d, x) for x in ("cpu_ms", "measured_thread_vcsw", LAG))
+                ops = number(d, "t2o_ticks" if r["workload"].startswith("t2o-") else "count")
+                cells.setdefault((host, r["label"], r["workload"]), {}).setdefault(r["trial"], []).append(
                     (float(r["p50_ns"]) / 1e3, float(r["p99_ns"]) / 1e3, float(r["p999_ns"]) / 1e3 if int(r["count"]) >= 100_000 else None,
                      None if cpu is None else cpu / 1e3 / float(r["measure_s"]), None if slept is None or not ops else slept / ops, late))
     print("# A22: every trial, who keeps a core awake, and its CPU time\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
-    for note in (A22_READING["t2o"] if any(wl.startswith("t2o-") for _, _, wl in cells) else "", a22_pinned(pairs)):
+    wls = sorted({wl for _, _, wl in cells}); stage = a22_stage(wls)
+    for note in (A22_READING[stage] if stage else "", a22_pinned(pairs, lines), a22_not_given(wls)):
         if note:
             print(note + "\n")
     for (host, label, wl), by in sorted(cells.items()):

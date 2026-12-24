@@ -19,7 +19,9 @@
 # awake: compio-awake|always: a task of the harness that never lets the thread sleep
 # awake: rt2-base|always: the runtime itself, its default
 # awake: rt2-aa|always: the runtime itself, its default
+# awake: rt2-noahead|always: the runtime itself, its default
 # awake: rt2-park|never: sleeps when it has nothing to do
+# awake: rt2-park-noahead|never: sleeps when it has nothing to do
 # awake: busypoll|always: a plain loop, no runtime
 tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
 tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
@@ -39,7 +41,9 @@ compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_
 compio-awake|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"spinner_us":"forever"}
 rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
 rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
 rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
+rt2-park-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}
 busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3}
 # contrast: rt2-base|tokio-awake
 # contrast: rt2-base|smol-awake
@@ -63,3 +67,24 @@ busypoll|target/release/async-runtime-latency|busypoll|ARL_KNOBS={"pin_core":3}
 # contrast: rt2-park|monoio-final
 # contrast: rt2-park|compio-final
 # contrast: rt2-park|rt2-base
+# contrast: rt2-noahead|tokio-awake
+# contrast: rt2-noahead|smol-awake
+# contrast: rt2-noahead|glommio-awake
+# contrast: rt2-noahead|compio-awake
+# contrast: rt2-noahead|tokio-worker
+# contrast: rt2-noahead|tokio-final
+# contrast: rt2-noahead|smol-pin
+# contrast: rt2-noahead|glommio-final
+# contrast: rt2-noahead|monoio-final
+# contrast: rt2-noahead|compio-final
+# contrast: rt2-noahead|tokio-base
+# contrast: rt2-noahead|smol-base
+# contrast: rt2-noahead|glommio-base
+# contrast: rt2-noahead|monoio-base
+# contrast: rt2-noahead|compio-base
+# contrast: rt2-park-noahead|tokio-worker
+# contrast: rt2-park-noahead|tokio-final
+# contrast: rt2-park-noahead|smol-pin
+# contrast: rt2-park-noahead|glommio-final
+# contrast: rt2-park-noahead|monoio-final
+# contrast: rt2-park-noahead|compio-final

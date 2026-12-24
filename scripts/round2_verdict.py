@@ -208,7 +208,7 @@ def main(a):
     ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent) if {"--a7", "--a22"} & set(a) else {}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
-        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *ext.values())
+        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines)
         if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
         elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
         if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
@@ -217,7 +217,7 @@ def main(a):
         t =(f"# {name} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\n{EXPLICIT.capitalize() + '.' + chr(10) if pairs else ''}The error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
-        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h))[2:]) + "\n"
+        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h), lines)[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
@@ -238,35 +238,77 @@ LAG, LATE_NS = "t2o_send_lag_p99_ns", 10_000
 A22_LATE = (" NO RESULT = the exchange sent the ticks of a trial of the pair late: the median over its runs of the p99 lateness is above 10 us, or a run did not record it (point 3). "
             "Such a pair has no verdict there and is not ranked; when the trial belongs to an A/A twin there is no floor, and no pair is ranked there.")
 
-# A22 point 5, the addition of 2026-12-24. rt2 reads all that waits on a socket with one call and the five others read one message per call, so where
-# messages wait a lead of rt2 can be its read buffer. Per stage: the trial without read_ahead that has to be ranked too before a trial of rt2 counts as ahead
-# of another runtime; None: there is no such trial, so it never counts. tput_verdict.py and rt2_table.py use the same functions.
-VOUCHER = {"t2o": {"rt2-base": "rt2-noahead", "rt2-park": "rt2-park-noahead"}, "tput": {"rt2-base": "rt2-noahead", "rt2-park": None}}
-RULED = {"t2o-steady": "t2o", "t2o-burst": "t2o", "echo64r": "tput", "echo4kr": "tput"}   # the workloads with the rule, and their stage
+# A22 point 5, the additions of 2026-12-24. rt2 reads all that waits on a socket with one call and the five others read one message per call, so where
+# messages wait a lead of rt2 can be its read buffer. In echo64 no message waits, but a read that comes back short tells rt2 that the socket is empty,
+# and it saves the read that fails for tokio, smol and glommio. Per stage: the trial without read_ahead that has to be ranked too before a trial of rt2
+# counts as ahead of another runtime; None: there is no such trial, so it never counts. tput_verdict.py and rt2_table.py use the same functions.
+_BOTH = {"rt2-base": "rt2-noahead", "rt2-park": "rt2-park-noahead"}
+VOUCHER = {"latency": _BOTH, "t2o": _BOTH, "tput": {"rt2-base": "rt2-noahead", "rt2-park": None}}
+RULED = {"echo64": "latency", "t2o-steady": "t2o", "t2o-burst": "t2o", "echo64r": "tput", "echo4kr": "tput"}   # the workloads with the rule, and their stage
 _READING = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); {} read one message "
             "per call in this harness. rt2-noahead is rt2-base without read_ahead")
-A22_READING = {"t2o": _READING.format("tokio, smol, glommio, monoio, compio and the plain loop (busypoll)") + ", and rt2-park-noahead is rt2-park without it.",
-               "tput": _READING.format("tokio, smol, glommio, monoio and compio") + ". This stage has no parked rt2 without it."}
-_RULE = " So a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
-A22_RULE = {"t2o": _RULE + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5).", "tput": _RULE + "rt2-park is never called ahead of another runtime here (A22, point 5)."}
+_HOSTS = _READING.format("tokio, smol, glommio, monoio, compio and the plain loop (busypoll)") + ", and rt2-park-noahead is rt2-park without it."
+A22_READING = {"latency": _HOSTS, "t2o": _HOSTS, "tput": _READING.format("tokio, smol, glommio, monoio and compio") + ". This stage has no parked rt2 without it."}
+_RULE = "a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
+_PARK = "a lead of rt2-park only if rt2-park-noahead is"
+_CELL = " A lead that does not count says \"not ahead\" in the verdict column and in the last one."
+A22_RULE = {"latency": " In echo64 no message waits behind another, but a read that comes back short tells rt2 that the socket is empty, and it saves the read that "
+                       "fails for tokio, smol and glommio. So in echo64 " + _RULE + _PARK + "; spawn, wake and timer1ms read no socket and have no such rule (A22, point 5)." + _CELL,
+            "t2o": " So " + _RULE + _PARK + " (A22, point 5)." + _CELL,
+            "tput": " So " + _RULE + "rt2-park is never called ahead of another runtime here (A22, point 5)."}
+NOT_AHEAD = "not ahead: "   # how every text of held_back begins
+
+# A22 point 5, "Not given to the five" (2026-12-24): what a trial of another runtime lacks in this harness and rt2 has, so that a lead of rt2 over it cannot
+# be claimed, whatever the figures say. (workloads, the trial or, with a dash at the end, every trial of that runtime, what it was not given). The page has
+# the same rows, and tests/rt2_noahead_test.py compares the two.
+_TURNS = "a way to stay awake that looks at sockets, timers and wakes on every turn (with the harness's task {})"
+NOT_GIVEN = ((("timer1ms",), "tokio-", "an exact timer (tokio's sleep rounds up to a whole millisecond, and no trial has its timerfd knob)"),
+             (("spawn", "echo64", "echo64r", "echo4kr"), "smol-", "a LocalExecutor (smol's spawned tasks and its echo server run on another thread than the measured code)"),
+             (("wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst"), "smol-awake", _TURNS.format("smol looks once per 200 turns")),
+             (("wake", "timer1ms", "echo64"), "compio-awake", _TURNS.format("and event_interval 256 compio looks once per 256 turns")))
+
+def not_given(a, b, workload):
+    """Why a lead of a, a trial of rt2, over b in that workload cannot be claimed: the first row of NOT_GIVEN that names b there. "" when none does."""
+    if not a.startswith("rt2-") or b.startswith("rt2-"): return ""
+    for wls, who, what in NOT_GIVEN:
+        if workload in wls and (b.startswith(who) if who.endswith("-") else b == who): return f"{NOT_AHEAD}the lead over {b} cannot be claimed, because {b} was not given {what}"
+    return ""
+
+def a22_not_given(wls):
+    """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them."""
+    rows = [f"{'every trial of ' + who[:-1] if who.endswith('-') else who} in {', '.join(here)}: {what}" for ws, who, what in NOT_GIVEN if (here := [w for w in ws if w in wls])]
+    return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has, and its row says so: "
+            + "; ".join(rows) + " (A22, point 5).") if rows else ""
+
+def a22_stage(wls):
+    """The stage of the two with hosts of their own whose rule covers one of these workloads, "" when none does."""
+    return next((RULED[w] for w in wls if RULED.get(w) in ("latency", "t2o")), "")
 
 def ruled(a, b, workload):
     """True when a lead of a over b in that workload does not count by itself."""
-    return workload in RULED and a in VOUCHER[RULED[workload]] and not b.startswith("rt2-")
+    return bool(not_given(a, b, workload)) or (workload in RULED and a in VOUCHER[RULED[workload]] and not b.startswith("rt2-"))
 
 def held_back(a, b, workload, ranked, undecided):
     """Why a lead of a over b does not count, "" when it does. ranked: the trial that vouches for a is ranked over b by the rule of the stage.
-    undecided: why that is not known, one text a host."""
+    undecided: why that is not known, one text a host. A trial that was not given what rt2 has comes first: no trial of rt2 vouches for that."""
+    if why := not_given(a, b, workload): return why
     twin = VOUCHER[RULED[workload]][a]
-    if not twin: return f"not ahead: the lead over {b} cannot be told from the read buffer, because {a} reads ahead and this stage has no parked rt2 without it"
-    if undecided: return f"not ahead: the lead cannot be told from the read buffer, because {twin} over {b} is not decided: {'; '.join(undecided)}"
-    return "" if ranked else f"not ahead: the lead cannot be told from the read buffer, because {twin} is not ranked over {b}"
+    if not twin: return f"{NOT_AHEAD}the lead over {b} cannot be told from the read buffer, because {a} reads ahead and this stage has no parked rt2 without it"
+    if undecided: return f"{NOT_AHEAD}the lead cannot be told from the read buffer, because {twin} over {b} is not decided: {'; '.join(undecided)}"
+    return "" if ranked else f"{NOT_AHEAD}the lead cannot be told from the read buffer, because {twin} is not ranked over {b}"
 
-def a22_pinned(pairs):
-    """The line about the pin, "" when no trial of rt2 is paired with a default of the five. Not for throughput, where every server is on core 3."""
-    names = list(dict.fromkeys(a for a, b in pairs if a.startswith("rt2-") and b.endswith("-base") and not b.startswith("rt2-")))
-    if not names: return ""
-    return f"Pinning: {' and '.join(names)} {'are' if len(names) > 1 else 'is'} pinned to core 3; the five defaults (-base) are not pinned."
+def _and(names): return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+def a22_pinned(pairs, lines):
+    """The line about the pin, from the settings in the trials file (lines): the trials of rt2 that are pinned, and every trial of another runtime that
+    one of them is paired with and that is not. "" when there is no such pair. Not for throughput, where the harness puts every server on core 3."""
+    env = {f[0]: "|".join(f[3:]) for f in (l.strip().split("|") for l in lines if l.strip() and not l.startswith("#"))}
+    pin = lambda t: bool(re.search(r'"pin_core":|_PIN_CORE=', env.get(t, "")))
+    loose = [(a, b) for a, b in pairs if a.startswith("rt2-") and not b.startswith("rt2-") and pin(a) and not pin(b)]
+    if not loose: return ""
+    ours, theirs = (list(dict.fromkeys(x)) for x in zip(*loose))
+    return (f"Pinning: {_and(ours)} {'are' if len(ours) > 1 else 'is'} pinned to core 3; of the trials {'they are' if len(ours) > 1 else 'it is'} paired with, "
+            f"{_and(theirs)} {'are' if len(theirs) > 1 else 'is'} not pinned to a core by {'their' if len(theirs) > 1 else 'its'} settings.")
 
 def raw(index, row):
     """The raw record of one run, or {} when it cannot be read."""
@@ -358,15 +400,16 @@ def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts, sent):
     return out
 
 def a22_hold_back(out, reading):
-    """Take the rank from every pair in reading, {key: reading over all hosts}, whose lead the trial without read_ahead does not have too."""
+    """Take the rank from every pair in reading, {key: reading over all hosts}, whose lead cannot be claimed (NOT_GIVEN) or the trial without read_ahead does not have too."""
     for (lb, a, b, w), says in reading.items():
         if says != "ranked BETTER" or not ruled(a, b, w): continue
+        if why := not_given(a, b, w): reading[lb, a, b, w] = why; continue
         k = (lb, VOUCHER[RULED[w]][a], b, w); undecided = [] if k in reading else ["the pair is not in the trials file"]
         undecided += [f"{h or 'this host'} {r['verdict']}" for h in out for r in out[h]["res"] if r["key"] == k and (r["ratio"] is None or r["p_holm"] is None)]
         reading[lb, a, b, w] = held_back(a, b, w, reading.get(k) == says, undecided) or says
 
-def report(runs, labels, act, nr, wls, pairs=False, a7=None):
-    """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None."""
+def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
+    """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None. lines: the trials file, for the line about the pin (A22)."""
     fam = family(runs, labels, act, wls)
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
@@ -375,11 +418,12 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None):
     if a7:
         L[4:4] = [A22_HEAD + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
         if A7_TWIN["one"] == "rt2":
-            notes = (A22_READING["t2o"] + A22_RULE["t2o"] if any(w.startswith("t2o-") for w in wls) else "", a22_pinned(act))
+            st = a22_stage(wls); notes = (A22_READING[st] + A22_RULE[st] if st else "", a22_pinned(act, lines or ()), a22_not_given(wls))
             L[6:6] = [x for note in notes if note for x in (note, "")]
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
     for r in (a7["res"] if a7 else verdicts(fam)):
         lb, kn, bs, w = r["key"]
+        if a7 and a7["hosts"][r["key"]].startswith(NOT_AHEAD): r = r | {"verdict": f"{r['verdict']}, not ahead (last column)"}   # one cell copied alone must not read as a lead
         if r["ratio"] is None or r["p_holm"] is None:
             L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | - | - | - | {r['verdict']} |" + more(r["key"])); continue
         L.append(f"| {lb} | {kn} | {bs} | {w} | {r['n'][0]}/{r['n'][1]} | {r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] | {r['p']:.4f} | {r['p_holm']:.4f} ({r['m']}) | {r['verdict']} |" + more(r["key"]))
