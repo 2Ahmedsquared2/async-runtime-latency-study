@@ -76,8 +76,8 @@ e       later tests/rt2_ws.rs           PR-161
 f       later src/rt2/feeds/mod.rs      PR-163
 f       later src/rt2/feeds/kraken.rs   PR-163
 f       later tests/rt2_feeds.rs        PR-163
-g       later src/t2o.rs                PR-164
-g       later tests/t2o_cli.rs          PR-164
+g       need  src/t2o.rs
+g       need  tests/t2o_cli.rs
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
