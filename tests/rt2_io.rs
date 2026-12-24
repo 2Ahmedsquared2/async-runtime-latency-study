@@ -286,6 +286,18 @@ fn one_vectored_write_takes_more_than_the_first_slice() {
 }
 
 #[test]
+fn the_write_half_hands_on_every_slice_of_a_vectored_write() {
+    in_every_mode(5, || async {
+        let (s, peer) = connect(|p| read_all(&p)).await;
+        let (_r, mut w) = s.split();
+        let n = w.write_vectored(&[IoSlice::new(b"head "), IoSlice::new(b"and body")]).await.unwrap();
+        assert_eq!(n, 13);
+        w.close().await.unwrap();
+        assert_eq!(peer.join().unwrap(), b"head and body");
+    });
+}
+
+#[test]
 fn flush_is_ready_at_once_even_when_the_socket_is_full() {
     in_every_mode(10, || async {
         let (go, wait) = mpsc::channel::<()>();
