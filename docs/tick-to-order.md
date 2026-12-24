@@ -7,7 +7,8 @@ A mock exchange inside the process sends 64-byte ticks on one TCP connection and
 - **What is timed:** from just before the exchange hands the tick to the kernel until it has read the whole order. In a burst all 32 ticks have the same start, so the later ones include the wait for the earlier ones.
 - **Steady:** one tick every 100 us. **Burst:** 32 ticks in one write every 3.2 ms. The schedule does not wait for the program.
 - **The same for every runtime:** the ticks (a fixed seed), the decision code, the order of the program's reads and writes, and TCP_NODELAY on. A trial that turns TCP_NODELAY off, or sets buffer sizes, quick ACKs or busy polling, is refused.
-- **Not the same: the kernel calls behind a read.** `rt2` takes all that waits on a socket with one `readv` (`read_ahead`, on by default); tokio, smol, glommio, monoio and compio read one message per call here. In a burst that saves `rt2` most of its reads.
+- **Not the same: the kernel calls behind a read.** `rt2` takes all that waits on a socket with one `readv` (`read_ahead`, on by default); tokio, smol, glommio, monoio, compio and the plain loop (`busypoll`) read one message per call here.
+  In a burst that saves `rt2` most of its reads, so it can print a lower figure than the plain loop.
   `rt2-noahead` is `rt2-base` without it, and `rt2-park-noahead` is `rt2-park` without it. A lead of `rt2` counts only if the trial without it has the lead too (registration A22, point 5).
 - **Checked:** the exchange works out every order beforehand and compares all bytes. A missing, wrong or extra order ends the run with exit code 1 or 2 and no record.
 - **`ARL_T2O_CPU=<n>`** gives the exchange thread that CPU, and keeps every other thread of the process off it.

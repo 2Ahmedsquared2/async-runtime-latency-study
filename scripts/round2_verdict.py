@@ -243,9 +243,10 @@ A22_LATE = (" NO RESULT = the exchange sent the ticks of a trial of the pair lat
 # of another runtime; None: there is no such trial, so it never counts. tput_verdict.py and rt2_table.py use the same functions.
 VOUCHER = {"t2o": {"rt2-base": "rt2-noahead", "rt2-park": "rt2-park-noahead"}, "tput": {"rt2-base": "rt2-noahead", "rt2-park": None}}
 RULED = {"t2o-steady": "t2o", "t2o-burst": "t2o", "echo64r": "tput", "echo4kr": "tput"}   # the workloads with the rule, and their stage
-_READING = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); tokio, smol, glommio, monoio and compio read one message "
+_READING = ("Reading: rt2-base and rt2-park read all that waits on a socket with one call (read_ahead, on by default); {} read one message "
             "per call in this harness. rt2-noahead is rt2-base without read_ahead")
-A22_READING = {"t2o": _READING + ", and rt2-park-noahead is rt2-park without it.", "tput": _READING + ". This stage has no parked rt2 without it."}
+A22_READING = {"t2o": _READING.format("tokio, smol, glommio, monoio, compio and the plain loop (busypoll)") + ", and rt2-park-noahead is rt2-park without it.",
+               "tput": _READING.format("tokio, smol, glommio, monoio and compio") + ". This stage has no parked rt2 without it."}
 _RULE = " So a lead of rt2-base over another runtime counts only if rt2-noahead is ranked over the same trial too, and "
 A22_RULE = {"t2o": _RULE + "a lead of rt2-park only if rt2-park-noahead is (A22, point 5).", "tput": _RULE + "rt2-park is never called ahead of another runtime here (A22, point 5)."}
 
@@ -257,9 +258,9 @@ def held_back(a, b, workload, ranked, undecided):
     """Why a lead of a over b does not count, "" when it does. ranked: the trial that vouches for a is ranked over b by the rule of the stage.
     undecided: why that is not known, one text a host."""
     twin = VOUCHER[RULED[workload]][a]
-    if not twin: return f"not ahead: the lead over {b} may be the read buffer, because {a} reads ahead and this stage has no parked rt2 without it"
-    if undecided: return f"not ahead: the read buffer cannot be ruled out, because {twin} over {b} is not decided: {'; '.join(undecided)}"
-    return "" if ranked else f"not ahead: the lead is the read buffer, because {twin} is not ranked over {b}"
+    if not twin: return f"not ahead: the lead over {b} cannot be told from the read buffer, because {a} reads ahead and this stage has no parked rt2 without it"
+    if undecided: return f"not ahead: the lead cannot be told from the read buffer, because {twin} over {b} is not decided: {'; '.join(undecided)}"
+    return "" if ranked else f"not ahead: the lead cannot be told from the read buffer, because {twin} is not ranked over {b}"
 
 def a22_pinned(pairs):
     """The line about the pin, "" when no trial of rt2 is paired with a default of the five. Not for throughput, where every server is on core 3."""

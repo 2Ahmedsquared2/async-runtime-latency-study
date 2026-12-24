@@ -1058,7 +1058,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 |---|---|---|
 | `rt2-base` | `rt2` as it comes, on core 3 as the tuned setups | the runtime, always |
 | `rt2-park` | `rt2` with `idle: park` | nobody |
-| `rt2-noahead`, `rt2-park-noahead` | (Added on 2026-12-24, before any run of A22: these two trials.) `rt2-base` and `rt2-park` with `read_ahead` off, so they read one message per call as the five others do. Both in tick to order, `rt2-noahead` alone in throughput, neither in the latency stage. Point 5 says why | the runtime, always; nobody |
+| `rt2-noahead`, `rt2-park-noahead` | (Added on 2026-12-24, before any run of A22: these two trials.) `rt2-base` and `rt2-park` with `read_ahead` off, so they read one message per call as the five others and the plain loop do. Both in tick to order, `rt2-noahead` alone in throughput, neither in the latency stage. Point 5 says why | the runtime, always; nobody |
 | `tokio-worker` | tokio's final, with the measured code on its worker thread and not on the main thread | nobody |
 | `tokio-awake` | the same, and a task that never lets the worker sleep | a task of the harness, always |
 | `smol-pin` | smol's tuned setup without the part that turns TCP_NODELAY off: pinned to core 3 | nobody |
@@ -1099,13 +1099,13 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 
    (Added on 2026-12-24, before any run of A22: the trials `rt2-noahead` and `rt2-park-noahead`, their pairs, and this rule.) `rt2` reads everything that waits on a socket with one call (`read_ahead`, on by default). The five other runtimes read one message
    per call in this harness; each has a buffered reader, and the harness does not use it. Counted in `t2o-burst` with strace, 11,968 ticks in 374 bursts: `rt2-base` and `rt2-park` made 375 reads of ticks that brought data; `rt2` with `read_ahead` off, tokio, smol, glommio, monoio and
-   compio made one per tick. So in `t2o-burst` and in throughput a lead of `rt2` may be the read buffer and not the runtime, and no trial of this page separated the two. In `t2o-steady` it can show too, when a trial wakes late and finds two ticks waiting. `spawn`, `wake`, `timer1ms` and
+   compio made one per tick. The plain loop (`busypoll`) reads one message per call too, so in `t2o-burst` `rt2-base` can print under that floor. So in `t2o-burst` and in throughput a lead of `rt2` may be the read buffer and not the runtime, and no trial of this page separated the two. In `t2o-steady` it can show too, when a trial wakes late and finds two ticks waiting. `spawn`, `wake`, `timer1ms` and
    `echo64` are not affected: no message waits behind another one there.
    - **The rule in tick to order**, `t2o-steady` and `t2o-burst`. A pair of `rt2-base` over a trial of another runtime counts as ahead (ranked, a win) only if `rt2-noahead` over the same trial is ranked ahead there too, by the rule above (all hosts, beyond the floor). A pair of `rt2-park`
      needs `rt2-park-noahead` in the same way. Each setup has its own twin: a trial that never sleeps does not vouch for a sleeping one.
    - **The rule in throughput**, `echo64r` and `echo4kr`. `rt2-base` needs `rt2-noahead`, ahead on both hosts. `rt2-park` is never called ahead of a trial of another runtime: it reads ahead, and this stage has no parked `rt2` without it, to keep the cost down. Its pairs are printed with
      their ratios and count in no summary.
-   - If the first pair is ahead and that of its twin is not, the lead is the read buffer: the line of the first pair says so, and it is no win. If the pair of the twin has no result (a late exchange, too few runs) or no floor, the first pair is not ahead either, and its line, or for a
+   - If the first pair is ahead and that of its twin is not, the lead cannot be told from the read buffer: the line of the first pair says so, and it is no win. If the pair of the twin has no result (a late exchange, too few runs) or no floor, the first pair is not ahead either, and its line, or for a
      floor the floor printed with it, says why. The scorers apply all this themselves. `rt2-park` over `rt2-base` is not touched, because both read ahead.
    - **The pin.** In the latency and tick-to-order stages the trials of `rt2` are pinned to core 3 and the five defaults are not, and the tables say so. In throughput the harness puts every server on core 3, the defaults too, and the tables say that.
    - **The old numbers.** Tick to order had 19 trials and 21 pairs, now 21 and 41; each throughput launch had 14 trials and 16 pairs, now 15 and 26. Holm goes over all of them, so the pairs that were there before have a slightly harder test. The estimates were $4.97 and twice $9.55,
