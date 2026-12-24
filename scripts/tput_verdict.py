@@ -14,7 +14,7 @@ final over its base, base over base, and final over final (mini-knob, which has 
 The twin floor is the largest one on that host and workload; with a base or twin of the trials file absent there is none. A win needs all
 registered runs (10 or 20) a side, Holm p < 0.05, and the low end above 1.05 and above the floor, on both hosts, and no capped or
 generator-limited run on either side, dropped ones included: there MST1ms is only a lower bound.
-A record that stands twice, in one file or in two, is refused: it is one run.
+A record that stands twice, in one file or in two, is refused: it is one run. So is a run with other settings than its line in the trials file.
 A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
 import argparse, itertools, json, os, random, re, statistics, sys
 
@@ -158,11 +158,39 @@ def read(path, seen):
 
 
 def expected(path):
-    """The trial names of a trials file, one name|binary|runtime|settings a line."""
+    """{trial: (runtime, its ARL_KNOBS, its other settings as text)} of a trials file, one name|binary|runtime|settings a line."""
+    out = {}
     try:
-        return [ln.split("|")[0] for ln in open(path).read().splitlines() if ln and not ln.startswith("#")]
-    except (OSError, UnicodeDecodeError) as e:
+        for ln in open(path).read().splitlines():
+            if ln and not ln.startswith("#"):
+                name, _, runtime, sets = (ln.split("|") + [""] * 3)[:4]
+                sets = [x for x in sets.split(";") if x]
+                knobs = [x.removeprefix("ARL_KNOBS=") for x in sets if x.startswith("ARL_KNOBS=")]
+                out[name] = runtime, json.loads(knobs[0]) if knobs else {}, [x for x in sets if not x.startswith("ARL_KNOBS=")]
+    except (OSError, UnicodeDecodeError, ValueError) as e:
         sys.exit(f"error: {path}: {e}")
+    return out
+
+
+def check_settings(path, rows, want):
+    """Stop when a run has another runtime or other settings than its line in the trials file. A record without settings is named by not_recorded()."""
+    text = lambda x: json.dumps(x, sort_keys=True)   # as text: 1 and true are not the same setting
+    for r in rows:
+        runtime, knobs, _ = want.get(r["trial"], (None,) * 3)
+        if runtime and (r["runtime"], text(r.get("knobs") or {})) != (runtime, text(knobs)) and (r["runtime"] != runtime or r.get("knobs") is not None):
+            sys.exit(f"error: {path}:{r['line']}: {r['trial']} ran with {r['runtime']} {text(r.get('knobs'))}, its line in the trials file says {runtime} {text(knobs)}")
+
+
+def not_recorded(rows, want):
+    """The settings that no check compared, because the records do not hold them."""
+    out = []
+    for t in dict.fromkeys(want):
+        rs = [r for r in rows if r["trial"] == t]
+        gone = sum(1 for r in rs if r.get("knobs") is None)
+        what = [*(want[t][2] if rs else []), *([f"ARL_KNOBS in {gone} runs"] if gone else [])]
+        if what:
+            out.append(f"{t} ({', '.join(what)})")
+    return out
 
 
 def format_factor(ratio, low):
@@ -562,6 +590,8 @@ def from_run(path):
 def report_host(path, rows, want, runs, fixed=()):
     print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     out = {}
+    if unknown := not_recorded(rows, want):
+        print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want, runs, fixed).items():
         print(f"## {w}\n")
         print_runs(c, runs)
@@ -629,6 +659,8 @@ def reading(pair, rs, untested, floors):
 
 def report_t0(path, rows, want):
     print(f"# T0, host file {from_run(path)}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    if unknown := not_recorded(rows, want):
+        print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want).items():
         print(f"## {w}\n")
         print_runs(c, RUNS["t0"])
@@ -709,9 +741,11 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = [] if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "rt2.trials" if a.rt2 else "t1.trials"))
+    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "rt2.trials" if a.rt2 else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
+    for path, rows in hosts:
+        check_settings(path, rows, want)
     if a.cal:
         report_cal(*hosts[0])
         return
