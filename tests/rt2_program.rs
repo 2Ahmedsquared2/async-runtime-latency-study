@@ -12,6 +12,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const MS: Duration = Duration::from_millis(1);
+/// Never passes in a test. Miri takes seconds for what is a millisecond otherwise.
+const LONG: Duration = Duration::from_secs(if cfg!(miri) { 36_000 } else { 20 });
 
 fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -58,7 +60,7 @@ fn timeout_ends_a_future_that_never_finishes_and_drops_it() {
 #[test]
 fn timeout_returns_the_value_and_a_ready_future_beats_an_expired_limit() {
     on_each(|| async {
-        assert_eq!(timeout(Duration::from_secs(20), async { 7 }).await, Ok(7));
+        assert_eq!(timeout(LONG, async { 7 }).await, Ok(7));
         assert_eq!(timeout(Duration::ZERO, ready(8)).await, Ok(8));
         assert_eq!(timeout(Duration::MAX, async { sleep(MS).await; 9 }).await, Ok(9));
         assert_eq!(timeout(Duration::ZERO, pending::<()>()).await, Err(Elapsed));
@@ -72,7 +74,7 @@ fn select_takes_the_first_and_drops_the_other() {
         let flag = Flag(dropped.clone());
         let slow = async move {
             let _flag = flag;
-            sleep(Duration::from_secs(20)).await;
+            sleep(LONG).await;
         };
         assert_eq!(select(async { sleep(MS).await; 1 }, slow).await, Either::Left(1));
         assert!(dropped.get());
@@ -93,7 +95,7 @@ fn select_keeps_a_future_that_was_lent() {
         while let Either::Left(()) = select(sleep(MS), &mut tick).await {
             rounds += 1;
         }
-        assert!(t.elapsed() >= 20 * MS && rounds >= 2, "{rounds} rounds");
+        assert!(t.elapsed() >= 20 * MS && (rounds >= 2 || cfg!(miri)), "{rounds} rounds");
     });
 }
 
@@ -105,7 +107,7 @@ fn join_runs_its_futures_at_the_same_time() {
         assert_eq!(r, (1, "a"));
         let v = join_all((0..5u64).map(|i| async move { sleep((30 - i * 5) as u32 * MS).await; i })).await;
         assert_eq!(v, [0, 1, 2, 3, 4], "results keep the order of the futures");
-        assert!(t.elapsed() < 180 * MS, "ran one after the other: {:?}", t.elapsed());
+        assert!(cfg!(miri) || t.elapsed() < 180 * MS, "ran one after the other: {:?}", t.elapsed());
         assert!(join_all(Vec::<std::future::Ready<()>>::new()).await.is_empty());
     });
 }
@@ -240,7 +242,7 @@ fn shutdown_from_another_thread_ends_every_waiter() {
             from.trigger();
         });
         assert!(!stop.is_triggered());
-        let done = timeout(Duration::from_secs(10), join_all(tasks)).await.expect("a task did not stop");
+        let done = timeout(LONG, join_all(tasks)).await.expect("a task did not stop");
         assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), [0, 1, 2]);
         assert!(done.iter().all(|d| d.1 > 0));
         // Later waiters see it at once.

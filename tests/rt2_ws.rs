@@ -332,6 +332,30 @@ fn a_peer_that_does_not_read_cannot_make_the_queue_grow() {
     });
 }
 
+#[test]
+fn a_slow_reader_over_tls_still_gets_the_last_byte() {
+    // More than the kernel's buffers hold, so that encrypted records have to wait in the stream.
+    const SIZE: usize = 12 << 20;
+    on_each(|| async {
+        let port = serve_tls(&certs().good, 1, |_, mut s| {
+            accept_ws(&mut s);
+            std::thread::sleep(50 * MS);
+            let (first, payload) = read_frame(&mut s).unwrap();
+            assert!(first == 0x82 && payload.len() == SIZE && payload.iter().enumerate().all(|(i, b)| *b == i.to_le_bytes()[0]));
+            s.write_all(&text("all of it")).unwrap();
+            s.flush().unwrap();
+            assert_eq!(read_frame(&mut s), Some((0x88, vec![3, 0xe8])));
+        });
+        let config = WsConfig { max_backlog: SIZE, ..WsConfig::default() };
+        let mut ws = WebSocket::connect(&format!("wss://localhost:{port}/"), &tls(), config).await.unwrap();
+        let data: Vec<u8> = (0..SIZE).map(|i| i.to_le_bytes()[0]).collect();
+        ws.queue_binary(&data).unwrap();
+        ws.flush().await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(20), ws.next()).await.expect("the server waits for the rest").unwrap(), Message::Text("all of it"));
+        let _ = ws.close(1000, 100 * MS).await;
+    });
+}
+
 /// Against another implementation, with every way to write a length.
 #[test]
 fn talks_to_tungstenite_over_tls() {
@@ -551,7 +575,7 @@ fn reconnecting_goes_on_through_refusals_and_cuts_and_waits_between_tries() {
             assert!(ws.next().await.is_err());
         }
         assert_eq!(failed.len(), 3, "{failed:?}");
-        // Four waits of at least 4, 8, 16 and 20 ms: a connection that was cut at once does not start them over.
+        // Four waits of at least 4, 8, 16 and 20 ms: a connection that was cut at once does not start them over (see the test in ws.rs).
         assert!(t.elapsed() >= 48 * MS, "{:?}", t.elapsed());
         // The server is gone. The tries go on until the caller stops them.
         assert!(timeout(100 * MS, re.connect_until_ok(|_| {})).await.is_err());

@@ -552,13 +552,20 @@ impl Reconnector {
         Reconnector { url: url.to_owned(), tls, config, backoff, opened: None, tried: false, server_wait: Duration::ZERO }
     }
 
-    /// Wait if there was a try before, then try once. Safe to cancel, a cancelled try counts as failed.
-    pub async fn connect(&mut self) -> Result<WebSocket, Error> {
-        if self.opened.take().is_some_and(|t| t.elapsed() >= STABLE) {
+    /// How long to wait before a try that would start `now`. `None`: it is the first.
+    fn next_wait(&mut self, now: Instant) -> Option<Duration> {
+        if self.opened.take().is_some_and(|t| now - t >= STABLE) {
             self.backoff.reset();
         }
-        if std::mem::replace(&mut self.tried, true) {
-            let wait = self.backoff.next_wait().max(std::mem::take(&mut self.server_wait));
+        if !std::mem::replace(&mut self.tried, true) {
+            return None;
+        }
+        Some(self.backoff.next_wait().max(std::mem::take(&mut self.server_wait)))
+    }
+
+    /// Wait if there was a try before, then try once. Safe to cancel, a cancelled try counts as failed.
+    pub async fn connect(&mut self) -> Result<WebSocket, Error> {
+        if let Some(wait) = self.next_wait(Instant::now()) {
             super::timer::sleep(wait).await;
         }
         let r = WebSocket::connect(&self.url, &self.tls, self.config).await;
@@ -578,5 +585,35 @@ impl Reconnector {
                 Err(e) => failed(&e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_start_over_only_after_a_connection_that_lasted() {
+        let (first, max) = (Duration::from_millis(100), Duration::from_secs(100));
+        let mut r = Reconnector::new("ws://127.0.0.1:1/", TlsConfig::new(), Config::default(), Backoff::new(first, max));
+        let now = Instant::now();
+        assert_eq!(r.next_wait(now), None, "the first try does not wait");
+        for i in 0..5 {
+            // Opened, and cut just before it counts as good.
+            r.opened = Some(now);
+            assert!(r.next_wait(now + STABLE - Duration::from_millis(1)).unwrap() >= first * 2u32.pow(i) / 2, "try {i}");
+        }
+        r.opened = Some(now);
+        assert!(r.next_wait(now + STABLE).unwrap() <= first);
+        // What the server asked for counts if it is longer, once.
+        r.server_wait = Duration::from_secs(7);
+        assert_eq!(r.next_wait(now), Some(Duration::from_secs(7)));
+        assert!(r.next_wait(now).unwrap() <= first * 4);
+    }
+
+    #[test]
+    fn the_handshake_example_of_the_rfc() {
+        assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!((base64(b"").as_str(), base64(b"f").as_str(), base64(b"fo").as_str(), base64(b"foo").as_str()), ("", "Zg==", "Zm8=", "Zm9v"));
     }
 }
