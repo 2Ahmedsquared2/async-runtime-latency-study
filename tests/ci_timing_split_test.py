@@ -160,7 +160,7 @@ def test_this_repository_s_split_is_right():
 
 def test_this_repository_s_check_sees_a_renamed_test(tmp_path):
     """The real scripts and tests, with one listed test renamed."""
-    for d in ("scripts", "tests", "src"):
+    for d in ("scripts", "tests", "src", "docs"):
         shutil.copytree(os.path.join(ROOT, d), tmp_path / d)
     for f in ("Cargo.toml", "requirements-dev.txt", ".gitleaks.toml"):
         shutil.copy(os.path.join(ROOT, f), tmp_path)
