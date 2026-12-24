@@ -140,7 +140,7 @@ grep -qx 'piece f: not on this commit' <<<"$out" || fail "piece f does not say t
 if grep -q '^+ ' <<<"$out"; then fail "piece f runs something where nothing of it is present"; fi
 echo '#![cfg(feature = "rt2-net")]' > "$t/r/tests/rt2_feeds.rs"
 out="$(bash "$t/r/$p" --show f)" || fail "piece f cannot be shown once its test is there"
-grep -qE '^\+ cargo test .*--test rt2_feeds( |$)' <<<"$out" || fail "piece f does not pick up tests/rt2_feeds.rs: $out"
+grep -qE '^\+ .*cargo test .*--test rt2_feeds( |$)' <<<"$out" || fail "piece f does not pick up tests/rt2_feeds.rs: $out"
 grep -qx 'not on this commit: src/rt2/feeds/mod.rs' <<<"$out" || fail "piece f does not say what is left out: $out"
 grep -qF 'note: tests/rt2_feeds.rs is on this commit' <<<"$(landed "$t/r")" || fail "a later row that has landed is not reported"
 # the live tests: two files, each with its own feature, none of them in a blocking piece
@@ -173,7 +173,7 @@ while read -r x; do PATH="$t/none:$PATH" bash "$p" --show "$x" > /dev/null 2>&1 
 copy; mkdir -p "$t/bin"
 cat > "$t/bin/cargo" <<'C'
 #!/usr/bin/env bash
-echo "$CARGO_PROFILE_RELEASE_LTO/$CARGO_PROFILE_RELEASE_CODEGEN_UNITS $*" >> "$FAKE_CALLS"
+echo "$CARGO_PROFILE_RELEASE_LTO/$CARGO_PROFILE_RELEASE_CODEGEN_UNITS $* ${CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS:-false}/${CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS:-false}" >> "$FAKE_CALLS"
 for n in $FAKE_RUN; do
   i=0; case "$n" in */*) i="${n#*/}" ;; esac; n="${n%/*}"
   printf 'running %s tests\n\ntest result: ok. %s passed; 0 failed; %s ignored; 0 measured; 0 filtered out; finished in 0.00s\n' $((n + i)) "$n" "$i"
@@ -187,9 +187,21 @@ fake() { : > "$t/calls"; PATH="$t/bin:$PATH" FAKE_CALLS="$t/calls" FAKE_RUN="$1"
 must_fail() { if fake "$1" "$2" "$3"; then fail "piece $3 passes though $4: $(cat "$t/out")"; fi; }
 names() { grep -qF "FAILED: $1" "$t/out" || fail "the failing command is not named, wanted '$1': $(cat "$t/out")"; }
 fake 3 0 b || fail "piece b fails though cargo passes: $(cat "$t/out")"
-must_fail 3 101 b "cargo fails"; names "cargo test"
+# plain runs first, then the same commands with debug assertions and overflow checks, which --release turns off
+[ "$(awk '{print $NF}' "$t/calls" | uniq | tr '\n' ' ')" = "false/false true/true " ] || fail "piece b does not run plain and then with assertions: $(cat "$t/calls")"
+[ "$(sed -n 's/ false\/false$//p' "$t/calls")" = "$(sed -n 's/ true\/true$//p' "$t/calls")" ] || fail "the two runs of piece b differ: $(cat "$t/calls")"
+plain="$(grep -c 'false/false$' "$t/calls")"
+must_fail 3 "$(printf '0 %.0s' $(seq "$plain"))101" b "only its run with assertions fails"
+names "env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true cargo test"
+if grep -q 'FAILED: .*ASSERTIONS=false' "$t/out"; then fail "the plain run is named, but the run with assertions failed"; fi
+for x in a b c d e f g h i; do
+  on="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=true .*CHECKS=true cargo test ' || true)" off="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=false .*CHECKS=false cargo test ' || true)"
+  [ "$on" = "$off" ] || fail "piece $x runs $off commands plain and $on with assertions"
+done
+for x in a-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
+must_fail 3 101 b "cargo fails"; names "env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false"
 [ "$(wc -l < "$t/calls")" -ge 2 ] || fail "piece b stops at its first failing command and hides the rest"
-must_fail 3 "101 0" b "its first command fails"; names "cargo test"
+must_fail 3 "101 0" b "its first command fails"; names "env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false"
 must_fail "3 0" 0 b "a target ran no test"
 must_fail 0/2 0 b "every test was ignored"
 must_fail "3 0/2" 0 b "every test of one target was ignored"
