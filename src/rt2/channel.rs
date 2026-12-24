@@ -160,6 +160,7 @@ impl<T> Receiver<T> {
             drop((old, self.waker.replace(own)));
         }
         self.chan.waiting.store(true, Ordering::Relaxed);
+        // Pairs with the fence in `notify`. `ArrayQueue::pop` happens to have one too, but after the look at `closed`.
         fence(Ordering::SeqCst);
         // `closed` before the last look: what was sent before the close is then in the queue.
         let closed = self.chan.closed.load(Ordering::Acquire);

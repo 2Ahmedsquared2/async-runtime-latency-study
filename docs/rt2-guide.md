@@ -30,9 +30,9 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::task::yield_now` | `rt2::yield_now()` |
 | `tokio::time::sleep`, `sleep_until` | `rt2::sleep`, `rt2::sleep_until` |
 | `tokio::time::timeout`, `timeout_at` | `rt2::timeout`, `rt2::timeout_at` |
-| `tokio::select!` | `rt2::select(a, b)`, a function for two futures. `a` is asked first, where tokio picks at random. |
-| `tokio::join!` | `rt2::join(a, b)`, and `rt2::join_all` for a handful of the same type |
-| `tokio::signal::ctrl_c`, `CancellationToken` | `rt2::Shutdown` |
+| `tokio::select!` | `rt2::select(a, b)`, a function for two futures. `a` is asked first, as with tokio's `biased;`. Without that word tokio starts at a random branch. |
+| `tokio::join!` | `rt2::join(a, b)`, a function for two futures, and `rt2::join_all` for a handful of the same type |
+| `tokio::signal::ctrl_c`, `CancellationToken` of `tokio-util` | `rt2::Shutdown`, for Ctrl-C and SIGTERM. It has no child tokens. After a first Ctrl-C tokio leaves a second one without effect unless you wait for it; here the second ends the process. |
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`, not a host name. |
 | `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |

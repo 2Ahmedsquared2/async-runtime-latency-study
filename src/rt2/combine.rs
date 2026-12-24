@@ -7,9 +7,14 @@
 //! A task may complete 128 calls in one poll (docs/rt2.md, "Sockets"), and one future can use them all, every time. So
 //! each wait here remembers who was asked when nothing was left, and asks that one first in the next poll.
 //!
-//! The waits are structs that hold their futures, not `async fn`s, which would store each future twice. Each struct has one
-//! `parts`, the only `unsafe` here. The futures in it are pinned with the struct: nothing moves them out of a pinned one,
-//! the structs have no `Drop` and no `Unpin` of their own.
+//! The waits are structs that hold their futures. An `async fn` with `std::pin::pin!` needs no `unsafe`, but stores each
+//! future twice, once as its argument and once pinned; `Box::pin` allocates for every wait.
+//!
+//! Each struct has one `parts`, the only `unsafe` here. It pins the futures together with the struct, which is sound because
+//! - nothing moves a future out of a pinned struct: the fields are private, and a finished one is dropped where it is;
+//! - a struct is `Unpin` only if its futures are: there is no `impl Unpin`, the compiler derives it from the fields;
+//! - no struct has a `Drop`, which would get a plain `&mut` to pinned futures, and none is `repr(packed)`;
+//! - a future's memory is not used again before the future is dropped: it is a plain field, dropped with the struct.
 
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
@@ -50,7 +55,7 @@ pub struct Timeout<F> {
 
 impl<F> Timeout<F> {
     fn parts(self: Pin<&mut Self>) -> (Pin<&mut F>, &mut Sleep) {
-        // SAFETY: `f` is pinned with the struct (see the top of the file). `end` is `Unpin`.
+        // SAFETY: `f` is pinned with the struct (see the top of the file). `end` is never pinned by this and is `Unpin`.
         unsafe {
             let this = self.get_unchecked_mut();
             (Pin::new_unchecked(&mut this.f), &mut this.end)
@@ -182,8 +187,8 @@ type JoinParts<'a, A, B> = (Pin<&'a mut Option<A>>, Pin<&'a mut Option<B>>, &'a 
 
 impl<A: Future, B: Future> Join<A, B> {
     fn parts(self: Pin<&mut Self>) -> JoinParts<'_, A, B> {
-        // SAFETY: `a` and `b` are pinned with the struct (see the top of the file). `out` is never handed out pinned, so
-        // the values in it may move.
+        // SAFETY: `a` and `b` are pinned with the struct (see the top of the file); `ask` empties them with `Pin::set`, which
+        // drops in place. `out` is never handed out pinned, so the values in it may move.
         unsafe {
             let this = self.get_unchecked_mut();
             (Pin::new_unchecked(&mut this.a), Pin::new_unchecked(&mut this.b), &mut this.out)
