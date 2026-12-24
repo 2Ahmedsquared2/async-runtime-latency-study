@@ -9,7 +9,8 @@ unset CDPATH
 cd "$(dirname "$0")/../.."
 
 # piece | how | features | what it covers
-#   test: cargo test, release. asan: AddressSanitizer. miri: Miri. own: the function piece_<name> below.
+#   test: cargo test, release, then once more with debug assertions and overflow checks, which --release turns off.
+#   asan: AddressSanitizer. miri: Miri. own: the function piece_<name> below.
 PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
@@ -120,7 +121,7 @@ echo "piece $piece: $(field "$piece" 4)"
 # The release profile of Cargo.toml (fat LTO, one codegen unit) takes too long for a job per piece.
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 case "$how" in
-  asan | miri) echo "profile: dev" ;;
+  asan | miri) echo "profile: dev, debug assertions on" ;;
   *) echo "profile: release, lto=$CARGO_PROFILE_RELEASE_LTO, codegen-units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" ;;
 esac
 
@@ -140,7 +141,7 @@ else
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
 fi
-rc=0 commands=0
+rc=0 commands=0 again=""
 
 # Every command goes through `run` or `tests`, which print it first. A failing one does not stop the others; the piece fails at the end.
 say() { local s; s="$(printf '%q ' "$@")"; echo "+ ${s% }"; commands=$((commands + 1)); }
@@ -184,7 +185,7 @@ cargo_piece() { # <cargo command up to the target>...
     present "$path" || continue
     case "$path" in
       src/*)
-        if grep -q '#\[test\]' "$path"; then tests 1 "$@" --lib -- "$(module "$path")"; else echo "no unit tests in $path"; fi ;;
+        if grep -q '#\[test\]' "$path"; then tests 1 "$@" --lib -- "$(module "$path")"; else [ -n "$again" ] || echo "no unit tests in $path"; fi ;;
       tests/*)
         target="${path#tests/}"
         # shellcheck disable=SC2086  # the filter is a list of words
@@ -304,7 +305,12 @@ piece_secrets() {
 }
 
 case "$how" in
-  test) cargo_piece cargo test --release --locked --features "$features" ;;
+  test)
+    # all plain runs first, so that cargo builds each variant once
+    for on in false true; do
+      cargo_piece env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=$on CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=$on cargo test --release --locked --features "$features"
+      again=1
+    done ;;
   miri) nightly; cargo_piece env MIRIFLAGS=-Zmiri-disable-isolation cargo "+$toolchain" miri test --locked --features "$features" --no-fail-fast ;;
   asan)
     nightly
