@@ -424,6 +424,30 @@ fn a_dropped_connection_is_opened_and_subscribed_again() {
 }
 
 #[test]
+fn a_book_of_the_last_connection_takes_no_changes_of_the_next() {
+    let port = serve_forever(|i, mut s| {
+        accept_ws(&mut s);
+        assert_eq!(requests(&mut s, 3).len(), 3);
+        if i == 0 {
+            s.write_all(&cb(0, "snapshot", "10")).unwrap();
+            return;
+        }
+        s.write_all(&[cb(0, "update", "11"), cb(1, "snapshot", "20")].concat()).unwrap();
+        until_closed(&mut s);
+    });
+    follow(
+        timing(),
+        5,
+        move || Coinbase::at(&format!("ws://127.0.0.1:{port}"), &["BTC-USD"]),
+        |log| {
+            assert_eq!(log[..2], ["connected", "book 0: 10 x 1 / -"]);
+            assert!(log[2].starts_with("disconnected"), "{log:?}");
+            assert_eq!(log[3..], ["connected", "book 0: 20 x 1 / -"]);
+        },
+    );
+}
+
+#[test]
 fn a_gap_empties_the_book_and_asks_for_a_new_snapshot() {
     let port = serve_forever(|_, mut s| {
         accept_ws(&mut s);

@@ -212,6 +212,7 @@ pub async fn run(mut adapter: impl Adapter, tls: &TlsConfig, timing: Timing, sto
             }
         };
         on(Event::Connected);
+        // What the last connection left is old: no change may be applied to it.
         out.lose_sync(None);
         let mut session = Session { adapter: &mut adapter, out: &mut out, on: &mut on, tls, timing, ws, fetch: None, retry: backoff(), gaps: VecDeque::new() };
         let end = match select(&mut stopped, session.run()).await {
@@ -223,7 +224,6 @@ pub async fn run(mut adapter: impl Adapter, tls: &TlsConfig, timing: Timing, sto
             }
         };
         drop(session);
-        out.lose_sync(None);
         on(Event::Disconnected(end));
     }
 }
