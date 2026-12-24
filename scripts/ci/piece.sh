@@ -87,6 +87,7 @@ i       later src/rt2/hyper_io.rs       the-library-proof
 i       later tests/rt2_ws_lib.rs       the-library-proof
 i       later tests/rt2_http_lib.rs     the-library-proof
 i       later tests/rt2_soak_local.rs   the-library-proof
+i       later tests/rt2_soak_heap.rs    the-library-proof
 i       later tests/rt2_channels.rs     the-library-proof
 i       later tests/rt2_deadline.rs     the-library-proof
 i       later docs/rt2-guide.md         the-library-proof
@@ -119,6 +120,7 @@ i      tests/rt2_deadline.rs   rt2
 i      src/rt2/hyper_io.rs     rt2-hyper
 i      tests/rt2_http_lib.rs   rt2-hyper
 i      tests/rt2_soak_local.rs rt2-hyper
+i      tests/rt2_soak_heap.rs  rt2-hyper
 i      docs/rt2-guide.md       rt2-hyper
 '
 

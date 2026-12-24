@@ -157,10 +157,10 @@ done < "$t/list"
 # a row may need another feature than its piece: tests of ordinary libraries on rt2, in i and under AddressSanitizer in c-asan
 runs() { grep -qE -- "^\\+ .*cargo .*test .*--features $2 .*$3" <<<"$(bash "$t/r/$p" --show "$1")" || fail "piece $1 does not run $3 with $2: $(bash "$t/r/$p" --show "$1")"; }
 copy; sed -i.bak -E '/^rt2-(io|hyper) *=/d' "$t/r/Cargo.toml"; mkdir -p "$t/r/docs"
-for x in io ws_lib http_lib soak_local channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
+for x in io ws_lib http_lib soak_local soak_heap channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
 [ "$(bash "$t/r/$p" i | tail -1)" = "piece i: not on this commit" ] || fail "piece i runs the socket tests with a feature that is not there"
 before="$(bash "$t/r/$p" --show c-asan | grep '^+ ')"
-for x in ws_lib http_lib soak_local channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
+for x in ws_lib http_lib soak_local soak_heap channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
 printf '[features]\nrt2-io = []\n' >> "$t/r/Cargo.toml"      # the traits have landed, the adapter for hyper has not
 runs i rt2-io '--test rt2_net$'; runs i rt2-io '--test rt2_ws_lib$'; runs i rt2 '--test rt2_channels$'
 if bash "$t/r/$p" --show i | grep -q '^+ .*rt2-hyper'; then fail "piece i uses a feature that is not there"; fi
@@ -169,7 +169,7 @@ for x in i c-asan; do
   runs "$x" rt2-hyper '--lib -- rt2::hyper_io$'; runs "$x" rt2-hyper '--test rt2_http_lib$'; runs "$x" rt2-hyper '--test rt2_soak_local$'
   runs "$x" rt2-io '--test rt2_ws_lib$'; runs "$x" rt2 '--test rt2_channels$'; runs "$x" rt2 '--test rt2_deadline$'
 done
-runs i rt2-hyper '--doc$'
+runs i rt2-hyper '--test rt2_soak_heap$'; runs i rt2-hyper '--doc$'
 [ "$(bash "$t/r/$p" --show c-asan | grep '^+ ' | head -n "$(wc -l <<<"$before")")" = "$before" ] || fail "the first commands of c-asan changed with the libraries"
 # files are there and no command came of it: that is no pass
 copy
