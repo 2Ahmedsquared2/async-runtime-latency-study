@@ -415,7 +415,7 @@ fn until_closed(s: &mut dyn mock::Stream) {
 fn requests(s: &mut dyn mock::Stream, n: usize) -> Vec<String> {
     let mut v = Vec::new();
     while v.len() < n {
-        let (first, payload) = read_frame(s).expect("the feed left");
+        let (first, payload) = read_frame(s).unwrap_or_else(|| mock::left());
         if first == 0x81 {
             v.push(String::from_utf8(payload).unwrap());
         }
@@ -433,7 +433,7 @@ fn a_dropped_connection_is_opened_and_subscribed_again() {
         // Cut in the middle of a frame, and the frames before it in small pieces.
         let all = [hl_book(1, &format!("{}", 10 + i % 2)), hl_book(2, "12")[..30].to_vec()].concat();
         for piece in all.chunks(7) {
-            s.write_all(piece).unwrap();
+            mock::put(&mut s, piece);
             std::thread::sleep(MS / 10);
         }
         if i % 2 == 1 {
@@ -459,10 +459,10 @@ fn a_book_of_the_last_connection_takes_no_changes_of_the_next() {
         accept_ws(&mut s);
         assert_eq!(requests(&mut s, 3).len(), 3);
         if i % 2 == 0 {
-            s.write_all(&cb(0, "snapshot", "10")).unwrap();
+            mock::put(&mut s, &cb(0, "snapshot", "10"));
             return;
         }
-        s.write_all(&[cb(0, "update", "11"), cb(1, "snapshot", "20")].concat()).unwrap();
+        mock::put(&mut s, &[cb(0, "update", "11"), cb(1, "snapshot", "20")].concat());
         until_closed(&mut s);
     });
     follow(
@@ -482,10 +482,10 @@ fn a_gap_empties_the_book_and_asks_for_a_new_snapshot() {
     let port = serve_forever(|_, mut s| {
         accept_ws(&mut s);
         assert_eq!(requests(&mut s, 3).len(), 3);
-        s.write_all(&[cb(0, "snapshot", "10"), cb(1, "update", "11"), cb(3, "update", "13"), cb(4, "update", "14")].concat()).unwrap();
+        mock::put(&mut s, &[cb(0, "snapshot", "10"), cb(1, "update", "11"), cb(3, "update", "13"), cb(4, "update", "14")].concat());
         let again = requests(&mut s, 2);
         assert!(again[0].contains("unsubscribe") && again[1].contains(r#""type":"subscribe""#), "{again:?}");
-        s.write_all(&[cb(5, "update", "15"), cb(6, "snapshot", "16")].concat()).unwrap();
+        mock::put(&mut s, &[cb(5, "update", "15"), cb(6, "snapshot", "16")].concat());
         until_closed(&mut s);
     });
     follow(
@@ -520,7 +520,7 @@ fn a_connection_that_only_brings_gaps_is_given_up() {
 fn a_silent_connection_is_stale() {
     let port = serve_forever(|_, mut s| {
         accept_ws(&mut s);
-        s.write_all(&hl_book(1, "10")).unwrap();
+        mock::put(&mut s, &hl_book(1, "10"));
         // Still open and still reading, but nothing comes any more, not even a pong.
         until_closed(&mut s);
     });
@@ -536,18 +536,18 @@ fn a_silent_connection_is_stale() {
 fn a_connection_that_answers_pings_lives_and_a_book_without_changes_is_stale() {
     let port = serve_forever(|_, mut s| {
         accept_ws(&mut s);
-        s.write_all(&hl_book(1, "10")).unwrap();
+        mock::put(&mut s, &hl_book(1, "10"));
         let mut subscribed = 0;
         while let Some((first, m)) = read_frame(&mut s) {
             let m = String::from_utf8_lossy(&m).into_owned();
             if first == 0x81 && m.contains("ping") {
-                s.write_all(&text(r#"{"channel":"pong"}"#)).unwrap();
+                mock::put(&mut s, &text(r#"{"channel":"pong"}"#));
             }
             subscribed += usize::from(m.contains(r#""subscribe""#));
             // The second time for `bbo`: the feed asks again.
             if subscribed == 3 {
                 subscribed = 0;
-                s.write_all(&hl_book(2, "11")).unwrap();
+                mock::put(&mut s, &hl_book(2, "11"));
             }
         }
     });
@@ -570,7 +570,7 @@ fn binance_fetches_snapshots_until_one_fits() {
     let stream = serve_forever(move |_, mut s| {
         let r = accept_ws(&mut s);
         assert!(r.starts_with("GET /stream?streams=btcusdt@depth@100ms/btcusdt@trade HTTP/1.1\r\n"), "{r}");
-        s.write_all(&[depth(100, 105, "10"), depth(106, 110, "11")].concat()).unwrap();
+        mock::put(&mut s, &[depth(100, 105, "10"), depth(106, 110, "11")].concat());
         until_closed(&mut s);
     });
     // Each connection of the feed asks at least three times: too early, busy, fine.
@@ -580,7 +580,7 @@ fn binance_fetches_snapshots_until_one_fits() {
         std::thread::sleep(20 * MS);
         let (status, last) = [("200 OK", 50), ("429 Too Many Requests", 107), ("200 OK", 107)][i % 3];
         let body = format!(r#"{{"lastUpdateId":{last},"bids":[["9","1"],["10.5","1"]],"asks":[["12","3"]]}}"#);
-        s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        mock::put(&mut s, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
     });
     follow(
         timing(),
@@ -622,7 +622,7 @@ fn a_stop_closes_the_connection_in_order_and_ends_a_wait_for_the_next_try() {
     let (tx, rx) = std::sync::mpsc::channel();
     let port = serve_forever(move |_, mut s| {
         accept_ws(&mut s);
-        s.write_all(&hl_book(1, "10")).unwrap();
+        mock::put(&mut s, &hl_book(1, "10"));
         let last = std::iter::from_fn(|| read_frame(&mut s)).last();
         // An error means that the test has failed already.
         let _ = tx.send(last);
@@ -644,7 +644,7 @@ fn four_exchanges_share_one_core_and_one_failure_stays_alone() {
         serve_forever(move |_, mut s| {
             accept_ws(&mut s);
             for l in lines.lines() {
-                s.write_all(&text(l)).unwrap();
+                mock::put(&mut s, &text(l));
             }
             until_closed(&mut s);
         })
@@ -652,7 +652,7 @@ fn four_exchanges_share_one_core_and_one_failure_stays_alone() {
     let (c, k, h, b) = (play(COINBASE), play(KRAKEN), play(HYPERLIQUID), play(BINANCE));
     let rest = serve_forever(|_, mut s| {
         read_request(&mut s);
-        s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{BINANCE_SNAPSHOT}", BINANCE_SNAPSHOT.len()).as_bytes()).unwrap();
+        mock::put(&mut s, format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{BINANCE_SNAPSHOT}", BINANCE_SNAPSHOT.len()).as_bytes());
     });
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
