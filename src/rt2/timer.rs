@@ -127,7 +127,8 @@ impl Timers {
     }
 }
 
-/// Sleep until its deadline. Dropping the future cancels the timer.
+/// Sleep until its deadline. It may move to another task, or to another runtime, where it is set again; the first
+/// runtime then keeps its entry, and the waker in it, until the deadline. Dropping the future cancels the timer.
 pub struct Sleep {
     deadline: Instant,
     /// The runtime (by its never reused id) that holds the timer, and the timer.
@@ -163,6 +164,18 @@ impl Future for Sleep {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         // Read the clock again here, so a fire is never early.
         if Instant::now() >= self.deadline {
+            // A loop of sleeps that are over at once would otherwise never leave its poll.
+            let had_its_share = crate::rt2::with_local_if_present(|l| {
+                let full = l.io.is_full();
+                if !full {
+                    l.io.count();
+                }
+                full
+            });
+            if had_its_share == Some(true) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             self.disarm();
             return Poll::Ready(());
         }

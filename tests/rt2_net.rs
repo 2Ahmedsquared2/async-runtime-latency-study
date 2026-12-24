@@ -520,3 +520,163 @@ fn no_event_is_lost_with_many_connections_that_each_wait_for_their_reply() {
         });
     }
 }
+
+/// The byte is there before the reader waits for it to come, so the number of polls says how long the loop left it.
+#[test]
+fn a_task_of_very_short_sleeps_does_not_shut_out_the_sockets() {
+    in_every_mode(20, || async {
+        let polls = Rc::new(Cell::new(0u64));
+        let (p, stop) = (polls.clone(), Rc::new(Cell::new(false)));
+        let s = stop.clone();
+        let busy = rt2::spawn(async move {
+            while !s.get() {
+                rt2::sleep(Duration::from_nanos(50)).await;
+                p.set(p.get() + 1);
+            }
+        });
+        let (mut client, mut server) = pair().await;
+        for _ in 0..200 {
+            let now = polls.clone();
+            let reader = rt2::spawn(async move {
+                server.read_exact(&mut [0u8; 1]).await.unwrap();
+                (server, now.get())
+            });
+            for _ in 0..3 {
+                rt2::yield_now().await; // the reader is waiting by now
+            }
+            let sent = polls.get();
+            client.write_all(b"x").await.unwrap();
+            let (back, read) = reader.await;
+            server = back;
+            assert!(read - sent < 1000, "{} sleeps ended between the byte and its reader", read - sent);
+        }
+        stop.set(true);
+        busy.await;
+    });
+}
+
+struct PanicWake;
+impl std::task::Wake for PanicWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        panic!("a waker that panics");
+    }
+}
+
+#[test]
+fn a_waker_that_panics_does_not_take_the_other_wakes_with_it() {
+    for (name, cfg) in modes() {
+        println!("mode: {name}");
+        with_timeout(20, move || {
+            let r = Runtime::with_config(cfg);
+            let done = Rc::new(Cell::new(0));
+            let d = done.clone();
+            let mut keep = Vec::new();
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                r.block_on(async {
+                    let mut clients = Vec::new();
+                    for i in 0..6 {
+                        let (client, mut server) = pair().await;
+                        clients.push(client);
+                        if i % 3 == 0 {
+                            let w = std::task::Waker::from(std::sync::Arc::new(PanicWake));
+                            {
+                                let mut b = [0u8; 4];
+                                let mut read = std::pin::pin!(server.read(&mut b));
+                                assert!(read.as_mut().poll(&mut std::task::Context::from_waker(&w)).is_pending());
+                            }
+                            keep.push(server);
+                        } else {
+                            let d = d.clone();
+                            drop(rt2::spawn(async move {
+                                server.read_exact(&mut [0u8; 4]).await.unwrap();
+                                d.set(d.get() + 1);
+                            }));
+                            rt2::yield_now().await;
+                        }
+                    }
+                    for c in &mut clients {
+                        c.write_all(b"1234").await.unwrap();
+                    }
+                    keep.append(&mut clients);
+                    rt2::sleep(Duration::from_secs(9)).await;
+                });
+            }));
+            assert!(e.is_err(), "the panic reaches the caller of block_on");
+            // The second panicking waker may still be waiting, and may stop this one too.
+            for _ in 0..3 {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    r.block_on(async {
+                        while done.get() < 4 {
+                            rt2::sleep(Duration::from_millis(1)).await;
+                        }
+                    });
+                }));
+            }
+            assert_eq!(done.get(), 4);
+        });
+    }
+}
+
+/// While it has unread input in hand a batching stream only copies its writes, so nothing in them makes the task wait.
+#[test]
+fn a_task_that_holds_all_its_writes_back_lets_the_others_run() {
+    for (name, cfg) in batching_modes() {
+        println!("mode: {name}");
+        with_timeout(20, move || {
+            Runtime::with_config(cfg).block_on(async {
+                let (mut client, mut server) = pair().await;
+                client.write_all(b"ab").await.unwrap();
+                rt2::sleep(Duration::from_millis(2)).await;
+                server.read_exact(&mut [0u8; 1]).await.unwrap();
+                assert_eq!(server.buffered(), 1);
+                let turns = Rc::new(Cell::new(0u32));
+                let t = turns.clone();
+                let other = rt2::spawn(async move {
+                    loop {
+                        t.set(t.get() + 1);
+                        rt2::yield_now().await;
+                    }
+                });
+                for _ in 0..60_000 {
+                    server.write_all(b"x").await.unwrap();
+                }
+                assert!(turns.get() >= 100, "the other task ran {} times during 60,000 writes", turns.get());
+                drop(other);
+            });
+        });
+    }
+}
+
+/// Only what a call completes counts against a poll's share. If waiting counted too, a task that waits for more
+/// sockets than a share has calls would never get to the last of them.
+#[test]
+fn a_task_that_waits_for_many_quiet_sockets_sees_the_one_with_data() {
+    in_every_mode(20, || async {
+        const QUIET: usize = 200;
+        let mut streams = Vec::new();
+        for _ in 0..=QUIET {
+            streams.push(pair().await);
+        }
+        let mut polls = 0;
+        for round in 0..20 {
+            let mut sent = false;
+            let n = std::future::poll_fn(|cx| {
+                polls += 1;
+                assert!(polls < 5_000, "round {round}: the task runs and never comes to its data");
+                for (_, server) in &mut streams {
+                    if let std::task::Poll::Ready(r) = server.poll_read(cx, &mut [0u8; 8]) {
+                        return std::task::Poll::Ready(r.unwrap());
+                    }
+                }
+                if !sent {
+                    sent = true;
+                    let mut write = std::pin::pin!(streams[QUIET].0.write_all(b"data"));
+                    assert!(write.as_mut().poll(cx).is_ready());
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            assert_eq!(n, 4);
+        }
+    });
+}
