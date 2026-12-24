@@ -2,7 +2,7 @@
 
 `rt2` is a runtime and nothing more: tasks, timers and TCP sockets on one thread. It holds no exchange connection and sends no order. You bring the protocol code, your own or a library's, and it runs on the runtime the way it would on tokio. This page shows how, for somebody who has written tokio code before. How the runtime works inside is in [`rt2.md`](rt2.md).
 
-Libraries reach the sockets through the standard `futures-io` traits (`AsyncRead`, `AsyncWrite`), which `rt2::TcpStream` has behind the feature `rt2-io`. A library that is written against those traits and does not start tokio's own reactor runs unchanged. Three were run that way, against local servers and against public price feeds: `async-tungstenite` (WebSocket), `futures-rustls` (TLS) and `hyper` (HTTP/1.1). The tests are `tests/rt2_ws_lib.rs` and `tests/rt2_http_lib.rs`.
+Libraries reach the sockets through the standard `futures-io` traits (`AsyncRead`, `AsyncWrite`), which `rt2::TcpStream` has behind the feature `rt2-io`. A library that is written against those traits and does not start tokio's own reactor runs unchanged. Three were run that way, as published, against local servers and against public price feeds: `async-tungstenite` (WebSocket), `futures-rustls` (TLS) and `hyper` (HTTP/1.1). The tests are `tests/rt2_ws_lib.rs` and `tests/rt2_http_lib.rs`.
 
 ```toml
 [dependencies]
@@ -16,15 +16,20 @@ http-body-util = "0.1"
 webpki-roots = "1"
 ```
 
+The runtime needs Linux: it waits with `epoll`, `eventfd` and `timerfd`. For now it lives in the crate of the latency study, so this dependency also builds the other runtimes that the study measures.
+
+Three things differ from tokio's defaults, and each has its own section below: everything stays on one thread, an idle runtime uses a whole core unless you choose `Idle::Park`, and a task that has completed 128 socket calls in one poll has to wait its turn.
+
 ## From tokio to `rt2`
 
 | tokio | `rt2` |
 |---|---|
 | `#[tokio::main]`, `Runtime::block_on` | `rt2::Runtime::new().block_on(fut)`. There is no macro. |
-| `tokio::spawn` | `rt2::spawn(fut)`. The future must be `'static` and need not be `Send`. Awaiting the handle gives the output; dropping it lets the task run on. |
+| `tokio::spawn` | `rt2::spawn(fut)`, inside `block_on` only. The future must be `'static` and need not be `Send`. |
+| `JoinHandle` | Awaiting it gives the output itself, not a `Result`. Dropping it lets the task run on. There is no `abort`. A panic in a task is not caught: it comes out of `block_on`. |
 | `tokio::task::yield_now` | `rt2::yield_now()` |
 | `tokio::time::sleep`, `sleep_until` | `rt2::sleep`, `rt2::sleep_until` |
-| `tokio::time::timeout` | `futures_util::future::select` of `rt2::sleep` and your future, the sleep first (see "The share of one poll") |
+| `tokio::time::timeout` | `futures_util::future::select` of `rt2::sleep` and your future, the sleep first (see "128 calls in one poll") |
 | `tokio::select!` | `futures_util::future::select`, or any `select` that only polls its futures |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`, not a host name. |
 | `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |
@@ -35,6 +40,8 @@ webpki-roots = "1"
 | `reqwest` | `hyper`'s connection API with `rt2::hyper_io::HyperIo` |
 | `tokio::sync` channels, `event-listener` | As they are. They need a waker and nothing else, and `rt2` takes a wake from any thread. |
 | `spawn_blocking` | A thread of your own that sends its result through one of those channels. |
+
+`block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime.
 
 ## One thread, and nothing is `Send`
 
@@ -57,7 +64,7 @@ fn main() {
 }
 ```
 
-## Idle: spinning is the default
+## An idle runtime uses a whole core by default
 
 A runtime that has nothing to do either spins or sleeps. The default, `Idle::NeverPark`, spins: it never enters the kernel to wait, and it uses a whole core for as long as `block_on` runs. That is the mode for a pinned core that does nothing else. Everything else wants `Idle::Park`, which sleeps in `epoll_wait` until a socket, a timer or a wake from another thread has work for it. `Idle::Prewake` parks until shortly before the next timer and spins from there.
 
@@ -108,18 +115,18 @@ fn main() -> std::io::Result<()> {
 
 The two halves of a split can live in two tasks, one that reads and one that writes. Dropping the write half ends the write side; the socket closes when both halves are gone.
 
-`connect` takes an address. `rt2` does not look up host names, because the system's lookup blocks the thread: do it before `block_on` with `std::net::ToSocketAddrs`, or on a thread of your own.
+`connect` takes an address. `rt2` does not look up host names, because the system's lookup blocks the thread. Do it before `block_on` with `std::net::ToSocketAddrs`, as the two sketches further down do, or on a thread of your own that sends the answer through a channel, as `examples/rt2_ws_prices.rs` does.
 
-## The share of one poll
+## 128 calls in one poll
 
 Inside one poll a task may complete 128 socket calls and sleeps. After that every stream and every sleep answers `Pending` and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio does the same with the same number.
 
-One thing follows that is easy to miss. Inside a single task, the future that is polled first can use up the whole share every time, and a sleep polled after it then never completes, even when its deadline has passed. A timeout built from a `select` must therefore poll the sleep first:
+One thing follows that is easy to miss. Inside a single task, the future that is polled first can use up the whole share every time, and a sleep polled after it then never completes, even when its deadline has passed. A deadline around a loop that reads a busy socket is such a case. A timeout built from a `select` must therefore poll the sleep first:
 
 ```rust
 use async_runtime_latency::rt2::{self, TcpStream};
 use futures_util::future::{select, Either};
-use futures_util::io::AsyncReadExt;
+use std::io::Write;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -132,17 +139,27 @@ async fn timeout<T>(d: Duration, work: impl std::future::Future<Output = T>) -> 
     }
 }
 
-async fn read_some(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut buf = vec![0; 4096];
-    match timeout(Duration::from_secs(30), stream.read(&mut buf)).await {
-        Some(n) => {
-            buf.truncate(n?);
-            Ok(buf)
-        }
-        None => Err(std::io::ErrorKind::TimedOut.into()),
-    }
+fn main() -> std::io::Result<()> {
+    // A peer that never stops sending.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        while peer.write_all(&[0; 4096]).is_ok() {}
+    });
+
+    rt2::Runtime::new().block_on(async {
+        let mut stream = TcpStream::connect(addr).await?;
+        let mut buf = vec![0; 4096];
+        let read_to_the_end = async {
+            while stream.read(&mut buf).await? > 0 {}
+            Ok::<(), std::io::Error>(())
+        };
+        let out = timeout(Duration::from_millis(50), read_to_the_end).await;
+        assert!(out.is_none(), "the deadline ended the reading");
+        Ok(())
+    })
 }
-# fn main() { let _ = read_some; }
 ```
 
 The other way out is two tasks: a heartbeat in a task of its own is queued like any other and cannot be shut out by a busy socket. Code that never awaits anything of the runtime keeps the core for as long as it runs, as on every cooperative runtime.
@@ -152,7 +169,7 @@ The other way out is two tasks: a heartbeat in a task of its own is queued like 
 `futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams.
 
 ```rust,no_run
-use async_runtime_latency::rt2::{self, TcpStream};
+use async_runtime_latency::rt2::{self, Config, Idle, TcpStream};
 use async_tungstenite::tungstenite::Message;
 use futures_rustls::pki_types::ServerName;
 use futures_rustls::rustls::{ClientConfig, RootCertStore};
@@ -168,7 +185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()));
 
-    rt2::Runtime::new().block_on(async {
+    let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
+    rt.block_on(async {
         let tcp = TcpStream::connect(addr).await?;
         tcp.set_nodelay(true)?;
         let stream = tls.connect(ServerName::try_from(host)?, tcp).await?;
@@ -191,7 +209,7 @@ The library answers pings by itself, as it does on tokio, as long as the stream 
 `hyper` has read and write traits of its own. `HyperIo` gives them to any stream with the standard ones, a TCP stream or a TLS stream on top of it. The connection is a future that does the reading and writing, so it needs a task. `examples/rt2_http_price.rs` is the complete program.
 
 ```rust,no_run
-use async_runtime_latency::rt2::{self, hyper_io::HyperIo, TcpStream};
+use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, TcpStream};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use std::net::ToSocketAddrs;
@@ -199,7 +217,8 @@ use std::net::ToSocketAddrs;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = "api.example.com";
     let addr = (host, 80).to_socket_addrs()?.next().ok_or("no address")?;
-    rt2::Runtime::new().block_on(async {
+    let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
+    rt.block_on(async {
         let stream = TcpStream::connect(addr).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(stream)).await?;
         drop(rt2::spawn(async move {
@@ -219,9 +238,11 @@ For HTTPS, put the `futures-rustls` stream of the section above inside `HyperIo:
 ## What does not run on it
 
 - `reqwest` and `tokio-tungstenite`, and every library that opens its own sockets through tokio or spawns with `tokio::spawn`. They need tokio's reactor on the thread. Use the libraries of the table.
-- Libraries that demand a `Send` stream or a `Send` future for a multi-threaded executor. Streams and tasks of `rt2` stay on their thread.
-- HTTP/2 through `hyper`, which wants an executor for `Send` futures.
+- Libraries that demand a `Send` stream or a `Send` future for a multi-threaded executor.
 - A host-name lookup inside the runtime, as said above.
+- UDP, files, signals and child processes: `rt2` has TCP sockets and timers only. Blocking calls go on a thread of your own.
+
+HTTP/2 through `hyper` was not tried. It needs an executor type that is handed to `hyper`, and none was written or tested here.
 
 ## A long run
 
