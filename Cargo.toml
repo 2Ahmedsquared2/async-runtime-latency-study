@@ -30,7 +30,7 @@ mimalloc = { version = "0.1", optional = true }
 # The standard read and write traits for rt2 streams (feature `rt2-io`). Not part of `rt2` alone.
 futures-io = { version = "0.3", optional = true }
 # hyper's own read and write traits for any stream with the standard ones (feature `rt2-hyper`).
-hyper = { version = "1", default-features = false, optional = true }
+hyper = { version = "1.5", default-features = false, optional = true }
 
 [dev-dependencies]
 # Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
@@ -42,7 +42,7 @@ futures-util = { version = "0.3", default-features = false, features = ["io"] }
 async-tungstenite = "0.35"
 tungstenite = "0.30"
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1.5", default-features = false, features = ["client", "http1"] }
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 webpki-roots = "1"

@@ -8,17 +8,17 @@ Libraries reach the sockets through the standard `futures-io` traits (`AsyncRead
 [dependencies]
 # this repository; `rt2-hyper` turns on `rt2`, `rt2-io` and the hyper adapter
 async-runtime-latency = { git = "https://github.com/2Ahmedsquared2/async-runtime-latency-study", features = ["rt2-hyper"] }
-futures-util = { version = "0.3", features = ["io", "sink"] }
+futures-util = { version = "0.3", features = ["io"] }
 async-tungstenite = "0.35"                                               # default features: no runtime
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1.5", features = ["client", "http1"] }
 http-body-util = "0.1"
 webpki-roots = "1"
 ```
 
 The runtime needs Linux: it waits with `epoll`, `eventfd` and `timerfd`. For now it lives in the crate of the latency study, so this dependency also builds the other runtimes that the study measures.
 
-Three things differ from tokio's defaults, and each has its own section below: everything stays on one thread, an idle runtime uses a whole core unless you choose `Idle::Park`, and a task that has completed 128 socket calls in one poll has to wait its turn.
+Three things need care when you come from tokio, and each has its own section below. Everything stays on one thread. An idle runtime uses a whole core unless you choose `Idle::Park`. And a task gets 128 socket calls and sleeps in one poll, as on tokio, but there is no ready-made `timeout` that is exempt from that share as tokio's is: a time limit is a `select` that you write, and it has to poll the sleep first.
 
 ## From tokio to `rt2`
 
@@ -73,7 +73,7 @@ use async_runtime_latency::rt2::{self, Config, Idle};
 
 fn main() {
     let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
-    rt.block_on(async { rt2::sleep(std::time::Duration::from_millis(1)).await });
+    rt.block_on(async { rt2::sleep(std::time::Duration::from_millis(50)).await });
     assert!(rt.parks() > 0);
 }
 ```
@@ -119,9 +119,9 @@ The two halves of a split can live in two tasks, one that reads and one that wri
 
 ## 128 calls in one poll
 
-Inside one poll a task may complete 128 socket calls and sleeps. After that every stream and every sleep answers `Pending` and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio does the same with the same number.
+Inside one poll a task may complete 128 socket calls and sleeps. After that every stream and every sleep answers `Pending` and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
-One thing follows that is easy to miss. Inside a single task, the future that is polled first can use up the whole share every time, and a sleep polled after it then never completes, even when its deadline has passed. A deadline around a loop that reads a busy socket is such a case. A timeout built from a `select` must therefore poll the sleep first:
+One thing follows that is easy to miss. Inside a single task, the future that is polled first can use up the whole share every time, and a sleep polled after it then never completes, even when its deadline has passed. A deadline around a loop that reads a busy socket is such a case. Tokio's own `timeout` escapes it: when the future inside has used up the share, it polls its sleep without the limit. `rt2` has no `timeout` of its own. A timeout built from a `select` must therefore poll the sleep first:
 
 ```rust
 use async_runtime_latency::rt2::{self, TcpStream};
@@ -172,11 +172,12 @@ The other way out is two tasks: a heartbeat in a task of its own is queued like 
 
 ```rust,no_run
 use async_runtime_latency::rt2::{self, Config, Idle, TcpStream};
+use async_tungstenite::tungstenite::protocol::WebSocketConfig;
 use async_tungstenite::tungstenite::Message;
 use futures_rustls::pki_types::ServerName;
 use futures_rustls::rustls::{ClientConfig, RootCertStore};
 use futures_rustls::TlsConnector;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
@@ -192,7 +193,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tcp = TcpStream::connect(addr).await?;
         tcp.set_nodelay(true)?;
         let stream = tls.connect(ServerName::try_from(host)?, tcp).await?;
-        let (mut ws, _response) = async_tungstenite::client_async(format!("wss://{host}/feed"), stream).await?;
+        // The library's own limits are far too wide for a price feed: see below.
+        let limits = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20)).max_write_buffer_size(1 << 20);
+        let (mut ws, _response) = async_tungstenite::client_async_with_config(format!("wss://{host}/feed"), stream, Some(limits)).await?;
         ws.send(Message::text(r#"{"op":"subscribe","channel":"ticker"}"#)).await?;
         while let Some(message) = ws.next().await {
             if let Message::Text(text) = message? {
@@ -206,13 +209,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The library answers pings by itself, as it does on tokio, as long as the stream is being read.
 
+Set the limits, as the block does. They decide how much memory a server can make your program hold, and the library's defaults are wide: one message may be 64 MiB, one frame 16 MiB, and the buffer of what is still to be written has no limit. The block allows one mebibyte for each; choose what your feed needs. A message over the limit ends the connection with an error, and you connect again. `examples/rt2_soak.rs` sets the same three limits.
+
 ## HTTP with `hyper`
 
 `hyper` has read and write traits of its own. `HyperIo` gives them to any stream with the standard ones, a TCP stream or a TLS stream on top of it. The connection is a future that does the reading and writing, so it needs a task. `examples/rt2_http_price.rs` is the complete program.
 
 ```rust,no_run
 use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, TcpStream};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use std::net::ToSocketAddrs;
 
@@ -228,18 +233,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
         let request = hyper::Request::get("/price").header(hyper::header::HOST, host).body(Empty::<Bytes>::new())?;
         let response = sender.send_request(request).await?;
-        let body = response.into_body().collect().await?.to_bytes();
+        // At most one mebibyte of body, whatever the server sends.
+        let body = Limited::new(response.into_body(), 1 << 20).collect().await.map_err(|e| e.to_string())?.to_bytes();
         println!("{}", String::from_utf8_lossy(&body));
         Ok(())
     })
 }
 ```
 
-For HTTPS, put the `futures-rustls` stream of the section above inside `HyperIo::new`. `hyper` uses the tokio crate for its channels and nothing of tokio's reactor, so no tokio runtime is started.
+For HTTPS, put the `futures-rustls` stream of the section above inside `HyperIo::new`. `hyper` uses the tokio crate for its channels and nothing of tokio's reactor, so no tokio runtime is started. The adapter needs `hyper` 1.5 or later.
+
+Bound the body, as the block does with `Limited`: `collect` alone takes whatever the server sends.
 
 ## What does not run on it
 
-- `reqwest` and `tokio-tungstenite`, and every library that opens its own sockets through tokio or spawns with `tokio::spawn`. They need tokio's reactor on the thread. Use the libraries of the table.
+- `reqwest`, and every library that opens its own sockets through tokio or spawns with `tokio::spawn`. They need tokio's reactor on the thread. `connect_async` of `tokio-tungstenite` is one of them.
+- Libraries written against tokio's own read and write traits (`tokio::io::AsyncRead` and `AsyncWrite`), for example `tokio-rustls`, and `client_async` of `tokio-tungstenite`. The `rt2` stream has the `futures-io` traits and not tokio's, so these libraries do not take it. An adapter between the two families of traits would be needed; this repository has none and none was tested. Use the libraries of the table, which are the same protocols written against `futures-io`.
 - Libraries that demand a `Send` stream or a `Send` future for a multi-threaded executor.
 - A host-name lookup inside the runtime, as said above.
 - UDP, files, signals and child processes: `rt2` has TCP sockets and timers only. Blocking calls go on a thread of your own.
@@ -250,7 +259,7 @@ HTTP/2 through `hyper` was not tried. It needs an executor type that is handed t
 
 `examples/rt2_soak.rs` keeps two public WebSocket streams and one HTTP request a minute going through the three libraries, in `Idle::Park`. A stream that fails is connected again after a wait that doubles from 1 s to 60 s, and that starts at 1 s again after a connection that gave prices for a minute. A stream that sends nothing for 30 s has failed. So has one that sends no price for 60 s: a stream that lost its subscription may still send heartbeats.
 
-It prints JSON lines. The first one names the commit, the hosts and the limits. Then one line a minute has, for each stream, `messages`, `prices`, `bytes`, `reconnects`, `longest_silence_ms` and `longest_price_silence_ms`, and for the whole program the last HTTP request, the errors by kind, the memory and the CPU time. `tests/rt2_soak_local.rs` runs the same code against servers on the same machine that cut the connection, go silent, send garbage or send heartbeats and no price.
+It prints JSON lines. The first one names the commit, the hosts and the limits. Then one line a minute has, for each stream, `messages`, `prices`, `bytes`, `reconnects`, `longest_silence_ms` and `longest_price_silence_ms`, and for the whole program the last HTTP request, the errors by kind, the memory and the CPU time. `reconnects` counts every try to connect again, the failed ones too, so one outage shows as several. `tests/rt2_soak_local.rs` runs the same code against servers on the same machine that cut the connection, go silent, send garbage or send heartbeats and no price.
 
 ```sh
 RT2_SOAK_COMMIT=$(git rev-parse HEAD) cargo run --release --features rt2-hyper --example rt2_soak
