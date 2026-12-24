@@ -521,6 +521,11 @@ impl<T> Future for JoinHandle<T> {
                 return None;
             }
             let vtable = slot.vtable.expect("live task has a vtable");
+            // A child run here counts against the share of this poll. When that is used up the child is queued, so a
+            // loop of spawn and await leaves its poll now and then.
+            if !local.io.spend() {
+                return None;
+            }
             if !local.queue.take_fresh(&mut local.slab, this.index) {
                 return None;
             }

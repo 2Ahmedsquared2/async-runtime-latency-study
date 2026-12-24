@@ -25,7 +25,8 @@ pub use timer::{sleep, sleep_until, Sleep};
 
 const MAX_RUNTIMES: usize = 256;
 const INBOX_CAP: usize = 65_536;
-/// Most tasks polled, and most timers fired, in one trip of the loop. Also the units of work after which the loop
+/// Most tasks polled, and most timers fired, in one trip of the loop; fewer tasks if they make many socket calls.
+/// Also the units of work after which the loop
 /// looks at the sockets, whatever kept it from being idle.
 const POLLS_PER_TURN: usize = 64;
 /// Most remote wakes taken from the inbox in one trip. Taking one is much cheaper than a poll: 16 count as one unit.
@@ -331,17 +332,15 @@ impl Runtime {
             while polled < POLLS_PER_TURN {
                 let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
                 poll_slot(index, runtime_id);
-                io.end_of_poll();
-                polled += 1;
+                polled += 1 + io.end_of_poll();
             }
             if with_local(|l| std::mem::take(&mut l.poll_main)) {
                 let mut cx = Context::from_waker(&main_waker);
                 let done = f.as_mut().poll(&mut cx);
-                io.end_of_poll();
+                polled += 1 + io.end_of_poll();
                 if let Poll::Ready(v) = done {
                     return v;
                 }
-                polled += 1;
             }
             // Counted before it is known whether there is more to do: a deadline that is always due or a flag that is
             // always set brings the loop round without a wait, and so without a look. A trip counts even if it did nothing.

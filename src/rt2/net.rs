@@ -259,13 +259,14 @@ impl Io {
         self.waiting.get() > 0 || self.inner.borrow().stuck > 0
     }
 
-    /// To be called when a task's poll has ended: write what its streams held back.
+    /// To be called when a task's poll has ended: write what its streams held back. Returns the units of work in what it completed: four calls are one.
     #[inline]
-    pub(crate) fn end_of_poll(&self) {
-        self.calls_left.set(CALLS_PER_POLL);
+    pub(crate) fn end_of_poll(&self) -> usize {
         if self.has_dirty.replace(false) {
             self.flush_dirty();
         }
+        let used = CALLS_PER_POLL - self.calls_left.replace(CALLS_PER_POLL);
+        usize::try_from(used / 4).expect("at most CALLS_PER_POLL")
     }
 
     fn flush_dirty(&self) {
@@ -282,13 +283,19 @@ impl Io {
     /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again
     /// behind the others.
     pub(crate) fn budget(&self, cx: &mut Context<'_>) -> bool {
-        let left = self.calls_left.get();
-        if left == 0 {
+        let some_left = self.spend();
+        if !some_left {
             cx.waker().wake_by_ref();
-            return false;
         }
-        self.calls_left.set(left - 1);
-        true
+        some_left
+    }
+
+    /// Take one from what is left of the running task's share. False: nothing is left.
+    #[inline]
+    pub(crate) fn spend(&self) -> bool {
+        let left = self.calls_left.get();
+        self.calls_left.set(left.saturating_sub(1));
+        left > 0
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -825,6 +832,9 @@ impl TcpStream {
         }
         if !self.reg.io.is_current() {
             return Poll::Ready(Err(outside()));
+        }
+        if !self.reg.io.budget(cx) {
+            return Poll::Pending;
         }
         if held + b.len() > HOLD_MAX {
             // Make room first. What is held must leave before `b`.
