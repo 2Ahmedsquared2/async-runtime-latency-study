@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::io::Read;
 use std::os::fd::{FromRawFd, IntoRawFd};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,14 +28,22 @@ impl State {
 
 /// Where the signal handler writes. A handler may do almost nothing itself, so a thread reads the other end.
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+/// The process that called `on_signals`. A forked child has the handler and the pipe too, but not the thread.
+static SIGNAL_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_signal(sig: libc::c_int) {
     let byte = sig.to_le_bytes()[0];
-    // SAFETY: `write` may be called in a handler. `errno` belongs to the code that was interrupted, so it is put back.
+    // SAFETY: all calls here may be made in a handler. `errno` belongs to the code that was interrupted, so it is put back.
     unsafe {
         let errno = errno();
         let saved = *errno;
-        libc::write(SIGNAL_PIPE.load(Ordering::Acquire), std::ptr::from_ref(&byte).cast(), 1);
+        if libc::getpid() == SIGNAL_PID.load(Ordering::Acquire) {
+            libc::write(SIGNAL_PIPE.load(Ordering::Acquire), std::ptr::from_ref(&byte).cast(), 1);
+        } else {
+            // A forked child: the signal does to it what it does without a handler, as soon as this one returns.
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
         *errno = saved;
     }
 }
@@ -53,7 +62,8 @@ impl Shutdown {
         Self::default()
     }
 
-    /// Give the signal when the process gets SIGINT (Ctrl-C) or SIGTERM. A second one ends the process at once.
+    /// Give the signal when the process gets SIGINT (Ctrl-C) or SIGTERM. A second one ends the process at once, without
+    /// the `atexit` functions of C libraries. A forked child does not share the signal: it ends by its own Ctrl-C.
     /// Works once per process; a second call is an error. It starts a thread that sleeps until a signal comes. Call it
     /// before a runtime with `pin_core` is made, or that thread is bound to the same core.
     pub fn on_signals() -> std::io::Result<Self> {
@@ -64,17 +74,29 @@ impl Shutdown {
             drop(unsafe { std::io::PipeWriter::from_raw_fd(fd) });
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "rt2: on_signals was called before"));
         }
+        // SAFETY: `getpid` has no conditions.
+        SIGNAL_PID.store(unsafe { libc::getpid() }, Ordering::Release);
         let stop = Self::new();
         let to = stop.clone();
-        std::thread::Builder::new().name("rt2-signals".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("rt2-signals".into()).spawn(move || {
             let mut sig = [0];
             if read.read_exact(&mut sig).is_ok() {
-                to.trigger();
+                // A waker of another library may panic. The second signal has to work all the same. The payload is leaked,
+                // because its `Drop` may panic too.
+                std::mem::forget(catch_unwind(AssertUnwindSafe(|| to.trigger())));
                 // The writing end is never closed.
                 let _ = read.read_exact(&mut sig);
-                std::process::exit(128 + i32::from(sig[0]));
+                // SAFETY: `_exit` has no conditions. `exit` would run the `atexit` functions, and one may take for ever.
+                unsafe { libc::_exit(128 + i32::from(sig[0])) }
             }
-        })?;
+        });
+        if let Err(e) = thread {
+            // No handler is installed yet, so nobody writes to the pipe and a later call may try again.
+            SIGNAL_PIPE.store(-1, Ordering::Release);
+            // SAFETY: as above, `fd` belongs to this call alone.
+            drop(unsafe { std::io::PipeWriter::from_raw_fd(fd) });
+            return Err(e);
+        }
         for sig in [libc::SIGINT, libc::SIGTERM] {
             // SAFETY: sigaction is a C struct for which zero is valid: no flags, an empty mask.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -88,6 +110,7 @@ impl Shutdown {
         Ok(stop)
     }
 
+    /// Give the signal. If the waker of a waiter panics, the others are woken first.
     pub fn trigger(&self) {
         // Under the lock, so that a waiter either sees the flag or is in the list.
         let woken = {
@@ -95,8 +118,19 @@ impl Shutdown {
             self.0.set.store(true, Ordering::Release);
             std::mem::take(&mut *waiting)
         };
+        let mut first_panic = None;
         for (_, w) in woken {
-            w.wake();
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.wake())) {
+                if first_panic.is_none() {
+                    first_panic = Some(p);
+                } else {
+                    // Its own `Drop` may panic again.
+                    std::mem::forget(p);
+                }
+            }
+        }
+        if let Some(p) = first_panic {
+            resume_unwind(p);
         }
     }
 
@@ -134,7 +168,9 @@ impl Future for Wait {
             if self.state.set.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            if let Some(w) = waiting.iter_mut().find(|w| w.0 == self.id) {
+            // A first poll is not in the list yet and need not look for itself.
+            let listed_before = if self.waker.is_some() { waiting.iter_mut().find(|w| w.0 == self.id) } else { None };
+            if let Some(w) = listed_before {
                 Some(std::mem::replace(&mut w.1, listed))
             } else {
                 waiting.push((self.id, listed));

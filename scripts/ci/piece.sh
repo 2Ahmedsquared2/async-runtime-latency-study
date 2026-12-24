@@ -18,7 +18,7 @@ b       |test|rt2     |the timers of rt2
 b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select and shutdown, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
-d       |test|rt2     |channel, select, timeout, shutdown and host names
+d       |test|rt2     |channel, select, timeout and shutdown
 d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders
 e       |test|rt2-net |TLS, WebSocket, HTTPS and reconnect
 f       |test|rt2-net |the example feeds on recorded data

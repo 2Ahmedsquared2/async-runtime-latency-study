@@ -100,8 +100,6 @@ pub enum Either<A, B> {
 /// Who is asked first in the next poll.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
-    /// Not polled with a share yet, and `A` goes first.
-    New,
     A,
     B,
 }
@@ -125,13 +123,12 @@ impl<A, B> Select<A, B> {
 }
 
 /// The first of two futures to be ready. `a` is asked first, so put what must not be passed over there, such as a stop
-/// signal. There is one exception: when the 128 calls of a poll were used up before `b` was asked, the next poll asks
-/// `b` first. A stop signal can then be passed over once, and the next `select` sees it.
+/// signal. There is one exception: when `a` itself used up the 128 calls of a poll and is still not ready, the next poll
+/// asks `b` first.
 ///
-/// If `a` is ready each time, a loop of `select`s can go on for long without a look at `b`. In a loop, put the one that
-/// is seldom ready first.
+/// If `a` is ready each time, a loop of `select`s never looks at `b`. In a loop, put the one that is seldom ready first.
 pub fn select<A: Future, B: Future>(a: A, b: B) -> Select<A, B> {
-    Select { a, b, turn: Turn::New }
+    Select { a, b, turn: Turn::A }
 }
 
 impl<A: Future, B: Future> Future for Select<A, B> {
@@ -158,10 +155,10 @@ impl<A: Future, B: Future> Future for Select<A, B> {
             }
         }
         *turn = match (*turn, had, left) {
-            // The second one was asked with nothing left. In a loop the share runs out between two `select`s, and the
-            // new one starts with nothing: it must not go back to `a` alone.
-            (Turn::A, true, false) | (Turn::New, _, false) => Turn::B,
-            // Something around this `select` had used up the share: nobody had a turn.
+            // `a` has used up the share, so `b` was asked with nothing left.
+            (Turn::A, true, false) => Turn::B,
+            // The share was gone before: nobody had a turn. A new `select` in a loop can start like this every time, and
+            // if it then turned to `b`, a `b` that is ready with the last call of each poll would hide `a` for good.
             (same, false, _) => same,
             _ => Turn::A,
         };

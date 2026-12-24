@@ -161,7 +161,7 @@ fn main() {
 }
 ```
 
-`select` asks its first future first, every time but one (next section). That is what you want for a stop signal. It also means that in a loop a first future that is always ready hides the second one. So put the one that is seldom ready first.
+`select` asks its first future first, as long as that one does not use up the task's share of calls ("128 calls in one poll"). That is what you want for a stop signal. It also means that in a loop a first future that is always ready hides the second one. So put the one that is seldom ready first.
 
 ## Values from another thread
 
@@ -173,7 +173,7 @@ Let the sending thread run on another core than the runtime. If the kernel stops
 
 ## Stopping a program
 
-`rt2::Shutdown` is one stop signal for the whole program. Clone it into every task, and wait for it next to the work. `Shutdown::on_signals()` gives the signal on Ctrl-C and on SIGTERM; `trigger()` gives it from code, on any thread. A second Ctrl-C ends the process at once, so a task that does not stop cannot hold you up. Call `on_signals` before you make a runtime with `pin_core`: it starts a small thread, which would otherwise be bound to the same core.
+`rt2::Shutdown` is one stop signal for the whole program. Clone it into every task, and wait for it next to the work. `Shutdown::on_signals()` gives the signal on Ctrl-C and on SIGTERM; `trigger()` gives it from code, on any thread. A second Ctrl-C ends the process at once, without `atexit` functions, so nothing that does not stop can hold you up. Make the `wait()` once, before the loop, and lend it: a new one in each round would enter the list of waiters each time. Call `on_signals` before you make a runtime with `pin_core`: it starts a small thread, which would otherwise be bound to the same core.
 
 ```rust
 use async_runtime_latency::rt2::{self, Either, Shutdown};
@@ -228,7 +228,7 @@ Inside one poll a task may complete 128 socket calls, sleeps and channel receive
 
 One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.
 
-`rt2::timeout` is not caught by this: when the future inside has used up the share, it reads the clock itself. `rt2::select`, `join` and `join_all` are not either: whoever was asked when nothing was left is asked first in the next poll. That is the one time when `select` asks its second future first.
+`rt2::timeout` is not caught by this: when the future inside has used up the share, it reads the clock itself. `rt2::select`, `join` and `join_all` are not either: when one future has used up the share and is still not ready, the one that was asked after it goes first in the next poll. That is the one time when `select` asks its second future first. If the share was gone before the `select` was polled at all, its first future stays first.
 
 A `select` of another library knows nothing of this. With `futures_util::future::select`, or `poll` calls written by hand, put the sleep first and the busy stream last.
 

@@ -46,7 +46,15 @@ struct Chan<T> {
 impl<T> Chan<T> {
     /// Drop what nobody can receive any more. Several threads may do it at the same time.
     fn clear(&self) {
-        while self.queue.pop().is_some() {}
+        /// Goes on when the `Drop` of a value panics.
+        struct Rest<'a, T>(&'a ArrayQueue<T>);
+        impl<T> Drop for Rest<'_, T> {
+            fn drop(&mut self) {
+                while self.0.pop().is_some() {}
+            }
+        }
+        let rest = Rest(&self.queue);
+        while rest.0.pop().is_some() {}
     }
 
     fn waker(&self) -> MutexGuard<'_, Option<Waker>> {
@@ -58,6 +66,8 @@ impl<T> Chan<T> {
         // Pairs with the fence in `poll_recv`: either the receiver sees the change, or this sees `waiting`.
         fence(Ordering::SeqCst);
         if self.waiting.load(Ordering::Relaxed) && self.waiting.swap(false, Ordering::AcqRel) {
+            // Cloned under the lock, because `look` counts on it staying there. Only a waker whose `clone` itself uses this
+            // channel could wait for this lock on the same thread; a waker has no reason to.
             let waker = self.waker().clone();
             if let Some(w) = waker {
                 w.wake();
@@ -180,8 +190,8 @@ impl<T> Drop for Receiver<T> {
         self.chan.closed.store(true, Ordering::Release);
         // Pairs with the fence in `notify`, which every `try_send` passes between its push and its last look at `closed`.
         fence(Ordering::SeqCst);
+        // Taken before the values go, so that it goes too if the `Drop` of a value panics.
+        let _waker = self.chan.waker().take();
         self.chan.clear();
-        let waker = self.chan.waker().take();
-        drop(waker);
     }
 }

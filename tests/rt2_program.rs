@@ -305,8 +305,43 @@ fn a_signal_triggers_the_shutdown() {
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
         let stop = Shutdown::on_signals().unwrap();
         println!("ready");
+        if std::env::var_os("RT2_SIGNAL_FORK").is_some() {
+            // SAFETY: the child calls only `pause`, which a child of a program with threads may do.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                loop {
+                    // SAFETY: `pause` has no conditions.
+                    unsafe { libc::pause() };
+                }
+            }
+            assert!(child > 0);
+            // SAFETY: `child` is a child of this process that nobody has waited for.
+            unsafe { libc::kill(child, libc::SIGINT) };
+            let (mut status, t) = (0, Instant::now());
+            // SAFETY: as above, and `status` is live.
+            while unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) } == 0 {
+                if t.elapsed() > LONG / 4 {
+                    // SAFETY: as above.
+                    unsafe { libc::kill(child, libc::SIGKILL) };
+                    panic!("the signal did not end the forked child");
+                }
+                std::thread::sleep(MS);
+            }
+            assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGINT);
+            std::thread::sleep(50 * MS);
+            println!("{}", if stop.is_triggered() { "the child's signal stopped the parent" } else { "clean end" });
+            std::process::exit(0);
+        }
         if std::env::var_os("RT2_SIGNAL_STUBBORN").is_some() {
-            // A program that sees the signal and does not end.
+            // A program that sees the signal and does not end: a waker that panics, and an `atexit` function that hangs.
+            extern "C" fn hang() {
+                std::thread::sleep(LONG);
+            }
+            // SAFETY: `hang` is a function of the right type and never unwinds.
+            assert_eq!(unsafe { libc::atexit(hang) }, 0);
+            let mut bad = stop.wait();
+            let waker = Arc::new(BadWake).into();
+            assert!(std::pin::Pin::new(&mut bad).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
             Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
             println!("stopping");
             std::thread::sleep(LONG);
@@ -339,13 +374,28 @@ fn a_signal_triggers_the_shutdown() {
         kill();
         if let Some(code) = stubborn {
             until("stopping", &mut seen);
+            let t = Instant::now();
             kill();
             assert_eq!(child.wait().unwrap().code(), Some(code), "the second signal did not end the process");
+            assert!(t.elapsed() < LONG / 2, "the second signal took {:?}", t.elapsed());
             continue;
         }
         std::io::Read::read_to_string(&mut out, &mut seen).unwrap();
         assert!(child.wait().unwrap().success() && seen.contains("clean end"), "{sig}: {seen}");
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts processes")]
+fn a_signal_to_a_forked_child_does_not_stop_the_parent() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_signal_triggers_the_shutdown", "--nocapture"])
+        .env("RT2_SIGNAL_CHILD", "1")
+        .env("RT2_SIGNAL_FORK", "1")
+        .output()
+        .unwrap();
+    let seen = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && seen.contains("clean end"), "{seen}{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// Completes sleeps for ever, so it uses up the 128 calls of every poll that it is given, as a socket that always has
@@ -446,16 +496,66 @@ fn select_reaches_its_second_future_behind_one_that_uses_up_every_share() {
             assert_eq!(select(sleep(5 * MS), busy()).await, Either::Left(()));
         })
         .await;
+        // The first one loses its turn once, because it uses up a whole share, and has to get it back.
+        within_limit("select, one share and then a sleep", async {
+            rt2::yield_now().await; // starts with a whole share
+            let first = async {
+                for _ in 0..129 {
+                    sleep(Duration::ZERO).await;
+                }
+                sleep(5 * MS).await;
+            };
+            assert_eq!(select(first, busy()).await, Either::Left(()));
+        })
+        .await;
     });
 }
 
 #[test]
-fn a_loop_of_selects_reaches_the_second_future_when_the_share_runs_out_in_a_select() {
+fn a_loop_of_selects_asks_the_first_future_first_although_the_share_runs_out_between_them() {
     on_each(|| async {
-        within_limit("loop of selects", async {
-            let mut end = sleep(5 * MS);
-            // The first is ready every time, so within a share the second is never asked.
-            while let Either::Left(()) = select(sleep(Duration::ZERO), &mut end).await {}
+        // Both are ready every time, and every 129th `select` starts with nothing left.
+        for i in 0..1_000 {
+            assert_eq!(select(sleep(Duration::ZERO), sleep(Duration::ZERO)).await, Either::Left(()), "round {i}");
+        }
+    });
+}
+
+#[test]
+fn a_loop_of_selects_reaches_its_first_future_when_every_round_ends_with_the_share() {
+    async fn calls(n: usize) {
+        for _ in 0..n {
+            sleep(Duration::ZERO).await;
+        }
+    }
+    on_each(|| async {
+        // Every new `select` starts with nothing left, and the second future is ready whenever it has a share.
+        for (inside, after) in [(128, 0), (256, 0), (1, 127), (1, 255)] {
+            within_limit("loop of selects", async move {
+                rt2::yield_now().await; // the first round starts with a whole share
+                let mut tick = sleep(MS);
+                while let Either::Right(()) = select(&mut tick, calls(inside)).await {
+                    calls(after).await;
+                }
+            })
+            .await;
+        }
+        // The same with a channel that never runs empty.
+        within_limit("loop of selects on a channel", async {
+            let (tx, mut rx) = channel(128);
+            rt2::yield_now().await;
+            let mut tick = sleep(MS);
+            loop {
+                while tx.try_send(0u8).is_ok() {}
+                let batch = async {
+                    for _ in 0..128 {
+                        rx.recv().await.unwrap();
+                    }
+                };
+                if let Either::Left(()) = select(&mut tick, batch).await {
+                    break;
+                }
+            }
         })
         .await;
     });
@@ -653,25 +753,42 @@ fn a_receiver_that_goes_away_drops_what_is_waiting_although_senders_live() {
     drop(rx);
     assert_eq!(n.load(Ordering::SeqCst), 3, "values nobody can receive stay until the last sender goes");
     assert!(matches!(tx.try_send(Count(n.clone())), Err(TrySendError::Closed(_))));
-    // A sender that is in the middle of `try_send` while the receiver goes: nothing may stay behind either.
-    for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
-        let n = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = channel(4);
-        let gate = Arc::new(std::sync::Barrier::new(2));
-        let (g, m) = (gate.clone(), n.clone());
-        let t = std::thread::spawn(move || {
-            g.wait();
-            for _ in 0..3 {
-                let _ = tx.try_send(Count(m.clone()));
+}
+
+#[test]
+fn a_value_sent_while_the_receiver_goes_away_does_not_stay_behind() {
+    // One value and one receiver that goes, started together, with delays that move the two against each other: some
+    // rounds hit the few instructions between the sender's look and its push.
+    with_timeout(if cfg!(miri) { 600 } else { 60 }, || {
+        let rounds = if cfg!(miri) { 40 } else { 100_000 };
+        let (n, go, done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let wait_for = |a: &AtomicUsize, at_least: usize| {
+            while a.load(Ordering::Acquire) < at_least {
+                std::thread::yield_now();
             }
-            tx
+        };
+        let delay = |turns: usize| (0..turns).for_each(|_| std::hint::spin_loop());
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..rounds).map(|_| channel(1)).unzip();
+        let (count, g, d) = (n.clone(), go.clone(), done.clone());
+        // The senders live until the end, so only the receiver or the sending itself can drop a value.
+        let t = std::thread::spawn(move || {
+            for (i, tx) in txs.iter().enumerate() {
+                wait_for(&g, i + 1);
+                delay(i % 32);
+                let _ = tx.try_send(Count(count.clone()));
+                d.store(i + 1, Ordering::Release);
+            }
+            txs
         });
-        gate.wait();
-        drop(rx);
-        let tx = t.join().unwrap();
-        assert_eq!(n.load(Ordering::SeqCst), 3, "a value sent while the receiver went away was kept");
-        drop(tx);
-    }
+        for (i, rx) in rxs.into_iter().enumerate() {
+            go.store(i + 1, Ordering::Release);
+            delay(i / 32 % 32);
+            drop(rx);
+            wait_for(&done, i + 1);
+            assert_eq!(n.load(Ordering::SeqCst), i + 1, "a value sent while the receiver went away was kept");
+        }
+        drop(t.join().unwrap());
+    });
 }
 
 #[test]
@@ -720,6 +837,99 @@ fn two_backoffs_do_not_wait_in_step() {
     let (x, y) = (waits(b.clone()), waits(b.clone()));
     assert_ne!(x, y, "copies of one setting come back at the same time");
     assert_ne!(x, waits(Backoff::new(100 * MS, 1_000 * MS)));
+}
+
+/// A waker of another library that panics.
+struct BadWake;
+impl std::task::Wake for BadWake {
+    fn wake(self: Arc<Self>) {
+        panic!("a waker that panics");
+    }
+}
+
+#[test]
+fn a_waker_that_panics_does_not_leave_the_other_waiters_asleep() {
+    struct Woken(AtomicUsize);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let stop = Shutdown::new();
+    let woken = Arc::new(Woken(AtomicUsize::new(0)));
+    let mut waits = Vec::new();
+    for waker in [Arc::new(BadWake).into(), woken.clone().into(), Arc::new(BadWake).into(), woken.clone().into()] {
+        let mut wait = stop.wait();
+        assert!(std::pin::Pin::new(&mut wait).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+        waits.push(wait);
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop.trigger()));
+    assert_eq!(woken.0.load(Ordering::SeqCst), 2, "a waiter behind one whose waker panics was not woken");
+    assert!(r.is_err(), "the panic was swallowed");
+}
+
+#[test]
+fn a_value_that_panics_in_its_drop_does_not_keep_the_rest_in_the_channel() {
+    struct Value(Arc<AtomicUsize>, bool);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if self.1 {
+                panic!("a value that panics");
+            }
+        }
+    }
+    let (n, task) = (Arc::new(AtomicUsize::new(0)), Arc::new(NoWake));
+    let (tx, mut rx) = channel(4);
+    let waker = task.clone().into();
+    assert!(rx.poll_recv(&mut std::task::Context::from_waker(&waker)).is_pending());
+    drop(waker);
+    for i in 0..4 {
+        assert!(tx.try_send(Value(n.clone(), i == 0)).is_ok());
+    }
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rx))).is_err());
+    assert_eq!(n.load(Ordering::SeqCst), 4, "values stay behind one that panics");
+    assert_eq!(Arc::strong_count(&task), 1, "the waker stays behind a value that panics");
+    drop(tx);
+}
+
+#[test]
+fn a_value_sent_between_the_first_look_and_the_wait_is_seen() {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    // A waker that sends when it is cloned: the receiver has found the channel empty then, and has not said that it waits.
+    static TABLE: RawWakerVTable = RawWakerVTable::new(
+        |p| {
+            // SAFETY: `p` is the `Sender` below, which outlives every clone in the test.
+            unsafe { &*p.cast::<rt2::Sender<u8>>() }.try_send(7).unwrap();
+            RawWaker::new(p, &TABLE)
+        },
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    let (tx, mut rx) = channel::<u8>(4);
+    // SAFETY: the table's functions keep the contract of `RawWaker`: nothing is owned, so there is nothing to free.
+    let waker = std::mem::ManuallyDrop::new(unsafe { Waker::from_raw(RawWaker::new(std::ptr::from_ref(&tx).cast(), &TABLE)) });
+    assert_eq!(rx.poll_recv(&mut std::task::Context::from_waker(&waker)), Poll::Ready(Some(7)));
+}
+
+#[test]
+fn a_close_while_the_receiver_begins_to_wait_is_seen() {
+    on_each(|| async {
+        for _ in 0..if cfg!(miri) { 30 } else { 2_000 } {
+            let (tx, mut rx) = channel::<u8>(1);
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let g = gate.clone();
+            let t = std::thread::spawn(move || {
+                g.wait();
+                drop(tx);
+            });
+            gate.wait();
+            // Nothing else polls this task again by chance.
+            within_limit("close", async move { assert_eq!(rx.recv().await, None) }).await;
+            t.join().unwrap();
+        }
+    });
 }
 
 struct NoWake;
