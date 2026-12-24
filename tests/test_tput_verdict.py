@@ -156,6 +156,14 @@ def rewrite(tmp_path, name, change, src="t1_host0.jsonl"):
     return str(p)
 
 
+def trials_of(tmp_path, path):
+    """A trials file that says what the records of a host file say, for tests that change their settings."""
+    rows = {r["trial"].replace("-aa", "-twin"): r for r in map(json.loads, open(path))}
+    p = tmp_path / "own.trials"
+    p.write_text("".join(f"{t}|b|{r['runtime']}|ARL_KNOBS={json.dumps(r['knobs'])}\n" for t, r in rows.items()))
+    return "--trials", str(p)
+
+
 def pair_line(text, a, b):
     """The line of that pair in the both-hosts table, which is printed last."""
     return [ln for ln in text.splitlines() if f"| {a} over {b} |" in ln][-1]
@@ -489,8 +497,9 @@ def test_trials_all_short_by_the_same_number_are_named(tmp_path):
 
 def test_the_expected_trials_come_from_the_registered_files(tmp_path):
     trials = os.path.join(ROOT, "configs", "throughput", "t1.trials")
-    default = subprocess.run([sys.executable, SCRIPT, fixture("t1_host0.jsonl")], capture_output=True, text=True, cwd=str(tmp_path)).stdout
-    assert default == run(fixture("t1_host0.jsonl"), "--trials", trials).stdout
+    h = rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs=settings("t1").get(r["trial"], {})))
+    default = subprocess.run([sys.executable, SCRIPT, h], capture_output=True, text=True, cwd=str(tmp_path)).stdout
+    assert default == run(h, "--trials", trials).stdout
     assert "monoio-base 0, monoio-twin 0, monoio-final 0" in default and "mini-knob 0" in default and "Floor used: none" in default, default
     assert "Missing runs" not in run(fixture("t0.jsonl"), "--t0").stdout
     o = run(without(tmp_path, "compio-base", "compio-aa", src="t0.jsonl"), "--t0").stdout
@@ -558,10 +567,12 @@ def test_a_pair_with_tcp_nodelay_off_on_one_side_says_so(tmp_path):
     def off(*trials):
         return lambda r: r.update(knobs={"pin_core": 3, "nodelay": r["trial"] not in trials}) if r["trial"].endswith("-final") else None
     note = "TCP_NODELAY is off in smol-final only, see its latency curve"
-    o = run(*(rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1))).stdout
+    hosts = [rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1)]
+    o = run(*hosts, *trials_of(tmp_path, hosts[0])).stdout
     pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
     assert len(pairs) > 6 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
-    both = run(rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))).stdout
+    b = rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))
+    both = run(b, *trials_of(tmp_path, b)).stdout
     assert "TCP_NODELAY" not in pair_line(both, "tokio-final", "smol-final"), both
     assert "TCP_NODELAY" not in run(fixture("t1_host0.jsonl")).stdout
 
@@ -610,7 +621,8 @@ def test_the_notes_of_a14_stand_beside_the_numbers(tmp_path):
         assert server in o and rate in o and lag in o, o
     o = cal(cal_file(tmp_path))
     assert server in o and rate in o and "may be a slow server" in o, o
-    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs={"nodelay": r["trial"] != "smol-final"}))).stdout
+    h = rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs={"nodelay": r["trial"] != "smol-final"}))
+    o = run(h, *trials_of(tmp_path, h)).stdout
     assert "TCP_NODELAY is off in smol-final: with an open loop" in o and "a gain of the setup, not of the runtime" in o, o
 
 
@@ -766,8 +778,9 @@ def test_a_step_that_timed_out_has_no_blocked_time(tmp_path):
     # Null only where the step timed out, and T1 and T0 read such a file too.
     o = run(cal_file(tmp_path, last(None, 900)), "--cal")
     assert o.returncode == 1 and "blocked_ms is null" in o.stderr, o.stderr
-    for mode in ([], ["--t0"]):
-        assert run(cal_file(tmp_path, last(None, 0)), *mode).returncode == 0
+    c = cal_file(tmp_path, last(None, 0))
+    for mode in (trials_of(tmp_path, c), ["--t0"]):
+        assert run(c, *mode).returncode == 0
 
 
 # A step the server could not follow (A18): every condition holds. The figures are close to those of a calibration step.
