@@ -6,13 +6,13 @@
 
 use async_runtime_latency::rt2::{self, Config, Idle, ReadHalf, Runtime, TcpStream, WriteHalf};
 use futures_util::io::{copy, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::task::{Context, Poll};
+use std::sync::{mpsc, Arc};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -555,6 +555,61 @@ fn halves_of_two_streams_do_not_reunite_and_come_back() {
         }
         peer_a.join().unwrap();
         peer_b.join().unwrap();
+    });
+}
+
+thread_local! {
+    /// The write half that [`DropsTheWriteHalf`] owns. A waker must be `Send`, and a half is not.
+    static OWNED: RefCell<Option<WriteHalf>> = const { RefCell::new(None) };
+}
+
+struct DropsTheWriteHalf;
+
+impl Wake for DropsTheWriteHalf {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        drop(OWNED.take());
+    }
+}
+
+#[test]
+fn a_waker_may_drop_the_write_half_during_a_read() {
+    in_every_mode(5, || async {
+        let (s, peer) = connect(|mut p| {
+            p.write_all(&[1; 200]).unwrap();
+            read_all(&p)
+        })
+        .await;
+        let (mut r, w) = s.split();
+        rt2::sleep(Duration::from_millis(20)).await; // all 200 bytes are in the socket by now
+        OWNED.set(Some(w));
+        let waker = Waker::from(Arc::new(DropsTheWriteHalf));
+        // The share ends after 128 reads of one poll. The next one wakes its waker while the stream is borrowed.
+        let reads = poll_fn(|_| {
+            let mut cx = Context::from_waker(&waker);
+            let mut n = 0;
+            while let Poll::Ready(r) = Pin::new(&mut r).poll_read(&mut cx, &mut [0u8; 1]) {
+                assert_eq!(r.unwrap(), 1);
+                n += 1;
+            }
+            Poll::Ready(n)
+        })
+        .await;
+        assert!(reads <= 128, "{reads} reads in one poll");
+        assert!(OWNED.with_borrow(Option::is_none), "the waker ran");
+        let mut rest = Vec::new();
+        rt2::yield_now().await;
+        while rest.len() < 200 - reads {
+            let mut b = [0u8; 64];
+            let n = r.read(&mut b).await.unwrap();
+            assert!(n > 0, "the stream is still open");
+            rest.extend_from_slice(&b[..n]);
+        }
+        drop(r);
+        assert!(peer.join().unwrap().is_empty(), "the socket closes with the last half");
     });
 }
 
