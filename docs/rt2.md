@@ -50,6 +50,10 @@ The ready queue is an intrusive FIFO of slot indices. The `next` link lives in t
 
 The task that `spawn` just added is remembered as `fresh`. If its spawner awaits the handle before anything else is queued, the child runs right there, inside `JoinHandle::poll`, instead of going through the queue. It keeps its place in the order otherwise. A child runs there only while its chain is less than 64 deep and less than 64 KB of stack is in use since `block_on`; otherwise it is queued. So recursion does not use up the stack, however much each level puts on it. Each such child also counts against the 128 calls of its spawner's poll, so a loop of spawn and await cannot hold the core.
 
+The stack in use is read from the address of a local variable. That is the thread's stack in every ordinary build. AddressSanitizer by default moves such variables to a "fake stack" of its own (`detect_stack_use_after_return`), where the address says nothing about depth: measured on this code, the address moved on with every await while the stack pointer stayed where it was, and the 64 KB rule sent most children through the queue. That is still correct, but it is not the path an ordinary build takes, and there only the 64 levels bound the recursion. So a sanitizer run of `rt2` sets `detect_stack_use_after_return=0`, as in the command below. Miri gives every local its own address too, and the stack rule is off there.
+
+For measurements the shortcut is another path than the one `spawn` took before it. Registration A22, point 9, says so: no `spawn` sample of an earlier `rt2` is used or pooled with one of this.
+
 ## Wakers
 
 A waker carries `(runtime id, generation, slot index)` packed into the `RawWaker` data word: index in the low 32 bits, generation in the next 24, runtime id in the top 8. Clone copies that word. Drop is a no-op. There is no `Arc` and no refcount.
@@ -134,6 +138,6 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 ## Checks that are not in `local-checks.sh`
 
 - The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
-- The sockets and the timers under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 cargo +nightly test --features rt2 --target <host triple> --test rt2_net --test rt2_timer`. Leak detection is off because some tests keep sockets on purpose.
+- The core, the sockets, the timers and `spawn` under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo +nightly test --features rt2 --target <host triple> --lib --test rt2_net --test rt2_timer --test rt2_spawn`. Leak detection is off because some tests keep sockets on purpose. The fake stack is off because of the stack rule above: with it on, `spawn_then_await_does_not_leave_the_main_poll` counts 856 polls where 8 are allowed, with no memory error.
 
 A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first. A task that panicked is never polled again, and awaiting its handle panics too, so nobody waits for it without end.
