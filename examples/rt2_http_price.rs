@@ -22,6 +22,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 pub type BoxError = Box<dyn std::error::Error>;
 
@@ -44,14 +45,13 @@ async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread, and this
-/// task looks now and then whether it is done.
+/// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread. That one
+/// sends the result through a channel of tokio, which wakes this task and needs no tokio runtime.
 async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
-    let thread = std::thread::spawn(move || (host, port).to_socket_addrs());
-    while !thread.is_finished() {
-        rt2::sleep(Duration::from_millis(2)).await;
-    }
-    let found: Vec<SocketAddr> = thread.join().expect("the lookup does not panic")?.collect();
+    let (done, found) = oneshot::channel();
+    let work = move || done.send((host, port).to_socket_addrs().map(|all| all.collect::<Vec<_>>()));
+    std::thread::spawn(work);
+    let found = found.await.map_err(|_| io::Error::other("the lookup thread ended with no result"))??;
     // There is no second try with the next address here, and IPv4 works from more places.
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }

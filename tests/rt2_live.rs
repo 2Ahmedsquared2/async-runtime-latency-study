@@ -70,6 +70,16 @@ fn the_soak_reports_messages_from_both_streams() {
 }
 
 #[test]
+fn the_soak_gives_up_on_a_body_without_end() {
+    use async_runtime_latency::rt2::Runtime;
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    let read = |len| Runtime::new().block_on(soak::read_body(Full::new(Bytes::from(vec![b'x'; len]))));
+    assert_eq!(read(1 << 20).unwrap().len(), 1 << 20);
+    assert_eq!(read((1 << 20) + 1).unwrap_err(), "http, body over 1 MB");
+}
+
+#[test]
 fn the_soak_writes_utc_dates() {
     for (secs, text) in [
         (0, "1970-01-01T00:00:00Z"),

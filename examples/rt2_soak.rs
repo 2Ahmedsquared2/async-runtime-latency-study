@@ -22,8 +22,8 @@ use futures_rustls::rustls::{ClientConfig, RootCertStore};
 use futures_rustls::TlsConnector;
 use futures_util::future::{select, Either};
 use futures_util::StreamExt;
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
+use hyper::body::{Body, Bytes};
 use hyper::header::{HOST, USER_AGENT};
 use hyper::Request;
 use serde_json::{json, Map, Value};
@@ -36,6 +36,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
 
 struct Feed {
     name: &'static str,
@@ -61,6 +62,7 @@ const FEEDS: [Feed; 2] = [
 const HTTP_HOST: &str = "api.kraken.com";
 const HTTP_PATH: &str = "/0/public/Ticker?pair=XBTUSD";
 const HTTP_EVERY: Duration = Duration::from_secs(60);
+const LONGEST_BODY: usize = 1 << 20;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
 /// A stream that sends nothing for this long is broken, whatever TCP thinks of it.
@@ -123,14 +125,13 @@ async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread, and this
-/// task looks now and then whether it is done.
+/// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread. That one
+/// sends the result through a channel of tokio, which wakes this task and needs no tokio runtime.
 async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
-    let thread = std::thread::Builder::new().spawn(move || (host, port).to_socket_addrs())?;
-    while !thread.is_finished() {
-        rt2::sleep(Duration::from_millis(2)).await;
-    }
-    let found: Vec<SocketAddr> = thread.join().map_err(|_| io::Error::other("the lookup panicked"))??.collect();
+    let (done, found) = oneshot::channel();
+    let work = move || done.send((host, port).to_socket_addrs().map(|all| all.collect::<Vec<_>>()));
+    std::thread::Builder::new().spawn(work)?;
+    let found = found.await.map_err(|_| io::Error::other("the lookup thread ended with no result"))??;
     // The next try may get another address. IPv4 works from more places.
     found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| ErrorKind::NotFound.into())
 }
@@ -192,6 +193,19 @@ async fn keep_feed(i: usize, tls: TlsConnector, stats: Rc<RefCell<Stats>>) {
     }
 }
 
+/// The whole body, if it is not too long: a server that never stops sending must not fill the memory.
+pub async fn read_body<B>(body: B) -> Result<Bytes, Kind>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, LONGEST_BODY).collect().await {
+        Ok(body) => Ok(body.to_bytes()),
+        Err(e) if e.is::<LengthLimitError>() => Err("http, body over 1 MB".into()),
+        Err(e) => Err(format!("http, {e}")),
+    }
+}
+
 /// One request on a connection of its own. Returns the status and the last price.
 async fn http_price(tls: &TlsConnector) -> Result<(u16, String), Kind> {
     let http = |e: hyper::Error| format!("http, {e}");
@@ -204,7 +218,7 @@ async fn http_price(tls: &TlsConnector) -> Result<(u16, String), Kind> {
     let request = Request::get(HTTP_PATH).header(HOST, HTTP_HOST).header(USER_AGENT, "rt2-example").body(Empty::<Bytes>::new());
     let response = sender.send_request(request.map_err(|_| "request")?).await.map_err(http)?;
     let status = response.status().as_u16();
-    let body = response.into_body().collect().await.map_err(http)?.to_bytes();
+    let body = read_body(response.into_body()).await?;
     let answer: Value = serde_json::from_slice(&body).map_err(|_| format!("status {status}, not JSON"))?;
     let ticker = answer["result"].as_object().and_then(|r| r.values().next());
     let last = ticker.and_then(|t| t["c"][0].as_str()).ok_or_else(|| format!("status {status}, no price"))?;
@@ -244,13 +258,10 @@ pub fn rfc3339(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", secs / 3_600, secs / 60 % 60, secs % 60)
 }
 
-/// Resident memory in KB: the second number of `statm`, in pages.
+/// Resident memory in KB, as the kernel says it: `VmRSS:     5660 kB`.
 fn resident_kb() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split(' ').nth(1)?.parse().ok()?;
-    // SAFETY: `sysconf` takes no pointer.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    Some(pages * u64::try_from(page).ok()? / 1024)
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?.trim().strip_suffix(" kB")?.parse().ok()
 }
 
 /// Runs for `run_for`, or for ever if it is zero, and writes the lines to `out`. An error means that it could not start.
