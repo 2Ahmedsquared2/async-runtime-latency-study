@@ -1,5 +1,7 @@
 # `mini`: our own minimal async runtime, one design choice per step (LOCAL)
 
+The runtime of the article's "My Runtime" section is `rt2` (`docs/rt2.md`), not this one. `mini` is the earlier one.
+
 All numbers here are **LOCAL**: a 2-vCPU Reason cloud VM (x86_64 Intel Xeon), not AWS, no AWS spend.
 They show direction and size of effects on this host; they are not the study's final numbers.
 
@@ -57,9 +59,10 @@ n = 5 runs per cell, so CIs are wide at p99.9.
 
 ## `mini-knob`: each mechanism as its own switch
 
-Status: **not yet measured.** Everything above is LOCAL and was measured before these switches existed. The registration for
-the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and no
-measured `mini-knob` run exists yet. The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
+Status: **measured in one throughput test; no round of A8 is reported here.** Everything above is LOCAL and was measured before these switches existed. The registration for
+the rounds that will use them, **amendment A8, is approved by Ahmed** (2026-12-18 in chat, confirmed again 2026-12-19), and this
+page reports no round under it. `mini-knob` ran with its defaults in the first throughput test (T1, runs art2-rtput-1798021656-24936 and
+art2-rtput-1798021665-25084; the reports are on the branch `results-article-data`). The smoke runs (0.1 s warmup, 0.2 s measure) only check that every switch runs, so nothing in this section is a result.
 
 Bench of this branch (run art2-r2-1797665980-93750, 10 reps per arm, spawn band ±2%): the default build equals main within noise
 at all four loads on every workload, so `mini` and every other runtime measure as before. The feature build's `mini-knob {}` is 4-6%
