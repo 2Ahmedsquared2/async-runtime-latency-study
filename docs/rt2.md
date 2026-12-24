@@ -120,6 +120,20 @@ With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncR
 - **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, and the socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
 - **Share**: calls through the traits count toward the 128 calls of a poll like all others. After that a call returns `Pending` and the task is queued again, also if there is more to read.
 
+## Libraries
+
+Three ordinary libraries were run on these sockets as published, with no change to them:
+
+| Library | For | Feature here | Tests |
+|---|---|---|---|
+| `async-tungstenite` | WebSocket | `rt2-io` | `tests/rt2_ws_lib.rs` |
+| `futures-rustls` | TLS, under either of the others | `rt2-io` | both files |
+| `hyper`, HTTP/1.1 client | HTTP | `rt2-hyper` | `tests/rt2_http_lib.rs` |
+
+`hyper` has read and write traits of its own. `rt2::hyper_io::HyperIo` gives them to any stream with the standard ones. A read goes to a buffer of 16 KB first and is copied from there, so the adapter has no `unsafe`. The feature `rt2-hyper` turns on `rt2-io` and `rt2`. WebSocket and TLS libraries are dev-dependencies only: a program brings its own.
+
+The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
+
 ## `spawn` and `block_on`
 
 `spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output, and runs the child on the spot if it is still `fresh`. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes.

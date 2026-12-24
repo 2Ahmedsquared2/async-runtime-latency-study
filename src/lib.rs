@@ -23,6 +23,12 @@ pub mod uring_fixed;
 pub mod w2;
 pub mod workloads;
 
+/// Compiles the Rust blocks of the guide, and runs those that are not `no_run`:
+/// `cargo test --doc --features rt2-hyper`.
+#[cfg(all(doctest, feature = "rt2-hyper"))]
+#[doc = include_str!("../docs/rt2-guide.md")]
+mod rt2_guide {}
+
 use hdrhistogram::Histogram;
 use serde::Serialize;
 
