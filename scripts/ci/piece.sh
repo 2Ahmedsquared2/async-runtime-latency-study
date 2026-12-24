@@ -3,7 +3,7 @@
 #   piece.sh <piece>          run it
 #   piece.sh --list           every piece, one per line
 #   piece.sh --show <piece>   print its commands on this commit, run nothing
-#   piece.sh --table          the files the pieces need: piece, need or later, path, what a later one arrives with, its own feature
+#   piece.sh --table          the files the pieces need: piece, need or later, path, what a later one arrives with or -, its own feature
 set -euo pipefail
 unset CDPATH
 cd "$(dirname "$0")/../.."
@@ -143,7 +143,7 @@ die() { echo "piece $piece: $*" >&2; exit 1; }
 show=""
 case "${1-}" in
   --list) pieces; exit 0 ;;
-  --table) while read -r a b c d _; do [ -z "$a" ] || echo "$a $b $c $d $(with "$a" "$c")"; done <<<"$TABLE"; exit 0 ;;
+  --table) while read -r a b c d _; do [ -z "$a" ] || echo "$a $b $c ${d:--} $(with "$a" "$c")"; done <<<"$TABLE"; exit 0 ;;
   --show) show=1; shift ;;
 esac
 piece="${1-}"
@@ -259,8 +259,9 @@ piece_lint() {
   run cargo clippy --release --all-targets --locked -- -D warnings
   for f in rt2 mini-knob,rt2; do run cargo clippy --release --all-targets --locked --features "$f" -- -D warnings; done
   while read -r _ _ path _; do
+    case "$path" in feature:rt2|feature:mini-knob) continue ;; esac # above
     if present "$path"; then run cargo clippy --release --all-targets --locked --features "${path#feature:}" -- -D warnings; fi
-  done < <(rows lint | awk '$2 == "later"')
+  done < <(rows lint)
 }
 
 timing_list() { sed -E 's/#.*//' scripts/ci/timing-tests.txt | awk 'NF'; } # <target> <test>
