@@ -133,12 +133,15 @@ It writes nothing, and it prints the names of the files that it checked. `--chec
 was refused for 20 characters in a histogram that have the shape of an AWS key. So in a file named `host-<i>.jsonl`, the fields `histogram` and `uncorrected_histogram` of a point (`points[]`) are read
 as histograms and not as text. The rule for keys is not changed, and it holds everywhere else.
 
-- The text has to be exactly what the harness writes: strict base64, the one header that `hist()` in `src/workloads.rs` gives, the right length, counts within the range, and nothing behind them. The
+- The text has to be exactly what the harness writes: strict base64, the one header that `hist()` in `src/workloads.rs` gives, the right length, counts only from 1 ns to 60 s, which is all that
+  `record_ns()` keeps, and nothing behind them. The
   counts are written again, and that has to give the same text.
 - It has to fit its record: p50, p75, p99 and p99.9, or the uncorrected p99, are those of the histogram, and it holds no more echoes than the step had, where the record has that number.
 - A file with a histogram that fails any of this is refused. An empty field, as a step that timed out has, passes.
 - Its decoded bytes are searched for the private values, the bucket name and every pattern but five: IP addresses (v4 and v6), email addresses, `user@host` and bare 12-digit numbers. Those are so short
   that counts give them by chance (`b@d` is 49, 32 and 50 echoes); every T1 host file has some.
+- Its base64 text is still searched for the bucket name and for each private value of 8 or more letters and digits. **What is not looked for in that text:** a shorter private value, and the patterns, an
+  AWS key among them. Both stand there by chance. So a person who builds a histogram on purpose can spell one of these in its letters, and the check does not see it. The harness cannot: it writes counts.
 - The same text in another field, or once more in the line, is read as text like the rest.
 
 It takes about a minute for a host file of T1.

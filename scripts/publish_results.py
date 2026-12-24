@@ -50,6 +50,7 @@ MOST_FINDINGS = 40
 NO_REPLY = "@users.noreply.github.com"
 GROWING = ("index.csv", "status.txt")   # the runner adds lines to them, so the next phase has the earlier lines and then its own
 SHORTEST = 4   # characters of a private value; a shorter one is in every histogram
+LONG = 8   # letters and digits from which on a value does not stand in base64 by chance
 
 
 class Refused(Exception):
@@ -121,6 +122,9 @@ def bare(text: str) -> str:
     return re.sub("[-:]", "", text.lower())
 
 
+LONG_VALUES: set[str] = set()   # the kinds of the values that are long enough to be looked for in the text of a histogram too
+
+
 def value_rule(kind: str, value: str) -> tuple[str, Callable[[str], bool]]:
     """Finds the value in any letter case, with or without hyphens and colons, reversed, in hex, URL-encoded and in base64."""
     spellings = {form for v in (value, re.sub("[-:]", "", value)) for form in (v, v.lower(), v.upper())}
@@ -131,6 +135,8 @@ def value_rule(kind: str, value: str) -> tuple[str, Callable[[str], bool]]:
         for before in range(3):   # bytes in front of the value in its group of three: they change the first characters, what follows changes the last
             whole = base64.b64encode(bytes(before) + data)[(0, 2, 3)[before]:(before + len(data)) * 8 // 6].decode()
             encoded |= {whole, whole.replace("+", "-").replace("/", "_")}
+    if len(re.sub(r"[\W_]", "", value)) >= LONG:
+        LONG_VALUES.add(kind)
     return kind, lambda text: any(p in bare(text) for p in plain) or any(e in text for e in encoded)
 
 
@@ -180,7 +186,7 @@ def shown(name: str, rules: list[tuple[str, Callable[[str], bool]]]) -> str:
 
 # What an SVG can hold that no rule reads: a picture or a file inside it, a page of HTML, or text put together from pieces.
 SVG_TAGS = re.compile(r"<\s*([\w.-]+:)?(image|feimage|foreignobject)(?![\w.-])|<!ENTITY", re.IGNORECASE)
-SVG_DATA = re.compile(r"data:[a-z0-9.+-]+/|;base64,", re.IGNORECASE)
+SVG_DATA = re.compile(r"data:[a-z0-9.+-]+/[a-z0-9.+-]+[;,]|;base64,", re.IGNORECASE)
 
 
 def svg_hides(text: str) -> bool:
@@ -193,7 +199,8 @@ HOST_FILE = re.compile(r"(.*/)?host-\d+\.jsonl", re.ASCII | re.DOTALL)
 HISTOGRAMS = {"histogram": {"p50": .5, "p75": .75, "p99": .99}, "uncorrected_histogram": {"uncorrected_p99": .99}}   # and the figures that the record has from each
 HIST_COOKIE = 0x1c849313   # HdrHistogram V2
 HIST_HEAD = struct.pack(">IIQQd", 0, 3, 1, 60 * 10 ** 9, 1.0)   # hist() in src/workloads.rs: no offset, 3 digits, 1 ns to 60 s, and a ratio of 1
-HIST_SUB, HIST_PLACES = 2048, 27 * 1024   # places in the first bucket, and in all of them, for that range
+HIST_SUB = 2048   # places in the first bucket; each later one adds half as many
+HIST_PLACES = range(1, 25 * 1024 + (60 * 10 ** 9 >> 25) + 1)   # the place of 1 ns to the one of 60 s: record_ns() in src/workloads.rs keeps no other
 HIST_MOST = 1 << 40   # echoes; a step has under 10 million
 # Shapes of a few characters, which the counts of a histogram have by chance: "b@d" is 49, 32 and 50 echoes. They are not looked for in its bytes.
 IN_COUNTS = ("host address", "IPv6 address", "email address", "user and host name", "12-digit number")
@@ -229,10 +236,10 @@ def histogram(text: object) -> tuple[bytes, dict[int, int]] | None:
                 break
         n = -(n + 1) // 2 if n & 1 else n // 2   # below 0: that many places with no count
         if n > 0:
+            if place not in HIST_PLACES or n > HIST_MOST:
+                return None
             counts[place] = n
         place += -n if n < 0 else 1
-        if place > HIST_PLACES or n > HIST_MOST:
-            return None
     again, last = bytearray(start), -1
     for place, n in counts.items():
         if gap := place - last - 1:
@@ -285,6 +292,7 @@ def without_histograms(line: str, rules: list[tuple[str, Callable[[str], bool]]]
                 continue
             seen = f"{read[0].decode('latin-1')}\n{read[0].decode('utf-8', 'replace')}"
             wrong |= dict.fromkeys(f"{kind} in the bytes of a histogram" for kind in kinds(seen, [rule for rule in rules if rule[0] not in IN_COUNTS]))
+            wrong |= dict.fromkeys(kind for kind, hit in rules if kind in LONG_VALUES and hit(text))   # spelled in the letters of the base64
             good[text] += 1
     for text, times in good.items():
         if line.count(f'"{text}"') == times:
@@ -463,7 +471,7 @@ class Run:
         gone_phases = "".join(f"- Phase left out: {phase} ({n} files). {last} has each of them: byte for byte, or, for index.csv and status.txt, as its first lines\n"
                               for phase, last, n in self.repeated)
         rows = "The last phase repeats the rows of the one before it." if not self.repeated else "Only the last phase of each host is here, since it repeats the earlier one."
-        made = "`report/` was made from them by `scripts/round2_all.sh`.\n"
+        made = f"`report/` was made from them by `scripts/{'screening_next_score.py' if self.round == 'screening-next' else 'round2_all.sh'}`.\n"
         if any(f.startswith("report-aa/") for f in self.files):
             made += "`report-aa/` was made in the same way, with the A/A contrasts of `configs/comparison/aa.trials`.\n"
         if self.repeated:
