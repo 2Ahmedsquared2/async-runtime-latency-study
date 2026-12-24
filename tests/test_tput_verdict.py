@@ -1334,3 +1334,15 @@ def test_rt2_makes_no_claim_without_a_twin_or_with_a_base_missing(tmp_path):
         hosts = [nagle_file(tmp_path, f"h{h}-{gone}.jsonl", f, change=change) for h in (0, 1)]
         o = run(*hosts, "--rt2").stdout
         assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), gone
+
+
+def test_rt2_with_half_of_the_registered_runs_has_no_win(tmp_path):
+    """All trials alike stop after 10 runs, as on a host that was cut off, so no trial is shorter than another one."""
+    halves = []
+    for h in (0, 1):
+        lines = open(rt2_file(tmp_path, f"h{h}.jsonl", {"rt2-base": 1.3, "rt2-twin": 1.3})).read().splitlines(keepends=True)
+        p = tmp_path / f"half{h}.jsonl"
+        p.write_text("".join(ln for i, ln in enumerate(lines) if i % 20 < 10))
+        halves.append(str(p))
+    o = run(*halves, "--rt2").stdout
+    assert "Missing runs (20 expected a trial): tokio-base 10, " in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
