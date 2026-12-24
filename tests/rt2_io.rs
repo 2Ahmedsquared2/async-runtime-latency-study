@@ -590,6 +590,37 @@ fn a_socket_that_always_has_room_lets_other_tasks_run() {
 }
 
 #[test]
+fn one_poll_completes_128_writes_and_the_next_poll_128_more() {
+    for vectored in [false, true] {
+        in_every_mode(5, move || async move {
+            let (s, peer) = connect(|p| read_all(&p)).await;
+            let mut s = traits_only(s);
+            rt2::yield_now().await; // connecting used a part of this poll's share
+            let mut shares = Vec::new();
+            // Returns `Pending` only after a write did, so it is the write that has the task polled again.
+            poll_fn(|cx| {
+                let mut n = 0;
+                loop {
+                    let s = Pin::new(&mut s);
+                    let r = if vectored { s.poll_write_vectored(cx, &[IoSlice::new(b"x")]) } else { s.poll_write(cx, b"x") };
+                    match r {
+                        Poll::Ready(r) => assert_eq!(r.unwrap(), 1),
+                        Poll::Pending => break,
+                    }
+                    n += 1;
+                }
+                shares.push(n);
+                if shares.len() < 3 { Poll::Pending } else { Poll::Ready(()) }
+            })
+            .await;
+            assert_eq!(shares, [128; 3], "writes in each poll, vectored: {vectored}");
+            s.close().await.unwrap();
+            assert_eq!(peer.join().unwrap(), [b'x'; 3 * 128]);
+        });
+    }
+}
+
+#[test]
 fn the_halves_carry_a_megabyte_each_way_at_the_same_time() {
     in_every_mode(20, || async {
         const N: usize = 1 << 20;
