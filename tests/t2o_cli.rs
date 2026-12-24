@@ -65,6 +65,23 @@ fn a_trial_with_other_socket_options_is_refused() {
     }
 }
 
+/// A setting that this workload would not use, or that only one runtime has, must not end up in a record.
+#[test]
+fn a_trial_with_other_buffers_or_busy_polling_is_refused() {
+    for (rt, env) in [
+        ("smol", ("ARL_SMOL_RCVBUF", "65536")),
+        ("smol", ("ARL_SMOL_SNDBUF", "65536")),
+        ("smol", ("ARL_SMOL_BUSY_POLL_US", "50")),
+        ("smol", ("ARL_SMOL_QUICKACK", "1")),
+        ("busypoll", ("ARL_KNOBS", r#"{"busy_poll_us":50}"#)),
+    ] {
+        let (o, j) = run(rt, "t2o-steady", &[env]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{rt} {env:?}: {err}");
+        assert!(j.is_none() && err.contains("the same socket options"), "{rt} {env:?}: {err}");
+    }
+}
+
 /// The options of every TCP socket of a run that is under way, read from the sockets themselves. None: this runtime does not run here.
 fn socket_options(rt: &str, knobs: &str) -> Option<Vec<Vec<(&'static str, i32)>>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

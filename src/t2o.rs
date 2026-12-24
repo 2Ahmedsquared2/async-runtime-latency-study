@@ -207,11 +207,18 @@ fn exchange_cpu() -> Result<Option<usize>, String> {
     }
 }
 
-/// Every runtime gets the same socket options here, so a trial that turns `TCP_NODELAY` off is refused.
-fn refuse_nagle() -> Result<(), String> {
+/// Every runtime gets the same socket options here, so a trial that asks for others is refused.
+fn refuse_socket_options() -> Result<(), String> {
     let knobs = std::env::var("ARL_KNOBS").ok().and_then(|k| serde_json::from_str::<serde_json::Value>(&k).ok());
-    let off = knobs.is_some_and(|k| k["nodelay"] == false) || std::env::var("ARL_SMOL_NODELAY").is_ok_and(|v| v == "0");
-    if off { Err("nodelay=false is not a setting of the tick-to-order workloads: TCP_NODELAY is on for every runtime".into()) } else { Ok(()) }
+    let off = knobs.as_ref().is_some_and(|k| k["nodelay"] == false) || std::env::var("ARL_SMOL_NODELAY").is_ok_and(|v| v == "0");
+    if off {
+        return Err("nodelay=false is not a setting of the tick-to-order workloads: TCP_NODELAY is on for every runtime".into());
+    }
+    let other = ["ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK"]
+        .into_iter()
+        .find(|v| std::env::var(v).is_ok_and(|x| x != "0"))
+        .or_else(|| knobs.is_some_and(|k| !k["busy_poll_us"].is_null()).then_some("busy_poll_us"));
+    other.map_or(Ok(()), |o| Err(format!("{o} is not a setting of the tick-to-order workloads: every runtime gets the same socket options")))
 }
 
 /// A running mock exchange.
@@ -225,7 +232,7 @@ impl Exchange {
     /// Listen, and send ticks for `warm` and then `measure` once the program has connected to `feed` and then to `orders`.
     pub fn start(wl: &str, warm: Duration, measure: Duration) -> Result<Self, String> {
         let burst = burst_of(wl).ok_or_else(|| format!("{wl} is not a tick-to-order workload"))?;
-        refuse_nagle()?;
+        refuse_socket_options()?;
         let cpu = exchange_cpu()?;
         let bind = || TcpListener::bind("127.0.0.1:0").and_then(|l| Ok((l.local_addr()?, l))).map_err(|e| e.to_string());
         let ((feed, feed_l), (orders, orders_l)) = (bind()?, bind()?);

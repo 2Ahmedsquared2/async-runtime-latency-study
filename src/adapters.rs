@@ -276,10 +276,9 @@ pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogr
         }
         "t2o-steady" | "t2o-burst" => {
             let x = crate::t2o::Exchange::start(wl, w, m)?;
-            let bp = num(k, "busy_poll_us");
             let mut feed = std::net::TcpStream::connect(x.feed).map_err(|e| e.to_string())?;
             let mut orders = std::net::TcpStream::connect(x.orders).map_err(|e| e.to_string())?;
-            for s in [&feed, &orders] { prep(s, true, bp)?; }
+            for s in [&feed, &orders] { prep(s, true, None)?; }
             let (mut p, mut b) = (crate::t2o::Program::default(), [0u8; crate::t2o::MSG]);
             while spin_read(&mut feed, &mut b).is_ok() {
                 if let Some(o) = p.on_tick(&b) { if spin_write(&mut orders, &o).is_err() { break; } }
