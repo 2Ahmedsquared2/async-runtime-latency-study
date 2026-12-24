@@ -259,6 +259,24 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
 }
 
 #[test]
+fn a_burst_window_gives_one_lag_sample_near_its_start() {
+    // The rule of the check above with four times the room: 500 requests per 20 ms window, where the slowest
+    // machine measured needed at most 10 ms to write them. It has no limit on the single worst window. A sender that
+    // judged every request would give 25,000 samples; one that judged the last would show a whole window's writes.
+    let mut c = cfg(25_000, 1000);
+    c.conns = 1;
+    c.msg_len = 16;
+    c.burst_window = Some(Duration::from_millis(20));
+    c.spin = Duration::from_millis(20);
+    let r = run_step(echo_server(16, None), &c).unwrap();
+    assert_eq!(r.sent, r.received);
+    assert_eq!(r.lag.len(), 50, "one lag sample per measured window");
+    let (lag, write) = (r.lag.value_at_quantile(0.5), r.window_write.value_at_quantile(0.5));
+    assert!(lag < 50_000, "lag p50 {lag} ns");
+    assert!(write > 200_000, "a window was written in {write} ns, so this check tested little");
+}
+
+#[test]
 fn uncorrected_latency_waits_for_the_send_time_and_takes_the_clock_again() {
     // The echo was read (now = 1 ms) before the sender stored the time it finished writing (0.5 ms,
     // stored 5 ms later). The sample is the time since the write finished, measured after the wait: at
