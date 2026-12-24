@@ -85,7 +85,7 @@ t "awake: who never rests, as A22 point 2 has it; all others sleep" eval '
 pairs() { sed -n 's/^# contrast: //p' "$1" | sort; }
 t "pairs: the 22 of the latency stage and the 21 of tick to order (A22 point 4)" eval '[ "$(wc -l < "$Q/pairs")" -eq 22 ] &&
   pairs configs/rt2/latency.trials | cmp -s "$Q/pairs" - && pairs configs/rt2/t2o.trials | cmp -s <(grep -v "|compio-awake" "$Q/pairs") -'
-t "pairs: the A/A files hold the two twins" eval 'for s in latency t2o; do [ "$(pairs configs/rt2/$s-aa.trials | tr "\n" ,)" = "rt2-aa|rt2-base,tokio-aa|tokio-base," ] || exit 1; done'
+t "pairs: the A/A files hold the two twins" eval '(for s in latency t2o; do [ "$(pairs configs/rt2/$s-aa.trials | tr "\n" ,)" = "rt2-aa|rt2-base,tokio-aa|tokio-base," ] || exit 1; done)'
 t "t2o: the exchange has its own CPU in every trial" eval '
   [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 19 ]'
 
@@ -122,16 +122,16 @@ gets() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\$ROUND/\${RT2_STAGE:-}\${TPUT
 no_host() { [ $rc != 0 ] && [ "$(hosts)" = 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 launch ROUND=rt2 RT2_STAGE=latency
 t "launch latency: three hosts, each with the stage, its own seed and the deadline of \$16" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
-  for i in 0 1 2; do [ "$(gets $i)" = "rt2/latency/spawn wake timer1ms echo64/15/2/806/$i/$((i+1))/10/30" ] || exit 1; done'
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/latency/spawn wake timer1ms echo64/15/2/806/$i/$((i+1))/10/30" ] || exit 1; done)'
 launch ROUND=rt2 RT2_STAGE=t2o
 t "launch t2o: three hosts, each with the stage, its own seed and the deadline of \$8" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
-  for i in 0 1 2; do [ "$(gets $i)" = "rt2/t2o/t2o-steady t2o-burst/20/2/403/$i/$((i+1))/10/30" ] || exit 1; done'
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/t2o/t2o-steady t2o-burst/20/2/403/$i/$((i+1))/10/30" ] || exit 1; done)'
 t "launch t2o: every host ends itself, by terminating, at its deadline" eval '[ "$(grep -c "^ec2 run-instances .*--instance-initiated-shutdown-behavior terminate " "$Q/aws.log")" = 3 ]'
 t "launch t2o: the state file has the stage, for collect" grep -qx RT2_STAGE=t2o "$Q"/st/art2-rrt2-*.state
 for wl in echo64r echo4kr; do
   launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
   t "launch throughput $wl: two hosts, each with the stage, its own seed and the deadline of \$12.50" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
-    for i in 0 1; do [ "$(gets $i)" = "tput/rt2/$wl/20/1/472/$i/$((i+1))//" ] || exit 1; done'
+    (for i in 0 1; do [ "$(gets $i)" = "tput/rt2/$wl/20/1/472/$i/$((i+1))//" ] || exit 1; done)'
 done
 rt2_launches() { launch ROUND=rt2 RT2_STAGE=t2o; no_host "$1" || return 1; launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r; no_host "$1"; }
 sed -i.bak 's/^## Amendment A22:/## A22:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A22"
