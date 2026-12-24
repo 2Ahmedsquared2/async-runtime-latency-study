@@ -136,7 +136,7 @@ rt2_launches() { launch ROUND=rt2 RT2_STAGE=t2o; no_host "$1" || return 1; launc
 sed -i.bak 's/^## Amendment A22:/## A22:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A22"
 t "launch: refused while the page has no A22" rt2_launches "Amendment A22"
 cp docs/round3-registration.md "$R/docs/"
-for f in configs/rt2/t2o.trials configs/rt2/t2o-aa.trials; do   # committed, so only the generator can tell
+for f in configs/rt2/t2o.trials configs/rt2/t2o-aa.trials configs/throughput/rt2.trials; do   # committed, so only the generator can tell
   sed -i.bak 's/"idle":"park",//; s/tokio-aa|tokio-base/rt2-aa|tokio-base/' "$R/$f"; rm "$R/$f.bak"; save "changed $f"
   case $f in *throughput*) launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r ;; *) launch ROUND=rt2 RT2_STAGE=t2o ;; esac
   t "launch: refused with a committed $f that rt2_trials.py does not write" no_host "is not what rt2_trials.py make writes"
