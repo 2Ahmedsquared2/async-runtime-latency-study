@@ -269,12 +269,13 @@ NOT_GIVEN = ((("timer1ms",), "tokio-", "a timer that does not round (tokio round
               "a way to stay awake that takes an event on every turn (with the harness's task smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is "
               "ready waits up to 200 turns)"),
              (("spawn", "timer1ms", "echo64"), "compio-awake",
-              "a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn its p99 was "
-              "4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task)"))
-# No bar, but said over every table of these two workloads: tokio's current_thread flavor, which no trial has, had the lower p99 there in A10 (the figures are those of the page).
-CURRENT_THREAD = {"wake": "3.67 and 4.17 us against 4.58 and 4.82", "echo64": "4.53 and 4.61 us against 5.17 and 5.39"}
-_CT = (" A lead of rt2 over tokio in {0} is a lead over tokio's multi-thread scheduler and is reported as that: no trial has its current_thread flavor, whose p99 in {0} was lower than "
-       "that of the setting of tokio-worker in the exploratory runs of A10 ({1}, two hosts).")
+              "a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn the p99 of its "
+              "tuned setup was 4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task)"))
+# No bar, but said over every table of echo64: tokio's current_thread flavor, which no trial has, had the lowest p99 of tokio there in A10 (the figures are those of the page).
+# Not for wake, where tokio's default and tuned setup, which are trials, had a lower p99 than current_thread.
+CURRENT_THREAD = {"echo64": "4.53 and 4.61 us against 5.17 and 5.39"}
+_CT = (" A lead of rt2 over tokio in {0} is a lead over tokio's multi-thread scheduler and is reported as that: no trial has its current_thread flavor, which had the lowest p99 "
+       "of tokio in {0} in the exploratory runs of A10 ({1} for the setting of tokio-worker, two hosts).")
 
 def not_given(a, b, workload):
     """Why a lead of a, a trial of rt2, over b in that workload cannot be claimed: the first row of NOT_GIVEN that names b there. "" when none does."""
@@ -284,7 +285,7 @@ def not_given(a, b, workload):
     return ""
 
 def a22_not_given(wls):
-    """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them. In wake and echo64 it ends with the sentence on tokio's current_thread."""
+    """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them. In echo64 it ends with the sentence on tokio's current_thread."""
     rows = [f"{'every trial of ' + who[:-1] if who.endswith('-') else who} in {', '.join(here)}: {what}" for ws, who, what in NOT_GIVEN if (here := [w for w in ws if w in wls])]
     return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
             + "; ".join(rows) + " (A22, point 5)." + "".join(_CT.format(w, CURRENT_THREAD[w]) for w in wls if w in CURRENT_THREAD)) if rows else ""

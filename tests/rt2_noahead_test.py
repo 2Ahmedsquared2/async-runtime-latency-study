@@ -35,11 +35,10 @@ EXACT = "a timer that does not round (tokio rounds the deadline of a sleep up to
 LOCAL = "a LocalExecutor for the tasks it spawns (the child task in spawn, the echo server in echo64 and the connections in echo64r and echo4kr run on smol's own executor thread and not on the thread that spawns them)"
 SMOL_TURNS = ("a way to stay awake that takes an event on every turn (with the harness's task smol polls the "
               "measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns)")
-COMPIO_TURNS = ("a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn its p99 "
-                "was 4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task)")
-CT = ("A lead of rt2 over tokio in {0} is a lead over tokio's multi-thread scheduler and is reported as that: no trial has its current_thread flavor, whose p99 in {0} was lower than "
-      "that of the setting of tokio-worker in the exploratory runs of A10 ({1}, two hosts).")
-CT_WAKE, CT_ECHO = CT.format("wake", "3.67 and 4.17 us against 4.58 and 4.82"), CT.format("echo64", "4.53 and 4.61 us against 5.17 and 5.39")
+COMPIO_TURNS = ("a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn the p99 "
+                "of its tuned setup was 4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task)")
+CT_ECHO = ("A lead of rt2 over tokio in echo64 is a lead over tokio's multi-thread scheduler and is reported as that: no trial has its current_thread flavor, which had the lowest p99 "
+           "of tokio in echo64 in the exploratory runs of A10 (4.53 and 4.61 us against 5.17 and 5.39 for the setting of tokio-worker, two hosts).")
 
 
 def gap(b, what): return f"not ahead: the lead over {b} cannot be claimed, because {b} was not given {what}"
@@ -293,7 +292,7 @@ def test_the_page_and_the_scorers_have_the_same_list():
     assert len(rows) == len(v.NOT_GIVEN) == 4, rows
     assert {(tuple(re.findall("`([^`]+)`", w)), who, what) for w, who, what in rows} == set(v.NOT_GIVEN)
     for fact in ("current_thread", "allocat"): assert fact in part, fact   # more differences, stated beside the table as facts
-    for figures in ("3.67 and 4.17 us against 4.58 and 4.82", "4.53 and 4.61 us against 5.17 and 5.39", "4.17 and 4.23 us with the task and 0.26 us without it"):
+    for figures in ("4.53 and 4.61 us against 5.17 and 5.39", "4.17 and 4.23 us with the task and 0.26 us without it"):
         assert figures in " ".join(part.split()), figures   # the figures of A10 that a report prints are those of the page
 
 
@@ -307,10 +306,11 @@ def test_the_line_about_what_was_not_given_stands_over_the_tables(tmp_path):
     assert v.a22_not_given(["timer1ms"]).startswith("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
                                                     "every trial of tokio in timer1ms: " + EXACT + "; smol-awake in timer1ms: " + SMOL_TURNS + "; compio-awake in timer1ms: " + COMPIO_TURNS + " (A22, point 5).")
     assert v.a22_not_given(["nothing"]) == ""
-    # no bar, but said over every table of wake and of echo64: tokio's current_thread, which no trial has, had the lower p99 there in A10
-    for wls, said in ((["wake"], [CT_WAKE]), (["echo64"], [CT_ECHO]), (["spawn", "wake", "timer1ms", "echo64"], [CT_WAKE, CT_ECHO])):
-        assert v.a22_not_given(wls).endswith(" (A22, point 5). " + " ".join(said)), wls
-    for wls in (["spawn"], ["timer1ms"], ["t2o-steady", "t2o-burst"], ["echo64r", "echo4kr"]):
+    # no bar, but said over every table of echo64: tokio's current_thread, which no trial has, had the lowest p99 of tokio there in A10. Not over wake, where
+    # tokio's default and tuned setup, which are trials, had a lower one.
+    for wls in (["echo64"], ["spawn", "wake", "timer1ms", "echo64"]):
+        assert v.a22_not_given(wls).endswith(" (A22, point 5). " + CT_ECHO), wls
+    for wls in (["spawn"], ["wake"], ["timer1ms"], ["t2o-steady", "t2o-burst"], ["echo64r", "echo4kr"]):
         assert v.a22_not_given(wls).endswith(" (A22, point 5).") and "current_thread" not in v.a22_not_given(wls), wls
 
 
