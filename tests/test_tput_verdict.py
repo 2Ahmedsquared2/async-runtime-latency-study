@@ -1346,3 +1346,10 @@ def test_rt2_with_half_of_the_registered_runs_has_no_win(tmp_path):
         halves.append(str(p))
     o = run(*halves, "--rt2").stdout
     assert "Missing runs (20 expected a trial): tokio-base 10, " in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
+
+
+def test_rt2_ahead_on_one_host_only_is_no_win(tmp_path):
+    fast = {"rt2-base": 1.3, "rt2-twin": 1.3}
+    for one, two in ((fast, {}), ({}, fast)):
+        o = run(rt2_file(tmp_path, "h0.jsonl", one), rt2_file(tmp_path, "h1.jsonl", two), "--rt2").stdout
+        assert "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
