@@ -62,7 +62,7 @@ c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
 c-asan  need  tests/rt2_net.rs
-c-asan  later tests/rt2_io.rs           the-traits
+c-asan  need  tests/rt2_io.rs
 c-asan  later src/rt2/hyper_io.rs       the-library-proof
 c-asan  later tests/rt2_ws_lib.rs       the-library-proof
 c-asan  later tests/rt2_http_lib.rs     the-library-proof
@@ -81,8 +81,8 @@ g       need  tests/t2o_cli.rs
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
-i       later tests/rt2_io.rs           the-traits
-i       later tests/rt2_net.rs          the-traits
+i       need  tests/rt2_io.rs
+i       need  tests/rt2_net.rs
 i       later src/rt2/hyper_io.rs       the-library-proof
 i       later tests/rt2_ws_lib.rs       the-library-proof
 i       later tests/rt2_http_lib.rs     the-library-proof
@@ -95,7 +95,7 @@ live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
 lint    need  feature:mini-knob
 lint    need  feature:mimalloc
-lint    later feature:rt2-io            the-traits
+lint    need  feature:rt2-io
 lint    later feature:rt2-hyper         the-library-proof
 lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
