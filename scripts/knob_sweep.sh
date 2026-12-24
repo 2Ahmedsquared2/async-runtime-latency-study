@@ -50,7 +50,7 @@ printf '%s\n' "${order[@]}" > "$RESULTS/$VERSION/order-$LABEL-seed$SEED.txt"
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
-  mv="MEASURE_S_$wl"; ms="${!mv:-$MEASURE_S}"
+  mv="MEASURE_S_${wl//-/_}"; ms="${!mv:-$MEASURE_S}"
   bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
   lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0

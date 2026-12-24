@@ -11,6 +11,8 @@ pub const SPINNER_FOREVER: u64 = u64::MAX;
 
 /// One relaxed load on the knob-free path: no spinner, no lock, no stamp.
 static SPINNER_ON: AtomicBool = AtomicBool::new(false);
+/// Set while a finite spinner runs, the only kind that reads the mark. Read by `mark_tick` alone.
+static TICK_MARK_ON: AtomicBool = AtomicBool::new(false);
 static LAST_WAKE_NS: AtomicU64 = AtomicU64::new(0);
 static SPINNER_US: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(true);
@@ -158,18 +160,27 @@ pub fn mark_wake() {
     WAKE.notify(usize::MAX);
 }
 
+/// `mark_wake` for tick to order, where the call lies inside the timed path. Without a spinner, and with one that
+/// never ends, a tick costs one load of a flag. A finite `spinner_us` needs the mark: such a trial pays for a clock
+/// read, a store and a notify per tick inside the timed path. No trial of the registered round has one.
+pub fn mark_tick() {
+    if TICK_MARK_ON.load(Relaxed) { mark_wake(); }
+}
+
 pub fn activate_spinner(us: u64) -> Option<Arc<Spinner>> {
     if us == 0 { return None; }
     SPINNER_US.store(us, Relaxed);
     STOP.store(false, Release);
     LAST_WAKE_NS.store(now_ns(), Release);
     SPINNER_ON.store(true, Release);
+    TICK_MARK_ON.store(us != SPINNER_FOREVER, Release);
     Some(Arc::new(Spinner))
 }
 
 pub fn deactivate_spinner() {
     STOP.store(true, Release);
     SPINNER_ON.store(false, Release);
+    TICK_MARK_ON.store(false, Release);
     WAKE.notify(usize::MAX);
 }
 
@@ -303,5 +314,49 @@ impl std::future::Future for YieldOnce {
     type Output = ();
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         if self.0 { std::task::Poll::Ready(()) } else { self.0 = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::t2o::{Program, MSG};
+
+    /// Whether `f` moved the mark, and whether it woke a waiting spinner.
+    fn marks(f: impl FnOnce()) -> (bool, bool) {
+        const UNTOUCHED: u64 = u64::MAX;
+        LAST_WAKE_NS.store(UNTOUCHED, Release);
+        let mut listener = WAKE.listen();
+        f();
+        let woken = futures_lite::future::block_on(futures_lite::future::poll_once(&mut listener)).is_some();
+        (LAST_WAKE_NS.load(Acquire) != UNTOUCHED, woken)
+    }
+
+    /// The spinner's state is global, so the checks run in a process of their own, away from the other tests.
+    #[test]
+    fn a_tick_pays_for_the_mark_only_when_the_spinner_reads_it() {
+        const CHILD: &str = "ARL_TEST_TICK_MARK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "w2::tests::a_tick_pays_for_the_mark_only_when_the_spinner_reads_it", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert!(o.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let tick = || { Program::default().on_tick(&[0; MSG]); };
+        assert_eq!(marks(tick), (false, false), "no spinner: a tick");
+        assert_eq!(marks(mark_wake), (false, false), "no spinner: mark_wake");
+        // A finite spinner first, so that the never-ending one also shows that nothing is left over from it.
+        let _finite = activate_spinner(50);
+        assert_eq!(marks(tick), (true, true), "finite spinner: a tick");
+        assert_eq!(marks(mark_wake), (true, true), "finite spinner: mark_wake");
+        deactivate_spinner();
+        assert_eq!(marks(tick), (false, false), "stopped spinner: a tick");
+        let _forever = activate_spinner(SPINNER_FOREVER);
+        assert_eq!(marks(mark_wake), (true, true), "never-ending spinner: mark_wake, as the older workloads call it");
+        assert_eq!(marks(tick), (false, false), "never-ending spinner: a tick");
     }
 }

@@ -5,7 +5,8 @@
 # <run>/unpacked (scripts/round2_unpack.py) and writes <run>/report; it skips the launch script. A round-1 run (results/round1/<run>) gets
 # both its tables there, PERCENTILES.md and VERDICTS.md, from its own trials file; so do rounds 3 and 4 and the comparison
 # (results/comparison/<run>), with both labels; the comparison also gets <run>/report-aa, the verdicts of its A/A contrasts
-# (configs/comparison/aa.trials), kept apart from the main ones. Round 2: then the verdicts:
+# (configs/comparison/aa.trials), kept apart from the main ones. A22 (results/rt2-latency/<run>, results/rt2-t2o/<run>) gets the same and RT2.md:
+# who keeps a core awake in each trial and the CPU time it took. Round 2: then the verdicts:
 #   python3 scripts/round2_verdict.py results/round2/<run>/unpacked/host-*/phase*/results/round2/index.csv --labels "aws-unpinned aws-pinned"
 set -euo pipefail; cd "$(dirname "$0")/.."
 d=${1:-results/round2}; shopt -s nullglob
@@ -33,10 +34,20 @@ if [ ${#tgz[@]} -gt 0 ]; then
     round2) t="" ;;
     round[345]) t=configs/$r/trials ;;
     comparison) t=configs/comparison/trials; reps=30 ;;
+    rt2-latency) t=configs/rt2/latency.trials; reps=15 ;;
+    rt2-t2o) t=configs/rt2/t2o.trials; reps=20 ;;
     *) echo "error: $d holds results of an unknown round: $r" >&2; exit 1 ;;
   esac
   if [ -n "$t" ]; then
     t=(--trials "$t" --out "$d/report")
+    if [[ $r == rt2-* ]]; then   # A22: the floors come from the twins of tokio and rt2, and each stage has its own workloads
+      wls="spawn wake timer1ms echo64"; [ "$r" != rt2-t2o ] || wls="t2o-steady t2o-burst"
+      python3 scripts/round2_analysis.py "${f[@]}" --reps "${RUNS:-$reps}" --workloads "$wls" "${t[@]}"
+      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" --a22 "${t[@]}"
+      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" --a22 --trials "${t[1]%.trials}-aa.trials" --out "$d/report-aa"
+      python3 scripts/rt2_table.py "${f[@]}" --trials "${t[1]}" > "$d/report/RT2.md"
+      exit
+    fi
     python3 scripts/round2_analysis.py "${f[@]}" --reps "${RUNS:-$reps}" "${t[@]}"
     a7=(); [ "$r" != comparison ] || a7=(--a7)   # A7: only the comparison's tables get the floor, tie and host columns; the other rounds' reports stay as they were
     python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" ${a7[@]+"${a7[@]}"} "${t[@]}"

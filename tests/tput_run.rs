@@ -386,3 +386,55 @@ fn data_segments_per_echo_are_2_and_fewer_when_echoes_share_one() {
     let n = per_echo(merging_echo());
     assert!((1.0..1.3).contains(&n), "merged: {n}");
 }
+
+/// A22 sets trials that never rest beside trials that sleep, and its tables name them by the "awake" lines of the trials file. Here every
+/// server of that file, with its settings, is left with one open connection and nothing to do: only those named "always" may use the core.
+#[test]
+fn the_servers_of_the_rt2_stage_rest_or_stay_awake_as_their_trials_file_says() {
+    let _g = serial();
+    let Some((server, _)) = cores() else { return };
+    let cpu = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid clock and a valid place for the answer.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) }, 0);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    let text = std::fs::read_to_string("configs/throughput/rt2.trials").unwrap();
+    let mut seen = 0;
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split('|').collect();
+        let (trial, runtime) = (f[0], f[2]);
+        if runtime == "rt2" && !cfg!(feature = "rt2") { continue; }
+        let says = text.lines().find_map(|l| l.strip_prefix("# awake: ")?.strip_prefix(trial)?.strip_prefix('|')).unwrap();
+        let mut knobs: Knobs = f[3].strip_prefix("ARL_KNOBS=").map_or_else(Knobs::default, |k| serde_json::from_str(k).unwrap());
+        if knobs.contains_key("pin_core") { knobs.insert("pin_core".into(), server.into()); }
+        let h = start_server(&ServerSpec { runtime: runtime.into(), core: Some(server), msg_bytes: 64, knobs }).unwrap_or_else(|e| panic!("{trial}: {e}"));
+        let mut c = std::net::TcpStream::connect(h.addr).unwrap();
+        c.write_all(&[7; 64]).unwrap();
+        c.read_exact(&mut [0; 64]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let before = cpu();
+        std::thread::sleep(Duration::from_millis(400));   // well inside the 1 s that glommio-awake spins for
+        let share = (cpu() - before).as_secs_f64() / 0.4;
+        println!("{trial}: {share:.2} of a core, the file says {says}");
+        assert_eq!(share > 0.5, says.starts_with("always"), "{trial} used {share:.2} of a core with nothing to do, and the file says {says}");
+        seen += 1;
+    }
+    assert_eq!(seen, if cfg!(feature = "rt2") { 15 } else { 11 });
+}
+
+/// A22: TCP_NODELAY is on in every trial. None of them names the setting, so this rests on the default of each server.
+#[test]
+fn every_trial_of_the_rt2_stage_has_tcp_nodelay_on() {
+    let _g = serial();
+    let Some((server, _)) = cores() else { return };
+    let text = std::fs::read_to_string("configs/throughput/rt2.trials").unwrap();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split('|').collect();
+        if f[2] == "rt2" && !cfg!(feature = "rt2") { continue; }
+        let knobs = f[3].strip_prefix("ARL_KNOBS=").unwrap_or("{}").replace("\"pin_core\":3", &format!("\"pin_core\":{server}"));
+        let (found, err) = trial(f[2], &knobs, &[], server_nodelay);
+        let found = found.unwrap_or_else(|| panic!("{}: no server sockets: {err}", f[0]));
+        assert!(found.len() >= 60 && found.iter().all(|n| *n), "{}: {found:?}", f[0]);
+    }
+}

@@ -1046,18 +1046,19 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 
 | launch | workloads | hosts | passes | trials | runs | limit |
 |---|---|---|---|---|---|---|
-| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 20 | 15 | $16 |
-| `ROUND=rt2 RT2_STAGE=t2o` | `t2o-steady`, `t2o-burst` (point 3) | 3 x c7i.2xlarge | the same two | 19 | 20 | $8 |
-| `ROUND=tput TPUT_STAGE=rt2`, `echo64r` | as in T1, with its curve and ladder | 2 x c7i.4xlarge | one, as T1 | 14 | 20 | $12.50 |
-| the same, `echo4kr` | as in T1 | 2 x c7i.4xlarge | one | 14 | 20 | $12.50 |
+| `ROUND=rt2 RT2_STAGE=latency` | `spawn`, `wake`, `timer1ms`, `echo64` as in cmp | 3 x c7i.2xlarge | ordinary and quiet, as in cmp | 22 (20 until the second addition of 2026-12-24) | 15 | $16.90 ($16 until then; point 8) |
+| `ROUND=rt2 RT2_STAGE=t2o` | `t2o-steady`, `t2o-burst` (point 3) | 3 x c7i.2xlarge | the same two | 21 | 20 | $8 |
+| `ROUND=tput TPUT_STAGE=rt2`, `echo64r` | as in T1, with its curve and ladder | 2 x c7i.4xlarge | one, as T1 | 15 | 20 | $12.50 |
+| the same, `echo4kr` | as in T1 | 2 x c7i.4xlarge | one | 15 | 20 | $12.50 |
 
    A run measures 10 s after 1 s of warm-up, and `timer1ms` 30 s, as in cmp. cmp had 30 runs; 15 are taken here for cost, and that makes "could not tell" more likely for small gaps.
 2. **Trials.** The defaults (`-base`) and tuned setups (`-final`) of the five are the lines of cmp, and in throughput those of T1, except smol's tuned setup (below). The others:
 
 | trial | what it is | who keeps a core awake |
 |---|---|---|
-| `rt2-base` | `rt2` as it comes, on core 3 as the tuned setups | the runtime, always |
+| `rt2-base` | `rt2` as it comes, on core 3 as the tuned setups (corrected on 2026-12-24, before any run: tokio's tuned setup is not pinned; point 5, "The pin") | the runtime, always |
 | `rt2-park` | `rt2` with `idle: park` | nobody |
+| `rt2-noahead`, `rt2-park-noahead` | (Added on 2026-12-24, before any run of A22: these two trials.) `rt2-base` and `rt2-park` with `read_ahead` off, so they read one message per call as the five others and the plain loop do. Both in tick to order, `rt2-noahead` alone in throughput. In the latency stage neither at first, and both since the second addition of 2026-12-24 (before any run), which corrects a wrong sentence about `echo64`. Point 5 says why | the runtime, always; nobody |
 | `tokio-worker` | tokio's final, with the measured code on its worker thread and not on the main thread | nobody |
 | `tokio-awake` | the same, and a task that never lets the worker sleep | a task of the harness, always |
 | `smol-pin` | smol's tuned setup without the part that turns TCP_NODELAY off: pinned to core 3 | nobody |
@@ -1068,7 +1069,7 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 | `tokio-aa`, `rt2-aa` (throughput: `-twin`) | a second copy of `tokio-base` and of `rt2-base`, for the noise floor | as their base |
 
    - **The harness's task is a poor way to keep two of them awake.** A10 measured it on smol: better on `timer1ms`, and worse than smol's own sleeping setup on `spawn`, `wake` and `echo64`. compio looks at its sockets once every 256 turns in its tuned
-     setup, and the task uses up turns: on a laptop it could not keep up with the ticks of point 3, so there is no `compio-awake` in tick to order. A win over one of these trials alone therefore says little, and point 5 does not count it.
+     setup when a task is always ready, as the harness's task is (wording made exact on 2026-12-24). On a laptop it could not keep up with the ticks of point 3 (point 5 says what may be the cause), so there is no `compio-awake` in tick to order. A win over one of these trials alone therefore says little, and point 5 does not count it.
    - `glommio-final` spins for 7 us before it sleeps. It is counted with the sleeping trials, and the tables say "at times".
    - In throughput the servers of tokio, smol, monoio and compio have no setting that keeps them awake, so `glommio-awake` is the only awake trial beside `rt2`. At its highest rate a server hardly sleeps anyway; the choice shows in the
      latency at low load, on the curve. `tokio-final` is left out there, because on one core it is `tokio-base` (A13 point 5). There is no null server, to keep the cost down.
@@ -1078,21 +1079,114 @@ comparisons, and any text that uses one shows the other: **awake against awake**
      smol's tuned setup of cmp and T1 (`smol-final`) turns it off, so it is not in this round. `smol-pin` stands for it, and the figures of `smol-final` from cmp and T1 are not put beside `rt2`. The four other tuned setups never changed the setting.
      `scripts/rt2_trials.py` refuses to write a trial with the setting off.
    - **Not measured: all of them with the setting off.** It would take six more trials in each throughput launch and bring the four limits above $50. So this round says nothing about how `rt2` compares there.
-   - `rt2` reads all that waits on a socket with one call (`read_ahead`, on by default) and answers each message with a write of its own. It does not group replies.
+   - `rt2` reads all that waits on a socket with one call (`read_ahead`, on by default) and answers each message with a write of its own. It does not group replies. The five others read one message per call here,
+     so where messages wait this can be the whole of a lead: see the addition of 2026-12-24 in point 5.
 3. **Tick to order.** A mock exchange inside the test sends 64-byte price ticks over TCP on the same machine; the program reads each tick, updates a small book, and answers about one tick in seven with a 64-byte order on a second connection. The
    time runs from just before the exchange hands the tick to the kernel until it has read the whole order. The exchange works out every order beforehand and compares every byte, so a lost, wrong or extra order fails the run.
    - `t2o-steady`: a tick every 100 us. `t2o-burst`: 32 ticks at once every 3.2 ms, the same number a second. The schedule never waits for the program, so a slow program waits in its own figures.
-   - Every runtime gets the same ticks, the same decision code and the same socket options.
+   - Every runtime gets the same ticks, the same decision code and the same socket options. (Added on 2026-12-24, before any run: the harness's task that keeps `tokio-awake` and `smol-awake` awake had its bookkeeping, a clock read, a store and a notify per tick, inside the
+     timed path of these two trials alone. A task that never ends does not use it, so it is gone from the path: every trial pays one load of a flag per tick. The task's own turns are another matter: see the third fact under "Not given to the five" in point 5.)
    - The exchange thread never sleeps. It has CPU 2 for itself, and all threads of the program are kept off that CPU, as if the exchange were another machine. The program's pinned trials are on CPU 3. In the ordinary pass unpinned threads may still land on
      the second half of the exchange's core (CPU 6).
    - The exchange records how late it sent its ticks. If the median over the runs of its p99 is above 10 us for a trial in one pass on one host, that trial has no result there.
    - **What it is not:** no real exchange, no encryption, no WebSocket, one feed and one order connection, loopback without a network card. The figure is not what a program would see against an exchange.
-4. **Pairs**, 22 in the latency stage and 21 in tick to order: `rt2-base` over the awake trials, `tokio-worker`, the five tuned setups and the five defaults; `rt2-park` over `tokio-worker`, the five tuned setups and `rt2-base`. In throughput 16: `rt2-base` over
-   `glommio-awake`, the four tuned setups, and the five bases; `rt2-park` over the four tuned setups, `tokio-base` and `rt2-base`. The five others are not compared with each other: cmp and T1 did that.
+4. **Pairs**, 43 in the latency stage (22 until the second addition of 2026-12-24) and 41 in tick to order: `rt2-base` over the awake trials, `tokio-worker`, the five tuned setups and the five defaults; `rt2-park` over `tokio-worker`, the five tuned setups and `rt2-base`. In throughput 26: `rt2-base` over
+   `glommio-awake`, the four tuned setups, and the five bases; `rt2-park` over the four tuned setups, `tokio-base` and `rt2-base`. In the latency stage, in tick to order and in throughput
+   `rt2-noahead` stands over every trial that `rt2-base` stands over (15, 14 and 10 of these pairs), and in the latency stage and in tick to order `rt2-park-noahead` over every trial that `rt2-park` stands over except `rt2-base` (6 each). The two are in no pair with each other, `rt2-base` or `rt2-park`. The five others are not compared with each other: cmp and T1 did that.
 5. **Rule for a win.** Latency and tick to order: the test, the margin of 10% and the tie rule of cmp and A7 on p99, Holm over all pairs and workloads of one pass on one host, and "ranked" only when all three hosts agree and the gap is beyond the noise floor. The
    floor is the larger one of the two A/A pairs of that host, pass and workload. An A/A pair that is itself BETTER or WORSE ranks nothing there. Throughput: the rule of T1 with 20 runs, on both hosts, with the larger of the two twin floors; A14, A17 and A18 hold.
    **`rt2` is called ahead of a runtime in a test only when it is ranked over every trial of that runtime there that it is paired with**, asleep or awake: `rt2-base` over all of them, `rt2-park` over the tuned setup (for tokio `tokio-worker` too).
    Otherwise the text names the single pair. p50, p99.9 and CPU time are printed and not tested. In tick to order a run has about 14,000 orders, too few for a p99.9, so none is printed.
+
+   (Added on 2026-12-24, before any run of A22: the trials `rt2-noahead` and `rt2-park-noahead`, their pairs, and this rule.) `rt2` reads everything that waits on a socket with one call (`read_ahead`, on by default). The five other runtimes read one message
+   per call in this harness; each has a buffered reader, and the harness does not use it. Counted in `t2o-burst` with strace, 11,968 ticks in 374 bursts: `rt2-base` and `rt2-park` made 375 reads of ticks that brought data; `rt2` with `read_ahead` off, tokio, smol, glommio, monoio and
+   compio made one per tick. The plain loop (`busypoll`) reads one message per call too, so in `t2o-burst` `rt2-base` can print under that floor. So in `t2o-burst` and in throughput a lead of `rt2` may be the read buffer and not the runtime, and no trial of this page separated the two. In `t2o-steady` it can show too, when a trial wakes late and finds two ticks waiting. ~~`spawn`, `wake`, `timer1ms` and
+   `echo64` are not affected: no message waits behind another one there.~~
+
+   **Correction of 2026-12-24, before any run of A22: the sentence struck out above was wrong for `echo64`.** No message waits behind another one there, but `read_ahead` saves a second kind of call. With it, a 64-byte read comes back short of the room
+   that was offered, so `rt2` knows that the socket is empty and does not read again before the kernel reports data. A runtime that reads into a buffer of exactly 64 bytes cannot know that, and makes one more read, which fails, before it waits. In `echo64` that
+   read is inside the timed round trip. Counted with strace on 2026-12-24, in two separate counts, in a Linux container, in short runs with both ends of the connection in the traced process; calls were counted, no time was measured:
+
+   | `echo64` | socket reads per round trip | of these failed | the second count: round trips, reads, failed |
+   |---|---|---|---|
+   | `rt2-base` | 2 | 0 | 1,442; 2,886; 2 |
+   | `rt2-park` | 2 | 0 | 1,021; 2,043; 1 |
+   | `rt2-base` with `read_ahead` off | 4 | 2 | 962; 3,849; 1,925 |
+   | `rt2-park` with `read_ahead` off | 4 | 2 | 719; 2,876; 1,438 |
+   | `tokio-worker` | 4 | 2 | 722; 2,887; 1,443 |
+   | `smol-pin` (the first count: smol without a pin) | 4 | 2 | 476; 1,906; 953 |
+   | `glommio-final` | 4 | 2 | 407; 1,627; 813 |
+
+   monoio and compio read through io_uring and make no read call at all, so this count says nothing about them. So a part of a lead of `rt2` over tokio, smol or glommio in `echo64` can be `read_ahead` and not the runtime; how much time the two calls take was not measured.
+   `spawn`, `wake` and `timer1ms` are not affected, and this was counted too and not taken on trust: in 12 runs (`rt2-base` and `rt2-park`, each with `read_ahead` on and off, in each of the three) `rt2` opened no socket and read no socket, eventfd or timerfd.
+   `rt2-park` is woken by writes to an eventfd and by a timerfd, which epoll reports and nothing reads, and `read_ahead` acts in the read of a TCP stream only.
+   - **The rule in tick to order**, `t2o-steady` and `t2o-burst`. A pair of `rt2-base` over a trial of another runtime counts as ahead (ranked, a win) only if `rt2-noahead` over the same trial is ranked ahead there too, by the rule above (all hosts, beyond the floor). A pair of `rt2-park`
+     needs `rt2-park-noahead` in the same way. Each setup has its own twin: a trial that never sleeps does not vouch for a sleeping one.
+   - **The rule in throughput**, `echo64r` and `echo4kr`. `rt2-base` needs `rt2-noahead`, ahead on both hosts. `rt2-park` is never called ahead of a trial of another runtime: it reads ahead, and this stage has no parked `rt2` without it, to keep the cost down. Its pairs are printed with
+     their ratios and count in no summary.
+   - If the first pair is ahead and that of its twin is not, the lead cannot be told from the read buffer: the line of the first pair says so, and it is no win. If the pair of the twin has no result (a late exchange, too few runs) or no floor, the first pair is not ahead either, and its line, or for a
+     floor the floor printed with it, says why. The scorers apply all this themselves. `rt2-park` over `rt2-base` is not touched, because both read ahead.
+   - **The rule in the latency stage**, `echo64` only (added with the correction of 2026-12-24, before any run). `rt2-noahead` and `rt2-park-noahead` are in the latency stage too, with the pairs they have in tick to order and those with `compio-awake`, and `echo64` has the rule of tick
+     to order: `rt2-base` needs `rt2-noahead`, `rt2-park` needs `rt2-park-noahead`, ranked on all three hosts and beyond the floor. It is asked against every other runtime, monoio and compio too, though the count above shows nothing for them. A host runs every trial in every
+     workload, so the two trials run `spawn`, `wake` and `timer1ms` as well: their pairs there are printed and tested and are in the Holm family, and they decide nothing about `rt2-base` and `rt2-park`.
+   - **The pin.** In the latency and tick-to-order stages the trials of `rt2` are pinned to core 3 and the five defaults are not, and the tables say so. In throughput the harness puts every server on core 3, the defaults too, and the tables say that.
+     (Correction of 2026-12-24, before any run: tokio's tuned setup is not pinned either. `tokio-final`, `tokio-worker` and `tokio-awake` have no pin in their settings, while the four other tuned setups and the awake trials of smol, glommio and compio are on core 3, of smol only the measured thread. The table of point 2 said that `rt2-base` is
+     "on core 3 as the tuned setups", which is wrong for tokio. The harness's setting that pins tokio puts its worker on the first CPU it may use and not on core 3, and no trial has it. The line over each table now names every trial without a pin that a trial of `rt2` is paired
+     with, read from the trials file.)
+   - **Not given to the five** (added on 2026-12-24, before any run of A22, after a review of the harness with one question: what does `rt2` have by default in these workloads that another runtime could have by a setting or a type of its own, and was not given?). Where that is so,
+     a lead of `rt2` is a lead of the setting. This round has no room for the trials that would settle it, so such a lead **cannot be claimed**: the scorers print the figures and the test as for any pair, and where `rt2` would otherwise be ranked or called ahead, the row says "not ahead" with the reason, in the verdict column and in the
+     last one. A loss or a tie of `rt2` stays what it is. `scripts/round2_verdict.py` holds the list (`NOT_GIVEN`), the throughput scorer uses the same one, and a test compares the list with this table.
+
+     | workloads | trials | what the trial was not given |
+     |---|---|---|
+     | `timer1ms` | `tokio-` (every trial of tokio) | a timer that does not round (tokio rounds the deadline of a sleep up to the next whole millisecond of its driver's clock, and no trial of tokio has the harness's timerfd setting) |
+     | `spawn`, `echo64`, `echo64r`, `echo4kr` | `smol-` (every trial of smol) | a LocalExecutor for the tasks it spawns (the child task in spawn, the echo server in echo64 and the connections in echo64r and echo4kr run on smol's own executor thread and not on the thread that spawns them) |
+     | `wake`, `timer1ms`, `echo64`, `t2o-steady`, `t2o-burst` | `smol-awake` | a way to stay awake that takes an event on every turn (with the harness's task smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns) |
+     | `spawn`, `timer1ms`, `echo64` | `compio-awake` | a way to stay awake other than the harness's task (with that task and event_interval 256 compio looks at sockets and timers once per 256 turns, and in spawn the p99 of its tuned setup was 4.17 and 4.23 us with the task against 0.26 us without it in the exploratory runs of A10; a wake from another thread it takes after every task) |
+
+     In words. The statements about code here and in the rows were checked against the code of the harness and of the runtimes at the versions of `Cargo.lock`, and the figures against the runs named with them, after the second review and before any run (2026-12-24); the main errors
+     of the first wording are named at the end.
+     The timer: tokio rounds the deadline of a sleep up to the next whole millisecond of its driver's clock, so by that alone a sleep of 1 ms ends up to 1 ms late, and `rt2` does not round a deadline. The harness has a timerfd setting for tokio, used in an earlier screening and in no
+     trial here. `monoio-base` rounds in the same way; monoio got the harness's timerfd in `monoio-final`, so it has no row, and a lead over `monoio-base` in `timer1ms` is to be read with that rounding in mind.
+     The thread: smol's `spawn` puts the child task and the echo server on smol's own executor thread and not on the thread that spawns them, in every trial of smol; `smol-awake` has a LocalExecutor, but for the harness's task alone. In the latency stage that thread is not pinned, not
+     in `smol-pin` or `smol-awake` either. In throughput it is on core 3 like the rest of the server, and the connections run on it and not on the thread that accepts them. `rt2`, glommio, monoio and compio run all of these on the thread that spawns them. tokio's default and its tuned
+     setup have a split like smol's (the thread of `block_on` and a worker); in the latency and tick-to-order stages tokio got `tokio-worker`, which runs the measured code on the worker. Throughput has no such trial: `tokio-base` accepts on one thread and runs the connections on its one
+     worker, as smol does. It has no row there, because tokio's one-thread setting was run on the same throughput server in A23, as `tokio-ct` (`current_thread`: accept and connections on one thread), and stayed within the 5% that this study asks for (the report says "could not
+     tell"): its ratio over `tokio-base` was 1.008 (1.005 to 1.011) on both hosts in `echo64r`, and 0.991 (0.978 to 1.000) and 0.994 (0.988 to 0.999) in `echo4kr` (runs art2-rtput-1798086019-73881 and art2-rtput-1798086029-74038). For smol there is no such figure: the throughput server always runs smol's connections with `smol::spawn` and has no setting for a LocalExecutor.
+     Awake: the task that keeps `smol-awake` and `compio-awake` awake is always ready to run. With it smol's executor runs 200 tasks between two polls of the measured code (the number is fixed in async-executor), so a socket, a timer or a wake that is ready waits up to 200 turns; that
+     holds in `spawn` too, which the row of smol already covers. compio runs up to 256 turns of its task loop, its `event_interval` in the tuned setup, before it looks at its sockets and timers, and it takes a wake from another thread after every task, so `wake` is not in its row. `spawn` is in it for another reason:
+     there the harness's task costs compio, whatever the cause: in the exploratory runs of A10 (art2-rnext-1798015336-53530, two hosts, medians of 10 runs) the p99 of its tuned setup in `spawn` was 4.17 and 4.23 us with the task and 0.26 us without it, and nothing else differs between the two trials (compio's default, without the task, had 4.04 and 4.12 us there).
+     So an event can wait for the rest of a batch in `smol-awake` in the five workloads of its row and in `compio-awake` in `timer1ms` and `echo64`, by the harness's task together with the batch of the runtime. That is late against a runtime that looks on every turn, and not
+     necessarily against the sleeping trial: point 2 has the result of A10 that the task made smol better in `timer1ms`. "It could not keep up with the ticks" in point 2 may come from that setting of compio: no trials file has the harness's task with a smaller one. Without the harness's
+     task compio goes to its driver as soon as no task is ready, so this is a matter of `compio-awake` and not of `compio-final`. Their sleeping trials are not in these two rows. `tokio-awake` and `glommio-awake` look on every turn.
+     The threads and the numbers of turns are from reading the code; no run of the harness counted them. The second review of this change counted turns with a small program on the locked versions: for a wake from another thread, compio 0 turns in 2,000 wakes and smol's LocalExecutor
+     up to 198; for a 1 ms timer that is due, compio up to 256 and smol up to 199.
+     Three more differences, stated as facts and in no rule. No trial of this round runs tokio with its `current_thread` flavor (`tokio-worker` has the placement of one thread and keeps the multi-thread scheduler; for throughput see A23 above). `rt2` reuses the slots of its tasks: in
+     `spawn`, where one small task lives at a time, it allocates nothing after the first, and it does allocate when more tasks live than ever before or when a future or an output is over 256 bytes; the five allocate every task with the system allocator (this round builds without
+     mimalloc). This round has no trial that would show a direction for these two. The exploratory runs of A10 (art2-rnext-1797715736-55138, two hosts, medians of 10 runs) had `current_thread` beside the setting of `tokio-worker`: its p99 was lower in `wake` (3.67 and 4.17 us against
+     4.58 and 4.82) and in `echo64` (4.53 and 4.61 us against 5.17 and 5.39) and higher in `spawn` (490 and 504 ns against 342 and 355). In `wake` tokio's default and its tuned setup, which are trials of this round, had a lower p99 than both (3.30 and 3.28 us; 3.26 and 3.69), so nothing is missing there. In `echo64` `current_thread` had the lowest p99 of all trials of tokio in that run, so a lead over
+     tokio in `echo64` is a lead over its multi-thread scheduler and not over the setting of tokio that had the lowest p99 there, and the text says so where it reports one; the line over every table of `echo64` says it too, with these figures. For the pairs with the harness's task
+     that have no bar, the same runs give its p99 against that of the same setting without the task: higher for compio in `wake` (4.81 and 4.62 us against 4.31 and 4.51) and for tokio in `echo64` (5.80 and 5.95 us against 5.17 and 5.39) and in `spawn` (348 and 364 ns against 342
+     and 355), lower for tokio in `wake` (1.40 and 1.46 us against 4.58 and 4.82). What `rt2` gains by not allocating was not measured. The third is older than this round: on each of its turns the harness's task makes and drops an event listener (`Spinner::run` in `src/w2.rs`), a heap allocation, which a task that
+     never ends does not use. That is work of `tokio-awake`, `smol-awake` and `compio-awake` beside their measured code, which `rt2-base` does not have; its effect on their figures was not measured.
+     The main things that the first wording of 2026-12-24 had wrong or too wide: the row of tokio said that its sleep "rounds up to a whole millisecond", where it is the deadline that is rounded; the row of compio named `wake` and "wakes" (compio-runtime 0.6.3 looks at the tasks that another thread has woken after every task it runs) and did not name `spawn`; the row of smol said "a LocalExecutor" without "for the tasks it spawns", and
+     "another thread than the measured code", which does not fit throughput; smol's own thread was called "not pinned" without the stage; the two awake trials were called late "by the harness and not by the runtime"; "none of it was measured", although A10 had timed the harness's task on
+     smol (point 2); and the first two facts were said to "lean towards `rt2`, in `spawn` most", which the figures of A10 above do not show.
+     **What a lead of `rt2` can still say, by runtime**, fixed here before any run so that the text follows it. Of the pairs of `rt2-base` and `rt2-park`, 69 of 88 can still count in the latency stage (`spawn` 17 of 22, `wake` 21, `timer1ms` 14, `echo64` 17), 40 of 42 in tick to order and 16 of the
+     20 of `rt2-base` in throughput: 125 of 150. Six of the 150 are pairs of `rt2` with itself; against the five runtimes it is 119 of 144. (The first wording had `spawn` 18 and `wake` 20, with the same sums: the correction takes `wake` out of the row of compio and puts `spawn` in.) Where the read-ahead rule holds, a pair also needs its twin.
+
+     | runtime | a lead of `rt2` can be claimed | and cannot |
+     |---|---|---|
+     | tokio | in `spawn`, `wake`, `echo64` and both tick-to-order workloads, against its awake trial, `tokio-worker`, its tuned setup and its default; in throughput against its default | in `timer1ms`, against any trial |
+     | glommio | in every workload, awake and asleep, throughput too | |
+     | monoio | in every workload, throughput too (in `timer1ms` over `monoio-base` with its rounding said beside it); it has no awake trial, so asleep only | |
+     | compio | in `wake` awake and asleep; in tick to order and in throughput, where it has no awake trial; in `spawn`, `timer1ms` and `echo64` against its sleeping trials | awake against awake in `spawn`, `timer1ms` and `echo64` |
+     | smol | in `wake`, `timer1ms` and both tick-to-order workloads against `smol-pin` and `smol-base` | in `spawn`, `echo64`, `echo64r` and `echo4kr` against any trial; awake against awake anywhere |
+
+     By the rule above `rt2` is called ahead of a runtime in a test only when it is ranked over every trial of that runtime it is paired with there. Where one of these trials cannot be claimed, the text names the pairs that can and says which one is missing, and does not say "ahead of" the runtime.
+     In throughput `rt2-park` is never called ahead, as before.
+   - **The old numbers.** Tick to order had 19 trials and 21 pairs, now 21 and 41; each throughput launch had 14 trials and 16 pairs, now 15 and 26. The latency stage had 20 trials and 22 pairs, 88 tests in a pass on a host, and has 22 and 43, 172 tests, since the second addition. Holm goes over all of them, so the pairs that were there before have a slightly harder test. The estimates were $4.97 and twice $9.55,
+     $35.49 for all four launches; point 8 has the new ones. The four limits were the same after the first addition; the second one raises the limit of the latency stage (point 8).
 6. **CPU time is part of every result.** Each table names who keeps a core awake and how many cores the trial used. A win of an awake trial over a sleeping one is always written with both CPU figures, and never as "faster" alone.
 7. **What each outcome would mean**, said before the data:
 
@@ -1104,8 +1198,11 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 | `rt2` loses, or ties | It is printed in the same table and the same place as a win would be, with the change that could fix it, if one is known. A fix is a new version and needs a new run |
 | the passes disagree | both are reported, and the ordinary pass is the one a reader without a tuned machine would get |
 
-8. **Money.** The limits are $16, $8 and twice $12.50, **$49 for all four**. The launcher's estimates of the measuring time are $11.42, $4.97 and twice $9.55, $35.49 together, with builds and pauses to be added. A launch that fails is not
+8. **Money.** The limits are $16.90, $8 and twice $12.50, **$49.90 for all four**. The launcher's estimates of the measuring time are $12.57, $5.50 and twice $10.23, $38.53 together, with builds and pauses to be added. A launch that fails is not
    repeated when that would take the four above $50.
+   (Changed on 2026-12-24, before any run: the limit of the latency stage was $16 and its estimate $11.42, $49 and $37.38 for all four. The two trials added to it take 64 minutes more of measuring on each host, and the limit sets the time at which a host ends itself: 806 minutes at $16.
+   A run takes about 2 s more than its nominal time (1.94 s on average over 1,159 runs of an earlier launch of this harness, from the times of its files), which the estimate leaves out: 704 minutes of measuring and about 85 of these for 2,640 runs, with the build and the reboot about 800.
+   At $16.90 a host ends itself after 852 minutes, which leaves about 50. Tick to order keeps $8: 308 minutes of measuring and about 54 of these for 1,680 runs, of 403.)
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
    A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these. (Added on 2026-12-24, before any run: with `rt2`'s share of 128 calls a poll, one `spawn` sample in 129 goes through the run queue and not through the fast path. That is under 1% of the samples, so a p99 hardly shows it and a p99.9 does.)
 

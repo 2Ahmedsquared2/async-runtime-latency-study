@@ -77,6 +77,18 @@ macro_rules! workloads {
                     let (c, b) = &mut *io;
                     let t = Instant::now(); write_all(c, b).await.unwrap(); read_exact(c, b).await.unwrap(); t.elapsed().as_nanos() as u64 } }).await
             }
+            "t2o-steady" | "t2o-burst" => {
+                let x = async_runtime_latency::t2o::Exchange::start($wl, $w, $m).unwrap_or_else(|e| knob_exit(&e));
+                let mut feed = <$stream>::connect(x.feed).await.unwrap();
+                let mut orders = <$stream>::connect(x.orders).await.unwrap();
+                feed.set_nodelay(true).unwrap();
+                orders.set_nodelay(true).unwrap();
+                let (mut p, mut b) = (async_runtime_latency::t2o::Program::default(), [0u8; async_runtime_latency::t2o::MSG]);
+                while read_exact(&mut feed, &mut b).await.is_ok() {
+                    if let Some(o) = p.on_tick(&b) { if write_all(&mut orders, &o).await.is_err() { break; } }
+                }
+                x.finish().unwrap_or_else(|e| t2o_exit(&e))
+            }
             other => panic!("unknown workload {other} for {}", $rt),
         }
     }};
@@ -149,6 +161,7 @@ fn main() {
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
+    async_runtime_latency::t2o::reserve_cpu(wl).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
@@ -389,6 +402,7 @@ fn main() {
         o["timer_source"] = "timerfd".into();
         o["timerfd_reads"] = async_runtime_latency::w2::timerfd_reads().into();
     }
+    for (k, v) in async_runtime_latency::t2o::record_fields().into_iter().flatten() { o[k] = v.into(); }
     use std::io::Write as _;
     let text = async_runtime_latency::append_record_fields(&o, &[
         ("timerslack_ns", match timerslack_ns { Some(n) => serde_json::Value::from(n), None => serde_json::Value::Null }),
@@ -399,6 +413,12 @@ fn main() {
     std::fs::File::create(&a[5]).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
+
+/// Not a setting: the runtime lost, mixed up or never sent something.
+fn t2o_exit(e: &str) -> ! {
+    eprintln!("tick to order failed: {e}");
+    std::process::exit(1);
+}
 
 fn knob_exit(e: &str) -> ! {
     eprintln!("knob refused: {e}");
@@ -511,9 +531,9 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 16] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+    const KNOWN: [&str; 17] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
         "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS",
-        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL"];
+        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL", "ARL_T2O_CPU"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
         if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }
