@@ -245,16 +245,22 @@ async fn read_feed(i: usize, setup: &Setup, stats: &RefCell<Stats>, good: &mut b
         let (limit, kind) = if for_price < limits.silence { (for_price, "no price") } else { (limits.silence, "silent") };
         let message = timeout(limit, ws.next()).await.ok_or(kind)?.ok_or("closed by the server")?.map_err(ws_kind)?;
         let now = Instant::now();
-        let s = &mut stats.borrow_mut().feeds[i];
-        s.messages += 1;
-        s.bytes += message.len() as u64;
-        s.silence.heard(now);
-        if matches!(&message, Message::Text(t) if serde_json::from_str(t).is_ok_and(|m| (feed.is_price)(&m))) {
-            s.prices += 1;
-            s.price_silence.heard(now);
-            last_price = now;
-            *good |= now - *first_price.get_or_insert(now) >= limits.good_after;
+        {
+            let s = &mut stats.borrow_mut().feeds[i];
+            s.messages += 1;
+            s.bytes += message.len() as u64;
+            s.silence.heard(now);
+            if matches!(&message, Message::Text(t) if serde_json::from_str(t).is_ok_and(|m| (feed.is_price)(&m))) {
+                s.prices += 1;
+                s.price_silence.heard(now);
+                last_price = now;
+                *good |= now - *first_price.get_or_insert(now) >= limits.good_after;
+            }
         }
+        // The runtime counts calls on a socket, and one read can bring thousands of small messages that the library
+        // hands over without another call. Without this a flood on one stream holds the thread for as long as those
+        // messages last, and the other stream is found silent with its messages waiting in the socket.
+        rt2::yield_now().await;
     }
 }
 

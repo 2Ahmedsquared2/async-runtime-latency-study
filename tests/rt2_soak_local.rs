@@ -173,10 +173,15 @@ impl Ran {
 
 /// Runs the example with feeds `a` and `b`, every script to its end, under a time limit.
 fn run(limits: Limits, run_for: Duration, a: Vec<Script>, b: Vec<Script>, http: Vec<Script>) -> Ran {
+    run_with(|m| m["type"] == "price", limits, run_for, a, b, http)
+}
+
+/// The same, with the test's own way to tell a price.
+fn run_with(is_price: fn(&Value) -> bool, limits: Limits, run_for: Duration, a: Vec<Script>, b: Vec<Script>, http: Vec<Script>) -> Ran {
     with_timeout(20, move || {
         let (a, b, http) = (server(a), server(b), server(http));
         let target = |s: &Server, path| Target { host: "localhost", port: s.port, path };
-        let feed = |name, s| Feed { name, target: target(s, "/feed"), subscribe: SUBSCRIBE, is_price: |m| m["type"] == "price" };
+        let feed = |name, s| Feed { name, target: target(s, "/feed"), subscribe: SUBSCRIBE, is_price };
         let setup =
             Setup { feeds: [feed("a", &a), feed("b", &b)], http: target(&http, "/price"), tls: servers::client_tls(), limits };
         let mut out = Vec::new();
@@ -326,6 +331,35 @@ fn a_stream_with_heartbeats_and_no_price_is_connected_again() {
     // The wait for a price goes on over the connections without one. The wait for a message does not.
     let (any, price) = (ran.max("a", "longest_silence_ms"), ran.max("a", "longest_price_silence_ms"));
     assert!(price >= 700 + 50 && any < price, "{any} ms without a message, {price} ms without a price");
+}
+
+/// One stream floods, and every message takes a millisecond to handle. The runtime counts calls on a socket, and one
+/// read brings hundreds of these messages. If the task of `b` did not give way after each message, it would hold the
+/// thread for as long as the bytes of its reads last, and `a` would be found silent with its prices waiting in the
+/// socket. As it is, the runtime looks at the sockets after 64 polls at most, which are 64 ms here.
+#[test]
+fn a_flood_on_one_stream_does_not_make_the_other_one_silent() {
+    let ran = run_with(
+        |m| {
+            sleep(ms(1)); // slow work on every message
+            m["type"] == "price"
+        },
+        Limits { silence: ms(500), ..LIMITS },
+        ms(2_500),
+        vec![steady],
+        vec![|s| {
+            s.subscribed();
+            while s.text(HEARTBEAT) {}
+        }],
+        vec![http_good],
+    );
+    assert_eq!(ran.errors(), json!({}));
+    // It was a flood: `b` handled a message in every millisecond it had, and more were waiting at the end.
+    let (sent, handled) = (ran.b[0].messages, ran.sum("b", "messages"));
+    println!("b: {sent} sent, {handled} handled; a: {} prices of {}", ran.sum("a", "prices"), ran.a[0].prices);
+    assert!(handled > 500 && sent >= handled + 500, "{sent} sent, {handled} handled");
+    // `a` sends a price every 10 ms, and they were read while the flood went on.
+    assert!(ran.sum("a", "prices") > 100, "{} prices", ran.sum("a", "prices"));
 }
 
 #[test]

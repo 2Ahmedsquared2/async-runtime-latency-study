@@ -162,6 +162,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+The share counts calls, not messages and not time. One read can bring hundreds of small messages, and a WebSocket library hands them over one at a time without another call into the runtime. A loop that takes long over each of them keeps the core for all of them, and meanwhile the runtime looks at no other socket and no timer. Such a loop gives way itself with `rt2::yield_now().await`: the tasks that are ready run, and after a bounded number of polls the runtime looks at its sockets and timers again. `examples/rt2_soak.rs` does it after every message.
+
 The other way out is two tasks: a heartbeat in a task of its own is queued like any other and cannot be shut out by a busy socket. Code that never awaits anything of the runtime keeps the core for as long as it runs, as on every cooperative runtime.
 
 ## WebSocket over TLS
