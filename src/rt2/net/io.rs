@@ -20,7 +20,8 @@ impl AsyncRead for TcpStream {
 }
 
 impl TcpStream {
-    /// The kernel would refuse a write after a close too, but only once the socket is known to have room.
+    /// The kernel refuses a write after a close too, also on a full socket. But while the runtime remembers the socket as
+    /// full it does not ask the kernel, so without this the write would wait for the next event and only then fail.
     fn check_open(&self) -> io::Result<()> {
         if self.write_closed {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "rt2: write after close"));
@@ -76,6 +77,9 @@ pub struct ReadHalf {
 }
 
 /// The writing side of a [`TcpStream`], from [`TcpStream::split`]. Dropping it ends the write side, as closing it does.
+///
+/// One exception: if a waker drops it while the read half is being polled, the write side ends only when the read half
+/// is dropped too. The wakers of `rt2` never do that.
 pub struct WriteHalf {
     shared: Rc<Shared>,
 }
