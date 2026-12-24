@@ -256,8 +256,8 @@ fn a_signal_triggers_the_shutdown() {
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
         let stop = Shutdown::on_signals().unwrap();
         println!("ready");
-        Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
-        println!("clean end");
+        let r = Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(timeout(Duration::from_secs(20), stop.wait()));
+        println!("{}", if r.is_ok() { "clean end" } else { "no signal" });
         std::process::exit(0);
     }
     for sig in ["-INT", "-TERM"] {
