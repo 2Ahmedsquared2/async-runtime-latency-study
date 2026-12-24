@@ -18,7 +18,7 @@ webpki-roots = "1"
 
 The runtime needs Linux: it waits with `epoll`, `eventfd` and `timerfd`. For now it lives in the crate of the latency study, so this dependency also builds the other runtimes that the study measures.
 
-Three things need care when you come from tokio, and each has its own section below. Everything stays on one thread. An idle runtime uses a whole core unless you choose `Idle::Park`. And a task gets 128 socket calls and sleeps in one poll, as on tokio, but there is no ready-made `timeout` that is exempt from that share as tokio's is: a time limit is a `select` that you write, and it has to poll the sleep first.
+Three things need care when you come from tokio, and each has its own section below. Everything stays on one thread. An idle runtime uses a whole core unless you choose `Idle::Park`. And a task gets 128 socket calls, sleeps and channel receives in one poll, as on tokio. `rt2::timeout` and `rt2::select` know about that share; a `select` of another library does not.
 
 ## From tokio to `rt2`
 
@@ -29,8 +29,11 @@ Three things need care when you come from tokio, and each has its own section be
 | `JoinHandle` | Awaiting it gives the output itself, not a `Result`. Dropping it lets the task run on. There is no `abort`. A panic in a task is not caught: it comes out of `block_on`. |
 | `tokio::task::yield_now` | `rt2::yield_now()` |
 | `tokio::time::sleep`, `sleep_until` | `rt2::sleep`, `rt2::sleep_until` |
-| `tokio::time::timeout` | `futures_util::future::select` of `rt2::sleep` and your future, the sleep first (see "128 calls in one poll") |
-| `tokio::select!` | `futures_util::future::select`, or any `select` that only polls its futures |
+| `tokio::time::timeout`, `timeout_at` | `rt2::timeout`, `rt2::timeout_at` |
+| `tokio::select!` | `rt2::select(a, b)`, a function for two futures. `a` is asked first, where tokio picks at random. |
+| `tokio::join!` | `rt2::join(a, b)`, and `rt2::join_all` for a handful of the same type |
+| `tokio::signal::ctrl_c`, `CancellationToken` | `rt2::Shutdown` |
+| `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`, not a host name. |
 | `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
@@ -38,7 +41,7 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio-rustls` | `futures-rustls` |
 | `tokio-tungstenite` | `async-tungstenite` with `client_async` |
 | `reqwest` | `hyper`'s connection API with `rt2::hyper_io::HyperIo` |
-| `tokio::sync` channels, `event-listener` | As they are. They need a waker and nothing else, and `rt2` takes a wake from any thread. |
+| The other `tokio::sync` channels, `event-listener` | As they are. They need a waker and nothing else, and `rt2` takes a wake from any thread. |
 | `spawn_blocking` | A thread of your own that sends its result through one of those channels. |
 
 `block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime.
@@ -117,27 +120,122 @@ The two halves of a split can live in two tasks, one that reads and one that wri
 
 `connect` takes an address. `rt2` does not look up host names, because the system's lookup blocks the thread. Do it before `block_on` with `std::net::ToSocketAddrs`, as the two sketches further down do, or on a thread of your own that sends the answer through a channel, as `examples/rt2_ws_prices.rs` does.
 
+## Time limits, the first of two, and both
+
+`rt2::timeout(d, f)` gives `Ok` with the result of `f`, or `Err(Elapsed)` when `d` has passed. The clock starts when you call `timeout`, not when you await it. `rt2::select(a, b)` gives `Either::Left` or `Either::Right`, whichever is ready first. `rt2::join(a, b)` waits for both.
+
+The future that loses is dropped, and with it whatever it had done so far. For most waits that is harmless: a sleep, a `recv` on a channel and a single `read` of a stream have taken nothing until they are ready. A `read_exact`, a `write_all` or a request that is half sent does lose its place. Do not put those into a `select` whose other side can win; give them a task of their own. To keep a future instead of dropping it, lend it: `select(&mut tick, ...)`.
+
+```rust
+use async_runtime_latency::rt2::{self, Either};
+use std::time::Duration;
+
+fn main() {
+    rt2::Runtime::new().block_on(async {
+        // Values from another thread, and something to do every 5 ms.
+        let (tx, mut rx) = rt2::channel(1024);
+        let producer = std::thread::spawn(move || {
+            for i in 0..100u32 {
+                tx.try_send(i).unwrap();
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        let (mut sum, mut ticks) = (0, 0);
+        let mut tick = rt2::sleep(Duration::from_millis(5));
+        loop {
+            // The tick first: it is seldom ready, and the values may come without a pause.
+            match rt2::select(&mut tick, rx.recv()).await {
+                Either::Left(()) => {
+                    ticks += 1;
+                    tick = rt2::sleep(Duration::from_millis(5));
+                }
+                Either::Right(Some(v)) => sum += v,
+                Either::Right(None) => break, // every sender is gone
+            }
+        }
+        assert_eq!(sum, 4950);
+        assert!(ticks > 0);
+        assert!(rt2::timeout(Duration::from_millis(1), std::future::pending::<()>()).await.is_err());
+        producer.join().unwrap();
+    });
+}
+```
+
+`select` asks its first future first, every time but one (next section). That is what you want for a stop signal. It also means that in a loop a first future that is always ready hides the second one. So put the one that is seldom ready first.
+
+## Values from another thread
+
+`rt2::channel(capacity)` carries values from any thread to the runtime. `try_send` never waits. If the channel is full it gives the value back, and you decide: drop it, count it, or try again. `recv` gives the values in the order in which they went in, and `None` when every sender is gone and nothing is left. When the receiver goes away, `try_send` answers `Closed`, and values that were still waiting are dropped.
+
+There is no `send().await`. A task that has to wait for room uses `tokio::sync::mpsc`, which works on `rt2` as it is.
+
+Let the sending thread run on another core than the runtime. If the kernel stops a thread exactly while it stores a value, the receiver spins until that thread goes on.
+
+## Stopping a program
+
+`rt2::Shutdown` is one stop signal for the whole program. Clone it into every task, and wait for it next to the work. `Shutdown::on_signals()` gives the signal on Ctrl-C and on SIGTERM; `trigger()` gives it from code, on any thread. A second Ctrl-C ends the process at once, so a task that does not stop cannot hold you up. Call `on_signals` before you make a runtime with `pin_core`: it starts a small thread, which would otherwise be bound to the same core.
+
+```rust
+use async_runtime_latency::rt2::{self, Either, Shutdown};
+use std::time::Duration;
+
+fn main() {
+    let stop = Shutdown::new(); // in a program: Shutdown::on_signals()?
+    rt2::Runtime::new().block_on(async {
+        let mut stopped = stop.wait();
+        let worker = rt2::spawn(async move {
+            let mut rounds = 0;
+            while let Either::Right(()) = rt2::select(&mut stopped, rt2::sleep(Duration::from_millis(1))).await {
+                rounds += 1; // the work
+            }
+            rounds // and here it says goodbye to its peer
+        });
+        rt2::sleep(Duration::from_millis(10)).await;
+        stop.trigger();
+        // Give the tasks a limited time to end.
+        assert!(rt2::timeout(Duration::from_secs(5), worker).await.is_ok());
+    });
+}
+```
+
+## Trying again
+
+`rt2::Backoff::new(first, max)` tells you how long to wait before the next try: about `first`, then twice as long each time, up to `max`. Half of each wait is random, so that many clients that lost the same server do not all come back at once. Call `reset` when the connection has worked for a while, not as soon as it opens, or a server that accepts and then hangs up is asked again and again without a pause.
+
+```rust
+use async_runtime_latency::rt2::{self, Backoff};
+use std::time::Duration;
+
+fn main() {
+    rt2::Runtime::new().block_on(async {
+        let mut wait = Backoff::new(Duration::from_millis(1), Duration::from_millis(8));
+        let mut tries = 0;
+        let connected = loop {
+            tries += 1;
+            if tries == 4 {
+                break "connected"; // here: the connection that works at last
+            }
+            rt2::sleep(wait.next_wait()).await;
+        };
+        assert_eq!((connected, wait.tries()), ("connected", 3));
+    });
+}
+```
+
 ## 128 calls in one poll
 
-Inside one poll a task may complete 128 socket calls and sleeps. After that every stream and every sleep answers `Pending` and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
+Inside one poll a task may complete 128 socket calls, sleeps and channel receives. After that all of them answer `Pending`, and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
-One thing follows that is easy to miss. Inside a single task, the future that is polled first can use up the whole share every time, and a sleep polled after it then never completes, even when its deadline has passed. A deadline around a loop that reads a busy socket is such a case. Tokio's own `timeout` escapes it: when the future inside has used up the share, it polls its sleep without the limit. `rt2` has no `timeout` of its own. A timeout built from a `select` must therefore poll the sleep first:
+One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.
+
+`rt2::timeout` is not caught by this: when the future inside has used up the share, it reads the clock itself. `rt2::select`, `join` and `join_all` are not either: whoever was asked when nothing was left is asked first in the next poll. That is the one time when `select` asks its second future first.
+
+A `select` of another library knows nothing of this. With `futures_util::future::select`, or `poll` calls written by hand, put the sleep first and the busy stream last.
 
 ```rust
 use async_runtime_latency::rt2::{self, TcpStream};
-use futures_util::future::{select, Either};
 use std::io::Write;
-use std::pin::pin;
 use std::time::Duration;
-
-/// `None` when `d` passes first.
-async fn timeout<T>(d: Duration, work: impl std::future::Future<Output = T>) -> Option<T> {
-    // The sleep is the first of the two on purpose.
-    match select(pin!(rt2::sleep(d)), pin!(work)).await {
-        Either::Left(_) => None,
-        Either::Right((out, _)) => Some(out),
-    }
-}
 
 fn main() -> std::io::Result<()> {
     // A peer that never stops sending.
@@ -155,8 +253,8 @@ fn main() -> std::io::Result<()> {
             while stream.read(&mut buf).await? > 0 {}
             Ok::<(), std::io::Error>(())
         };
-        let out = timeout(Duration::from_millis(50), read_to_the_end).await;
-        assert!(out.is_none(), "the deadline ended the reading");
+        let out = rt2::timeout(Duration::from_millis(50), read_to_the_end).await;
+        assert!(out.is_err(), "the deadline ended the reading");
         Ok(())
     })
 }
@@ -253,7 +351,7 @@ Bound the body, as the block does with `Limited`: `collect` alone takes whatever
 - Libraries written against tokio's own read and write traits (`tokio::io::AsyncRead` and `AsyncWrite`), for example `tokio-rustls`, and `client_async` of `tokio-tungstenite`. The `rt2` stream has the `futures-io` traits and not tokio's, so these libraries do not take it. An adapter between the two families of traits would be needed; this repository has none and none was tested. Use the libraries of the table, which are the same protocols written against `futures-io`.
 - Libraries that demand a `Send` stream or a `Send` future for a multi-threaded executor.
 - A host-name lookup inside the runtime, as said above.
-- UDP, files, signals and child processes: `rt2` has TCP sockets and timers only. Blocking calls go on a thread of your own.
+- UDP, files and child processes: of the operating system `rt2` has TCP sockets, timers and the two stop signals of `Shutdown`. Blocking calls go on a thread of your own.
 
 HTTP/2 through `hyper` was not tried. It needs an executor type that is handed to `hyper`, and none was written or tested here.
 

@@ -48,7 +48,7 @@ step cargo test --release --locked --features mini-knob --target-dir target/mini
 step cargo clippy --release --all-targets --locked --features rt2 --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2 --target-dir target/rt2
 # Once more without --release: the debug assertions of rt2 are on only there, and a release run cannot see one fail.
-step cargo test --locked --features rt2 --target-dir target/rt2 --lib --test rt2 --test rt2_net --test rt2_spawn --test rt2_timer --test rt2_owner_restore --test rt2_panic_hook
+step cargo test --locked --features rt2 --target-dir target/rt2 --lib --test rt2 --test rt2_net --test rt2_spawn --test rt2_timer --test rt2_program --test rt2_owner_restore --test rt2_panic_hook
 # The throughput hosts build both features together.
 step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --target-dir target/rt2 -- -D warnings
 # The standard read and write traits are behind rt2-io: their tests are empty without it. The unit and socket tests run

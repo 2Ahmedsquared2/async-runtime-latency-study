@@ -27,7 +27,7 @@ use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
 pub use backoff::Backoff;
 pub use channel::{channel, Receiver, Sender, TrySendError};
-pub use combine::{join, join_all, select, timeout, timeout_at, Either, Elapsed};
+pub use combine::{join, join_all, select, timeout, timeout_at, Either, Elapsed, Join, Select, Timeout};
 pub use net::{TcpListener, TcpStream};
 #[cfg(feature = "rt2-io")]
 pub use net::std_io::{ReadHalf, ReuniteError, WriteHalf};

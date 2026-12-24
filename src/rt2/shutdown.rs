@@ -54,7 +54,8 @@ impl Shutdown {
     }
 
     /// Give the signal when the process gets SIGINT (Ctrl-C) or SIGTERM. A second one ends the process at once.
-    /// Works once per process; a second call is an error.
+    /// Works once per process; a second call is an error. It starts a thread that sleeps until a signal comes. Call it
+    /// before a runtime with `pin_core` is made, or that thread is bound to the same core.
     pub fn on_signals() -> std::io::Result<Self> {
         let (mut read, write) = std::io::pipe()?;
         let fd = write.into_raw_fd();

@@ -220,12 +220,6 @@ fn a_full_channel_gives_the_value_back_and_a_closed_one_says_so() {
 
 #[test]
 fn channel_drops_what_was_never_received() {
-    struct Count(Arc<AtomicUsize>);
-    impl Drop for Count {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
     let n = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = channel(4);
     for _ in 0..3 {
@@ -303,6 +297,13 @@ fn a_signal_triggers_the_shutdown() {
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
         let stop = Shutdown::on_signals().unwrap();
         println!("ready");
+        if std::env::var_os("RT2_SIGNAL_STUBBORN").is_some() {
+            // A program that sees the signal and does not end.
+            Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
+            println!("stopping");
+            std::thread::sleep(LONG);
+            std::process::exit(0);
+        }
         let r = Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
             // A task of its own, because `timeout` looks at its future once more at the end.
             timeout(LONG, rt2::spawn(async move { stop.wait().await })).await
@@ -310,20 +311,465 @@ fn a_signal_triggers_the_shutdown() {
         println!("{}", if r.is_ok() { "clean end" } else { "no signal" });
         std::process::exit(0);
     }
-    for sig in ["-INT", "-TERM"] {
+    for (sig, stubborn) in [("-INT", None), ("-TERM", None), ("-INT", Some(130)), ("-TERM", Some(143))] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_signal_triggers_the_shutdown", "--nocapture"])
             .env("RT2_SIGNAL_CHILD", "1")
+            .envs(stubborn.map(|_| ("RT2_SIGNAL_STUBBORN", "1")))
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut seen = String::new();
-        while !seen.contains("ready") {
-            assert!(std::io::BufRead::read_line(&mut out, &mut seen).unwrap() > 0, "child ended early: {seen}");
+        let mut until = |word: &str, seen: &mut String| {
+            while !seen.contains(word) {
+                assert!(std::io::BufRead::read_line(&mut out, seen).unwrap() > 0, "child ended early: {seen}");
+            }
+        };
+        let kill = || assert!(std::process::Command::new("kill").args([sig, &child.id().to_string()]).status().unwrap().success());
+        until("ready", &mut seen);
+        kill();
+        if let Some(code) = stubborn {
+            until("stopping", &mut seen);
+            kill();
+            assert_eq!(child.wait().unwrap().code(), Some(code), "the second signal did not end the process");
+            continue;
         }
-        assert!(std::process::Command::new("kill").args([sig, &child.id().to_string()]).status().unwrap().success());
         std::io::Read::read_to_string(&mut out, &mut seen).unwrap();
         assert!(child.wait().unwrap().success() && seen.contains("clean end"), "{sig}: {seen}");
     }
+}
+
+/// Completes sleeps for ever, so it uses up the 128 calls of every poll that it is given, as a socket that always has
+/// more to read does.
+async fn busy() {
+    loop {
+        sleep(Duration::ZERO).await;
+    }
+}
+
+/// As a task of its own: `block_on` polls a spawned task and the main future in different places.
+async fn within_limit<F: Future<Output = ()> + 'static>(what: &'static str, f: F) {
+    let t = Instant::now();
+    let task = rt2::spawn(f);
+    // Polled first and by the main future, so nothing in the task can hold this back.
+    match select(sleep(LONG / 2), task).await {
+        Either::Left(()) => panic!("{what}: still waiting after {:?}", t.elapsed()),
+        Either::Right(()) => {}
+    }
+}
+
+#[test]
+fn a_timeout_ends_a_future_that_uses_up_every_share() {
+    on_each(|| async {
+        within_limit("timeout", async {
+            assert_eq!(timeout(5 * MS, busy()).await, Err(Elapsed));
+            assert_eq!(rt2::timeout_at(Instant::now() + 5 * MS, busy()).await, Err(Elapsed));
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_timeout_ends_the_reading_of_a_socket_that_always_has_more() {
+    if cfg!(miri) {
+        return;
+    }
+    on_each(|| async {
+        // 64 shares of 128 reads, all there before the first one, so no read ever finds the socket empty.
+        const N: usize = 64 * 128;
+        let l = rt2::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (c, a) = join(rt2::TcpStream::connect(l.local_addr().unwrap()), l.accept()).await;
+        let (mut s, mut peer) = (c.unwrap(), a.unwrap().0);
+        peer.write_all(&[1; N]).await.unwrap();
+        sleep(20 * MS).await;
+        rt2::yield_now().await; // the reading starts with a whole share
+        let mut reads = 0;
+        let all = async {
+            while reads < N {
+                assert_eq!(s.read(&mut [0]).await.unwrap(), 1);
+                reads += 1;
+            }
+        };
+        // Over from the start. The first poll still gives the reading its share.
+        assert_eq!(timeout(Duration::ZERO, all).await, Err(Elapsed));
+        assert_eq!(reads, 128);
+    });
+}
+
+#[test]
+fn a_loop_of_limits_that_are_over_at_once_leaves_its_poll() {
+    on_each(|| async {
+        let ran = Rc::new(Cell::new(false));
+        let r = ran.clone();
+        let spinner = rt2::spawn(async move {
+            for i in 0..10_000 {
+                if r.get() {
+                    return i;
+                }
+                assert_eq!(timeout(Duration::ZERO, pending::<()>()).await, Err(Elapsed));
+            }
+            panic!("nobody else ran during 10000 limits");
+        });
+        rt2::spawn(async move { ran.set(true) });
+        assert!(spinner.await <= 256);
+    });
+}
+
+#[test]
+fn the_clock_of_a_timeout_starts_when_it_is_made() {
+    on_each(|| async {
+        let limit = timeout(5 * MS, pending::<()>());
+        std::thread::sleep(6 * MS);
+        let t = Instant::now();
+        // The limit is over, so its first poll says so.
+        let mut limit = std::pin::pin!(limit);
+        assert_eq!(poll_fn(|cx| Poll::Ready(limit.as_mut().poll(cx))).await, Poll::Ready(Err(Elapsed)), "after {:?}", t.elapsed());
+    });
+}
+
+#[test]
+fn select_reaches_its_second_future_behind_one_that_uses_up_every_share() {
+    on_each(|| async {
+        within_limit("select", async {
+            assert_eq!(select(busy(), sleep(5 * MS)).await, Either::Right(()));
+        })
+        .await;
+        // The first one is asked first again after the second had its turn.
+        within_limit("select, the other way round", async {
+            assert_eq!(select(sleep(5 * MS), busy()).await, Either::Left(()));
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_loop_of_selects_reaches_the_second_future_when_the_share_runs_out_in_a_select() {
+    on_each(|| async {
+        within_limit("loop of selects", async {
+            let mut end = sleep(5 * MS);
+            // The first is ready every time, so within a share the second is never asked.
+            while let Either::Left(()) = select(sleep(Duration::ZERO), &mut end).await {}
+        })
+        .await;
+    });
+}
+
+#[test]
+fn nested_waits_reach_everything_behind_two_busy_futures() {
+    on_each(|| async {
+        within_limit("select in select", async {
+            assert_eq!(select(busy(), select(busy(), sleep(5 * MS))).await, Either::Right(Either::Right(())));
+        })
+        .await;
+        // The join asks `busy` first in every other poll, and the select then has no share at all: such a poll must not
+        // count as the turn of either of its two futures.
+        for sleep_first in [true, false] {
+            within_limit("select in join", async move {
+                let done = Rc::new(Cell::new(false));
+                let d = done.clone();
+                let inner = async move {
+                    if sleep_first {
+                        assert_eq!(select(sleep(5 * MS), busy()).await, Either::Left(()));
+                    } else {
+                        assert_eq!(select(busy(), sleep(5 * MS)).await, Either::Right(()));
+                    }
+                    d.set(true);
+                };
+                let outer = async move {
+                    while !done.get() {
+                        sleep(Duration::ZERO).await;
+                    }
+                };
+                join(outer, inner).await;
+            })
+            .await;
+        }
+    });
+}
+
+#[test]
+fn join_and_join_all_reach_everything_behind_busy_futures() {
+    on_each(|| async {
+        // `until` ends the busy ones once the sleep behind them has been ready.
+        let until = |done: Rc<Cell<bool>>| async move {
+            while !done.get() {
+                sleep(Duration::ZERO).await;
+            }
+        };
+        let over = |done: Rc<Cell<bool>>| async move {
+            sleep(5 * MS).await;
+            done.set(true);
+        };
+        within_limit("join", async move {
+            let done = Rc::new(Cell::new(false));
+            join(until(done.clone()), over(done)).await;
+        })
+        .await;
+        within_limit("join_all", async move {
+            let done = Rc::new(Cell::new(false));
+            let mut all: Vec<std::pin::Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+            for _ in 0..3 {
+                all.push(Box::pin(until(done.clone())));
+            }
+            all.insert(2, Box::pin(over(done)));
+            join_all(all).await;
+        })
+        .await;
+    });
+}
+
+#[test]
+fn join_drops_a_future_as_soon_as_it_is_ready() {
+    on_each(|| async {
+        let dropped = Rc::new(Cell::new(false));
+        let flag = Flag(dropped.clone());
+        // A future that keeps what it holds until it is dropped, unlike an `async` block, which drops it at its end.
+        let holds = poll_fn(move |_| {
+            let _keep = &flag;
+            Poll::Ready(())
+        });
+        join(holds, async {
+            sleep(MS).await;
+            assert!(dropped.get(), "still there while the other one runs");
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_wait_adds_little_to_the_size_of_its_futures() {
+    let big = || {
+        let b = [0u8; 4096];
+        async move {
+            yield_twice().await;
+            b[0]
+        }
+    };
+    async fn yield_twice() {
+        rt2::yield_now().await;
+        rt2::yield_now().await;
+    }
+    let one = size_of_val(&big());
+    for (what, size, futures) in [
+        ("timeout", size_of_val(&timeout(MS, big())), 1),
+        ("select", size_of_val(&select(big(), big())), 2),
+        ("join", size_of_val(&join(big(), big())), 2),
+        ("timeout of a select", size_of_val(&timeout(MS, select(big(), big()))), 2),
+    ] {
+        assert!(size <= futures * one + 128, "{what}: {size} bytes for {futures} futures of {one}");
+    }
+}
+
+#[test]
+fn receiving_counts_toward_the_share_of_the_task() {
+    on_each(|| async {
+        // Two channels that are never empty, read in turns: together they have one share, not one each.
+        let polls = Rc::new(Cell::new(0));
+        let (tx, mut rx) = channel(1);
+        let (ty, mut ry) = channel(1);
+        let mut work = std::pin::pin!(async {
+            for i in 0..640 {
+                tx.try_send(i).unwrap();
+                ty.try_send(i).unwrap();
+                assert_eq!((rx.recv().await, ry.recv().await), (Some(i), Some(i)), "a value was lost or changed its place");
+            }
+        });
+        poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            work.as_mut().poll(cx)
+        })
+        .await;
+        assert!(polls.get() >= 10, "{} polls for 1280 receives", polls.get());
+    });
+}
+
+#[test]
+fn a_receive_that_is_given_up_loses_nothing() {
+    on_each(|| async {
+        let n = if cfg!(miri) { 30 } else { 5_000u32 };
+        let (tx, mut rx) = channel(8);
+        let (go, wait) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            for i in 0..n {
+                while tx.try_send(i).is_err() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        // The channel starts empty, so the first receive is given up for sure.
+        let mut next = 0;
+        assert_eq!(timeout(Duration::ZERO, rx.recv()).await, Err(Elapsed));
+        go.send(()).unwrap();
+        loop {
+            match timeout(Duration::ZERO, rx.recv()).await {
+                Ok(Some(v)) => {
+                    assert_eq!(v, next);
+                    next += 1;
+                }
+                Ok(None) => break,
+                Err(Elapsed) => {}
+            }
+        }
+        assert_eq!(next, n);
+        t.join().unwrap();
+    });
+}
+
+/// Counts its drops.
+struct Count(Arc<AtomicUsize>);
+impl Drop for Count {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_receiver_that_goes_away_drops_what_is_waiting_although_senders_live() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = channel(4);
+    for _ in 0..3 {
+        assert!(tx.try_send(Count(n.clone())).is_ok());
+    }
+    drop(rx);
+    assert_eq!(n.load(Ordering::SeqCst), 3, "values nobody can receive stay until the last sender goes");
+    assert!(matches!(tx.try_send(Count(n.clone())), Err(TrySendError::Closed(_))));
+    // A sender that is in the middle of `try_send` while the receiver goes: nothing may stay behind either.
+    for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
+        let n = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = channel(4);
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let (g, m) = (gate.clone(), n.clone());
+        let t = std::thread::spawn(move || {
+            g.wait();
+            for _ in 0..3 {
+                let _ = tx.try_send(Count(m.clone()));
+            }
+            tx
+        });
+        gate.wait();
+        drop(rx);
+        let tx = t.join().unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 3, "a value sent while the receiver went away was kept");
+        drop(tx);
+    }
+}
+
+#[test]
+fn a_receiver_that_goes_away_lets_go_of_its_waker() {
+    struct Noop;
+    impl std::task::Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+    let task = Arc::new(Noop);
+    let (tx, mut rx) = channel::<u8>(1);
+    let waker = task.clone().into();
+    assert!(rx.poll_recv(&mut std::task::Context::from_waker(&waker)).is_pending());
+    drop(waker);
+    assert!(Arc::strong_count(&task) > 1, "the channel has to keep the waker of a receiver that waits");
+    drop(rx);
+    assert_eq!(Arc::strong_count(&task), 1);
+    drop(tx);
+}
+
+#[test]
+fn backoff_doubles_up_to_its_limit_and_starts_again_after_a_reset() {
+    let (first, max) = (100 * MS, 1_000 * MS);
+    let mut b = Backoff::new(first, max);
+    for round in 0..200 {
+        for (i, step) in [100, 200, 400, 800, 1_000, 1_000, 1_000].into_iter().enumerate() {
+            assert_eq!(usize::try_from(b.tries()).unwrap(), i);
+            let (w, step) = (b.next_wait(), step * MS);
+            assert!(w >= step / 2 && w <= step, "round {round}, wait {i}: {w:?}");
+        }
+        b.reset();
+    }
+    // A small first wait gets to its limit too, and neither the largest wait nor a very late try overflows.
+    for (first, max) in [(Duration::from_nanos(1), Duration::from_secs(3_600)), (Duration::MAX, Duration::MAX), (MS, Duration::ZERO)] {
+        let mut b = Backoff::new(first, max);
+        for _ in 0..200 {
+            assert!(b.next_wait() <= max);
+        }
+        assert!(b.next_wait() >= max / 2, "from {first:?}: {:?} of {max:?}", b.next_wait());
+    }
+}
+
+#[test]
+fn two_backoffs_do_not_wait_in_step() {
+    let waits = |mut b: Backoff| (0..8).map(|_| b.next_wait()).collect::<Vec<_>>();
+    let b = Backoff::new(100 * MS, 1_000 * MS);
+    let (x, y) = (waits(b.clone()), waits(b.clone()));
+    assert_ne!(x, y, "copies of one setting come back at the same time");
+    assert_ne!(x, waits(Backoff::new(100 * MS, 1_000 * MS)));
+}
+
+struct NoWake;
+impl std::task::Wake for NoWake {
+    fn wake(self: Arc<Self>) {}
+}
+
+#[test]
+fn a_dropped_wait_leaves_nothing_in_the_stop_signal() {
+    let stop = Shutdown::new();
+    let (one, two) = (Arc::new(NoWake), Arc::new(NoWake));
+    let mut w = stop.wait();
+    for task in [&one, &two, &two] {
+        let waker = task.clone().into();
+        assert!(std::pin::Pin::new(&mut w).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+    }
+    assert_eq!(Arc::strong_count(&one), 1, "a wait that moved to another task still holds the first one");
+    assert!(Arc::strong_count(&two) > 1);
+    drop(w);
+    assert_eq!(Arc::strong_count(&two), 1, "a wait that is gone still holds its task");
+}
+
+#[test]
+fn a_stop_signal_given_while_a_task_begins_to_wait_is_seen() {
+    on_each(|| async {
+        for _ in 0..if cfg!(miri) { 10 } else { 2_000 } {
+            let stop = Shutdown::new();
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let (from, g) = (stop.clone(), gate.clone());
+            let t = std::thread::spawn(move || {
+                g.wait();
+                from.trigger();
+            });
+            gate.wait();
+            // No timer in this task polls it again by chance.
+            within_limit("stop signal", async move { stop.wait().await }).await;
+            t.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_receiver_that_moves_to_another_task_is_woken_there() {
+    on_each(|| async {
+        let (tx, mut rx) = channel(1);
+        assert_eq!(timeout(Duration::ZERO, rx.recv()).await, Err(Elapsed));
+        let (go, wait) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            std::thread::sleep(5 * MS);
+            tx.try_send(7).unwrap();
+        });
+        within_limit("receive in another task", async move {
+            go.send(()).unwrap();
+            assert_eq!(rx.recv().await, Some(7));
+        })
+        .await;
+        t.join().unwrap();
+    });
+}
+
+#[test]
+fn a_send_error_says_what_is_wrong_and_gives_the_value_back() {
+    let (tx, rx) = channel(1);
+    tx.try_send(1).unwrap();
+    let full: Box<dyn std::error::Error> = tx.try_send(2).unwrap_err().into();
+    assert_eq!(full.to_string(), "the channel is full");
+    drop(rx);
+    assert_eq!(tx.try_send(3).unwrap_err().to_string(), "the receiver is gone");
+    assert_eq!(std::io::Error::from(Elapsed).kind(), std::io::ErrorKind::TimedOut);
 }

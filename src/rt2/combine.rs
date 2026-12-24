@@ -1,15 +1,24 @@
 //! Waiting for more than one thing: time limits, the first of two, all of several.
 //!
-//! A future that loses, or runs out of time, is dropped before the caller goes on. To keep it, lend it:
-//! `select(&mut a, b)`. That needs a future that is safe to poll again, such as [`Sleep`](super::Sleep),
-//! [`Wait`](super::Wait) or a pinned one.
+//! A future that loses, or runs out of time, is dropped before an `.await` on the wait returns. To keep it, lend it:
+//! `select(&mut a, b)`. That needs a future that is safe to poll again, such as [`Sleep`], [`Wait`](super::Wait) or a
+//! pinned one.
+//!
+//! A task may complete 128 calls in one poll (docs/rt2.md, "Sockets"), and one future can use them all, every time. So
+//! each wait here remembers who was asked when nothing was left, and asks that one first in the next poll.
 
+use pin_project_lite::pin_project;
 use std::future::{poll_fn, Future};
-use std::pin::{pin, Pin};
-use std::task::Poll;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use super::timer::{sleep, sleep_until, Sleep};
+
+/// False once the running task has completed its 128 calls of this poll: what it asks now says `Pending`, ready or not.
+fn share_left() -> bool {
+    super::with_local_if_present(|l| !l.io.is_full()).unwrap_or(true)
+}
 
 /// A time limit passed before the future was ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +38,43 @@ impl From<Elapsed> for std::io::Error {
     }
 }
 
+pin_project! {
+    /// See [`timeout`].
+    #[must_use = "a future does nothing unless it is awaited"]
+    pub struct Timeout<F> {
+        #[pin]
+        f: F,
+        end: Sleep,
+    }
+}
+
+/// Run `f` for at most `d`, counted from this call. A result that is there when the limit passes still counts.
+pub fn timeout<F: Future>(d: Duration, f: F) -> Timeout<F> {
+    Timeout { f, end: sleep(d) }
+}
+
+/// Run `f` until `deadline` at the latest.
+pub fn timeout_at<F: Future>(deadline: Instant, f: F) -> Timeout<F> {
+    Timeout { f, end: sleep_until(deadline) }
+}
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Result<F::Output, Elapsed>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let had = share_left();
+        if let Poll::Ready(v) = this.f.poll(cx) {
+            return Poll::Ready(Ok(v));
+        }
+        // `f` has used up the share, so the sleep would not say that it is over, now or in any later poll. If nothing was
+        // left before `f` either, the sleep answers as usual: a loop of limits that are over must leave its poll.
+        if had && !share_left() && Instant::now() >= this.end.deadline() {
+            return Poll::Ready(Err(Elapsed));
+        }
+        Pin::new(this.end).poll(cx).map(|()| Err(Elapsed))
+    }
+}
+
 /// Which of two futures was ready first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Either<A, B> {
@@ -36,59 +82,129 @@ pub enum Either<A, B> {
     Right(B),
 }
 
-/// Run `f` for at most `d`. A result that is there when the limit passes still counts.
-pub async fn timeout<F: Future>(d: Duration, f: F) -> Result<F::Output, Elapsed> {
-    limit(sleep(d), f).await
+/// Who is asked first in the next poll.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Not polled with a share yet, and `A` goes first.
+    New,
+    A,
+    B,
 }
 
-/// Run `f` until `deadline` at the latest.
-pub async fn timeout_at<F: Future>(deadline: Instant, f: F) -> Result<F::Output, Elapsed> {
-    limit(sleep_until(deadline), f).await
-}
-
-async fn limit<F: Future>(end: Sleep, f: F) -> Result<F::Output, Elapsed> {
-    match select(f, end).await {
-        Either::Left(v) => Ok(v),
-        Either::Right(()) => Err(Elapsed),
+pin_project! {
+    /// See [`select`].
+    #[must_use = "a future does nothing unless it is awaited"]
+    pub struct Select<A, B> {
+        #[pin]
+        a: A,
+        #[pin]
+        b: B,
+        turn: Turn,
     }
 }
 
-/// The first of two futures to be ready. `a` is always asked first, so put what must not be passed over there,
-/// such as a stop signal.
-pub async fn select<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Output> {
-    let (mut a, mut b) = (pin!(a), pin!(b));
-    poll_fn(|cx| {
-        if let Poll::Ready(v) = a.as_mut().poll(cx) {
-            return Poll::Ready(Either::Left(v));
-        }
-        b.as_mut().poll(cx).map(Either::Right)
-    })
-    .await
+/// The first of two futures to be ready. `a` is asked first, so put what must not be passed over there, such as a stop
+/// signal. There is one exception: when the 128 calls of a poll were used up before `b` was asked, the next poll asks
+/// `b` first. A stop signal can then be passed over once, and the next `select` sees it.
+///
+/// If `a` is ready each time, a loop of `select`s can go on for long without a look at `b`. In a loop, put the one that
+/// is seldom ready first.
+pub fn select<A: Future, B: Future>(a: A, b: B) -> Select<A, B> {
+    Select { a, b, turn: Turn::New }
 }
 
-/// Run two futures at the same time and wait for both.
-pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
-    let (mut a, mut b) = (pin!(a), pin!(b));
-    let (mut x, mut y) = (None, None);
-    poll_fn(|cx| {
-        if x.is_none() {
-            if let Poll::Ready(v) = a.as_mut().poll(cx) {
-                x = Some(v);
+impl<A: Future, B: Future> Future for Select<A, B> {
+    type Output = Either<A::Output, B::Output>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let had = share_left();
+        let left;
+        if *this.turn == Turn::B {
+            if let Poll::Ready(v) = this.b.poll(cx) {
+                return Poll::Ready(Either::Right(v));
             }
-        }
-        if y.is_none() {
-            if let Poll::Ready(v) = b.as_mut().poll(cx) {
-                y = Some(v);
+            left = share_left();
+            if let Poll::Ready(v) = this.a.poll(cx) {
+                return Poll::Ready(Either::Left(v));
             }
-        }
-        if x.is_some() && y.is_some() {
-            Poll::Ready(())
         } else {
-            Poll::Pending
+            if let Poll::Ready(v) = this.a.poll(cx) {
+                return Poll::Ready(Either::Left(v));
+            }
+            left = share_left();
+            if let Poll::Ready(v) = this.b.poll(cx) {
+                return Poll::Ready(Either::Right(v));
+            }
         }
-    })
-    .await;
-    (x.expect("both are ready"), y.expect("both are ready"))
+        *this.turn = match (*this.turn, had, left) {
+            // The second one was asked with nothing left. In a loop the share runs out between two `select`s, and the
+            // new one starts with nothing: it must not go back to `a` alone.
+            (Turn::A, true, false) | (Turn::New, _, false) => Turn::B,
+            // Something around this `select` had used up the share: nobody had a turn.
+            (turn, false, _) => turn,
+            _ => Turn::A,
+        };
+        Poll::Pending
+    }
+}
+
+pin_project! {
+    /// See [`join`].
+    #[must_use = "a future does nothing unless it is awaited"]
+    pub struct Join<A, B>
+    where
+        A: Future,
+        B: Future,
+    {
+        #[pin]
+        a: Option<A>,
+        #[pin]
+        b: Option<B>,
+        x: Option<A::Output>,
+        y: Option<B::Output>,
+        b_first: bool,
+    }
+}
+
+/// Run two futures at the same time and wait for both. Each is dropped as soon as it is ready.
+pub fn join<A: Future, B: Future>(a: A, b: B) -> Join<A, B> {
+    Join { a: Some(a), b: Some(b), x: None, y: None, b_first: false }
+}
+
+/// Poll `f` if it is still there. When it is ready, keep its value and drop it.
+fn ask<F: Future>(mut f: Pin<&mut Option<F>>, out: &mut Option<F::Output>, cx: &mut Context<'_>) {
+    if let Some(running) = f.as_mut().as_pin_mut() {
+        if let Poll::Ready(v) = running.poll(cx) {
+            *out = Some(v);
+            f.set(None);
+        }
+    }
+}
+
+impl<A: Future, B: Future> Future for Join<A, B> {
+    type Output = (A::Output, B::Output);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let had = share_left();
+        let left;
+        if *this.b_first {
+            ask(this.b, this.y, cx);
+            left = share_left();
+            ask(this.a, this.x, cx);
+        } else {
+            ask(this.a, this.x, cx);
+            left = share_left();
+            ask(this.b, this.y, cx);
+        }
+        // Who was asked second with nothing left goes first next time. Without a share at all nobody had a turn.
+        if had {
+            *this.b_first = !left && !*this.b_first;
+        }
+        if this.x.is_some() && this.y.is_some() {
+            return Poll::Ready((this.x.take().expect("checked"), this.y.take().expect("checked")));
+        }
+        Poll::Pending
+    }
 }
 
 /// Run all futures at the same time and wait for every one. The results keep the order of the futures. Each wake
@@ -96,18 +212,28 @@ pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
 pub async fn join_all<F: Future>(all: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut running: Vec<Option<Pin<Box<F>>>> = all.into_iter().map(|f| Some(Box::pin(f))).collect();
     let mut done: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
+    let mut first = 0;
     poll_fn(|cx| {
-        let mut left = false;
-        for (slot, out) in running.iter_mut().zip(&mut done) {
-            let Some(f) = slot else { continue };
+        let had = share_left();
+        // The first one that was asked with nothing left.
+        let mut missed = None;
+        let mut waiting = false;
+        for i in (first..running.len()).chain(0..first) {
+            let Some(f) = &mut running[i] else { continue };
+            if missed.is_none() && !share_left() {
+                missed = Some(i);
+            }
             if let Poll::Ready(v) = f.as_mut().poll(cx) {
-                *out = Some(v);
-                *slot = None;
+                done[i] = Some(v);
+                running[i] = None;
             } else {
-                left = true;
+                waiting = true;
             }
         }
-        if left {
+        if had {
+            first = missed.unwrap_or(0);
+        }
+        if waiting {
             Poll::Pending
         } else {
             Poll::Ready(())
