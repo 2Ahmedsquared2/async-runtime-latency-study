@@ -105,8 +105,8 @@ Upper bounds (a larger value is refused with exit 2, so a typo cannot turn one s
 - `skip_idle_poll`: `true` — while the ready queue is non-empty, skip the non-blocking `epoll_wait(0)`, but at most `io_every` batches in a row so I/O is never starved. `io_every` defaults to 61, the same idea as tokio's `event_interval`. `io_every` without `skip_idle_poll`, or outside `1..=65536`, is refused with exit 2. `skip_idle_poll` together with `event_interval` is refused with exit 2 (`skip_idle_poll cannot act when event_interval is set`), because the interval path never reaches the skip.
 
 Limits: one thread, no work stealing, no fairness, no timer cancellation, and it was written after the four workloads
-(spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in the claude-cto repo
-(`projects/article-2/knowledge/own-runtime-design-2026-12-18.md`), not in this one.
+(spawn, wake, timer1ms, echo64) were known. The design and the amendment draft are in internal notes,
+not in this repo.
 
 Check: `src/mini.rs` is byte-identical to main (`tests/sh/mini_unchanged.sh`, and `mini_rs_matches_main` in `tests/mini.rs`). The default binary fails on `mini-knob` as an unknown runtime (`default_binary_refuses_mini_knob` in `tests/mini.rs`). `tests/mini.rs` cases for the switches run only with `--features mini-knob`. `tests/sh/mini_knob_smoke.sh [binary]` builds with `--features mini-knob` when no binary is given, then runs every workload for the base and for each single switch (0.1 s warmup, 0.2 s measure), and fails
 if any run exits non-zero, if the output JSON does not name the settings it ran with, if an unknown key is not refused with exit 2, or if `timer_slack_ns` is accepted as a switch. It needs Linux; `scripts/local-checks.sh` runs it with the other shell tests.
