@@ -279,7 +279,7 @@ done
 # harness: targets without tests are right there, a suite without tests is not
 fake "0 200 130" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
 must_fail "0 0" 0 harness "no test ran"
-must_fail "0 300" 0 harness "a part of the suite did not run"
+must_fail "0 324" 0 harness "a part of the suite did not run"
 must_fail "0/400" 0 harness "every test was ignored"
 must_fail "0 200 130" 101 harness "cargo fails"
 copy
