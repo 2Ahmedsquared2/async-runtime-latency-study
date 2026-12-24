@@ -111,20 +111,34 @@ On by default. A read hands the kernel two buffers in one `readv`: the caller's,
 - A read that is given up loses nothing: the bytes belong to the stream before the caller sees them.
 - Every write is still a call of its own.
 
-A socket belongs to the runtime that opened it. Using it on another one is an error, not a hang, and it may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
+A socket belongs to the runtime that opened it. A read, a write or an accept on another one is an error, not a hang, and the socket may be dropped anywhere on its thread, also after its runtime. The eventfd and the timerfd are registered edge-triggered too, so nothing has to read them after a park.
 
 Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
 ### Standard read and write traits
 
-With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries written against `futures-io`, for example `async-tungstenite` and `futures-rustls`, can then take an `rt2` socket as it is, if they do not ask for `Send`. Libraries written against Tokio's own traits (`tokio-tungstenite`, `tokio-rustls`) and `hyper`, which has traits of its own, need an adapter, and there is none here yet. Without the feature nothing here is compiled.
+With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries written against `futures-io`, for example `async-tungstenite` and `futures-rustls`, can then take an `rt2` socket as it is, if they do not ask for `Send`. Libraries written against Tokio's own traits (`tokio-tungstenite`, `tokio-rustls`) and `hyper`, which has traits of its own, need an adapter. The one for `hyper` is `rt2::hyper_io::HyperIo`, described below; there is none here for Tokio's traits. Without the feature nothing here is compiled.
 
 - **Read** returns what is there, and 0 at the end of the stream. A read into an empty buffer returns 0 at once and does not touch the socket.
 - **Write** may take only a part of the bytes. A vectored write is one `writev`, of at most 1024 slices. An empty write on a socket that the runtime believes full returns `Pending`, unlike the empty read.
 - **Flush** is always ready: the stream keeps no written bytes back, so the kernel has them when the write returns.
-- **Close** ends the write side. The peer sees the end of the stream after everything written before, and what it still sends can be read. A second close does nothing, and a close after the peer has reset the connection is no error. A write after a close is a `BrokenPipe` error.
+- **Close** ends the write side. The peer sees the end of the stream after everything written before, and what it still sends can be read. Read it to the end before the stream is dropped: as with every TCP socket, one that goes away with unread input resets the connection, and the peer can then lose bytes that it had not read yet. A second close does nothing, and a close after the peer has reset the connection is no error. A write through the traits after a close is a `BrokenPipe` error. The stream's own write methods, which are called on a `TcpStream` that is not behind the traits, do not look at the close and leave the answer to the kernel.
 - **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, except when a waker drops it while the read half is being polled: then the write side ends with the read half. The wakers of `rt2` never do that. The socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
-- **Share**: a read or write through the traits that completes, with bytes or with an error, counts toward the 128 calls of a poll, as it does without them. After that the next one returns `Pending` and the task is queued again, also if there is more to read. An empty read, a write that is refused after a close, a flush and a close are not counted and do not wait for a new share.
+- **Share**: a read or write through the traits that completes, with bytes or with an error, counts toward the 128 calls of a poll, as it does without them. After that the next one returns `Pending` and the task is queued again, also if there is more to read. An empty read, a write that is refused after a close, a flush and a close are not counted and do not wait for a new share; they never wait at all, and they do not check which runtime calls them. The share comes back only when the poll of the task ends. So do not run a blocking executor of another library inside a task, around code that uses a stream: once the 128 calls are used, every call answers `Pending` and wakes it at once, and it spins without ever returning to the runtime.
+
+## Libraries
+
+Three ordinary libraries were run on these sockets as published, with no change to them:
+
+| Library | For | Feature here | Tests |
+|---|---|---|---|
+| `async-tungstenite` | WebSocket | `rt2-io` | `tests/rt2_ws_lib.rs` |
+| `futures-rustls` | TLS, under either of the others | `rt2-io` | both files |
+| `hyper`, HTTP/1.1 client | HTTP | `rt2-hyper` | `tests/rt2_http_lib.rs` |
+
+`hyper` has read and write traits of its own. `rt2::hyper_io::HyperIo` gives them to any stream with the standard ones. A read goes to a buffer of 16 KB first and is copied from there, so the adapter has no `unsafe`. The feature `rt2-hyper` turns on `rt2-io` and `rt2`. WebSocket and TLS libraries are dev-dependencies only: a program brings its own.
+
+The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
 
 ## `spawn` and `block_on`
 
