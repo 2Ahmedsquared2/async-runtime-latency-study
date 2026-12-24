@@ -14,6 +14,8 @@ printf '#!/bin/sh\necho "$@" >> "%s/aws.log"\nexit 99\n' "$Q" > "$Q/bin/aws"; ch
 run() { local verb=$1; shift; rc=0; : > "$Q/aws.log"; env STATE_DIR="$Q/state" "$@" bash scripts/round2_launch.sh "$verb" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -q '^PLAN' "$Q/out"; }
 fits() { [ $(( $(sed -n 's/.* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out") + 1800 )) -lt $(( $(sed -n 's/.* max_run_min=\([0-9]*\)$/\1/p' "$Q/out") * 60 )) ]; }
+# the estimate and the limit that the launcher itself printed for the plan
+cheap() { awk -v e="$(sed -n 's/.* est_cost_usd=\([0-9.]*\) .*/\1/p' "$Q/out")" -v c="$(sed -n 's/^PLAN .* cap=.\([0-9.]*\) total .*/\1/p' "$Q/out")" 'BEGIN { exit !(e > 0 && c > 0 && e <= .9 * c) }'; }
 
 # 20 trials x 15 runs x 2 passes x (3 x 11 s + 31 s) = 38400 s;  21 x 20 x 2 x 2 x 11 s = 18480 s;  15 x 20 x 86 s = 25800 s
 run plan ROUND=rt2 RT2_STAGE=latency
@@ -21,18 +23,20 @@ t "plan latency: 3 hosts, 15 runs, both passes, \$16, no deviation, no aws call"
   grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.16 total .* runs/cell=15\$" "$Q/out" &&
   grep -q "trials_file=configs/rt2/latency.trials trials=20 workloads=\"spawn wake timer1ms echo64\" reps=15 phases=2 est_s_per_host=38400 est_cost_usd=11.42 " "$Q/out"'
 t "plan latency: half an hour is left for the builds and the reboot" fits
+t "plan latency: the estimate is at most 90% of the limit" cheap
 run plan ROUND=rt2 RT2_STAGE=t2o
 t "plan t2o: 3 hosts, 20 runs, both passes, \$8, no deviation" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "cap=.8 total .* runs/cell=20\$" "$Q/out" &&
   grep -q "trials_file=configs/rt2/t2o.trials trials=21 workloads=\"t2o-steady t2o-burst\" reps=20 phases=2 est_s_per_host=18480 est_cost_usd=5.50 .* max_run_min=403\$" "$Q/out"'
 t "plan t2o: half an hour is left for the builds and the reboot" fits
+t "plan t2o: the estimate is at most 90% of the limit" cheap
 for wl in echo64r echo4kr; do
   run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=$wl
   t "plan throughput $wl: 2 hosts, 20 runs of 15 trials, \$12.50" eval '[ $rc = 0 ] && ! grep -q DEVIATION "$Q/err" && grep -q "type=c7i.4xlarge hosts=2 .* cap=.12.50 total .* runs/cell=20\$" "$Q/out" &&
     grep -q "trials_file=configs/throughput/rt2.trials trials=15 .* est_s_per_host=25800 est_cost_usd=10.23 .* max_run_min=472\$" "$Q/out"'
   t "plan throughput $wl: half an hour is left for the build" fits
+  t "plan throughput $wl: the estimate is at most 90% of the limit" cheap
 done
 t "the four limits together are under 50 dollars" eval 'awk "BEGIN{exit !(16+8+2*12.5<50)}"'
-t "every estimate is at most 90% of its limit" eval 'awk "BEGIN{exit !(11.42<=.9*16 && 5.50<=.9*8 && 10.23<=.9*12.5)}"'
 t "the registration has the estimates that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "estimates of the measuring time are .11.42, .5.50 and twice .10.23, .37.38 together"'
 for st in '' tput Latency; do run plan ROUND=rt2 RT2_STAGE="$st"; t "plan rt2: RT2_STAGE='$st' is refused" refused; done
 run plan ROUND=rt2 RT2_STAGE=t2o HOSTS=4; t "plan rt2: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
