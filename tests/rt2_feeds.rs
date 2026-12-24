@@ -98,6 +98,7 @@ fn coinbase_recording() {
     // `side` is SELL and means the maker, so a buyer took.
     let first = Trade { symbol: 0, price: n("46903.46"), qty: n("0.00689499"), taker: Side::Buy, id: 1_199_510_945, time_ns: 1_798_067_090_818_545_000 };
     assert_eq!(out.trades[0], first);
+    assert_eq!(out.trades.iter().filter(|t| t.taker == Side::Sell).count(), 3, "3 of them say BUY");
     for s in 0..2 {
         assert!(out.trades.iter().filter(|t| t.symbol == s).is_sorted_by_key(|t| t.id), "trades come oldest first");
     }
@@ -212,6 +213,30 @@ fn binance_notices_a_missing_change_and_an_old_snapshot() {
     a.read(depth[22], &mut out).unwrap();
     a.snapshot(0, BINANCE_SNAPSHOT, &mut out).unwrap();
     assert!(!out.books[0].in_sync() && a.wants_snapshot().is_some());
+}
+
+#[test]
+fn binance_skips_changes_that_the_snapshot_contains() {
+    let change = |first: u64, last: u64, qty: &str| {
+        format!(r#"{{"stream":"btcusdt@depth@100ms","data":{{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":{first},"u":{last},"b":[["10","{qty}"]],"a":[]}}}}"#)
+    };
+    let snapshot = r#"{"lastUpdateId":10,"bids":[["10","5"]],"asks":[]}"#;
+    // The old change comes before the snapshot, or after it.
+    for before in [true, false] {
+        let mut a = binance();
+        let mut out = opened(&mut a);
+        if before {
+            a.read(&change(8, 10, "1"), &mut out).unwrap();
+        }
+        a.snapshot(0, snapshot, &mut out).unwrap();
+        if !before {
+            a.read(&change(8, 10, "1"), &mut out).unwrap();
+        }
+        assert_eq!(top(&out.books[0]), "10 x 5 / -", "before: {before}");
+        // One that began before the snapshot and ends after it counts.
+        a.read(&change(9, 11, "2"), &mut out).unwrap();
+        assert_eq!(top(&out.books[0]), "10 x 2 / -");
+    }
 }
 
 #[test]
