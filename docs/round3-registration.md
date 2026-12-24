@@ -1126,7 +1126,7 @@ Added after an audit of the article; the author has not reviewed this note yet. 
   - Beside the order, the article says which three runtimes are thread per core and that much of tokio's gap at `spawn` and `echo64` is the trip between threads. It does not
     print the registered note that the two groups "differ in design, not only in speed".
 - **What the article leaves to the reports.** The article is a short telling. The reports are on the branch `results-article-data`.
-  - Floors, p50, p99.9 and the second pass are in the reports and not beside each ratio in the article. It gives p99, and both passes only for monoio's timer.
+  - Floors, p50, p99.9 and the second pass are in the reports and not beside each ratio in the article. From the comparison it gives p99 of the pinned pass, and the unpinned pass only for monoio's timer.
   - It does not use the words "exploratory", "closed-loop service time" or "small win", and it does not print amendments A2 to A6 or the number of extra candidates per runtime.
     Of glommio it says that the registered rule had stopped it after round 1 and that the search went on.
   - Tied neighbours in Figure 12 are drawn in the order of their numbers. The caption says that neighbours within about 10% are a tie.
