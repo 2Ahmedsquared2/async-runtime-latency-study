@@ -17,7 +17,7 @@ case $ROUND in
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 MARK=/var/lib/round2.phase1.done

@@ -1,0 +1,31 @@
+# Throughput stage rounds (A23): settings of the latency rounds 1 to 4 on the throughput server. name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Every server runs on core 3 in every trial, so pin_core is the base here and has no trial. Bases and twins are the lines of t1.trials.
+# Round 1
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-twin|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-ct|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"current_thread"}
+tokio-workers4|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","worker_threads":4}
+tokio-ei255|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+smol-base|target/release/async-runtime-latency|smol|
+smol-twin|target/release/async-runtime-latency|smol|
+smol-threads4|target/release/async-runtime-latency|smol|SMOL_THREADS=4
+monoio-base|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-twin|target/release/async-runtime-latency|monoio|ARL_KNOBS={}
+monoio-legacy|target/release/async-runtime-latency|monoio|ARL_KNOBS={"driver":"legacy"}
+monoio-sqpoll|target/release/async-runtime-latency|monoio|ARL_KNOBS={"sqpoll_idle_ms":0}
+glommio-base|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-twin|target/release/async-runtime-latency|glommio|ARL_KNOBS={}
+glommio-preempt1ms|target/release/async-runtime-latency|glommio|ARL_KNOBS={"preempt_timer_us":1000}
+compio-base|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-twin|target/release/async-runtime-latency|compio|ARL_KNOBS={}
+compio-ei1|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":1}
+# Round 2
+glommio-spin10|target/release/async-runtime-latency|glommio|ARL_KNOBS={"spin_before_park_us":10}
+# Round 3
+tokio-gqi127|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","global_queue_interval":127}
+monoio-defer|target/release/async-runtime-latency|monoio|ARL_KNOBS={"defer_taskrun":true}
+glommio-spin32|target/release/async-runtime-latency|glommio|ARL_KNOBS={"spin_before_park_us":32}
+compio-ei512|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":512}
+# Round 4
+monoio-entries4096|target/release/async-runtime-latency|monoio|ARL_KNOBS={"entries":4096}
+compio-ei153|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":153}

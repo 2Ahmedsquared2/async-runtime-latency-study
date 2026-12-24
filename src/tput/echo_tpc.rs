@@ -670,17 +670,28 @@ mod linux {
             serde_json::from_str(s).unwrap()
         }
 
-        // The values are those of the finals in configs/throughput/t1.trials.
+        // The values are those of configs/throughput/t1.trials and rounds.trials.
         #[test]
         fn glommio_and_compio_settings_reach_their_builders() {
             let g = |k: &str| format!("{:?}", glommio_builder(&knobs(k), Some(3)).unwrap());
             let set = g(r#"{"pin_core":3,"spin_before_park_us":7}"#);
             assert!(set.contains("placement: Fixed(3)") && set.contains("spin_before_park: Some(7µs)"), "{set}");
             assert!(g("{}").contains("spin_before_park: None"));
+            // Without pin_core the server's core is the placement, so glommio keeps the spin (A23).
+            for us in [10, 32] {
+                let set = g(&format!(r#"{{"spin_before_park_us":{us}}}"#));
+                assert!(set.contains("placement: Fixed(3)") && set.contains(&format!("spin_before_park: Some({us}µs)")), "{set}");
+            }
+            assert!(g(r#"{"preempt_timer_us":1000}"#).contains("preempt_timer_duration: 1ms"), "{}", g(r#"{"preempt_timer_us":1000}"#));
+            assert!(!g("{}").contains("preempt_timer_duration: 1ms"));
             let c = |k: &str| format!("{:?}", compio_builder(&knobs(k)).unwrap());
             let set = c(r#"{"event_interval":256,"pin_core":3}"#);
             assert!(set.contains("event_interval: 256"), "{set}");
             assert!(!c("{}").contains("event_interval: 256"));
+            for n in [1, 153, 512] {
+                let set = c(&format!(r#"{{"event_interval":{n}}}"#));
+                assert!(set.contains(&format!("event_interval: {n} }}")), "{set}");
+            }
         }
     }
 }

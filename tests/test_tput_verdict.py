@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -154,6 +154,14 @@ def rewrite(tmp_path, name, change, src="t1_host0.jsonl"):
     p = tmp_path / name
     p.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(p)
+
+
+def trials_of(tmp_path, path):
+    """A trials file that says what the records of a host file say, for tests that change their settings."""
+    rows = {r["trial"].replace("-aa", "-twin"): r for r in map(json.loads, open(path))}
+    p = tmp_path / "own.trials"
+    p.write_text("".join(f"{t}|b|{r['runtime']}|ARL_KNOBS={json.dumps(r['knobs'])}\n" for t, r in rows.items()))
+    return "--trials", str(p)
 
 
 def pair_line(text, a, b):
@@ -489,8 +497,9 @@ def test_trials_all_short_by_the_same_number_are_named(tmp_path):
 
 def test_the_expected_trials_come_from_the_registered_files(tmp_path):
     trials = os.path.join(ROOT, "configs", "throughput", "t1.trials")
-    default = subprocess.run([sys.executable, SCRIPT, fixture("t1_host0.jsonl")], capture_output=True, text=True, cwd=str(tmp_path)).stdout
-    assert default == run(fixture("t1_host0.jsonl"), "--trials", trials).stdout
+    h = rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs=settings("t1").get(r["trial"], {})))
+    default = subprocess.run([sys.executable, SCRIPT, h], capture_output=True, text=True, cwd=str(tmp_path)).stdout
+    assert default == run(h, "--trials", trials).stdout
     assert "monoio-base 0, monoio-twin 0, monoio-final 0" in default and "mini-knob 0" in default and "Floor used: none" in default, default
     assert "Missing runs" not in run(fixture("t0.jsonl"), "--t0").stdout
     o = run(without(tmp_path, "compio-base", "compio-aa", src="t0.jsonl"), "--t0").stdout
@@ -558,10 +567,12 @@ def test_a_pair_with_tcp_nodelay_off_on_one_side_says_so(tmp_path):
     def off(*trials):
         return lambda r: r.update(knobs={"pin_core": 3, "nodelay": r["trial"] not in trials}) if r["trial"].endswith("-final") else None
     note = "TCP_NODELAY is off in smol-final only, see its latency curve"
-    o = run(*(rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1))).stdout
+    hosts = [rewrite(tmp_path, f"h{i}.jsonl", off("smol-final"), f"t1_host{i}.jsonl") for i in (0, 1)]
+    o = run(*hosts, *trials_of(tmp_path, hosts[0])).stdout
     pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
     assert len(pairs) > 6 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
-    both = run(rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))).stdout
+    b = rewrite(tmp_path, "b.jsonl", off("smol-final", "tokio-final"))
+    both = run(b, *trials_of(tmp_path, b)).stdout
     assert "TCP_NODELAY" not in pair_line(both, "tokio-final", "smol-final"), both
     assert "TCP_NODELAY" not in run(fixture("t1_host0.jsonl")).stdout
 
@@ -570,11 +581,13 @@ def test_a_trial_of_rt2_that_does_not_read_ahead_is_a_setup_of_its_own(tmp_path)
     def knobs(value):
         return lambda r: r.update(knobs={"read_ahead": value}) if r["trial"] == "smol-final" else None
     note = "reading ahead is off in smol-final only"   # any trial stands for rt2 here
-    o = run(rewrite(tmp_path, "off.jsonl", knobs(False))).stdout
+    off = rewrite(tmp_path, "off.jsonl", knobs(False))
+    o = run(off, *trials_of(tmp_path, off)).stdout
     pairs = [ln for ln in o.splitlines() if re.match(r"\| [a-z-]+ over [a-z-]+ \|", ln)]
     assert len(pairs) >= 4 and all((note in ln) == ("smol-final" in ln) for ln in pairs), pairs
     assert "Reading ahead is off in smol-final:" in o, o
-    assert "eading ahead" not in run(rewrite(tmp_path, "on.jsonl", knobs(True))).stdout, "the default needs no note"
+    on = rewrite(tmp_path, "on.jsonl", knobs(True))
+    assert "eading ahead" not in run(on, *trials_of(tmp_path, on)).stdout, "the default needs no note"
 
 
 def test_a_small_win_is_called_small(tmp_path):
@@ -621,7 +634,8 @@ def test_the_notes_of_a14_stand_beside_the_numbers(tmp_path):
         assert server in o and rate in o and lag in o, o
     o = cal(cal_file(tmp_path))
     assert server in o and rate in o and "may be a slow server" in o, o
-    o = run(rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs={"nodelay": r["trial"] != "smol-final"}))).stdout
+    h = rewrite(tmp_path, "h.jsonl", lambda r: r.update(knobs={"nodelay": r["trial"] != "smol-final"}))
+    o = run(h, *trials_of(tmp_path, h)).stdout
     assert "TCP_NODELAY is off in smol-final: with an open loop" in o and "a gain of the setup, not of the runtime" in o, o
 
 
@@ -777,8 +791,9 @@ def test_a_step_that_timed_out_has_no_blocked_time(tmp_path):
     # Null only where the step timed out, and T1 and T0 read such a file too.
     o = run(cal_file(tmp_path, last(None, 900)), "--cal")
     assert o.returncode == 1 and "blocked_ms is null" in o.stderr, o.stderr
-    for mode in ([], ["--t0"]):
-        assert run(cal_file(tmp_path, last(None, 0)), *mode).returncode == 0
+    c = cal_file(tmp_path, last(None, 0))
+    for mode in (trials_of(tmp_path, c), ["--t0"]):
+        assert run(c, *mode).returncode == 0
 
 
 # A step the server could not follow (A18): every condition holds. The figures are close to those of a calibration step.
@@ -898,6 +913,12 @@ NAGLE = {"smol-base": 1.0, "smol-twin": 1.0, "smol-nagle": 2.4, "smol-pin": 1.0,
          "tokio-nagle": 1.0, "glommio-base": 1.0, "glommio-twin": 1.0, "glommio-nagle": 1.0}
 
 
+def settings(stage):
+    """{trial: the ARL_KNOBS of its line in the trials file}."""
+    lines = [ln.split("|") for ln in open(os.path.join(ROOT, "configs", "throughput", f"{stage}.trials")).read().splitlines() if ln and ln[0] != "#"]
+    return {ln[0]: json.loads(ln[3].removeprefix("ARL_KNOBS=")) if ln[3].startswith("ARL_KNOBS=") else {} for ln in lines}
+
+
 def nagle_file(tmp_path, name, factors=NAGLE, segs=lambda trial, point: 1.4 if trial in ("smol-nagle", "smol-final") else 2.0, change=lambda r, i: None):
     """20 runs of each trial, from one fixture record; segs gives the data segments per echo."""
     base = json.loads(open(fixture("t1_host0.jsonl")).readline())
@@ -907,7 +928,7 @@ def nagle_file(tmp_path, name, factors=NAGLE, segs=lambda trial, point: 1.4 if t
         for i in range(20):
             r = json.loads(json.dumps(base))
             wobble = 1 + 0.001 * ((i * 7 + 3 * host + len(t)) % 11 - 5)
-            r.update(trial=t, runtime=t.split("-")[0], mst1ms=100_000 * f * wobble + i / 1000 + host / 7, knobs={"nodelay": False} if t.endswith(("-nagle", "-final")) else {})
+            r.update(trial=t, runtime=t.split("-")[0], mst1ms=100_000 * f * wobble + i / 1000 + host / 7, knobs=SETTINGS[t])
             r["points"].append(dict(r["points"][-1], name="burst-common", p99=50_000, offered=500_000, achieved=500_000))
             for p in r["points"]:
                 p.update(echoes=1000, data_segs=round(1000 * segs(t, p["name"]) * wobble), all_segs=2500)
@@ -1128,3 +1149,135 @@ def test_the_p99_beside_a_gain_with_lost_requests_or_no_figure(tmp_path):
     assert "p99 at burst-common no figure, smol-base 50.0 us: HIGHER" in line(change=timed_out("smol-nagle", "burst-common", 20))
     gone = line(change=lambda r, i: r["points"].pop() if r["trial"] == "smol-base" else None)
     assert "smol-nagle: win" in gone and "p99 at burst-common 50.0 us, smol-base not measured: cannot say" in gone, gone
+
+
+def test_the_p99_beside_a_gain_says_how_many_runs_it_rests_on(tmp_path):
+    """Only where they are fewer than the 20 registered, for each trial by itself."""
+    def without(trial, runs):
+        return lambda r, i: r["points"].pop() if r["trial"] == trial and i < runs else None
+    line = lambda **how: claim(both_files(tmp_path, **how), "smol-nagle", "smol-base")
+    assert "p99 at burst-common 50.0 us (2 of 20 runs), smol-base 50.0 us: not higher" in line(change=without("smol-nagle", 18))
+    assert "p99 at burst-common 50.0 us, smol-base 50.0 us (19 of 20 runs): not higher" in line(change=without("smol-base", 1))
+    assert "of 20 runs" not in line()
+    # A run whose step timed out has a point, with every request lost: it counts.
+    assert "of 20 runs" not in line(change=timed_out("smol-nagle", "burst-common", 3))
+
+
+def test_the_registered_number_of_runs_is_not_the_largest_count_of_a_trial(tmp_path):
+    """One record too many of smol-pin changes no text about the other trials."""
+    def extra(name, **how):
+        path = nagle_file(tmp_path, name, **how)
+        more = next(r for ln in open(path).read().splitlines() if (r := json.loads(ln))["trial"] == "smol-pin")
+        more["mst1ms"] += 1   # a run of its own: the same record twice is refused
+        with open(path, "a") as f:
+            f.write(json.dumps(more) + "\n")
+        return path
+    o = run(extra("h0.jsonl"), extra("h1.jsonl"), "--nagle").stdout
+    ln = merging(o, "smol-nagle over smol-base", "ladder4")
+    assert "| 20 of 20 / 20 of 20; 20 of 20 / 20 of 20 |" in ln and ln.endswith("| shown: fewer segments on both hosts |"), ln
+    assert "of 21 runs" not in o and "21 registered" not in o, o
+    short = timed_out("smol-base", "ladder4", 1)
+    o = run(extra("h0.jsonl", change=short), extra("h1.jsonl", change=short), "--nagle").stdout
+    assert merging(o, "smol-nagle over smol-base", "ladder4").endswith("on fewer runs than the 20 registered |"), o
+
+
+def test_the_joint_report_has_the_p99_of_each_host(tmp_path):
+    files = [nagle_file(tmp_path, f"h{h}.jsonl", change=burst_p99({"smol-nagle": us})) for h, us in ((0, 210), (1, 40))]
+    ln = claim(run(*files, "--nagle").stdout, "smol-nagle", "smol-base")
+    assert "; host 0: p99 at burst-common 210.0 us, smol-base 50.0 us: HIGHER; host 1: p99 at burst-common 40.0 us, smol-base 50.0 us: not higher |" in ln, ln
+
+
+# ---- A23: stage rounds ----
+ROUNDS = {**{f"{r}-{k}": 1.0 for r in ("tokio", "smol", "monoio", "glommio", "compio") for k in ("base", "twin")},
+          **dict.fromkeys(("tokio-ct", "tokio-workers4", "tokio-ei255", "tokio-gqi127", "smol-threads4", "monoio-legacy", "monoio-sqpoll", "monoio-defer", "monoio-entries4096",
+                           "glommio-preempt1ms", "glommio-spin10", "glommio-spin32", "compio-ei1", "compio-ei512", "compio-ei153"), 1.0),
+          "tokio-ct": 1.3, "compio-ei1": 0.5}
+
+
+SETTINGS = settings("nagle") | settings("rounds")
+
+
+def rounds_file(tmp_path, name, factors=ROUNDS, change=lambda r, i: None):
+    """As T0 records: the search and no curve."""
+    return nagle_file(tmp_path, name, factors, change=lambda r, i: (r.update(points=[]), change(r, i)))
+
+
+def test_rounds_pairs_are_those_of_the_trials_file_each_over_its_own_base(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds")
+    assert o.returncode == 0, o.stderr
+    both = o.stdout.split("# Both hosts")[1]
+    lines = [ln.split("|")[0] for ln in open(os.path.join(ROOT, "configs", "throughput", "rounds.trials")) if ln[0] not in "#\n"]
+    want = [(t, t.split("-")[0] + "-base") for t in lines if not t.endswith(("-base", "-twin"))]
+    assert len(want) == 15 and sorted(re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)) == sorted(want), both
+    assert "Holm over 15 tests" in o.stdout and "Missing runs" not in o.stdout
+    assert "tokio-ct: win, 1.3" in pair_line(both, "tokio-ct", "tokio-base")
+    assert "compio-base: win, 2.0" in pair_line(both, "compio-ei1", "compio-base")   # the setting is slower
+    assert "could not tell" in pair_line(both, "glommio-spin10", "glommio-base")
+
+
+def test_rounds_prints_nothing_that_needs_a_curve_and_reads_cpu_at_the_best_step(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    for no in ("Curve and ladder", "TCP segments", "Are echoes merged", "burst-common", "c90", "Null server", "not compared"):
+        assert no not in o, no
+    assert "CPU figures at the highest step passed" in o
+    # over 1.25 times the server CPU is scaling here too
+    more = lambda r, i: [s.update(server_cpu_ms=2 * s["server_cpu_ms"]) for s in r["steps"]] if r["trial"] == "tokio-ct" else None
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=more), rounds_file(tmp_path, "h1.jsonl", change=more), "--rounds").stdout
+    assert "scaling, not a speed-up" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def test_rounds_needs_20_runs_and_every_twin(tmp_path):
+    short = lambda r, i: r.update(gen_invalid=r["trial"] == "tokio-ct" and i == 0)
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=short), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+    fewer = {t: f for t, f in ROUNDS.items() if t != "glommio-twin"}
+    o = run(rounds_file(tmp_path, "h0.jsonl", fewer), rounds_file(tmp_path, "h1.jsonl"), "--rounds").stdout
+    assert "Floor used: none" in o and "could not tell" in pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base"), o
+
+
+def rounds_both(tmp_path, **how):
+    return run(rounds_file(tmp_path, "h0.jsonl", **how), rounds_file(tmp_path, "h1.jsonl", **how), "--rounds")
+
+
+def test_rounds_with_19_runs_of_every_trial_has_no_win(tmp_path):
+    """A launch cut short for all trials alike: no trial has more runs than another, so only the registered number shows it."""
+    line = lambda o: pair_line(o.split("# Both hosts")[1], "tokio-ct", "tokio-base")
+    assert "tokio-ct: win" in line(rounds_both(tmp_path).stdout)
+    o = rounds_both(tmp_path, change=lambda r, i: r.update(gen_invalid=i == 0)).stdout
+    assert "win" not in line(o) and "could not tell" in line(o), o
+
+
+def test_rounds_reads_cpu_at_the_highest_step_passed(tmp_path):
+    """Not at the last step passed, which can be a lower one, and not at a higher step that did not pass."""
+    def change(r, i):
+        if r["trial"] == "tokio-ct":
+            top = max((s for s in r["steps"] if s["passed"]), key=lambda s: s["offered_rate"])
+            r["steps"] = [dict(top, server_cpu_ms=777), dict(top, offered_rate=2 * top["offered_rate"], passed=False, server_cpu_ms=999),
+                          dict(top, offered_rate=top["offered_rate"] / 2, server_cpu_ms=333)]
+    ln = pair_line(rounds_both(tmp_path, change=change).stdout.split("# Both hosts")[1], "tokio-ct", "tokio-base")
+    assert ln.split(" | ")[3].count("777 / ") == 2 and "999" not in ln and "333" not in ln, ln
+
+
+def test_a_run_with_other_settings_than_its_trial_is_refused(tmp_path):
+    def wrong(trial, **what):
+        return lambda r, i: r.update(what) if r["trial"] == trial and i == 3 else None
+    for trial, what in (("compio-ei512", {"knobs": {"event_interval": 153}}), ("monoio-sqpoll", {"knobs": {}}), ("compio-base", {"knobs": {"event_interval": 1}}),
+                        ("smol-threads4", {"runtime": "tokio"}), ("monoio-defer", {"knobs": {"defer_taskrun": 1}})):
+        o = run(rounds_file(tmp_path, "h0.jsonl", change=wrong(trial, **what)), "--rounds")
+        assert o.returncode == 1 and o.stdout == "" and re.search(rf"h0\.jsonl:\d+: {trial} ran with ", o.stderr) and "Traceback" not in o.stderr, (trial, o.stderr)
+    o = run(nagle_file(tmp_path, "h0.jsonl", change=wrong("smol-pin", knobs={})), "--nagle")
+    assert o.returncode == 1 and "smol-pin ran with " in o.stderr, o.stderr
+
+
+def test_a_setting_that_no_record_holds_is_named_in_the_report(tmp_path):
+    text = "Not recorded by the binary, so not checked against the trials file: smol-threads4 (SMOL_THREADS=4)"
+    o = rounds_both(tmp_path).stdout
+    assert o.count("Not recorded") == o.count(text) == 2, o   # once a host
+    o = run(rounds_file(tmp_path, "h0.jsonl", change=lambda r, i: r.pop("knobs") if r["trial"] == "compio-ei1" else None), "--rounds").stdout
+    assert "smol-threads4 (SMOL_THREADS=4)" in o and "compio-ei1 (ARL_KNOBS in 20 runs)" in o, o
+    assert "Not recorded" not in both_files(tmp_path)
+
+
+def test_rounds_takes_no_other_number_of_runs(tmp_path):
+    o = run(rounds_file(tmp_path, "h0.jsonl"), "--rounds", "--runs", "10")
+    assert o.returncode == 2 and "--runs is for T1" in o.stderr
