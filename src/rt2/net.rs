@@ -173,8 +173,8 @@ pub(crate) struct Io {
     /// Times the loop looked at the sockets.
     #[cfg(test)]
     pub(crate) looks: Cell<u64>,
-    /// What is left of `CALLS_PER_POLL` for the running task.
-    calls_left: Cell<u32>,
+    /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
+    calls: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
 }
@@ -227,6 +227,7 @@ fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
 
 /// Repeat `step` until it returns false. If a foreign waker panics in one step, the other steps are still made before
 /// the panic goes on: an edge or a waker that is dropped here would leave its task waiting for good.
+#[inline]
 fn to_the_end(step: impl FnMut() -> bool) {
     struct Rest<F: FnMut() -> bool>(F);
     impl<F: FnMut() -> bool> Drop for Rest<F> {
@@ -250,7 +251,7 @@ impl Io {
             batch,
             #[cfg(test)]
             looks: Cell::new(0),
-            calls_left: Cell::new(CALLS_PER_POLL),
+            calls: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
     }
@@ -259,14 +260,14 @@ impl Io {
         self.waiting.get() > 0 || self.inner.borrow().stuck > 0
     }
 
-    /// To be called when a task's poll has ended: write what its streams held back. Returns the units of work in what it completed: four calls are one.
+    /// To be called when a task's poll has ended: write what its streams held back. Returns the units of
+    /// work in what it completed: four calls are one.
     #[inline]
     pub(crate) fn end_of_poll(&self) -> usize {
         if self.has_dirty.replace(false) {
             self.flush_dirty();
         }
-        let used = CALLS_PER_POLL - self.calls_left.replace(CALLS_PER_POLL);
-        usize::try_from(used / 4).expect("at most CALLS_PER_POLL")
+        usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
     }
 
     fn flush_dirty(&self) {
@@ -280,22 +281,26 @@ impl Io {
         }
     }
 
-    /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again
-    /// behind the others.
-    pub(crate) fn budget(&self, cx: &mut Context<'_>) -> bool {
-        let some_left = self.spend();
-        if !some_left {
+    /// False: the running task has had its share of this turn, and it is queued again behind the others.
+    #[inline]
+    pub(crate) fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
+        if self.is_full() {
             cx.waker().wake_by_ref();
+            return false;
         }
-        some_left
+        true
     }
 
-    /// Take one from what is left of the running task's share. False: nothing is left.
     #[inline]
-    pub(crate) fn spend(&self) -> bool {
-        let left = self.calls_left.get();
-        self.calls_left.set(left.saturating_sub(1));
-        left > 0
+    pub(crate) fn is_full(&self) -> bool {
+        self.calls.get() >= CALLS_PER_POLL
+    }
+
+    /// Count one call or sleep that is complete. One that has to wait is free: a task that waits for more sockets than
+    /// a share has calls must still get to the last of them.
+    #[inline]
+    pub(crate) fn count(&self) {
+        self.calls.set(self.calls.get() + 1);
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -401,10 +406,10 @@ impl Io {
             return seen;
         }
         let mut evs = evs.iter().take(usize::try_from(n).expect("epoll_wait count"));
-        let mut wakers: [Option<Waker>; 2] = [None, None];
+        // The writer of a socket whose reader is woken first.
+        let mut second: Option<Waker> = None;
         to_the_end(|| {
-            if let Some(w) = wakers.iter_mut().find_map(Option::take) {
-                seen.woke = true;
+            if let Some(w) = second.take() {
                 w.wake();
                 return true;
             }
@@ -412,7 +417,16 @@ impl Io {
             match ev.u64 {
                 TOKEN_WAKE => seen.woke = true,
                 TOKEN_TIMER => seen.timer = true,
-                token => wakers = self.on_ready(token, ev.events),
+                token => {
+                    let [reader, writer] = self.on_ready(token, ev.events);
+                    seen.woke |= reader.is_some() || writer.is_some();
+                    if let Some(w) = reader {
+                        second = writer;
+                        w.wake();
+                    } else if let Some(w) = writer {
+                        w.wake();
+                    }
+                }
             }
             true
         });
@@ -466,7 +480,7 @@ impl Reg {
         if !self.io.is_current() {
             return Poll::Ready(Err(outside()));
         }
-        if !self.io.budget(cx) {
+        if !self.io.may_go_on(cx) {
             return Poll::Pending;
         }
         let attempt = {
@@ -479,7 +493,10 @@ impl Reg {
                 match call() {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    r => return Poll::Ready(r),
+                    r => {
+                        self.io.count();
+                        return Poll::Ready(r);
+                    }
                 }
             }
         }
@@ -811,8 +828,10 @@ impl TcpStream {
             }
         } else if !self.reg.io.is_current() {
             return Poll::Ready(Err(outside()));
-        } else if !self.reg.io.budget(cx) {
+        } else if !self.reg.io.may_go_on(cx) {
             return Poll::Pending;
+        } else {
+            self.reg.io.count();
         }
         let n = b.len().min(self.buffered());
         b[..n].copy_from_slice(&self.ahead[self.from..self.from + n]);
@@ -833,7 +852,7 @@ impl TcpStream {
         if !self.reg.io.is_current() {
             return Poll::Ready(Err(outside()));
         }
-        if !self.reg.io.budget(cx) {
+        if !self.reg.io.may_go_on(cx) {
             return Poll::Pending;
         }
         if held + b.len() > HOLD_MAX {
@@ -844,6 +863,7 @@ impl TcpStream {
                 Poll::Pending => Poll::Pending,
             };
         }
+        self.reg.io.count();
         self.reg.hold(b);
         if !more_input {
             if let Err(e) = self.reg.flush() {
