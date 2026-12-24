@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local replacement for CI (GitHub Actions disabled). Run before every PR/merge.
+# The full run with the real release profile, which the jobs on GitHub do not use. Run before every PR/merge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RAN=0

@@ -14,8 +14,9 @@ on:
 permissions:
   contents: read
 
+# A new push stops the older run of its branch. On main every commit keeps its own run.
 concurrency:
-  group: rt2-${{ github.workflow }}-${{ github.ref }}
+  group: rt2-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -204,10 +205,10 @@ jobs:
       - run: bash scripts/ci/piece.sh secrets
 
   timing:
-    name: "timing: the four load-sensitive tests, alone"
+    name: "timing: the load-sensitive tests, alone"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # These four measure time on a shared machine and fail under load without a fault in the code.
+    # The tests of scripts/ci/timing-tests.txt measure the machine too: on a slow or busy runner they fail with nothing wrong in the code.
     # They run here so a change in them is seen, and they do not make the run red.
     continue-on-error: true
     steps:
