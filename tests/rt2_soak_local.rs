@@ -4,6 +4,8 @@
 //!
 //! Every gap between two connections has an exact lower limit, taken from the server's clock before the client can
 //! know of the failure. Upper limits are generous, because the machine may be busy.
+//!
+//! The last tests are of single functions of the example and need no server.
 #![cfg(feature = "rt2-hyper")]
 
 #[path = "common/lib_servers.rs"]
@@ -512,5 +514,29 @@ fn the_public_feeds_say_what_a_price_is() {
         (&kraken, "[1]", false),
     ] {
         assert_eq!((feed.is_price)(&serde_json::from_str(text).unwrap()), wanted, "{}: {text}", feed.name);
+    }
+}
+
+#[test]
+fn the_soak_gives_up_on_a_body_without_end() {
+    use async_runtime_latency::rt2::Runtime;
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    let read = |len| Runtime::new().block_on(soak::read_body(Full::new(Bytes::from(vec![b'x'; len]))));
+    assert_eq!(read(1 << 20).unwrap().len(), 1 << 20);
+    assert_eq!(read((1 << 20) + 1).unwrap_err(), "http, body over 1 MB");
+}
+
+#[test]
+fn the_soak_writes_utc_dates() {
+    for (secs, text) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (951_782_399, "2000-02-28T23:59:59Z"),
+        (951_782_400, "2000-02-29T00:00:00Z"),
+        (951_868_800, "2000-03-01T00:00:00Z"),
+        (1_798_761_599, "2026-12-31T23:59:59Z"),
+        (1_798_761_600, "2027-01-01T00:00:00Z"),
+    ] {
+        assert_eq!(soak::rfc3339(secs), text);
     }
 }

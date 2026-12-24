@@ -53,11 +53,12 @@ step cargo clippy --release --all-targets --locked --features mini-knob,rt2 --ta
 # rt2-io: the tests of both, and of ordinary libraries on rt2 sockets, are empty without them. The socket tests run
 # once more, because rt2-io adds a field to the stream. (tests/rt2_channels.rs and tests/rt2_deadline.rs run in
 # the rt2 step above.)
+# tests/rt2_live.rs needs the network and is linted only.
 # The doc tests are the Rust blocks of docs/rt2-guide.md.
 step cargo clippy --release --all-targets --locked --features rt2-io --target-dir target/rt2 -- -D warnings
 step cargo clippy --release --all-targets --locked --features rt2-hyper --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --lib rt2::hyper_io
-step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_live
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --doc
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
