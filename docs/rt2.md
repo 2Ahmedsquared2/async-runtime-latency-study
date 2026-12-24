@@ -124,7 +124,7 @@ Pinning (`pin_core`) uses `core_affinity`, already a dependency. A failed pin re
 What a program needs besides tasks, timers and sockets. None of this adds a dependency.
 
 - `timeout`, `timeout_at`, `select`, `join`, `join_all`. A future that loses is dropped before the caller goes on; to keep it, lend it (`select(&mut a, b)`). `select` always asks its first future first.
-- `channel(capacity)`: bounded, from any thread into the runtime. `try_send` never blocks and gives the value back when the channel is full. The values go through `crossbeam_queue::ArrayQueue`; a mutex guards only the receiver's waker, and only when the receiver has to wait.
+- `channel(capacity)`: bounded, from any thread into the runtime. `try_send` never blocks and gives the value back when the channel is full. The values go through `crossbeam_queue::ArrayQueue`; a mutex guards only the receiver's waker, and only when the receiver has to wait. After 128 values in a row `recv` lets the other tasks and the sockets run first.
 - `Shutdown`: one stop signal for the program, given from any thread or by SIGINT and SIGTERM (`Shutdown::on_signals`). Tasks wait for it next to their work and end in their own way; the main future joins them with a time limit.
 - `resolve`, `connect_host`, `on_helper_thread`: a host name is looked up on a helper thread, because `getaddrinfo` blocks. A new thread inherits the CPU set of its parent, which for a pinned runtime is the one hot core, so helpers are moved to the other CPUs that the process started with. `connect_host` tries the addresses one after the other, each with a time limit; there is no race between IPv4 and IPv6.
 

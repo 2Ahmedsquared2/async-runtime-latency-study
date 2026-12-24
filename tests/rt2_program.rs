@@ -237,6 +237,29 @@ fn channel_drops_what_was_never_received() {
 }
 
 #[test]
+fn a_channel_that_is_never_empty_lets_other_tasks_run() {
+    on_each(|| async {
+        let other_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (tx, mut rx) = channel(1);
+        tx.try_send(0).unwrap();
+        let ran = other_ran.clone();
+        let receiver = rt2::spawn(async move {
+            // Refill before each receive: there is always a value, as with a sender that is never slower.
+            for i in 1..=10_000 {
+                assert_eq!(rx.recv().await, Some(i - 1), "a value was lost or changed its place");
+                tx.try_send(i).unwrap();
+                if ran.get() {
+                    return i;
+                }
+            }
+            panic!("nobody else ran during 10000 receives");
+        });
+        rt2::spawn(async move { other_ran.set(true) });
+        assert!(receiver.await <= 1_000);
+    });
+}
+
+#[test]
 fn shutdown_from_another_thread_ends_every_waiter() {
     on_each(|| async {
         let stop = Shutdown::new();

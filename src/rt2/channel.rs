@@ -50,7 +50,13 @@ pub struct Receiver<T> {
     chan: Arc<Chan<T>>,
     /// Same as in `Chan::waker`, so that waiting again as the same task takes no lock.
     waker: Option<Waker>,
+    /// Values given since the task last had to wait.
+    row: u32,
 }
+
+/// After this many values in a row `recv` lets the other tasks and the sockets have a turn. Without it a sender that is
+/// never slower than the receiver would keep the core.
+const MAX_ROW: u32 = 128;
 
 /// A channel that holds at most `capacity` values (at least one).
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
@@ -61,7 +67,7 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         waiting: AtomicBool::new(false),
         waker: Mutex::new(None),
     });
-    (Sender(chan.clone()), Receiver { chan, waker: None })
+    (Sender(chan.clone()), Receiver { chan, waker: None, row: 0 })
 }
 
 impl<T> Sender<T> {
@@ -93,7 +99,8 @@ impl<T> Drop for Sender<T> {
 }
 
 impl<T> Receiver<T> {
-    /// The next value, or `None` once every sender is gone and the channel is empty. Safe to cancel.
+    /// The next value, or `None` once every sender is gone and the channel is empty. Safe to cancel. Now and
+    /// then it lets other tasks run first, although a value is there; [`try_recv`](Self::try_recv) never does.
     pub async fn recv(&mut self) -> Option<T> {
         poll_fn(|cx| self.poll_recv(cx)).await
     }
@@ -103,6 +110,12 @@ impl<T> Receiver<T> {
     }
 
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        if self.row == MAX_ROW {
+            self.row = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.row += 1;
         if let Some(v) = self.chan.queue.pop() {
             return Poll::Ready(Some(v));
         }
@@ -120,7 +133,10 @@ impl<T> Receiver<T> {
                 Poll::Ready(Some(v))
             }
             None if closed => Poll::Ready(None),
-            None => Poll::Pending,
+            None => {
+                self.row = 0;
+                Poll::Pending
+            }
         }
     }
 }

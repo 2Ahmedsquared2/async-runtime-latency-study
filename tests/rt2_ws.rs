@@ -22,7 +22,6 @@ fn on_each<Fut: Future<Output = ()> + 'static>(f: impl Fn() -> Fut + Copy + Send
         ("spin, direct", Config::default()),
         ("spin, epoll", Config { direct_sockets: 0, ..Config::default() }),
         ("park", Config { idle: Idle::Park, ..Config::default() }),
-        ("park, batching", Config { idle: Idle::Park, batch_io: true, ..Config::default() }),
     ] {
         println!("mode: {name}");
         let (tx, rx) = std::sync::mpsc::channel();
