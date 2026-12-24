@@ -92,7 +92,7 @@ done
 if bash "$p" > /dev/null 2>&1 || bash "$p" a b > /dev/null 2>&1; then fail "no name, or two, is accepted"; fi
 
 # ---- every path in the table ----
-bash "$p" --table > "$t/table"      # piece, kind, path, and for a later one the pull request
+bash "$p" --table > "$t/table"      # piece, kind, path, the pull request of a later one or -, its own feature
 [ -s "$t/table" ] || fail "--table prints nothing"
 while read -r x kind path from; do
   grep -qx -- "$x" "$t/list" || fail "the table names piece $x, which is not listed"
@@ -103,7 +103,7 @@ while read -r x kind path from; do
   esac
   case "$kind" in
     need) [ -n "$here" ] || fail "piece $x needs $path, which is not here" ;;
-    later) [ -n "$from" ] || fail "$path is marked later with no pull request" ;;
+    later) [ "${from%% *}" != - ] || fail "$path is marked later with no pull request" ;;
     *) fail "unknown kind '$kind' for $path" ;;
   esac
 done < "$t/table"
@@ -115,6 +115,17 @@ landed() { # <repo>
   done < <(bash "$1/$p" --table | awk '$2 == "later"')
 }
 landed .
+# a row with a feature that nothing brings would be left out for good, and only its log would say so
+known() { # <repo>
+  local x path with rc=0
+  bash "$1/$p" --table > "$t/known"
+  while read -r x _ path _ with; do
+    [ -z "$with" ] || grep -qE "^$with *=" "$1/Cargo.toml" || awk -v f="feature:$with" '$2 == "later" && $3 == f {ok = 1} END {exit !ok}' "$t/known" ||
+      { echo "piece $x builds $path with $with, which is not in Cargo.toml and no later row brings it"; rc=1; }
+  done < "$t/known"
+  return "$rc"
+}
+out="$(known .)" || fail "$out"
 # every --test in a shown command exists
 while read -r x; do
   for target in $(bash "$p" --show "$x" | sed -n 's/^+ //p' | grep -oE -- '--test [A-Za-z0-9_]+' | awk '{print $2}'); do
@@ -160,17 +171,28 @@ copy; sed -i.bak -E '/^rt2-(io|hyper) *=/d' "$t/r/Cargo.toml"; mkdir -p "$t/r/do
 for x in io ws_lib http_lib soak_local soak_heap channels deadline; do rm -f "$t/r/tests/rt2_$x.rs"; done; rm -f "$t/r/src/rt2/hyper_io.rs" "$t/r/docs/rt2-guide.md"
 [ "$(bash "$t/r/$p" i | tail -1)" = "piece i: not on this commit" ] || fail "piece i runs the socket tests with a feature that is not there"
 before="$(bash "$t/r/$p" --show c-asan | grep '^+ ')"
-for x in ws_lib http_lib soak_local soak_heap channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
+for x in io spawn ws_lib http_lib soak_local soak_heap channels deadline; do echo '#[test]' > "$t/r/tests/rt2_$x.rs"; done; echo '#[test]' > "$t/r/src/rt2/hyper_io.rs"; echo '# guide' > "$t/r/docs/rt2-guide.md"
 printf '[features]\nrt2-io = []\n' >> "$t/r/Cargo.toml"      # the traits have landed, the adapter for hyper has not
 runs i rt2-io '--test rt2_net$'; runs i rt2-io '--test rt2_ws_lib$'; runs i rt2 '--test rt2_channels$'
-if bash "$t/r/$p" --show i | grep -q '^+ .*rt2-hyper'; then fail "piece i uses a feature that is not there"; fi
+if grep -q '^+ .*rt2-hyper' <<<"$(bash "$t/r/$p" --show i)"; then fail "piece i uses a feature that is not there"; fi
 echo 'rt2-hyper = []' >> "$t/r/Cargo.toml"
 for x in i c-asan; do
   runs "$x" rt2-hyper '--lib -- rt2::hyper_io$'; runs "$x" rt2-hyper '--test rt2_http_lib$'; runs "$x" rt2-hyper '--test rt2_soak_local$'
   runs "$x" rt2-io '--test rt2_ws_lib$'; runs "$x" rt2 '--test rt2_channels$'; runs "$x" rt2 '--test rt2_deadline$'
 done
-runs i rt2-hyper '--test rt2_soak_heap$'; runs i rt2-hyper '--doc$'
+runs i rt2-hyper '--test rt2_soak_heap$'; runs i rt2-hyper '--doc$'; runs c-asan rt2-io '--test rt2_io$'; runs b-asan rt2 '--test rt2_spawn$'
+# clippy sees each feature that is there, whether its row is still later or a need by now
+lints() { [ "$(grep -cE -- "--features $1 -- " <<<"$(bash "$t/r/$p" --show lint)")" = 1 ] || fail "lint does not run clippy once with $1: $(bash "$t/r/$p" --show lint)"; }
+lints rt2; lints rt2-io; lints rt2-hyper
+sed -i.bak -E 's/^(lint +)later( feature:rt2-(io|hyper)) .*/\1need \2/' "$t/r/$p"
+grep -qE '^lint +need +feature:rt2-io$' "$t/r/$p" || fail "the copy still has the feature as a later row"
+lints rt2; lints rt2-io; lints rt2-hyper
 [ "$(bash "$t/r/$p" --show c-asan | grep '^+ ' | head -n "$(wc -l <<<"$before")")" = "$before" ] || fail "the first commands of c-asan changed with the libraries"
+copy; sed -i.bak -E 's/^(i +tests\/rt2_net\.rs +)rt2-io$/\1rt2-oi/' "$t/r/$p"
+if out="$(known "$t/r")"; then fail "a row with a feature that nothing brings is accepted"; fi
+grep -qF 'piece i builds tests/rt2_net.rs with rt2-oi' <<<"$out" || fail "the row with the unknown feature is not named: $out"
+copy; sed -i.bak -E 's/^(i +later tests\/rt2_net\.rs) .*/\1/' "$t/r/$p"
+grep -qx 'i later tests/rt2_net.rs - rt2-io' <<<"$(bash "$t/r/$p" --table)" || fail "a later row with no pull request shows its feature in that place"
 # files are there and no command came of it: that is no pass
 copy
 rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs"; echo '// no test' > "$t/r/src/t2o.rs"
