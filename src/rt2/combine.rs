@@ -214,7 +214,6 @@ pub async fn join_all<F: Future>(all: impl IntoIterator<Item = F>) -> Vec<F::Out
     let mut done: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
     let mut first = 0;
     poll_fn(|cx| {
-        let had = share_left();
         // The first one that was asked with nothing left.
         let mut missed = None;
         let mut waiting = false;
@@ -230,9 +229,7 @@ pub async fn join_all<F: Future>(all: impl IntoIterator<Item = F>) -> Vec<F::Out
                 waiting = true;
             }
         }
-        if had {
-            first = missed.unwrap_or(0);
-        }
+        first = missed.unwrap_or(0);
         if waiting {
             Poll::Pending
         } else {

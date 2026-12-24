@@ -292,6 +292,7 @@ fn shutdown_from_another_thread_ends_every_waiter() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "starts processes")]
 fn a_signal_triggers_the_shutdown() {
     // In a process of its own: signals belong to the whole process.
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
@@ -371,10 +372,8 @@ fn a_timeout_ends_a_future_that_uses_up_every_share() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "sockets")]
 fn a_timeout_ends_the_reading_of_a_socket_that_always_has_more() {
-    if cfg!(miri) {
-        return;
-    }
     on_each(|| async {
         // 64 shares of 128 reads, all there before the first one, so no read ever finds the socket empty.
         const N: usize = 64 * 128;
@@ -462,17 +461,29 @@ fn nested_waits_reach_everything_behind_two_busy_futures() {
             assert_eq!(select(busy(), select(busy(), sleep(5 * MS))).await, Either::Right(Either::Right(())));
         })
         .await;
-        // The join asks `busy` first in every other poll, and the select then has no share at all: such a poll must not
-        // count as the turn of either of its two futures.
-        for sleep_first in [true, false] {
-            within_limit("select in join", async move {
+        // The join asks `busy` first in every other poll, and the wait inside it then has no share at all: such a poll
+        // must not count as the turn of either of its two futures.
+        for inside in 0..4 {
+            within_limit("wait in join", async move {
                 let done = Rc::new(Cell::new(false));
                 let d = done.clone();
                 let inner = async move {
-                    if sleep_first {
-                        assert_eq!(select(sleep(5 * MS), busy()).await, Either::Left(()));
-                    } else {
-                        assert_eq!(select(busy(), sleep(5 * MS)).await, Either::Right(()));
+                    let until = |over: Rc<Cell<bool>>| async move {
+                        while !over.get() {
+                            sleep(Duration::ZERO).await;
+                        }
+                    };
+                    let over = Rc::new(Cell::new(false));
+                    let o = over.clone();
+                    let ends = async move {
+                        sleep(5 * MS).await;
+                        o.set(true);
+                    };
+                    match inside {
+                        0 => assert_eq!(select(sleep(5 * MS), busy()).await, Either::Left(())),
+                        1 => assert_eq!(select(busy(), sleep(5 * MS)).await, Either::Right(())),
+                        2 => drop(join(ends, until(over)).await),
+                        _ => drop(join(until(over), ends).await),
                     }
                     d.set(true);
                 };
