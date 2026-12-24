@@ -51,7 +51,7 @@ fn spawn_then_await_does_not_leave_the_main_poll() {
         rt().block_on(fut);
         polls.get()
     });
-    assert_eq!(polls, 1, "each await of a fresh child must finish inside one poll of the caller");
+    assert!(polls <= 1000 / 128 + 1, "{polls} polls: the await of a fresh child ends inside the poll of the caller, 128 times a poll");
 }
 
 #[test]
@@ -212,5 +212,136 @@ fn a_foreign_handle_never_runs_its_fresh_child_inline() {
     assert!(!ran.get(), "the foreign child ran inline");
     if let Err(p) = res {
         std::panic::resume_unwind(p);
+    }
+}
+
+/// 60 levels of 40 KB each are more than the 2 MB of this thread's stack, so not all of them may run inside each other.
+#[test]
+#[cfg_attr(miri, ignore)] // the size of the stack
+fn a_chain_of_children_with_large_polls_does_not_overflow_the_stack() {
+    struct Big(Pin<Box<dyn Future<Output = u32>>>);
+    impl Future for Big {
+        type Output = u32;
+        #[inline(never)]
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+            let mut local = [1u8; 40 * 1024];
+            std::hint::black_box(&mut local);
+            let r = self.0.as_mut().poll(cx);
+            std::hint::black_box(&mut local);
+            r
+        }
+    }
+    fn chain(n: u32) -> Big {
+        Big(Box::pin(async move { if n == 0 { 0 } else { rt2::spawn(chain(n - 1)).await + 1 } }))
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().stack_size(2 << 20).spawn(move || tx.send(rt().block_on(chain(60)))).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), 60);
+}
+
+async fn caught<F: Future>(f: F) -> Result<F::Output, String> {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.as_mut().poll(cx))) {
+        Ok(p) => p.map(Ok),
+        Err(e) => Poll::Ready(Err(e.downcast_ref::<&str>().map_or_else(String::new, ToString::to_string))),
+    })
+    .await
+}
+
+/// A child that panics while it runs inside its spawner's poll, where the spawner can catch it.
+#[test]
+fn awaiting_a_child_again_after_its_panic_was_caught_panics_and_does_not_hang() {
+    with_timeout(5, || {
+        rt().block_on(async {
+            let mut child = rt2::spawn(async { panic!("the child's own panic") });
+            assert_eq!(caught(&mut child).await, Err::<(), _>("the child's own panic".into()));
+            assert_eq!(caught(&mut child).await, Err::<(), _>("rt2: the awaited task panicked".into()));
+            drop(child);
+            assert_eq!(rt2::spawn(async { 3 }).await, 3);
+        });
+    });
+}
+
+/// A queued child that panics stops `block_on`. Used again, the runtime must not leave the one who awaits it waiting.
+#[test]
+fn whoever_awaits_a_child_that_panicked_in_the_queue_is_told_when_the_runtime_goes_on() {
+    with_timeout(5, || {
+        let r = rt();
+        let waits = Rc::new(RefCell::new(None));
+        let w = waits.clone();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.block_on(async move {
+                let child = rt2::spawn(async {
+                    rt2::yield_now().await;
+                    rt2::yield_now().await;
+                    panic!("in the queue");
+                });
+                *w.borrow_mut() = Some(rt2::spawn(caught(child)));
+                std::future::pending::<()>().await;
+            });
+        }));
+        assert!(stopped.is_err());
+        let waiting = waits.borrow_mut().take().unwrap();
+        let told = r.block_on(waiting);
+        assert_eq!(told, Err::<(), _>("rt2: the awaited task panicked".into()));
+    });
+}
+
+/// The fresh child stays in front of a task that is woken after it was spawned.
+#[test]
+fn a_woken_task_does_not_overtake_the_fresh_child() {
+    let order = with_timeout(5, || {
+        rt().block_on(async {
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let waker = Rc::new(RefCell::new(None));
+            let (o, w) = (order.clone(), waker.clone());
+            let mut second = false;
+            drop(rt2::spawn(std::future::poll_fn(move |cx| {
+                if std::mem::replace(&mut second, true) {
+                    o.borrow_mut().push("woken");
+                    return Poll::Ready(());
+                }
+                *w.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            })));
+            rt2::yield_now().await;
+            let o = order.clone();
+            drop(rt2::spawn(async move { o.borrow_mut().push("child") }));
+            waker.borrow_mut().take().unwrap().wake();
+            for _ in 0..5 {
+                rt2::yield_now().await;
+            }
+            let v = order.borrow().clone();
+            v
+        })
+    });
+    assert_eq!(order, ["child", "woken"]);
+}
+
+/// Sockets are in `src/rt2/fair_tests.rs`.
+#[test]
+fn a_loop_of_spawn_and_await_does_not_shut_out_a_task_or_a_timer() {
+    for by_timer in [false, true] {
+        let children = with_timeout(10, move || {
+            rt().block_on(async move {
+                let stop = Rc::new(Cell::new(false));
+                let s = stop.clone();
+                drop(rt2::spawn(async move {
+                    if by_timer {
+                        rt2::sleep(Duration::from_millis(1)).await;
+                    } else {
+                        rt2::yield_now().await;
+                    }
+                    s.set(true);
+                }));
+                let mut n = 0u64;
+                while !stop.get() {
+                    rt2::spawn(async {}).await;
+                    n += 1;
+                }
+                n
+            })
+        });
+        assert!(by_timer || children < 1_000, "{children} children before the other task ran");
     }
 }

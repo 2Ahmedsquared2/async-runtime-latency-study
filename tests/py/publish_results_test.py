@@ -1,12 +1,13 @@
 """scripts/publish_results.sh copies a collected run to a results branch, or refuses before it writes anything.
 Every run folder, and every private value planted in one, is made up. The values are put together from pieces, so that none of them
 stands in this file. No real collected run is read."""
-import base64, gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile
+import base64, gzip, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, time, unittest, urllib.parse, zipfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import round1_report_test as collected
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import latency_tables
 import publish_results as script
 OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
@@ -117,6 +118,7 @@ class Published(Case):
     def test_a_screening_next_run_is_published_under_its_own_folder(self):
         self.make("screening-next", 1); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.id, "art2-rnext-1-1"); self.assertTrue(os.path.isfile(os.path.join(self.dest, "results/screening-next", self.id, "NOTE.md")))
+        self.assertIn("`report/` was made from them by `scripts/screening_next_score.py`", self.note()); self.assertNotIn("round2_all.sh", self.note())   # round2_all.sh does not know this round
 
     def test_a_round_5_run_and_a_comparison_run_are_published_under_their_own_folders(self):
         for rnd, tag in (("round5", "r5"), ("comparison", "rcmp")):
@@ -596,19 +598,26 @@ class Check(Case):
     """--check: the same rules for files that are committed by hand. It writes nothing."""
     PNG = b"\x89PNG\r\n\x1a\n"
 
-    def chunk(self, kind, body=b""): return len(body).to_bytes(4, "big") + kind + body + bytes(4)
+    HEAD = (2).to_bytes(4, "big") + (3).to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])   # 2 by 3 pixels, 8 bits, RGBA: as matplotlib writes it
+    PIXELS = bytes(3 * (1 + 2 * 4))
+    SIZE = (6299).to_bytes(4, "big") * 2 + b"\1"
 
-    def png(self, *more, end=b""):
-        return self.PNG + self.chunk(b"IHDR", bytes(13)) + b"".join(more) + self.chunk(b"IDAT", b"x") + self.chunk(b"IEND") + end
+    def chunk(self, kind, body=b"", crc=None): return len(body).to_bytes(4, "big") + kind + body + (zlib.crc32(kind + body).to_bytes(4, "big") if crc is None else crc)
 
-    def check(self, files, *more, state=True):
-        paths = []
-        for name, data in files.items(): write(os.path.join(self.d, "by-hand", name), data); paths.append(os.path.join(self.d, "by-hand", name))
+    def png(self, *more, end=b"", head=None, pixels=None):
+        data = zlib.compress(self.PIXELS) if pixels is None else pixels
+        return (self.PNG + self.chunk(b"IHDR", self.HEAD if head is None else head) + b"".join(more) + self.chunk(b"IDAT", data[:5]) + self.chunk(b"IDAT", data[5:])
+                + self.chunk(b"IEND") + end)
+
+    def check(self, files, *more, state=True, folder=None):
+        """folder: where the files stand. The other one is in no checkout and has the run id of the state file in its path."""
+        folder, paths = folder or os.path.join(self.d, "by-hand", self.id), []
+        for name, data in files.items(): write(os.path.join(folder, name), data); paths.append(os.path.join(folder, name))
         return subprocess.run(["bash", SCRIPT, "--check", *paths, *(["--state", self.state] if state else []), "--private-values", self.values, *more], capture_output=True, text=True)
 
     def test_a_table_a_host_file_and_a_figure_pass(self):
         soft = self.chunk(b"tEXt", b"Software\0Matplotlib version3.9.2, https://matplotlib.org/")
-        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft)})
+        p = self.check({"x-cpu.csv": "host,ops\nhost-0,111122223333\n", "host-0.jsonl": '{"hist": "%s"}\n' % BASE64, "c10.svg": "<svg><!-- p99 --></svg>\n", "c10.png": self.png(soft, self.chunk(b"pHYs", self.SIZE))})
         self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("4 file(s) checked, nothing found", p.stdout); self.assertIn("Nothing was written", p.stdout)
 
     def test_a_private_value_in_any_of_them_is_refused_and_not_shown(self):
@@ -629,6 +638,194 @@ class Check(Case):
         p = self.check({"a.csv": "x\n"}, state=False); self.assertEqual(p.returncode, 1); self.assertIn("--state", p.stderr)
         p = self.check({"a.csv": "x\n"}, "--no-bucket-check", "no state file", state=False); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("NOT compared", p.stdout)
         p = self.check({"a.tgz": gzip.compress(b"x")}); self.assertEqual(p.returncode, 1); self.assertIn("not plain UTF-8", p.stderr)
+
+    def says_no(self, p, *says, secret=None):
+        said = p.stdout + p.stderr; self.assertEqual(p.returncode, 1, said); self.assertNotIn("nothing found", said); self.assertNotIn("Traceback", said)
+        for s in says: self.assertIn(s, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), said.lower())
+
+    def test_every_file_of_a_repeated_check_is_checked_and_named(self):
+        one = os.path.join(self.d, "by-hand", self.id, "one.csv"); write(one, f"a\n{BUCKET}\n")
+        for more in (["--check", one], ["--check", one, "--check", one.replace("one.csv", "none.csv")]): self.says_no(self.check({"two.csv": "x\n"}, *more), "one.csv:2: bucket name", secret=BUCKET)
+        write(one, "x\n"); p = self.check({"two.csv": "x\n"}, "--check", one); self.assertEqual(p.returncode, 0, p.stderr)
+        for w in ("2 file(s) checked", "one.csv", "two.csv"): self.assertIn(w, p.stdout)
+
+    def test_a_second_private_values_file_is_refused(self):
+        """argparse takes the last one, and the values of the first would not be compared."""
+        other = os.path.join(self.d, "other"); write(other, "made-up-other\n"); os.chmod(other, 0o600)
+        self.says_no(self.check({"a.csv": f"{PRIVATE[0]}\n"}, "--private-values", other), "--private-values", "once", secret=PRIVATE[0])
+        self.refused("--private-values", "once", more=["--private-values", other])
+
+    def test_it_does_not_run_without_private_values(self):
+        for text in (None, "", " \n\n"):
+            with self.subTest(text):
+                if text is None: self.values = os.path.join(self.d, "not-there")
+                else: self.values = os.path.join(self.d, "blank"); write(self.values, text); os.chmod(self.values, 0o600)
+                self.says_no(self.check({"a.csv": "x\n"}), "the private values file is")
+        p = subprocess.run(["bash", SCRIPT, "--check", self.state, "--state", self.state], capture_output=True, text=True); self.assertEqual(p.returncode, 2); self.assertIn("--private-values", p.stderr)
+
+    def test_the_folders_in_a_checkout_are_checked_like_the_name(self):
+        for secret in (BUCKET, PRIVATE[0], DOTS, INSTANCE, LOGIN, ACCOUNT):
+            with self.subTest(secret): self.says_no(self.check({"a.csv": "x\n"}, folder=os.path.join(self.dest, "results", secret, self.id)), "in the file name", "a.csv", secret=secret)
+        # Behind a link it is the folder that the file is really in.
+        write(os.path.join(self.dest, BUCKET, "a.csv"), "x\n"); link = os.path.join(self.d, "link"); os.symlink(os.path.join(self.dest, BUCKET), link)
+        self.says_no(self.check({"a.csv": "x\n"}, folder=link), "bucket name in the file name", secret=BUCKET)
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.dest, "results/throughput", self.id)); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"results/throughput/{self.id}/a.csv", p.stdout); self.assertNotIn("in no git checkout", p.stdout)
+
+    def test_outside_a_checkout_it_says_that_the_folders_were_not_checked(self):
+        """There the path is the one of this computer, and it is not what is committed."""
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, PRIVATE[0], self.id)); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("in no git checkout", p.stdout); self.assertNotIn(PRIVATE[0], p.stdout + p.stderr)
+
+    def test_a_png_with_text_in_its_headers_or_behind_its_pixels(self):
+        svg, text = {"c10.svg": "<svg/>\n"}, BUCKET.encode()
+        soft = lambda version: self.chunk(b"tEXt", b"Software\0Matplotlib version" + version.encode() + b", https://matplotlib.org/")
+        planted = {"a long IHDR": self.png(head=self.HEAD + text), "text for an IHDR": self.png(head=(text * 2)[:13]), "a second IHDR": self.png(self.chunk(b"IHDR", self.HEAD)),
+                   "a long pHYs": self.png(self.chunk(b"pHYs", self.SIZE + text)), "text for a pHYs": self.png(self.chunk(b"pHYs", text[:8] + b"\1")),
+                   "two pHYs": self.png(self.chunk(b"pHYs", self.SIZE), self.chunk(b"pHYs", self.SIZE)),
+                   "behind the compressed pixels": self.png(pixels=zlib.compress(self.PIXELS) + text), "behind the last row": self.png(pixels=zlib.compress(self.PIXELS + text)),
+                   "in the filter bytes": self.png(pixels=zlib.compress(b"".join(text[i:i + 1] + bytes(8) for i in range(3)))), "no pixels": self.png(pixels=text),
+                   "too few pixels": self.png(pixels=zlib.compress(self.PIXELS[:-1])), "pixels cut off": self.png(pixels=zlib.compress(self.PIXELS)[:-2]),
+                   "in a checksum": self.png(self.chunk(b"IDAT", crc=text[:4])), "in the end": self.png()[:-12] + self.chunk(b"IEND", text),
+                   "an address for a version": self.png(soft(DOTS)), "an account for a version": self.png(soft(ACCOUNT)), "two versions": self.png(soft("3.9.2"), soft("3.9.3"))}
+        self.assertEqual(self.check({**svg, "c10.png": self.png(soft("3.11.2"), self.chunk(b"pHYs", self.SIZE))}).returncode, 0)
+        for what, data in planted.items():
+            with self.subTest(what): self.says_no(self.check({**svg, "c10.png": data}), "c10.png: ", secret=BUCKET)
+
+    def test_an_svg_with_a_picture_or_another_file_in_it(self):
+        inside = base64.b64encode(b"a made-up picture").decode()
+        planted = (f'<image href="data:image/png;base64,{inside}"/>', f'<IMAGE xlink:href="x.png"/>', f'<svg:image href="x.png"/>', f'<a style="fill:url(data:image/png,{inside})"/>',
+                   f'<a href="data&#58;image/png;base64,{inside}"/>', f'<a href="data:\nimage/png;\nbase64,{inside}"/>', "<foreignObject><p>x</p></foreignObject>", '<feImage href="x"/>',
+                   '<!DOCTYPE svg [<!ENTITY a "x">]>')
+        for text in planted:
+            with self.subTest(text): self.says_no(self.check({"c10.svg": f"<svg>\n{text}\n</svg>\n"}), "c10.svg: ", "cannot be read")
+        for text in ("Data: host-0/host-0.jsonl", "MADE-UP DATA: requests/s"):
+            with self.subTest(text): p = self.check({"c10.svg": f"<svg><text>{text}</text></svg>\n"}); self.assertEqual(p.returncode, 0, p.stderr)
+        self.put("report/p99.svg", f"<svg>{planted[0]}</svg>\n"); self.refused("report/p99.svg: ", "cannot be read")
+
+    def test_no_message_shows_a_12_digit_number_from_a_name(self):
+        link = os.path.join(self.d, "by-hand", self.id, f"{ACCOUNT}.csv"); write(os.path.join(self.d, "x"), "x\n"); os.makedirs(os.path.dirname(link)); os.symlink(os.path.join(self.d, "x"), link)
+        self.says_no(self.check({"a.csv": "x\n"}, "--check", link), "12-digit number", "a link", secret=ACCOUNT)
+        self.says_no(self.check({f"{ACCOUNT}.png": self.png()}), "12-digit number", "give the SVG", secret=ACCOUNT)
+        self.says_no(self.check({f"{ACCOUNT}.png": b"x", f"{ACCOUNT}.svg": "<svg/>\n"}), "12-digit number", "not a PNG", secret=ACCOUNT)
+        os.symlink(os.path.join(self.d, "x"), os.path.join(self.run_dir, "report", f"{ACCOUNT}.md")); self.refused("12-digit number", "a link", secret=ACCOUNT)
+
+    def test_the_state_file_has_to_be_of_the_run_that_the_files_name(self):
+        other = "art2-rtput-1700000000-2"
+        self.says_no(self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, "by-hand", other)), other, "--state")           # in the path
+        self.says_no(self.check({f"{other}-cpu.csv": "x\n"}), other, "--state")                                              # in the name
+        for name in ("t1.md", "c10.svg"): self.says_no(self.check({name: f"<svg>\nhost file {other}/host-0\n"}), other, "--state")   # in the text
+        second = os.path.join(self.d, "second.state"); write(second, f"RUN_ID={other}\nRESULTS_BUCKET={BUCKET}-two\n")
+        p = self.check({"t1.md": f"{other}\n"}, "--state", second); self.assertEqual(p.returncode, 0, p.stderr)
+        for w in (self.id, other): self.assertIn(w, p.stdout)
+        self.says_no(self.check({"t1.md": f"{other}\n{BUCKET}-two\n"}, "--state", second), "t1.md:2: bucket name", secret=BUCKET)
+        write(second, f"RUN_ID={ACCOUNT}\nRESULTS_BUCKET={BUCKET}\n"); self.says_no(self.check({"a.csv": "x\n"}, "--state", second), "RUN_ID", secret=ACCOUNT)
+
+    def test_a_file_that_names_no_run_is_named_beside_the_runs_of_the_state_files(self):
+        p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, "elsewhere")); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"compared with the bucket name of: {self.id}", p.stdout); self.assertRegex(p.stdout, r"name no run.*:\n  a\.csv\n")
+        self.assertNotIn("name no run", self.check({"b.csv": "x\n"}).stdout)
+        p = self.check({"c10.svg": f"<svg>{self.id}</svg>\n", "c10.png": self.png()}, folder=os.path.join(self.d, "figures")); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("name no run", p.stdout)   # the SVG speaks for its PNG
+
+
+
+class Histograms(Case):
+    """A host file of a throughput run holds HdrHistograms in base64, and any capital letters can stand in those by chance. All counts are made up."""
+    KEY = re.compile(r"(?<![A-Z0-9])A[KS]IA[A-Z0-9]{16}(?![A-Z0-9])")
+    HIT = [0, 2, 6609, 6669, 2, 68, 4232, 26, 47, -5384, 3839, 2420, -59, 1783, 18, 1809, -313, 1]   # its base64 holds a run that has the shape of a key
+
+    def varint(self, n):
+        n, out = 2 * n if n >= 0 else -2 * n - 1, b""
+        while n > 127: n, out = n >> 7, out + bytes([n & 127 | 128])
+        return out + bytes([n])
+
+    def pack(self, body, head=(0, 3, 1, 60 * 10 ** 9, 1.0), size=None): return struct.pack(">IIIIQQd", 0x1c849313, len(body) if size is None else size, *head) + body
+
+    def hist(self, runs): return base64.b64encode(self.pack(b"".join(map(self.varint, runs)))).decode()
+
+    def point(self, text, **other):
+        """A point whose percentiles are read from the histogram by another script."""
+        counts = latency_tables.histogram(text); p50, p75, p99 = (latency_tables.at_share(counts, q) for q in (.5, .75, .99)); n = sum(c for _, c in counts)
+        return {"name": "c50", "p50": p50, "p75": p75, "p99": p99, "p99.9": latency_tables.at_share(counts, .999) if n > 100_000 else None, "uncorrected_p99": p99,
+                "histogram": text, "uncorrected_histogram": text, **other}
+
+    def host(self, *points, name="host-0.jsonl", **other): return self.check_text(name, json.dumps({"trial": "smol-base", "points": points, **other}) + "\n")
+
+    def check_text(self, name, text):
+        path = os.path.join(self.d, "by-hand", self.id, name); write(path, text)
+        return subprocess.run(["bash", SCRIPT, "--check", path, "--state", self.state, "--private-values", self.values], capture_output=True, text=True)
+
+    def says_no(self, p, *says, secret=None):
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr); self.assertNotIn("Traceback", p.stderr)
+        for w in says: self.assertIn(w, p.stderr)
+        if secret: self.assertNotIn(secret.lower(), (p.stdout + p.stderr).lower())
+
+    def test_a_histogram_that_holds_a_key_by_chance_passes(self):
+        text = self.hist(self.HIT); self.assertRegex(text, self.KEY)
+        for points in ([self.point(text)], [self.point(text), self.point(self.hist([0, 5, -3, 7]))], [self.point(text, echoes=40_000)], [self.point(text), self.point(text, histogram="", uncorrected_histogram="")]):
+            p = self.host(*points); self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_the_same_text_anywhere_else_is_refused(self):
+        text = self.hist(self.HIT); good = self.point(text); key = self.KEY.search(text)[0]
+        self.says_no(self.host(good, note=text), "host-0.jsonl:1: AWS access key", secret=key)
+        self.says_no(self.host(good, steps=[{"histogram": text}]), "AWS access key"); self.says_no(self.host(good, histogram=text), "AWS access key")
+        self.says_no(self.host({**good, "other": text}), "AWS access key"); self.says_no(self.host({**good, "name": key}), "AWS access key", secret=key)
+        self.says_no(self.host({**good, "in": {"histogram": text}}), "AWS access key")
+        for name in ("t1.md", "x.jsonl", "host-0.json", "host-0.csv"): self.says_no(self.host(good, name=name), "AWS access key")
+        line = json.dumps({"points": [good]}); twice = line.replace('"histogram": ', f'"histogram": "{key}", "histogram": ', 1); self.assertNotEqual(line, twice)
+        self.says_no(self.check_text("host-0.jsonl", twice + "\n"), "AWS access key", secret=key)   # a reader of JSON takes the second one
+
+    def test_a_text_there_that_is_no_histogram_is_refused(self):
+        text = self.hist(self.HIT); good = self.point(text); key = ACCESS_KEYS[0]; raw = base64.b64decode(text); body = raw[40:]
+        b64 = lambda data: base64.b64encode(data).decode()
+        for what, bad in {"a key": key, "words": "made up", "a number": 5, "a list": [key], "null": None, "a key behind it": text + key, "a key before it": key + text, "bytes behind it": b64(raw + key.encode()),
+                          "a space in it": text[:8] + " " + text[8:], "no padding": text.rstrip("=") if text.endswith("=") else text + "=", "cut off": b64(raw[:-1]), "only a header": b64(self.pack(b"")),
+                          "a wrong length": b64(self.pack(body, size=len(body) + 1)), "another cookie": b64(b"\0" + raw[1:]), "another top value": b64(self.pack(body, (0, 3, 1, 10 ** 9, 1.0))),
+                          "an offset": b64(self.pack(body, (7, 3, 1, 60 * 10 ** 9, 1.0))), "other digits": b64(self.pack(body, (0, 2, 1, 60 * 10 ** 9, 1.0))), "another ratio": b64(self.pack(body, (0, 3, 1, 60 * 10 ** 9, 0.0))),
+                          "a count written longer": b64(self.pack(b"\x84\0" + body[1:])), "two runs of zeros": self.hist([0, 5, -3, -4, 5]), "a run of one zero": self.hist([0, 5, -1, 5]), "zeros one by one": self.hist([0, 5, 0, 0, 5]),
+                          "zeros at the end": self.hist([0, 5, -9]), "more places than it has": self.hist([0, 5, -30_000, 5]), "a huge count": self.hist([0, 1 << 60])}.items():
+            for field in ("histogram", "uncorrected_histogram"):
+                with self.subTest(what, field=field): self.says_no(self.host({**good, field: bad}), "host-0.jsonl:1: ", "not the histogram", secret=key)
+
+    def test_a_histogram_that_does_not_fit_its_record_is_refused(self):
+        good = self.point(self.hist(self.HIT))
+        for change in ({"p50": good["p50"] + 1}, {"p75": 1}, {"p99": 1}, {"p99.9": 1}, {"uncorrected_p99": 1}, {"echoes": 5}, {"p50": None}):
+            with self.subTest(change): self.says_no(self.host({**good, **change}), "not the histogram")
+
+    def test_the_ends_of_what_the_harness_can_write(self):
+        """The figures of each point are read from its own histogram, so only the rule that is named can refuse it."""
+        top = 25 * 1024 + (60 * 10 ** 9 >> 25)   # the place of 60 s: 25 half buckets of 1,024 before it, and steps of 2^25 ns
+        self.assertGreaterEqual(latency_tables.histogram(self.hist([-top, 5]))[0][0], 60 * 10 ** 9); self.assertLess(latency_tables.histogram(self.hist([-(top - 1), 5]))[0][0], 60 * 10 ** 9)
+        for what, runs in {"1 ns": [0, 5], "60 s": [-top, 5], "the most echoes": [0, 1 << 40], "100,000 echoes": [0, 100_000], "one more": [0, 100_001], "nothing": [0]}.items():
+            with self.subTest(what):
+                point = self.point(self.hist(runs)) if what != "nothing" else {"p50": 0, "p75": 0, "p99": 0, "p99.9": None, "uncorrected_p99": 0, "histogram": self.hist(runs), "uncorrected_histogram": self.hist(runs)}
+                self.assertEqual(point["p99.9"] is not None, what in ("the most echoes", "one more")); p = self.host(point); self.assertEqual(p.returncode, 0, p.stderr)
+        for what, runs in {"a latency of 0": [5], "0 and more": [5, 5], "over 60 s": [-(top + 1), 5], "the last place": [-(27 * 1024 - 1), 5], "a place that is not there": [-27 * 1024, 5], "too many echoes": [0, (1 << 40) + 1]}.items():
+            with self.subTest(what): self.says_no(self.host(self.point(self.hist(runs))), "not the histogram")
+
+    def test_a_second_spelling_of_the_same_bytes_is_refused(self):
+        """The spare bits in front of the "=" are 0 when the harness writes them."""
+        text = next(t for t in (self.hist([0, 5, 5]), self.hist([0, 5, 5, 5])) if t.endswith("=")); body = text.rstrip("="); letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        other = body[:-1] + letters[letters.index(body[-1]) + 1] + text[len(body):]
+        self.assertEqual(base64.b64decode(other), base64.b64decode(text)); self.assertEqual(self.host(self.point(text)).returncode, 0); self.says_no(self.host(self.point(other)), "not the histogram")
+
+    def test_a_private_value_spelled_in_the_base64_text(self):
+        """It is not in the bytes. From 8 letters and digits on it does not stand there by chance; a shorter one can, and the docs say so."""
+        text = self.hist(self.HIT); at = self.KEY.search(text).start()
+        for size, code in ((8, 1), (12, 1), (7, 0)):
+            with self.subTest(size):
+                secret = text[at + 2:at + 2 + size]; write(self.values, f"{secret[:3]}-{secret[3:].lower()}\n"); os.chmod(self.values, 0o600); p = self.host(self.point(text)); self.assertEqual(p.returncode, code, p.stderr)
+                if code: self.says_no(p, "host-0.jsonl:1: private value", secret=secret)
+        write(self.values, PRIVATE[0] + "\n"); bucket = text[at + 1:at + 13].lower(); write(self.state, f"RUN_ID={self.id}\nRESULTS_BUCKET={bucket}\n"); self.says_no(self.host(self.point(text)), "host-0.jsonl:1: bucket name", secret=bucket)
+
+    def test_the_bytes_of_a_histogram_are_scanned(self):
+        """A private value written as counts: each letter is one count, or a run of zeros."""
+        secret = "hidden-role"; write(self.values, secret + "\n"); os.chmod(self.values, 0o600)
+        for before in ([0, 5], [0, 5, 5], [0, 5, 5, 5]):
+            text = self.hist([*before, *(-(b + 1) // 2 if b & 1 else b // 2 for b in secret.encode()), 5]); self.assertIn(secret.encode(), base64.b64decode(text))
+            self.says_no(self.host(self.point(text)), "private value", secret=secret)
 
 
 if __name__ == "__main__": unittest.main()
