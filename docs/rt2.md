@@ -149,7 +149,7 @@ The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the ex
 
 ## Waiting, a channel, a stop signal
 
-`src/rt2/combine.rs`, `channel.rs`, `backoff.rs` and `shutdown.rs`. They use the core as any program could, and the core does not know them: a program that calls none of them has the same machine code as before. [`rt2-guide.md`](rt2-guide.md) shows how to use them.
+`src/rt2/combine.rs`, `channel.rs`, `backoff.rs` and `shutdown.rs`. They use the core as any program could, and the core does not know them. [`rt2-guide.md`](rt2-guide.md) shows how to use them.
 
 - **`timeout`** polls its future first, so a result that is there when the limit passes counts. If the future has used up the 128 calls, the limit is compared with the clock directly, because the sleep would answer `Pending` even when it is due. If nothing was left before the future was polled, the sleep answers as usual, so a loop of limits that are over at once still leaves its poll. This is tokio's rule. A `timeout` that is polled behind something else that uses up every share, in a `select` of another library, still waits.
 - **`select`, `join` and `join_all`** remember who was asked when no call was left, and ask that one first in the next poll. A poll in which there was no share at all, because something around them had used it, does not count as anybody's turn. Otherwise the order is fixed: `select` asks its first future first. In a loop of `select`s a first future that is ready every time still hides the second; only the order helps there.

@@ -364,9 +364,10 @@ case "$how" in
   miri)
     nightly
     miriflags=-Zmiri-disable-isolation
-    # A missing fence in the channel shows only in some thread orders: Miri takes one per seed, and any seed that fails fails the piece.
-    [ "$piece" != d-miri ] || miriflags="$miriflags -Zmiri-many-seeds=0..8"
-    cargo_piece env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features" ;;
+    cargo_piece env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features"
+    # A missing fence in the channel shows only in some thread orders, and Miri takes another one per seed; above it was seed 0.
+    # The seeds run side by side and write into each other's lines, so nothing is counted here: a seed that fails fails the command.
+    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program ;;
   asan)
     nightly
     host="<host>"

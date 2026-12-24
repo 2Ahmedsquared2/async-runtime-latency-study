@@ -6,8 +6,11 @@
 //!
 //! A task may complete 128 calls in one poll (docs/rt2.md, "Sockets"), and one future can use them all, every time. So
 //! each wait here remembers who was asked when nothing was left, and asks that one first in the next poll.
+//!
+//! The waits are structs that hold their futures, not `async fn`s, which would store each future twice. Each struct has one
+//! `parts`, the only `unsafe` here. The futures in it are pinned with the struct: nothing moves them out of a pinned one,
+//! the structs have no `Drop` and no `Unpin` of their own.
 
-use pin_project_lite::pin_project;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -38,13 +41,20 @@ impl From<Elapsed> for std::io::Error {
     }
 }
 
-pin_project! {
-    /// See [`timeout`].
-    #[must_use = "a future does nothing unless it is awaited"]
-    pub struct Timeout<F> {
-        #[pin]
-        f: F,
-        end: Sleep,
+/// See [`timeout`].
+#[must_use = "a future does nothing unless it is awaited"]
+pub struct Timeout<F> {
+    f: F,
+    end: Sleep,
+}
+
+impl<F> Timeout<F> {
+    fn parts(self: Pin<&mut Self>) -> (Pin<&mut F>, &mut Sleep) {
+        // SAFETY: `f` is pinned with the struct (see the top of the file). `end` is `Unpin`.
+        unsafe {
+            let this = self.get_unchecked_mut();
+            (Pin::new_unchecked(&mut this.f), &mut this.end)
+        }
     }
 }
 
@@ -61,17 +71,17 @@ pub fn timeout_at<F: Future>(deadline: Instant, f: F) -> Timeout<F> {
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
+        let (f, end) = self.parts();
         let had = share_left();
-        if let Poll::Ready(v) = this.f.poll(cx) {
+        if let Poll::Ready(v) = f.poll(cx) {
             return Poll::Ready(Ok(v));
         }
         // `f` has used up the share, so the sleep would not say that it is over, now or in any later poll. If nothing was
         // left before `f` either, the sleep answers as usual: a loop of limits that are over must leave its poll.
-        if had && !share_left() && Instant::now() >= this.end.deadline() {
+        if had && !share_left() && Instant::now() >= end.deadline() {
             return Poll::Ready(Err(Elapsed));
         }
-        Pin::new(this.end).poll(cx).map(|()| Err(Elapsed))
+        Pin::new(end).poll(cx).map(|()| Err(Elapsed))
     }
 }
 
@@ -91,15 +101,21 @@ enum Turn {
     B,
 }
 
-pin_project! {
-    /// See [`select`].
-    #[must_use = "a future does nothing unless it is awaited"]
-    pub struct Select<A, B> {
-        #[pin]
-        a: A,
-        #[pin]
-        b: B,
-        turn: Turn,
+/// See [`select`].
+#[must_use = "a future does nothing unless it is awaited"]
+pub struct Select<A, B> {
+    a: A,
+    b: B,
+    turn: Turn,
+}
+
+impl<A, B> Select<A, B> {
+    fn parts(self: Pin<&mut Self>) -> (Pin<&mut A>, Pin<&mut B>, &mut Turn) {
+        // SAFETY: `a` and `b` are pinned with the struct (see the top of the file). `turn` is a plain value.
+        unsafe {
+            let this = self.get_unchecked_mut();
+            (Pin::new_unchecked(&mut this.a), Pin::new_unchecked(&mut this.b), &mut this.turn)
+        }
     }
 }
 
@@ -116,59 +132,68 @@ pub fn select<A: Future, B: Future>(a: A, b: B) -> Select<A, B> {
 impl<A: Future, B: Future> Future for Select<A, B> {
     type Output = Either<A::Output, B::Output>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
+        let (a, b, turn) = self.parts();
         let had = share_left();
         let left;
-        if *this.turn == Turn::B {
-            if let Poll::Ready(v) = this.b.poll(cx) {
+        if *turn == Turn::B {
+            if let Poll::Ready(v) = b.poll(cx) {
                 return Poll::Ready(Either::Right(v));
             }
             left = share_left();
-            if let Poll::Ready(v) = this.a.poll(cx) {
+            if let Poll::Ready(v) = a.poll(cx) {
                 return Poll::Ready(Either::Left(v));
             }
         } else {
-            if let Poll::Ready(v) = this.a.poll(cx) {
+            if let Poll::Ready(v) = a.poll(cx) {
                 return Poll::Ready(Either::Left(v));
             }
             left = share_left();
-            if let Poll::Ready(v) = this.b.poll(cx) {
+            if let Poll::Ready(v) = b.poll(cx) {
                 return Poll::Ready(Either::Right(v));
             }
         }
-        *this.turn = match (*this.turn, had, left) {
+        *turn = match (*turn, had, left) {
             // The second one was asked with nothing left. In a loop the share runs out between two `select`s, and the
             // new one starts with nothing: it must not go back to `a` alone.
             (Turn::A, true, false) | (Turn::New, _, false) => Turn::B,
             // Something around this `select` had used up the share: nobody had a turn.
-            (turn, false, _) => turn,
+            (same, false, _) => same,
             _ => Turn::A,
         };
         Poll::Pending
     }
 }
 
-pin_project! {
-    /// See [`join`].
-    #[must_use = "a future does nothing unless it is awaited"]
-    pub struct Join<A, B>
-    where
-        A: Future,
-        B: Future,
-    {
-        #[pin]
-        a: Option<A>,
-        #[pin]
-        b: Option<B>,
-        x: Option<A::Output>,
-        y: Option<B::Output>,
-        b_first: bool,
+/// See [`join`].
+#[must_use = "a future does nothing unless it is awaited"]
+pub struct Join<A: Future, B: Future> {
+    a: Option<A>,
+    b: Option<B>,
+    out: Outputs<A, B>,
+}
+
+struct Outputs<A: Future, B: Future> {
+    x: Option<A::Output>,
+    y: Option<B::Output>,
+    b_first: bool,
+}
+
+type JoinParts<'a, A, B> = (Pin<&'a mut Option<A>>, Pin<&'a mut Option<B>>, &'a mut Outputs<A, B>);
+
+impl<A: Future, B: Future> Join<A, B> {
+    fn parts(self: Pin<&mut Self>) -> JoinParts<'_, A, B> {
+        // SAFETY: `a` and `b` are pinned with the struct (see the top of the file). `out` is never handed out pinned, so
+        // the values in it may move.
+        unsafe {
+            let this = self.get_unchecked_mut();
+            (Pin::new_unchecked(&mut this.a), Pin::new_unchecked(&mut this.b), &mut this.out)
+        }
     }
 }
 
 /// Run two futures at the same time and wait for both. Each is dropped as soon as it is ready.
 pub fn join<A: Future, B: Future>(a: A, b: B) -> Join<A, B> {
-    Join { a: Some(a), b: Some(b), x: None, y: None, b_first: false }
+    Join { a: Some(a), b: Some(b), out: Outputs { x: None, y: None, b_first: false } }
 }
 
 /// Poll `f` if it is still there. When it is ready, keep its value and drop it.
@@ -184,24 +209,24 @@ fn ask<F: Future>(mut f: Pin<&mut Option<F>>, out: &mut Option<F::Output>, cx: &
 impl<A: Future, B: Future> Future for Join<A, B> {
     type Output = (A::Output, B::Output);
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
+        let (a, b, out) = self.parts();
         let had = share_left();
         let left;
-        if *this.b_first {
-            ask(this.b, this.y, cx);
+        if out.b_first {
+            ask(b, &mut out.y, cx);
             left = share_left();
-            ask(this.a, this.x, cx);
+            ask(a, &mut out.x, cx);
         } else {
-            ask(this.a, this.x, cx);
+            ask(a, &mut out.x, cx);
             left = share_left();
-            ask(this.b, this.y, cx);
+            ask(b, &mut out.y, cx);
         }
         // Who was asked second with nothing left goes first next time. Without a share at all nobody had a turn.
         if had {
-            *this.b_first = !left && !*this.b_first;
+            out.b_first = !left && !out.b_first;
         }
-        if this.x.is_some() && this.y.is_some() {
-            return Poll::Ready((this.x.take().expect("checked"), this.y.take().expect("checked")));
+        if out.x.is_some() && out.y.is_some() {
+            return Poll::Ready((out.x.take().expect("checked"), out.y.take().expect("checked")));
         }
         Poll::Pending
     }

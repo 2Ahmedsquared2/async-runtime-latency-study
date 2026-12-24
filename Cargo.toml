@@ -27,8 +27,6 @@ compio = { version = "0.13", features = ["time"] }
 libc = "0.2"
 io-uring = "=0.6.4"
 mimalloc = { version = "0.1", optional = true }
-# Safe access to the pinned fields of `timeout`, `select` and `join` (feature `rt2`). A macro: nothing of it is in the binary.
-pin-project-lite = { version = "0.2", optional = true }
 # The standard read and write traits for rt2 streams (feature `rt2-io`). Not part of `rt2` alone.
 futures-io = { version = "0.3", optional = true }
 # hyper's own read and write traits for any stream with the standard ones (feature `rt2-hyper`).
@@ -73,6 +71,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 [features]
 mimalloc = ["dep:mimalloc"]
 mini-knob = []
-rt2 = ["dep:pin-project-lite"]
+rt2 = []
 rt2-io = ["rt2", "dep:futures-io"]
 rt2-hyper = ["rt2-io", "dep:hyper"]

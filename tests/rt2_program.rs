@@ -257,14 +257,19 @@ fn a_channel_that_is_never_empty_lets_other_tasks_run() {
 fn shutdown_from_another_thread_ends_every_waiter() {
     on_each(|| async {
         let stop = Shutdown::new();
+        // Tasks that have had a turn. The signal waits for all three, not for a time.
+        let working = Arc::new(AtomicUsize::new(0));
         let tasks: Vec<_> = (0..3)
             .map(|i| {
-                let stop = stop.clone();
+                let (stop, working) = (stop.clone(), working.clone());
                 rt2::spawn(async move {
                     let mut wait = stop.wait();
                     let mut turns = 0;
                     while let Either::Right(()) = select(&mut wait, sleep(MS)).await {
                         turns += 1;
+                        if turns == 1 {
+                            working.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     (i, turns)
                 })
@@ -275,7 +280,9 @@ fn shutdown_from_another_thread_ends_every_waiter() {
         let only = rt2::spawn(async move { only.wait().await });
         let from = stop.clone();
         let t = std::thread::spawn(move || {
-            std::thread::sleep(20 * MS);
+            while working.load(Ordering::SeqCst) < 3 {
+                std::thread::sleep(MS);
+            }
             from.trigger();
             from.trigger();
         });

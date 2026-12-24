@@ -199,7 +199,6 @@ dependencies = [
  "libc",
  "mimalloc",
  "monoio",
- "pin-project-lite",
  "rcgen",
  "rustls",
  "serde",
