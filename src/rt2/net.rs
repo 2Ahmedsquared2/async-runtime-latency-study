@@ -75,8 +75,8 @@ pub(crate) struct Io {
     /// Times the loop looked at the sockets.
     #[cfg(test)]
     pub(crate) looks: Cell<u64>,
-    /// What is left of `CALLS_PER_POLL` for the running task.
-    calls_left: Cell<u32>,
+    /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
+    calls: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
 }
@@ -131,6 +131,7 @@ fn register(ep: RawFd, source: &mut Source, index: u32) -> io::Result<()> {
 
 /// Repeat `step` until it returns false. If a foreign waker panics in one step, the other steps are still made before
 /// the panic goes on: an edge or a waker that is dropped here would leave its task waiting for good.
+#[inline]
 fn to_the_end(step: impl FnMut() -> bool) {
     struct Rest<F: FnMut() -> bool>(F);
     impl<F: FnMut() -> bool> Drop for Rest<F> {
@@ -151,7 +152,7 @@ impl Io {
             waiting: Cell::new(0),
             #[cfg(test)]
             looks: Cell::new(0),
-            calls_left: Cell::new(CALLS_PER_POLL),
+            calls: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
     }
@@ -163,19 +164,27 @@ impl Io {
     /// To be called when a task's poll has ended. Returns the units of work in what it completed: four calls are one.
     #[inline]
     pub(crate) fn end_of_poll(&self) -> usize {
-        let used = CALLS_PER_POLL - self.calls_left.replace(CALLS_PER_POLL);
-        usize::try_from(used / 4).expect("at most CALLS_PER_POLL")
+        usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
     }
 
     /// Count one completed call or sleep. False: the task has had its share of this turn, and it is queued again
     /// behind the others.
     pub(crate) fn budget(&self, cx: &mut Context<'_>) -> bool {
-        let left = self.calls_left.get();
-        if left == 0 {
+        let some_left = self.spend();
+        if !some_left {
             cx.waker().wake_by_ref();
+        }
+        some_left
+    }
+
+    /// Take one from what is left of the running task's share. False: nothing is left.
+    #[inline]
+    pub(crate) fn spend(&self) -> bool {
+        let calls = self.calls.get();
+        if calls == CALLS_PER_POLL {
             return false;
         }
-        self.calls_left.set(left - 1);
+        self.calls.set(calls + 1);
         true
     }
 
@@ -271,10 +280,10 @@ impl Io {
             return seen;
         }
         let mut evs = evs.iter().take(usize::try_from(n).expect("epoll_wait count"));
-        let mut wakers: [Option<Waker>; 2] = [None, None];
+        // The writer of a socket whose reader is woken first.
+        let mut second: Option<Waker> = None;
         to_the_end(|| {
-            if let Some(w) = wakers.iter_mut().find_map(Option::take) {
-                seen.woke = true;
+            if let Some(w) = second.take() {
                 w.wake();
                 return true;
             }
@@ -282,7 +291,16 @@ impl Io {
             match ev.u64 {
                 TOKEN_WAKE => seen.woke = true,
                 TOKEN_TIMER => seen.timer = true,
-                token => wakers = self.on_ready(token, ev.events),
+                token => {
+                    let [reader, writer] = self.on_ready(token, ev.events);
+                    seen.woke |= reader.is_some() || writer.is_some();
+                    if let Some(w) = reader {
+                        second = writer;
+                        w.wake();
+                    } else if let Some(w) = writer {
+                        w.wake();
+                    }
+                }
             }
             true
         });

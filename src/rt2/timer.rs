@@ -165,7 +165,8 @@ impl Future for Sleep {
         // Read the clock again here, so a fire is never early.
         if Instant::now() >= self.deadline {
             // A loop of sleeps that are over at once would otherwise never leave its poll.
-            if crate::rt2::with_local_if_present(|l| l.io.clone()).is_some_and(|io| !io.budget(cx)) {
+            if crate::rt2::with_local_if_present(|l| l.io.spend()) == Some(false) {
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             self.disarm();
