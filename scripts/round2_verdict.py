@@ -17,7 +17,7 @@ frozen text, so that output is marked exploratory, also when only some host-<i> 
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
 say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
 hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen."""
-import csv, glob, itertools, math, os, random, re, statistics, sys
+import csv, glob, itertools, json, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
 def holm(ps):
@@ -176,7 +176,7 @@ def main(a):
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
-    by_host, commits = {}, {}
+    by_host, commits, sent = {}, {}, {}
     host = hosts([x for x in a if x.endswith(".csv") and x not in skip])
     for f in host:
         runs, seen = by_host.setdefault(host[f], ({}, {}))
@@ -195,6 +195,7 @@ def main(a):
                 sys.exit(f"error: duplicate run {k} with different data: {seen[k][1]} and {f}:{ln}")
             seen[k] = (v, f"{f}:{ln}"); commits.setdefault(r["label"], set()).add(r["commit"])
             runs.setdefault((r["label"], r["trial"], r["workload"]), []).append(x)
+            if "--a22" in a and r["workload"].startswith("t2o-"): sent.setdefault(host[f], {}).setdefault(k[:3], []).append(number(raw(f, r), LAG))
     mixed = {lb: c for lb, c in commits.items() if len(c) > 1}
     if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
     lines = open(tf).read().splitlines(); act, nr = contrasts(lines); pairs = bool(explicit(lines)); name = round_name(tf, pairs)
@@ -204,7 +205,7 @@ def main(a):
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
-    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n) if {"--a7", "--a22"} & set(a) else {}
+    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent) if {"--a7", "--a22"} & set(a) else {}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *ext.values())
@@ -232,6 +233,25 @@ A7_HEAD = ("A7 columns (docs/round3-registration.md, amendment A7): floor = max(
 A22_HEAD = ("A22 columns (docs/round3-registration.md, amendment A22, point 5): floor = the larger one of the two A/A twins, tokio and rt2, of this host, pass and workload, each max(r, 1/r, hi, 1/lo); "
             + A7_HEAD.split("group; ")[1])
 
+# A22 point 3, tick to order only: a trial whose exchange sent its ticks late has no result. rt2_table.py uses the same functions.
+LAG, LATE_NS = "t2o_send_lag_p99_ns", 10_000
+A22_LATE = (" NO RESULT = the exchange sent the ticks of a trial of the pair late: the median over its runs of the p99 lateness is above 10 us, or a run did not record it (point 3). "
+            "Such a pair has no verdict there and is not ranked; when the trial belongs to an A/A twin there is no floor, and no pair is ranked there.")
+
+def raw(index, row):
+    """The raw record of one run, or {} when it cannot be read."""
+    try:
+        with open(os.path.join(os.path.dirname(index), *row["file"].split("/")[-4:])) as f: d = json.load(f)   # <label>/<trial>/<workload>/rep<n>.json beside the index
+    except (OSError, ValueError): return {}
+    return d if isinstance(d, dict) else {}
+
+def number(d, k): return d[k] if type(d.get(k)) in (int, float) and d[k] >= 0 else None
+
+def no_result(late):
+    """Why a trial has no result, "" when it has one. late: the p99 lateness of each of its runs in ns, None where it was not recorded."""
+    if None in late: return "lateness not recorded"
+    return "ticks sent late" if late and statistics.median(late) > LATE_NS else ""
+
 def a7_groups(lines):
     """{trial name: 'one' | 'two'}. A tokio trial follows its flavor; smol is always in the second group."""
     out = {}
@@ -242,14 +262,15 @@ def a7_groups(lines):
         out[f[0]] = "one" if rt in A7_ONE or (rt == "tokio" and "current_thread" in "|".join(f[3:])) else "two"
     return out
 
-def a7_floors(runs, labels, wls):
+def a7_floors(runs, labels, wls, late):
     """{(label, group, workload): (floor or None, twin failed)} from the twins in this host's own runs; scored as report-aa scores them."""
     fam = {(lb, f"{s}-aa", f"{s}-base", w): (runs.get((lb, f"{s}-aa", w), []), runs.get((lb, f"{s}-base", w), [])) for lb in labels for s in A7_TWIN.values() for w in wls}
     out = {}
     for r in verdicts(fam):
-        lb, kn, _, w = r["key"]; g = "one" if kn.startswith(A7_TWIN["one"]) else "two"
+        lb, kn, bs, w = r["key"]; g = "one" if kn.startswith(A7_TWIN["one"]) else "two"
         x, ci, bad = r["ratio"], r["ci"], r["verdict"] in ("BETTER", "WORSE")
-        if x is None or x == 0 or ci is None or ci[0] == 0: out[lb, g, w] = (None, bad)
+        if (lb, kn, w) in late or (lb, bs, w) in late: out[lb, g, w] = (None, False)
+        elif x is None or x == 0 or ci is None or ci[0] == 0: out[lb, g, w] = (None, bad)
         else: out[lb, g, w] = (max(x, 1 / x, ci[1], 1 / ci[0]), bad)
     return out
 
@@ -266,6 +287,7 @@ def a7_cells(r, grp, floors):
     if any(f is None for f, _ in fs): return "-", "-", "no rank"
     fl = max(f for f, _ in fs)
     if any(floors[lb, g, w][1] for g in A7_TWIN): return f"{fl:.3f}", "-", "no rank"
+    if r["verdict"].startswith("NO RESULT"): return f"{fl:.3f}", "-", "no rank"
     if r["ratio"] is None: return f"{fl:.3f}", "-", "-"
     if r["ratio"] == 0: return f"{fl:.3f}", "-", "no rank"
     out = max(r["ratio"], 1 / r["ratio"]) > fl
@@ -284,17 +306,22 @@ def a7_hosts(parts, whole, nhosts):
     if any(2 <= kind.count(v) < n for v in ("BETTER", "WORSE")): return "hosts disagree"
     return "not separated"
 
-def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts):
-    """{host: {"res": verdicts, "cells": {key: (floor, beyond, tie)}, "hosts": {key: reading over all hosts}}}, each host scored once."""
+def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts, sent):
+    """{host: {"res": verdicts, "cells": {key: (floor, beyond, tie)}, "hosts": {key: reading over all hosts}}}, each host scored once.
+    sent: {host: {(label, trial, workload): [lateness per run]}}, tick to order only. A pair without a result stays in the Holm family (A22 point 5: over all pairs)."""
     out = {}
     for h, runs in by_host.items():
-        res = verdicts(family(runs, labels, act, wls)); fl = a7_floors(runs, labels, wls)
+        late = {k: why for k, v in sent.get(h, {}).items() if (why := no_result(v))}
+        res = verdicts(family(runs, labels, act, wls)); fl = a7_floors(runs, labels, wls, late)
+        for r in res:
+            lb, kn, bs, w = r["key"]
+            if why := [f"{t}, {late[lb, t, w]}" for t in (kn, bs) if (lb, t, w) in late]: r.update(ratio=None, ci=None, p=None, p_holm=None, verdict="NO RESULT: " + "; ".join(why))
         out[h] = {"res": res, "cells": {r["key"]: a7_cells(r, grp, fl) for r in res}, "hosts": {}}
     for h in out:
         for k in out[h]["cells"]:
             if k[1].endswith("-aa") and k[2] == k[1][:-3] + "-base":
                 bad = [x for x in out if out[x]["cells"][k][2] == "A/A failed"]
-                out[h]["hosts"][k] = f"A/A failed on {len(bad)} of {len(out)} host(s)" if bad else "A/A stable"
+                out[h]["hosts"][k] = f"A/A failed on {len(bad)} of {len(out)} host(s)" if bad else "no rank" if any(r["key"] == k and r["verdict"].startswith("NO RESULT") for x in out for r in out[x]["res"]) else "A/A stable"
             else: out[h]["hosts"][k] = a7_hosts([(next(r["verdict"] for r in out[x]["res"] if r["key"] == k), out[x]["cells"][k][2]) for x in out], whole, nhosts)
     return out
 
@@ -305,7 +332,7 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None):
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |" + (" floor | beyond | tie | hosts |" if a7 else ""),
          "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if a7 else "")]
-    if a7: L[4:4] = [A22_HEAD if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
+    if a7: L[4:4] = [A22_HEAD + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
     for r in (a7["res"] if a7 else verdicts(fam)):
         lb, kn, bs, w = r["key"]
