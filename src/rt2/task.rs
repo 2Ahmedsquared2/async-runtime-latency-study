@@ -524,7 +524,8 @@ const MAX_INLINE_DEPTH: u32 = 64;
 /// nothing about how much each poll puts on the stack.
 const MAX_INLINE_STACK: usize = 64 * 1024;
 
-/// Where the stack is now, near enough.
+/// Where the stack is now, near enough. Under AddressSanitizer's fake stack a local is not on the thread's stack, so a
+/// sanitizer run turns that off (`detect_stack_use_after_return=0`, docs/rt2.md).
 #[inline(always)]
 pub(crate) fn stack_now() -> usize {
     let here = 0u8;
