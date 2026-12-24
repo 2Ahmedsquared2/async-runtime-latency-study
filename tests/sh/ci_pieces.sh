@@ -250,6 +250,8 @@ for x in a b c d e f g h i; do
   on="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=true .*CHECKS=true cargo test ' || true)" off="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=false .*CHECKS=false cargo test ' || true)"
   [ "$on" = "$off" ] || fail "piece $x runs $off commands plain and $on with assertions"
 done
+# the channel relies on fences: under Miri it runs in several thread orders, one per seed; the whole file, not a part of it
+grep -qE "^\\+ env MIRIFLAGS=[^ ]*-Zmiri-disable-isolation[^ ]* *-Zmiri-many-seeds=0..8.* --test rt2_program\$" <<<"$(bash "$p" --show d-miri | tr -d "\\\\'")" || fail "piece d-miri does not run rt2_program in eight thread orders: $(bash "$p" --show d-miri)"
 for x in a-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
 for x in b-asan c-asan; do      # every command, with both options
   out="$(bash "$p" --show "$x" | grep '^+ ')"

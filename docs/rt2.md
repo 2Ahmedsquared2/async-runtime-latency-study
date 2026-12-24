@@ -30,7 +30,7 @@ block_on loop                         waker.wake()
 
 Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
 
-Within one poll a task may complete 128 socket calls, sleeps and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
+Within one poll a task may complete 128 socket calls, sleeps, channel receives and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
 `ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
@@ -99,14 +99,14 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
-A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 
-- Poll the sleep first, then the socket that is seldom ready, and the busy one last. [`rt2-guide.md`](rt2-guide.md#128-calls-in-one-poll) has a `timeout` written that way.
+- Poll the sleep first, then the socket that is seldom ready, and the busy one last. [`rt2-guide.md`](rt2-guide.md#128-calls-in-one-poll) says more about it.
 - Give the busy socket a task of its own. The limit then does what it is for.
 
-`rt2` has no `timeout` or `select` of its own yet. Tokio's `timeout` handles this case: when the inner future has used up the share, it polls the delay outside it.
+`rt2::timeout`, `select`, `join` and `join_all` handle the case in which one of their futures uses up the share: see "Waiting, a channel, a stop signal" below. The two ways out are for a `select` of another library or one written by hand, and for a loop in which the busy future is ready every time.
 
 ### `read_ahead`
 
