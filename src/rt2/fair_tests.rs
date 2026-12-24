@@ -1,0 +1,199 @@
+//! How long the loop may go without looking at the sockets, counted in task polls and timer wakes, so that a slow
+//! machine cannot change the answer.
+
+use super::{sleep, sleep_until, spawn, with_local_if_present, yield_now, Config, Idle, Runtime, TcpListener, TcpStream, POLLS_PER_TURN};
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct Gauge {
+    looks: u64,
+    since: usize,
+    longest: usize,
+    total: usize,
+    at: Instant,
+    longest_time: Duration,
+}
+
+thread_local! {
+    static GAUGE: Cell<Option<Gauge>> = const { Cell::new(None) };
+}
+
+fn total() -> usize {
+    GAUGE.get().map_or(0, |g| g.total)
+}
+
+/// One unit of work was done.
+fn tick() {
+    let Some(looks) = with_local_if_present(|l| l.io.looks.get()) else { return };
+    let now = Instant::now();
+    let mut g = GAUGE.get().unwrap_or(Gauge { looks, since: 0, longest: 0, total: 0, at: now, longest_time: Duration::ZERO });
+    if g.looks != looks {
+        (g.looks, g.since, g.at) = (looks, 0, now);
+    }
+    g.since += 1;
+    g.total += 1;
+    g.longest = g.longest.max(g.since);
+    g.longest_time = g.longest_time.max(now - g.at);
+    GAUGE.set(Some(g));
+}
+
+/// Counts the polls of the future in it.
+struct Counted<F>(Pin<Box<F>>);
+impl<F: Future> Future for Counted<F> {
+    type Output = F::Output;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        tick();
+        self.0.as_mut().poll(cx)
+    }
+}
+
+fn busy<F: Future<Output = ()> + 'static>(f: F) {
+    drop(spawn(Counted(Box::pin(f))));
+}
+
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = spawn(async move { listener.accept().await.unwrap().0 });
+    let client = TcpStream::connect(addr).await.unwrap();
+    (client, server.await)
+}
+
+const UNITS: usize = 20_000;
+
+async fn load(kind: &str, stop: &Arc<AtomicBool>) {
+    let all = kind == "all of them";
+    if all || kind == "very short sleeps" {
+        for _ in 0..4 {
+            busy(async {
+                while total() < UNITS {
+                    sleep(Duration::from_nanos(50)).await;
+                }
+            });
+        }
+    }
+    if all || kind == "sleeps that are over at once" {
+        busy(async {
+            while total() < UNITS {
+                sleep(Duration::ZERO).await;
+            }
+        });
+    }
+    if all || kind == "many ready tasks" {
+        for _ in 0..300 {
+            busy(async {
+                while total() < UNITS {
+                    yield_now().await;
+                }
+            });
+        }
+    }
+    if all || kind == "a busy connection" {
+        let (mut out, mut input) = pair().await;
+        out.set_nodelay(true).unwrap(); // or it waits for acknowledgements most of the time
+        out.write_all(&[1; 4096]).await.unwrap();
+        busy(async move {
+            let mut b = [0u8; 16];
+            // One poll is up to 128 calls, so fewer of them are enough.
+            while total() < UNITS / 10 {
+                // Never waits: what is read goes straight back in.
+                input.read_exact(&mut b).await.unwrap();
+                out.write_all(&b).await.unwrap();
+            }
+        });
+    }
+    if all || kind == "wakes from another thread" {
+        let slot: Arc<Mutex<Option<Waker>>> = Arc::default();
+        let (theirs, stop) = (slot.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let w = theirs.lock().unwrap().clone();
+                if let Some(w) = w {
+                    w.wake();
+                }
+            }
+        });
+        busy(std::future::poll_fn(move |cx| {
+            *slot.lock().unwrap() = Some(cx.waker().clone());
+            if total() < UNITS { Poll::Pending } else { Poll::Ready(()) }
+        }));
+    }
+}
+
+fn modes() -> [(&'static str, Config); 4] {
+    [
+        ("spin, direct", Config { direct_sockets: 1024, ..Config::default() }),
+        ("spin, epoll", Config { direct_sockets: 0, ..Config::default() }),
+        ("park", Config { idle: Idle::Park, ..Config::default() }),
+        ("prewake", Config { idle: Idle::Prewake, ..Config::default() }),
+    ]
+}
+
+fn longest_gap(cfg: Config, what: String, body: impl AsyncFnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = what.clone();
+    std::thread::spawn(move || {
+        Runtime::with_config(cfg).block_on(async {
+            // Somebody has to wait for a socket, or there is nothing to look at.
+            let (client, mut server) = pair().await;
+            drop(spawn(async move { server.read(&mut [0u8; 1]).await }));
+            yield_now().await;
+            GAUGE.set(None);
+            body().await;
+            drop(client);
+        });
+        let g = GAUGE.get().expect("the load ran");
+        println!("{what}: {} units of work and {:?} at most between two looks, {} units", g.longest, g.longest_time, g.total);
+        tx.send(g.longest).unwrap();
+    });
+    let longest = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("{name}: the loop does not come round"));
+    assert!(longest <= 2 * POLLS_PER_TURN, "{name}: {longest} units of work without a look at the sockets");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn no_load_keeps_the_loop_from_its_sockets() {
+    for (mode, cfg) in modes() {
+        for kind in ["very short sleeps", "sleeps that are over at once", "many ready tasks", "a busy connection", "wakes from another thread", "all of them"] {
+            longest_gap(cfg.clone(), format!("{mode}, {kind}"), async move || {
+                let stop = Arc::new(AtomicBool::new(false));
+                load(kind, &stop).await;
+                while total() < if kind == "a busy connection" { UNITS / 10 } else { UNITS } {
+                    sleep(Duration::from_micros(200)).await;
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+        }
+    }
+}
+
+struct TickWake;
+impl Wake for TickWake {
+    fn wake(self: Arc<Self>) {
+        tick();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
+    for (mode, cfg) in modes() {
+        longest_gap(cfg, format!("{mode}, 5000 timers"), async || {
+            let due = Instant::now() + Duration::from_millis(100);
+            let w = Waker::from(Arc::new(TickWake));
+            let mut sleeps: Vec<_> = (0..5000).map(|_| Box::pin(sleep_until(due))).collect();
+            for s in &mut sleeps {
+                assert!(s.as_mut().poll(&mut Context::from_waker(&w)).is_pending(), "5000 inserts took 100 ms");
+            }
+            while total() < 5000 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+    }
+}
