@@ -127,6 +127,16 @@ class Published(Case):
                 self.assertEqual(self.id, f"art2-{tag}-1-1"); self.assertTrue(os.path.isfile(os.path.join(self.dest, "results", rnd, self.id, "NOTE.md")))
                 git(self.dest, "reset", "-q", "--hard", "HEAD~1")
 
+    def test_the_note_of_a_run_with_one_phase_per_host_names_no_phase_before_it(self):
+        self.make("screening-next", 1); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("The last phase repeats", self.note()); self.assertIn("of the host. `report/` was made from them", self.note())
+
+    def test_the_note_of_a_run_with_two_phases_says_that_the_last_one_repeats_the_rows(self):
+        says = "of the host. The last phase repeats the rows of the one before it. `report/` was made from them"
+        self.make("round5", 2); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn(says, self.note())
+        git(self.dest, "reset", "-q", "--hard", "HEAD~1"); shutil.rmtree(os.path.join(self.run_dir, "unpacked/host-1/phase2")); os.remove(os.path.join(self.run_dir, "host-1/phase2.tgz"))
+        p = self.publish("--incomplete"); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn(says, self.note())   # host-0 still has two
+
     def test_the_old_comparison_id_is_not_a_run_id(self):
         self.make("comparison", 1); old = os.path.join(self.d, "collected", "art2-cmp-1-1"); os.rename(self.run_dir, old); self.run_dir = old
         write(self.state, f"RUN_ID=art2-cmp-1-1\nHOSTS=2\nRESULTS_BUCKET={BUCKET}\n")
@@ -348,6 +358,7 @@ class Repeated(Case):
         for h in ("host-0", "host-1"): self.assertIn(f"- Phase left out: {h}/phase1 (7 files)", note)   # index, status, env, order, two .json and one .err
         for w in ("byte for byte", "index_sha256", "Runs per cell: 2"): self.assertIn(w, note)
         self.assertNotIn("repeats the rows of the one before it", note)
+        self.assertIn("of the host. Only the last phase of each host is here, since it repeats the earlier one. `report/` was made from them", note)
 
     def test_without_the_option_every_phase_is_published(self):
         self.assertEqual(self.publish().returncode, 0); base = os.path.join(self.dest, "results/comparison", self.id)
