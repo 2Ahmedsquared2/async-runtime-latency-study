@@ -86,13 +86,39 @@ fn select_takes_the_first_and_drops_the_other() {
     });
 }
 
+/// Not ready this many times, then ready. It uses no clock and none of the 128 calls.
+struct Rounds(u32);
+impl Future for Rounds {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<()> {
+        if self.0 == 0 {
+            return Poll::Ready(());
+        }
+        self.0 -= 1;
+        Poll::Pending
+    }
+}
+
 #[test]
 fn select_keeps_a_future_that_was_lent() {
     on_each(|| async {
+        // `yield_now` is not ready when it is first asked, so each round asks the lent one once.
+        let (mut lent, mut rounds) = (Rounds(50), 0);
+        while let Either::Left(()) = select(rt2::yield_now(), &mut lent).await {
+            rounds += 1;
+            assert!(rounds <= 50, "the lent future started again");
+        }
+        assert_eq!(rounds, 50);
         // Its end stays where it was, however often it is lent.
         let mut tick = sleep(20 * MS);
         let t = Instant::now();
-        while let Either::Left(()) = select(sleep(MS), &mut tick).await {}
+        // The first future is never ready when it is first asked. A bare `sleep(MS)` can be: under Miri more than a
+        // millisecond passes before its first poll. The next test shows what follows.
+        let work = || async {
+            rt2::yield_now().await;
+            sleep(MS).await;
+        };
+        while let Either::Left(()) = select(work(), &mut tick).await {}
         assert!(t.elapsed() >= 20 * MS);
         // Counted in rounds and not in time, because a busy machine can take longer than any limit for one round.
         let stop = Shutdown::new();
@@ -105,6 +131,24 @@ fn select_keeps_a_future_that_was_lent() {
             }
         }
         assert_eq!(rounds, 3);
+    });
+}
+
+#[test]
+fn a_first_future_that_is_ready_every_time_hides_the_second() {
+    on_each(|| async {
+        let mut lent = Rounds(5);
+        for _ in 0..1_000 {
+            assert_eq!(select(ready(()), &mut lent).await, Either::Left(()));
+        }
+        assert_eq!(lent.0, 5, "the second future was asked");
+        // The same loop the other way round.
+        let mut rounds = 0;
+        while let Either::Right(()) = select(&mut lent, ready(())).await {
+            rounds += 1;
+            assert!(rounds <= 5, "the first future was not asked");
+        }
+        assert_eq!(rounds, 5);
     });
 }
 
@@ -339,9 +383,10 @@ fn a_signal_triggers_the_shutdown() {
             }
             // SAFETY: `hang` is a function of the right type and never unwinds.
             assert_eq!(unsafe { libc::atexit(hang) }, 0);
-            let mut bad = stop.wait();
-            let waker = Arc::new(BadWake).into();
-            assert!(std::pin::Pin::new(&mut bad).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+            let mut bad = [stop.wait(), stop.wait()];
+            for (wait, waker) in bad.iter_mut().zip([Arc::new(WorseWake).into(), Arc::new(BadWake).into()]) {
+                assert!(std::pin::Pin::new(wait).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+            }
             Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
             println!("stopping");
             std::thread::sleep(LONG);
@@ -530,7 +575,7 @@ fn a_loop_of_selects_reaches_its_first_future_when_every_round_ends_with_the_sha
     }
     on_each(|| async {
         // Every new `select` starts with nothing left, and the second future is ready whenever it has a share.
-        for (inside, after) in [(128, 0), (256, 0), (1, 127), (1, 255)] {
+        for (inside, after) in [(128, 0), (1, 127), (1, 255), (1, 511)] {
             within_limit("loop of selects", async move {
                 rt2::yield_now().await; // the first round starts with a whole share
                 let mut tick = sleep(MS);
@@ -553,6 +598,47 @@ fn a_loop_of_selects_reaches_its_first_future_when_every_round_ends_with_the_sha
                     }
                 };
                 if let Either::Left(()) = select(&mut tick, batch).await {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+}
+
+/// The loops that docs/rt2-guide.md gives for the cases in which a `select` that is made anew forgets whose turn it was.
+#[test]
+fn the_loops_of_the_guide_see_a_sleep_that_is_due() {
+    on_each(|| async {
+        // A `select` inside another one, with a channel that never runs empty.
+        for lend in [false, true] {
+            within_limit("select in a loop of selects", async move {
+                let (tx, mut rx) = channel(1);
+                let mut pump = std::pin::pin!(busy());
+                let mut tick = sleep(MS);
+                tx.try_send(0u8).unwrap();
+                if lend {
+                    let mut inner = select(&mut pump, &mut tick);
+                    while let Either::Right(_) = select(&mut inner, rx.recv()).await {
+                        tx.try_send(0u8).unwrap();
+                    }
+                } else {
+                    while let Either::Right(_) = select(select(&mut tick, &mut pump), rx.recv()).await {
+                        tx.try_send(0u8).unwrap();
+                    }
+                }
+            })
+            .await;
+        }
+        // The share is gone before each `select`, and the second future is ready without a call.
+        within_limit("a turn before the select", async {
+            let mut tick = sleep(MS);
+            loop {
+                for _ in 0..128 {
+                    sleep(Duration::ZERO).await;
+                }
+                rt2::yield_now().await;
+                if let Either::Left(()) = select(&mut tick, ready(())).await {
                     break;
                 }
             }
@@ -847,14 +933,30 @@ impl std::task::Wake for BadWake {
     }
 }
 
+struct BadPayload;
+impl Drop for BadPayload {
+    fn drop(&mut self) {
+        panic!("a payload that panics");
+    }
+}
+
+/// Panics with a payload that panics again when it is dropped.
+struct WorseWake;
+impl std::task::Wake for WorseWake {
+    fn wake(self: Arc<Self>) {
+        std::panic::panic_any(BadPayload);
+    }
+}
+
+struct Woken(AtomicUsize);
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn a_waker_that_panics_does_not_leave_the_other_waiters_asleep() {
-    struct Woken(AtomicUsize);
-    impl std::task::Wake for Woken {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
     let stop = Shutdown::new();
     let woken = Arc::new(Woken(AtomicUsize::new(0)));
     let mut waits = Vec::new();
@@ -866,6 +968,46 @@ fn a_waker_that_panics_does_not_leave_the_other_waiters_asleep() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop.trigger()));
     assert_eq!(woken.0.load(Ordering::SeqCst), 2, "a waiter behind one whose waker panics was not woken");
     assert!(r.is_err(), "the panic was swallowed");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "the panic of the payload's drop is leaked on purpose")]
+fn a_payload_that_panics_in_its_drop_stops_no_other_waiter() {
+    fn trigger(wakers: [std::task::Waker; 2]) -> Box<dyn std::any::Any + Send> {
+        let stop = Shutdown::new();
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let mut waits = Vec::new();
+        for waker in wakers.into_iter().chain([woken.clone().into()]) {
+            let mut wait = stop.wait();
+            assert!(std::pin::Pin::new(&mut wait).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+            waits.push(wait);
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop.trigger()));
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1, "a waiter behind a payload that panics was not woken");
+        r.unwrap_err()
+    }
+    // The first payload is handed on, the second is dropped inside `trigger`.
+    fn both() {
+        let first = trigger([Arc::new(BadWake).into(), Arc::new(WorseWake).into()]);
+        assert_eq!(first.downcast_ref::<&str>(), Some(&"a waker that panics"));
+        let first = trigger([Arc::new(WorseWake).into(), Arc::new(WorseWake).into()]);
+        assert!(first.is::<BadPayload>());
+        std::mem::forget(first);
+    }
+    both();
+    // The same on a thread that is unwinding already, where a panic that leaves a `Drop` would end the process.
+    struct InDrop;
+    impl Drop for InDrop {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking());
+            both();
+        }
+    }
+    let r = std::panic::catch_unwind(|| {
+        let _in_drop = InDrop;
+        panic!("the outer panic");
+    });
+    assert_eq!(r.unwrap_err().downcast_ref::<&str>(), Some(&"the outer panic"));
 }
 
 #[test]

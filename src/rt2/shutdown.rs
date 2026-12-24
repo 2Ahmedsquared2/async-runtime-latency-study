@@ -40,7 +40,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
         if libc::getpid() == SIGNAL_PID.load(Ordering::Acquire) {
             libc::write(SIGNAL_PIPE.load(Ordering::Acquire), std::ptr::from_ref(&byte).cast(), 1);
         } else {
-            // A forked child: the signal does to it what it does without a handler, as soon as this one returns.
+            // A forked child: the default action of the signal, which ends it, follows as soon as this handler returns.
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
         }
@@ -63,9 +63,13 @@ impl Shutdown {
     }
 
     /// Give the signal when the process gets SIGINT (Ctrl-C) or SIGTERM. A second one ends the process at once, without
-    /// the `atexit` functions of C libraries. A forked child does not share the signal: it ends by its own Ctrl-C.
+    /// the `atexit` functions of C libraries and without writing out what is still in a buffer.
+    ///
     /// Works once per process; a second call is an error. It starts a thread that sleeps until a signal comes. Call it
     /// before a runtime with `pin_core` is made, or that thread is bound to the same core.
+    ///
+    /// A forked child does not share the signal: it ends by its own Ctrl-C. It cannot call this either, because the call
+    /// of its parent counts for it too. A program that forks and wants the signal in the child calls this after the fork.
     pub fn on_signals() -> std::io::Result<Self> {
         let (mut read, write) = std::io::pipe()?;
         let fd = write.into_raw_fd();
@@ -81,9 +85,10 @@ impl Shutdown {
         let thread = std::thread::Builder::new().name("rt2-signals".into()).spawn(move || {
             let mut sig = [0];
             if read.read_exact(&mut sig).is_ok() {
-                // A waker of another library may panic. The second signal has to work all the same. The payload is leaked,
-                // because its `Drop` may panic too.
-                std::mem::forget(catch_unwind(AssertUnwindSafe(|| to.trigger())));
+                // A waker of another library may panic. The second signal has to work all the same.
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| to.trigger())) {
+                    super::discard(p);
+                }
                 // The writing end is never closed.
                 let _ = read.read_exact(&mut sig);
                 // SAFETY: `_exit` has no conditions. `exit` would run the `atexit` functions, and one may take for ever.
@@ -124,8 +129,7 @@ impl Shutdown {
                 if first_panic.is_none() {
                     first_panic = Some(p);
                 } else {
-                    // Its own `Drop` may panic again.
-                    std::mem::forget(p);
+                    super::discard(p);
                 }
             }
         }
