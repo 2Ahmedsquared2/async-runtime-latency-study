@@ -688,58 +688,89 @@ impl<T> Future for JoinHandle<T> {
 }
 
 impl<T> Drop for JoinHandle<T> {
+    #[inline]
     fn drop(&mut self) {
-        if self.taken {
-            return;
+        // The two usual ways end here: the task was awaited, or it still runs and nobody waits for it. The rest is out
+        // of line, so that these two do not pay for the registers it saves.
+        if !self.taken && !self.detach_running() {
+            detach(self.runtime_uid, self.index, self.generation);
         }
-        enum Action {
-            DropOutput,
-            DropWaker(Option<Waker>),
-            DropLater(u8),
-            Elsewhere,
-        }
-        let action = crate::rt2::with_local_if_present(|local| {
-            if local.uid != self.runtime_uid {
-                return Some(Action::Elsewhere);
+    }
+}
+
+impl<T> JoinHandle<T> {
+    /// Detaches a task that has not ended, has not panicked and has no waker of its handle to drop. False if this is
+    /// not such a task: then nothing has changed, and [`detach`] has to look at it.
+    #[inline]
+    fn detach_running(&self) -> bool {
+        crate::rt2::with_local_if_present(|local| {
+            let in_slab = usize::try_from(self.index).is_ok_and(|i| i < local.slab.capacity());
+            if local.uid != self.runtime_uid || !in_slab {
+                return false;
             }
-            usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity())?;
             let slot = local.slab.get_mut(self.index);
-            if slot.generation != self.generation {
-                return None;
+            if slot.generation != self.generation || slot.state != ST_FUTURE || slot.failed || slot.join_waker.is_some() {
+                return false;
             }
-            // A task whose future panicked in its own `Drop`, after it had returned Ready: the body is gone, so
-            // nothing of the user's is left to run and the slot goes back at once, also in the middle of an unwind.
-            if slot.state == ST_EMPTY && slot.failed {
-                slot.vtable = None;
-                local.slab.release(self.index);
-                return None;
-            }
-            // A task that panicked is over too, but its `Drop` is not run in the middle of an unwind, where a second
-            // panic would end the process. Then `poll_slot` drops it.
-            if slot.state == ST_OUTPUT || (slot.failed && !std::thread::panicking()) {
-                Some(Action::DropOutput)
-            } else if slot.failed {
-                slot.detached = true;
-                Some(Action::DropLater(local.runtime_id))
-            } else if slot.state == ST_FUTURE || (slot.state == ST_EMPTY && slot.vtable.is_some()) {
-                // The second case: the future has returned Ready and is being dropped inside its poll (`poll_f`), and
-                // its output is not in the slot yet. Without the mark nobody would drop that output, and the waker of
-                // this handle would be woken although the handle is gone.
-                slot.detached = true;
-                Some(Action::DropWaker(slot.join_waker.take()))
-            } else {
-                None
-            }
+            slot.detached = true;
+            true
         })
-        .unwrap_or(Some(Action::Elsewhere));
-        // The output's `Drop` and the waker's `Drop` are user code: no borrow is live here.
-        match action {
-            Some(Action::DropOutput) => drop_slot(self.index),
-            Some(Action::DropWaker(w)) => drop(w),
-            Some(Action::DropLater(runtime_id)) => crate::rt2::schedule_wake(runtime_id, self.generation, self.index),
-            Some(Action::Elsewhere) => leave_handle(self.runtime_uid, self.index, self.generation),
-            None => {}
+        .unwrap_or(false)
+    }
+}
+
+/// A handle is dropped before its output was taken, in any state of the task. `inline(never)` was counted
+/// (`scripts/spawn_counts/count.py`): left to the compiler, this went into `drop` and an awaited spawn took 15
+/// instructions more. It takes the three words and not the handle, so that the handle can stay in registers.
+#[inline(never)]
+fn detach(runtime_uid: u64, index: u32, generation: u32) {
+    enum Action {
+        DropOutput,
+        DropWaker(Option<Waker>),
+        DropLater(u8),
+        Elsewhere,
+    }
+    let action = crate::rt2::with_local_if_present(|local| {
+        if local.uid != runtime_uid {
+            return Some(Action::Elsewhere);
         }
+        usize::try_from(index).ok().filter(|&i| i < local.slab.capacity())?;
+        let slot = local.slab.get_mut(index);
+        if slot.generation != generation {
+            return None;
+        }
+        // A task whose future panicked in its own `Drop`, after it had returned Ready: the body is gone, so
+        // nothing of the user's is left to run and the slot goes back at once, also in the middle of an unwind.
+        if slot.state == ST_EMPTY && slot.failed {
+            slot.vtable = None;
+            local.slab.release(index);
+            return None;
+        }
+        // A task that panicked is over too, but its `Drop` is not run in the middle of an unwind, where a second
+        // panic would end the process. Then `poll_slot` drops it.
+        if slot.state == ST_OUTPUT || (slot.failed && !std::thread::panicking()) {
+            Some(Action::DropOutput)
+        } else if slot.failed {
+            slot.detached = true;
+            Some(Action::DropLater(local.runtime_id))
+        } else if slot.state == ST_FUTURE || (slot.state == ST_EMPTY && slot.vtable.is_some()) {
+            // The second case: the future has returned Ready and is being dropped inside its poll (`poll_f`), and
+            // its output is not in the slot yet. Without the mark nobody would drop that output, and the waker of
+            // this handle would be woken although the handle is gone.
+            slot.detached = true;
+            Some(Action::DropWaker(slot.join_waker.take()))
+        } else {
+            None
+        }
+    })
+    .unwrap_or(Some(Action::Elsewhere));
+    // The output's `Drop` and the waker's `Drop` are user code: no borrow is live here.
+    match action {
+        Some(Action::DropOutput) => drop_slot(index),
+        Some(Action::DropWaker(w)) => drop(w),
+        Some(Action::DropLater(runtime_id)) => crate::rt2::schedule_wake(runtime_id, generation, index),
+        Some(Action::Elsewhere) => leave_handle(runtime_uid, index, generation),
+        None => {}
     }
 }
 
