@@ -26,26 +26,28 @@ case $me in
   cargo) mkdir -p target/release; cp "$Q/fakebin" target/release/many_timers ;;
   timeout) [ "$1" != --foreground ] || shift
     [ "$1 $2 $3" = "-k 5 60" ] || exit 99
-    shift 3; exec "$@" ;;
+    shift 3; LIMITED=1 exec "$@" ;;
 esac
 S
 # many_timers: logs its arguments and writes a record as the real one does. compio breaks a check (exit 1). BAD, a list of <runtime>:<exit code>, is
-# done at 1,000 timers, and with :cut half a record is left. 124 is what timeout gives for a run over the limit.
+# done at BAD_AT timers (1000). With :cut half a record is left, with :old the good one of an earlier run. 124 and 137 are what timeout gives for a
+# run over the limit, 4 is the program's own exit code for one that hangs. A run without a limit from outside ends with 97.
 # After GOOD_RUNS runs the kernel refuses io_uring (exit 3).
 cat > "$q/fakebin" <<'B'
 #!/bin/bash
 echo "$1 $2 $3 $4 $ARL_KNOBS sender=$ARL_TIMERS_CPU" >> "$Q/host/runs"
+[ -n "${LIMITED:-}" ] || exit 97
 [ "$(wc -l < "$Q/host/runs")" -le "${GOOD_RUNS:-9999}" ] || exit 3
-n=${2#timers-}; o=${n#*-}; n=${n%-*}; rc=0; failed=null
+n=${2#timers-}; o=${n#*-}; n=${n%-*}; rc=0; failed=null; old=
 [ "$1" != compio ] || { rc=1; failed='"1 fired early"'; }
 for b in ${BAD:-}; do
-  [ "$1:$n" = "${b%%:*}:1000" ] || continue
-  rc=${b#*:}; rc=${rc%:cut}; failed='"told to"'
-  case $b in *:cut) printf '{"runtime":' > "$5"; exit "$rc" ;; esac
+  [ "$1:$n" = "${b%%:*}:${BAD_AT:-1000}" ] || continue
+  rc=${b#*:}; rc=${rc%%:*}; failed='"told to"'
+  case $b in *:cut) printf '{"runtime":' > "$5"; exit "$rc" ;; *:old) old=1 failed=null ;; esac
 done
-[ "$rc" -le 1 ] || [ "$rc" = 124 ] || exit "$rc"
+[ "$rc" -le 1 ] || [ "$rc" = 124 ] || [ -n "$old" ] || exit "$rc"
 echo "{\"runtime\":\"$1\",\"knobs\":$ARL_KNOBS,\"order\":\"$o\",\"timers\":$n,\"failed\":$failed,\"rearm_ns\":$((100 + RANDOM % 5)).$RANDOM$RANDOM,\"warmup_s\":$3,\"measure_s\":$4,\"sender_cpu\":$ARL_TIMERS_CPU,
-\"count\":64000,\"delay_control_count\":64000,\"flood_messages\":900000,\"send_late_p99_ns\":1000,\"p50\":20000,\"p99\":40000,\"delay_control_p99_ns\":40000}" > "$5"
+\"count\":64000,\"delay_control_count\":64000,\"flood_messages\":900000,\"send_late_p99_ns\":1000,\"p50\":20000,\"p99\":40000,\"delay_control_p99_ns\":40000,\"inside_timed_max_ns\":50000,\"inside_control_max_ns\":20000}" > "$5"
 exit "$rc"
 B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
@@ -79,7 +81,7 @@ t "0.5 s and 2 s, the runtime and the sender on CPUs of two cores, the same in a
 0.5 2 {\"pin_core\":1} sender=2" ] && [ "$(paid | grep -c "^rt2 .*park")" = 30 ]'
 t "the records are alone in their folder, which is named after the host" eval '[ -d "$O/host-1" ] && [ -z "$(find "$O" -name "*.json" -not -path "$O/host-1/*")" ] && [ "$(ls "$O" | grep -c ^host-)" = 1 ]'
 t "a record is uploaded when its run ends" eval '[ "$(find "$q/host/s3/trials" -name "rep*.json" | wc -l)" -eq 210 ]'
-rc=0; python3 scripts/many_timers_table.py "$q/scored/host-1" > "$q/table" 2> "$q/err" || rc=$?
+rc=0; python3 scripts/many_timers_table.py --runs 5 --hosts 1 "$q/scored/host-1" > "$q/table" 2> "$q/err" || rc=$?
 t "the scorer reads the host and decides" eval '[ $rc = 0 ] && grep -q "^DECISION ALL: NO WHEEL" "$q/table" && grep -q "^| rt2 idle=park | 5 of 5, 5 of 5, 5 of 5 |" "$q/table" && grep -q "^| compio | 0 of 5" "$q/table"'
 paid | head -42 | cut -d' ' -f1,2,5 > "$q/order-1"
 
@@ -92,12 +94,21 @@ for c in smol:1 tokio:2 glommio:3 monoio:124 compio:3; do
   t "${c%:*} that ends with ${c#*:} is a FAILED line for each run" eval '[ "$(failed "${c%:*}/timers-1000-[a-z]*/rep1 (exit ${c#*:}[,)]")" = 2 ]'
 done
 t "a run that broke a check keeps its record, one that did not come to its end has none" eval '[ "$(records 0)" = 34 ] && [ "$(find "$O/host-0/smol" -name "*.json" | wc -l)" -eq 6 ]'
-rc=0; python3 scripts/many_timers_table.py "$q/scored/host-0" "$q/scored/host-1" > "$q/table" 2> "$q/err" || rc=$?
+rc=0; python3 scripts/many_timers_table.py --runs 5 --hosts 2 "$q/scored/host-0" "$q/scored/host-1" > "$q/table" 2> "$q/err" || rc=$?
 t "the scorer takes the folders of two hosts, also with failed runs in one" eval '[ $rc = 1 ] && grep -q "^DECISION host-0, usual: NO RESULT" "$q/table" && grep -q "^DECISION host-1, usual: NO WHEEL" "$q/table"'
 
 host 1 0 BAD="smol:0:cut compio:1:cut"
 t "half a record is a failure and is set aside, because the scorer would refuse the host" eval 'ends 0 && [ "$(failed "")" = 4 ] && [ "$(records 0)" = 38 ] &&
   [ "$(failed "smol/timers-1000-[a-z]*/rep1 (exit 0, no whole record)")" = 2 ] && [ "$(failed "compio/timers-1000-[a-z]*/rep1 (exit 1, no whole record)")" = 2 ]'
+
+# an old record is never one of this run
+host 1 0 BAD="rt2:4:old smol:137:old" BAD_AT=10000
+t "a run that hangs or is killed is a failure, and an old record in its place is set aside" eval 'ends 0 && [ "$(records 0)" = 36 ] && [ "$(failed "")" = 6 ] &&
+  [ "$(failed "rt2[a-z-]*/timers-10000-[a-z]*/rep1 (exit 4, no whole record)")" = 4 ] && [ "$(failed "smol/timers-10000-[a-z]*/rep1 (exit 137, no whole record)")" = 2 ]'
+rc=0; python3 scripts/many_timers_table.py --runs 1 --hosts 1 "$O/host-0" > "$q/table" 2> "$q/err" || rc=$?
+t "and the scorer sees that it is missing" eval '[ $rc = 1 ] && grep -q "^DECISION host-0, mixed: NO RESULT: .*smol is missing.*rt2 is missing" "$q/table"'
+mkdir -p "$q/clone/results/many-timers/host-0"; host 1 0; rm -rf "$q/clone/results"
+t "a folder that holds records already ends the host before the paid runs" eval 'ends 64 && [ "$(wc -l < "$q/host/runs")" -eq 1 ]'
 
 # whatever goes wrong, the host ends
 host 1 0 FAIL='^cargo'

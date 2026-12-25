@@ -6,6 +6,7 @@
 # The records go to results/<ROUND_DIR>/host-<i>/, which holds no other .json file: scripts/many_timers_table.py takes that folder.
 # compio ends with 1 in every run, because it fires timeouts early; its record is kept and that is no failure. Anything else than 0 is a
 # line `FAILED ...` in status.txt and costs only that run.
+# The program ends a run that hangs, but it cannot see every hang (docs/many-timers.md), so each run also has a limit from outside.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bin=target/release/many_timers lim=60
@@ -21,6 +22,7 @@ build)
   ;;
 run)
   out=results/${ROUND_DIR:?} rec=results/$ROUND_DIR/host-${HOST_INDEX:?} order=results/$ROUND_DIR/order-seed${SEED:=1}.txt
+  [ ! -e "$rec" ] || { echo "timers_run: $rec is there already: the records of an earlier run would count as records of this one" >&2; exit 64; }
   mkdir -p "$rec"
   for r in $(seq "${RUNS:?}"); do for name in tokio smol glommio monoio compio rt2 rt2-park; do for n in 100 1000 10000; do for o in usual mixed; do
     echo "$name|timers-$n-$o|$r"

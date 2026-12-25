@@ -55,7 +55,7 @@ git init -q --bare "$q/origin.git"; g init -q; g remote add origin "$URL"; g con
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
 launch() { run launch CONFIRM_LAUNCH=yes AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA="$(g rev-parse HEAD)" "$@"; }
 header() { bash -c "$(sed -n 2p "$q/ud-$1"); echo \"\$ROUND \$RUNS \$PHASES \$HOST_INDEX \$SEED \$MAX_RUN_MIN\""; }
-for f in scripts/timers_run.sh scripts/many_timers_table.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
+for f in scripts/timers_run.sh scripts/many_timers_table.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
   echo "# changed" >> "$R/$f"; launch
   t "launch: refused when $f is not the committed one" stopped "$f is not the one in"
   g checkout -q -- "$f"
@@ -63,7 +63,7 @@ done
 launch
 t "launch: two hosts that end by terminating, each with its own seed" eval '[ $rc = 0 ] && [ "$(header 0)/$(header 1)" = "timers 20 1 0 1 302/timers 20 1 1 2 302" ] &&
   [ "$(grep -c "^ec2 run-instances .*--instance-initiated-shutdown-behavior terminate " "$q/aws.log")" = 2 ]'
-t "launch: the user data fits in EC2's 16384 bytes" eval '[ "$(wc -c < "$q/ud-0")" -le 16384 ]'
+t "launch: the user data has 512 bytes left of EC2's 16384" eval '[ "$(wc -c < "$q/ud-0")" -le 15872 ]'
 id=$(sed -n 's/^launched .* run_id=\([^;]*\);.*/\1/p' "$q/out")
 run status RUN_ID="${id:-none}"
 t "status: takes the run id" eval '[ $rc = 0 ] && grep -q "^done_hosts=2/2" "$q/out"'
