@@ -1329,6 +1329,7 @@ and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `to
    - The settings of the rivals were chosen with neither option on, so another setting may be better with joined writes. monoio's joined server exists on epoll only and its ring was not tried. `rt2` was not tuned for the options either.
    - The cost of point 7 holds for steady loads from `ladder1` up and for that burst. A few messages close together on a quiet connection are not measured. The p99.9 at `burst-common`, in the curve of each host, shows the longest waits.
    - The binary has the feature `floor`, which that of A22 did not have, so rates are compared inside this round only.
+   - `rt2` is the one of the commit that the run is built from. It has the cheaper `spawn` of #209 (added 2026-12-25 23:15Z, before any run of this round), which was in none of the runs named above.
 9. **Money.** The estimate is $12.00 to $12.10, the limit $14. That is 95 s a run and 8.4 hours a host. The scorer is `scripts/tput_verdict.py --options`.
    The first version said $11.40 to $11.70, from 92 s a run. In the stored runs a full run with that burst took 86 to 96 s, and joined writes should take about 97 s. The limit leaves each host 529 minutes, which is enough up to about 98 s a run.
 10. **A search that the generator ended** (changed 2026-12-25 20:15Z, before any run of this round). The first version of this page gave NO RESULT to every pair of a trial with one such search.
