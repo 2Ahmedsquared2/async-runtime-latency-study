@@ -221,11 +221,15 @@ fn answers_may_come_while_their_callers_go_away() {
         Runtime::new().block_on(async {
             let r = Resolver::with(&[], |_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])).unwrap();
             let (mut answered, mut gave_up, mut i) = (0, 0, 0);
-            let (rounds, t) = (if cfg!(miri) { 20 } else { 500 }, Instant::now());
+            let (rounds, step) = if cfg!(miri) { (20, 10 * MS) } else { (500, Duration::from_micros(1)) };
+            let t = Instant::now();
             // On until both have happened. On a slow machine that takes longer waits, so they grow.
-            while i < rounds || answered == 0 || gave_up == 0 {
+            // Not under Miri: a lookup takes 50 ms and more there, not 30 us, and with waits that start at 1 us no answer
+            // had come in time after 50 minutes. There it is a fixed number of rounds, with waits from 0 to 190 ms, and
+            // nothing checks how many answers came in time.
+            while i < rounds || !cfg!(miri) && (answered == 0 || gave_up == 0) {
                 assert!(t.elapsed() < LONG, "{answered} answers in time, {gave_up} too late");
-                let wait = Duration::from_micros(i % 100 * (1 + i / rounds));
+                let wait = step * (i % 100 * (1 + i / rounds));
                 i += 1;
                 match timeout(wait, r.resolve("fast", 9)).await {
                     Ok(Ok(v)) => {
@@ -461,7 +465,7 @@ fn a_long_list_of_addresses_that_fail_at_once_holds_up_neither_other_tasks_nor_t
                 rt2::yield_now().await;
             }
         });
-        // More than a process may usually have open, so each socket is closed before the next try.
+        // Where a process may have fewer files open than this, it also shows that each socket is closed before the next try.
         let e = r.connect("a", 1, LONG, LONG).await.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NetworkUnreachable, "{e}");
         assert!(turns.get() >= MANY / 2, "the other task ran {} times", turns.get());
