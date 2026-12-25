@@ -305,7 +305,7 @@ fn main() {
 
 Inside one poll a task may complete 128 socket calls, sleeps and channel receives. After that all of them answer `Pending`, and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
-A `bind`, an `accept`, a `connect` or a host lookup that fails at once counts as well, so a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
+A `bind` is one of these calls, whether it works or not. An `accept`, a `connect` or a host lookup that fails at once counts as well, and so does the error for a socket that belongs to another runtime. So a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
 
 One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.
 
@@ -351,7 +351,7 @@ The share counts calls, not messages and not time. One read can bring hundreds o
 
 The other way out is two tasks: a heartbeat in a task of its own is queued like any other and cannot be shut out by a busy socket. Code that never awaits anything of the runtime keeps the core for as long as it runs, as on every cooperative runtime.
 
-The share comes back only when the poll of the task ends. So do not run another library's blocking executor inside a task, for example `futures::executor::block_on` around code that reads a stream: once the 128 calls are used, every call answers `Pending` and wakes that executor at once, and it spins without ever going back to the runtime. Spawn a task instead.
+The share comes back only when the poll of the task ends. So do not run another library's blocking executor inside a task, for example `futures::executor::block_on` around code that reads a stream, or around a loop that tries a `bind`, a `connect` or a host lookup until it works: once the 128 calls are used, every call answers `Pending` and wakes that executor at once, and it spins without ever going back to the runtime. Spawn a task instead.
 
 ## WebSocket over TLS
 
