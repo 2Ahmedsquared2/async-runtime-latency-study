@@ -56,3 +56,34 @@ fn smol_pin_core_leaves_the_pool_unpinned() {
         if *main { assert_eq!(on, "1", "{masks:?}") } else { assert!(!cpus(on).contains(&1), "{name} may run on {on}: {masks:?}") }
     }
 }
+
+/// How often the "async-io" thread of process `pid` has gone to sleep.
+#[cfg(target_os = "linux")]
+fn helper_sleeps(pid: u32) -> u64 {
+    for e in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+        let s = std::fs::read_to_string(e.path().join("status")).unwrap();
+        let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).unwrap().trim().to_string();
+        if get("Name:") == "async-io" { return get("voluntary_ctxt_switches:").parse().unwrap(); }
+    }
+    panic!("no async-io thread");
+}
+
+/// An awake loop looks at events itself. The "async-io" thread then only checks now and then, at least every 10 ms, that somebody
+/// does. If it waits for events itself, it sleeps for the whole run and the loop's own looks are skipped.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_awake_loop_has_the_reactor_to_itself() {
+    for workload in ["spawn", "wake"] {
+        let f = std::env::temp_dir().join(format!("smolreactor-{workload}-{}.json", std::process::id()));
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
+            .args(["smol", workload, "0", "2", f.to_str().unwrap()]).env("ARL_SMOL_PIN_CORE", "1")
+            .env("ARL_KNOBS", r#"{"local_executor":true,"awake":"turn"}"#).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let before = helper_sleeps(c.id());
+        std::thread::sleep(Duration::from_millis(500));
+        let checks = helper_sleeps(c.id()) - before;
+        assert!(c.wait().unwrap().success());
+        println!("{workload}: the async-io thread checked {checks} times in 500 ms");
+        assert!(checks >= 10, "{workload}: {checks} checks in 500 ms, the async-io thread holds the reactor");
+    }
+}
