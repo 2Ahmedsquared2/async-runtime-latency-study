@@ -1,0 +1,16 @@
+# EXPLORATORY, no registered stage: what one server core can do with no runtime (docs/floor-profile.md). No claim, final or ranking comes from it.
+# name|binary|runtime|ENV=VAL. One binary, built on the host with --features rt2,floor. TCP_NODELAY is on in every trial. Workload echo64r.
+# null: the plain server of T0 and T1. null-et: one write a message. null-batch: one write for all that a read found.
+# tokio-buffered: tokio's own buffered reader and writer, flushed when no whole message is left; the twin of null-batch.
+# rt2-base and rt2-noahead spin when they have nothing to do. Their CPU time says nothing below the highest rate, so scripts/perf_profile.sh
+# takes the two that sleep, rt2-park and rt2-park-noahead.
+null|target/release/async-runtime-latency|null|
+null-et|target/release/async-runtime-latency|null-et|
+null-batch|target/release/async-runtime-latency|null-batch|
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
+rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
+rt2-park-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}
+tokio-base|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-current|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"current_thread"}
+tokio-buffered|target/release/async-runtime-latency|tokio-buffered|ARL_KNOBS={"flavor":"multi_thread"}
