@@ -147,7 +147,7 @@ def test_a_trial_that_does_not_decide_is_marked_too_and_the_result_stays_valid(t
 def test_smol_biased_reads_the_queue_first_and_has_a_note_of_its_own(tmp_path):
     # It finds few feeds waiting because it has read them, and the order paid for it: over twice the p50 with one feed.
     few, only = {"order_waiting_feeds_p50": 1}, (*FEW, "smol-biased")
-    r = report(tmp_path, {("smol-biased", "order-burst-32x10"): 210, ("smol-biased", "order-burst-32x200"): 199},
+    r = report(tmp_path, {("smol-biased", "order-burst-32x10"): 210, ("smol-biased", "order-burst-32x200"): 199, ("compio-one", "order-burst-32x10"): 210},
                {("smol-biased", w): few for w in FLOODS} | {("compio-one", "order-burst-32x10"): few}, only=only)
     assert result(r) == "RESULT: valid"
     line = ratio(r, "smol-biased", "order-burst-32x10")
@@ -155,8 +155,9 @@ def test_smol_biased_reads_the_queue_first_and_has_a_note_of_its_own(tmp_path):
     # just under twice is not enough, and an order that did not wait had no queue
     for wl in ("order-burst-32x200", "order-burst-64x10"):
         assert "NO QUEUE" in ratio(r, "smol-biased", wl) and "FEEDS READ FIRST" not in ratio(r, "smol-biased", wl)
-    # no other trial gets the note
-    assert "NO QUEUE" in ratio(r, "compio-one", "order-burst-32x10")
+    # no other trial gets the note, however long its order waited
+    line = ratio(r, "compio-one", "order-burst-32x10")
+    assert "NO QUEUE" in line and "FEEDS READ FIRST" not in line
 
 
 def test_the_waiting_feeds_are_on_the_page(tmp_path):

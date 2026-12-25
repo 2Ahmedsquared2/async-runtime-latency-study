@@ -15,7 +15,7 @@ cat > "$Q/bin/aws" <<'A'
 #!/usr/bin/env bash
 echo "$@" >> "$Q/aws.log"
 # What a real aws in its place would have had: only an address that answers nothing, and no login.
-[ "${AWS_ENDPOINT_URL:-}" = http://127.0.0.1:1 ] && [ "${AWS_CONFIG_FILE:-}" = /dev/null ] && [ "${AWS_SHARED_CREDENTIALS_FILE:-}" = /dev/null ] &&
+[ "${AWS_ENDPOINT_URL:-}" = http://127.0.0.1:1 ] && [ "${AWS_CONFIG_FILE:-}" = /dev/null ] && [ "${AWS_SHARED_CREDENTIALS_FILE:-}" = /dev/null ] && [ "${AWS_EC2_METADATA_DISABLED:-}" = true ] &&
   [ -z "${AWS_PROFILE:-}${AWS_DEFAULT_PROFILE:-}${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}${AWS_IGNORE_CONFIGURED_ENDPOINT_URLS:-}" ] || echo open >> "$Q/login"
 case "$1 $2" in
   "ssm get-parameter") echo ami-0 ;;
