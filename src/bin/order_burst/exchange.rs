@@ -223,11 +223,12 @@ pub struct Exchange {
     pub feeds: SocketAddr,
     pub orders: SocketAddr,
     shared: Arc<Shared>,
-    feeder: JoinHandle<Result<(Result<Sent, String>, Taker), String>>,
+    feeder: JoinHandle<Result<Ended, String>>,
 }
 
 type Orders = (Histogram<u64>, Histogram<u64>);
-type Taker = JoinHandle<Result<Orders, String>>;
+/// How the feed thread fared, and the order thread to wait for.
+type Ended = (Result<Sent, String>, JoinHandle<Result<Orders, String>>);
 
 fn pin(cpu: Option<usize>) -> Result<(), String> {
     match cpu {
