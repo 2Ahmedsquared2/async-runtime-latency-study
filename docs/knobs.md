@@ -22,7 +22,7 @@ On smol, the tasks that `spawn`, `echo64` and `echo4k` start run on a `LocalExec
 
 `"turn"`: on smol together with `local_executor`, and on `compio-knob`, the loop that drives the runtime never sleeps and looks at events once per turn. A turn runs the tasks that are ready (at most 200 on smol, `event_interval` on compio) and then takes the ready sockets and the due timers. With `spinner_us` the thread stays awake too, but an always-ready task runs 200 times on smol, and `event_interval` times on compio, between two looks at events, so a socket or a timer can wait that long.
 
-The loops are in `src/awake.rs` and use public functions only. On smol a future that wakes itself makes `block_on` poll the reactor without waiting. On compio the loop is that of `Runtime::block_on` with a wait of zero in place of an open one.
+The loops are in `src/awake.rs` and use public functions only. On smol a future that wakes itself makes `block_on` poll the reactor without waiting. The loop first waits for one timer of 1 ms, before the warmup: smol's helper thread `async-io` holds the reactor while no `block_on` runs, and `spawn` and `wake` have nothing that would make it let go, so every turn would skip the look at events. On compio the loop is that of `Runtime::block_on` with a wait of zero in place of an open one.
 
 `"op"`, on `compio-knob` only: `Runtime::block_on` runs unchanged, beside one task that submits an operation that is done at once (a poll for writing on an empty eventfd), waits for it and submits the next. The loop's wait for events therefore always ends at once, and it takes sockets and timers in the same step. The cost is one more task run, submission and completion per turn; `"turn"` pays for a wait of zero instead.
 

@@ -12,8 +12,12 @@ const SMOL_TASKS: usize = 200;
 /// Runs `body` and the tasks of `ex` on this thread until `body` ends. `turn` is called once per turn.
 /// This future wakes itself, and `block_on` then polls the reactor without waiting before it polls the future again.
 /// The exception: while another thread holds the reactor, that thread takes the events and wakes this one.
+/// smol's "async-io" thread holds it whenever no `block_on` runs, and a loop that never waits does not make it let go. A new timer does.
 pub fn smol<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, mut turn: impl FnMut()) -> T {
-    let mut body = std::pin::pin!(body);
+    let mut body = std::pin::pin!(async {
+        smol::Timer::after(Duration::from_millis(1)).await;
+        body.await
+    });
     smol::block_on(std::future::poll_fn(|cx| {
         turn();
         if let Poll::Ready(v) = body.as_mut().poll(cx) { return Poll::Ready(v); }
