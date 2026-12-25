@@ -35,7 +35,8 @@ hyper = { version = "1.5", default-features = false, optional = true }
 [dev-dependencies]
 # Exact float parsing in tests: harness_knobs re-serialises a record and compares it as text,
 # and the default parser can land one ulp off on a 17-digit mean.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# Raw values in examples/rt2_feeds: Kraken's checksum needs the digits of a number as they were sent.
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 # The extension traits (`read_exact`, `write_all`, `copy`) that tests/rt2_io.rs drives the streams with.
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
 # Ordinary libraries, unchanged, for the proof that they run on rt2 (tests/rt2_ws_lib.rs, tests/rt2_http_lib.rs, examples/).
