@@ -2,10 +2,13 @@
 #![cfg(feature = "rt2-dns")]
 
 use async_runtime_latency::rt2::{self, sleep, timeout, Config, Idle, Resolver, Runtime};
+use std::cell::Cell;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::pin::pin;
+use std::process::Stdio;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -217,18 +220,22 @@ fn answers_may_come_while_their_callers_go_away() {
     with_timeout(|| {
         Runtime::new().block_on(async {
             let r = Resolver::with(&[], |_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])).unwrap();
-            let mut answered = 0;
-            for i in 0..if cfg!(miri) { 20 } else { 500 } {
-                match timeout(Duration::from_micros(i % 100), r.resolve("fast", 9)).await {
+            let (mut answered, mut gave_up, mut i) = (0, 0, 0);
+            let (rounds, t) = (if cfg!(miri) { 20 } else { 500 }, Instant::now());
+            // On until both have happened. On a slow machine that takes longer waits, so they grow.
+            while i < rounds || answered == 0 || gave_up == 0 {
+                assert!(t.elapsed() < LONG, "{answered} answers in time, {gave_up} too late");
+                let wait = Duration::from_micros(i % 100 * (1 + i / rounds));
+                i += 1;
+                match timeout(wait, r.resolve("fast", 9)).await {
                     Ok(Ok(v)) => {
                         assert_eq!(v, [addr("127.0.0.1:9")]);
                         answered += 1;
                     }
                     Ok(Err(e)) => assert_eq!(e.kind(), ErrorKind::ResourceBusy),
-                    Err(_) => {}
+                    Err(_) => gave_up += 1,
                 }
             }
-            println!("{answered} answers in time");
         });
     });
 }
@@ -261,10 +268,17 @@ fn in_a_process(test: &str, stack: Option<&str>) -> String {
         c.env("RUST_MIN_STACK", bytes);
     }
     let t = Instant::now();
-    let out = c.output().unwrap();
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if t.elapsed() >= LONG {
+            child.kill().unwrap();
+            panic!("the process did not end: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(MS);
+    }
+    let out = child.wait_with_output().unwrap();
     let seen = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{seen}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(t.elapsed() < LONG, "the process took {:?} to end", t.elapsed());
     seen
 }
 
@@ -365,11 +379,11 @@ fn no_lookup_runs_on_the_pinned_core() {
     });
 }
 
-/// An address that refuses: the client's end of a connection. While that lives nobody else gets the port.
-fn refusing() -> (SocketAddr, TcpStream) {
+/// An address that refuses: the client's end of a connection. While both ends live, no listener gets the port.
+fn refusing() -> (SocketAddr, [TcpStream; 2]) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-    (s.local_addr().unwrap(), s)
+    (s.local_addr().unwrap(), [s, l.accept().unwrap().0])
 }
 
 /// An address that never answers: the queue of its listener is full, so the kernel drops what comes.
@@ -419,9 +433,38 @@ fn connect_reports_the_last_failure_and_keeps_to_the_overall_limit() {
         let kind = |r: std::io::Result<rt2::TcpStream>| r.err().expect("nobody listens").kind();
         assert_eq!(kind(fixed(vec![is_silent, refuses]).connect("a", 1, 50 * MS, LONG).await), ErrorKind::ConnectionRefused);
         assert_eq!(kind(fixed(vec![refuses, is_silent]).connect("a", 1, 50 * MS, LONG).await), ErrorKind::TimedOut);
+        // The kernel no longer tries the silent one (state 02, SYN sent): the socket of a failed try is closed.
+        let trying = format!(":{:04X} 02 ", is_silent.port());
+        assert!(!std::fs::read_to_string("/proc/net/tcp").unwrap().contains(&trying));
         // Each address alone would be within its limit.
         let t = Instant::now();
         assert_eq!(kind(fixed(vec![is_silent; 50]).connect("a", 1, 100 * MS, 250 * MS).await), ErrorKind::TimedOut);
         assert!(t.elapsed() >= 250 * MS && t.elapsed() < 2500 * MS, "{:?}", t.elapsed());
+    });
+}
+
+/// TCP cannot connect to a multicast address, so the kernel refuses each one at once, without a wait.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore = "opens sockets")]
+fn a_long_list_of_addresses_that_fail_at_once_holds_up_neither_other_tasks_nor_the_overall_limit() {
+    const MANY: usize = 70_000;
+    on_each(|| async {
+        let r = fixed(vec![addr("224.0.0.1:1"); MANY]);
+        let e = r.connect("a", 1, LONG, 5 * MS).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        let turns = Rc::new(Cell::new(0));
+        let mine = turns.clone();
+        let other = rt2::spawn(async move {
+            loop {
+                mine.set(mine.get() + 1);
+                rt2::yield_now().await;
+            }
+        });
+        // More than a process may usually have open, so each socket is closed before the next try.
+        let e = r.connect("a", 1, LONG, LONG).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NetworkUnreachable, "{e}");
+        assert!(turns.get() >= MANY / 2, "the other task ran {} times", turns.get());
+        drop(other);
     });
 }

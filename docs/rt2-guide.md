@@ -132,7 +132,7 @@ use std::time::Duration;
 
 fn main() -> std::io::Result<()> {
     let config = Config::default(); // or with `pin_core: Some(3)`
-    // Before the runtime, because that pins this thread. No lookup runs on a core in this list.
+    // Before the runtime, because that pins this thread. The lookups keep off the cores in this list.
     let resolver = Resolver::new(config.pin_core.as_slice())?;
     let server = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
@@ -147,11 +147,13 @@ fn main() -> std::io::Result<()> {
 
 `connect` tries the addresses one after the other, in the order in which the system gives them, and goes on to the next one after a refusal or when the time for one has passed. `resolve` gives the addresses and connects to none. It has no time limit of its own: put it into an `rt2::timeout`. `Resolver::with` takes a function of yours in place of the system's lookup.
 
+Nothing is cached: every call is a lookup. The addresses are not checked either. Whoever answers for a name can send your program to any address, `127.0.0.1` and those of your own network included. If the name comes from outside, call `resolve`, look at the addresses, and connect to those you allow.
+
 What to know about the threads:
 
-- **The pinned core.** A new thread may run where the thread that started it may run, so a pinned runtime would start its lookups on its own core. A `Resolver` keeps off the cores you name. Name the core of every pinned runtime, not only of this one. Made too late, on a thread that is pinned already, `new` gives an error, but only if you named the core.
+- **The pinned core.** A new thread may run where the thread that started it may run, so a pinned runtime would start its lookups on its own core. A `Resolver` keeps off the cores you name. Name the core of every pinned runtime, not only of this one. Made too late, on a thread that is pinned already, `new` gives an error, but only if you named the core. If a core has two hardware threads, the other one has a number of its own: name it too. A program that changes the CPU sets of your threads from outside can undo this.
 - **At most 32 lookups at a time.** One more gets an error of kind `ResourceBusy` at once. Nothing waits in a queue. If the system cannot start a thread, that lookup gets the system's error.
-- **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. It holds neither your task nor the runtime, and the process ends without waiting for it.
+- **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. So one name whose lookup hangs, tried again and again, can take all 32 places, and then no other name is looked up. Wait between tries, as with `rt2::Backoff`. The thread holds neither your task nor the runtime, and the process ends without waiting for it.
 
 ## Time limits, the first of two, and both
 

@@ -2,7 +2,8 @@
 //!
 //! The system's lookup (`getaddrinfo`) blocks, for many seconds if a name server is slow, so it never runs on the
 //! runtime's thread. Each lookup gets a thread of its own. Nothing can stop such a thread before the system answers,
-//! so it holds nothing of the runtime: only the name, and one end of a channel whose other end the caller may drop.
+//! so it holds nothing of the runtime: only the name, the lookup function, its place among the lookups that may run at
+//! a time, and one end of a channel whose other end the caller may drop.
 //!
 //! A new thread inherits the CPU set of the thread that starts it. A runtime pinned to a core would therefore start
 //! its lookups on that core. Here they are started by a small thread that keeps off the cores it was told to avoid.
@@ -10,6 +11,7 @@
 use super::channel::{channel, Sender};
 use super::combine::timeout;
 use super::net::TcpStream;
+use super::yield_now;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +51,8 @@ impl Resolver {
     pub const MAX_LOOKUPS: usize = 32;
 
     /// Use the system's lookup. No lookup runs on a core of `avoid`: name the core of every pinned runtime there, for
-    /// one runtime `config.pin_core.as_slice()`.
+    /// one runtime `config.pin_core.as_slice()`. The threads take those cores out of their own CPU set. If another
+    /// program changes that set later, they go where it puts them.
     ///
     /// Call it before the thread is pinned. Afterwards the thread may use the pinned core only, and if that one is in
     /// `avoid`, no core is left and this is an error. With an empty `avoid` that mistake cannot be told from a machine
@@ -97,10 +100,11 @@ impl Resolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        let slot = Slot(self.running.clone());
-        if self.running.fetch_add(1, Ordering::Relaxed) >= Self::MAX_LOOKUPS {
+        let one_more = |n: usize| (n < Self::MAX_LOOKUPS).then_some(n + 1);
+        if self.running.fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more).is_err() {
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: too many host lookups at a time"));
         }
+        let slot = Slot(self.running.clone());
         let (answer, mut found) = channel(1);
         // If this fails the job is dropped, and with it the only sender.
         let _ = self.jobs.send(Job { host: host.to_owned(), port, slot, answer });
@@ -123,6 +127,8 @@ impl Resolver {
                     Ok(Err(e)) => last = Some(e),
                     Err(e) => last = Some(e.into()),
                 }
+                // Some addresses fail at once. A long list of them must not hold up the other tasks and `overall`.
+                yield_now().await;
             }
             Err(last.expect("resolve gives at least one address"))
         })
