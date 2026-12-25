@@ -37,7 +37,7 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`; for a host name there is `rt2::Resolver::connect`. |
 | `tokio::net::lookup_host` | `rt2::Resolver::resolve` |
-| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second one gets an error. |
+| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second task gets an error of the kind `ResourceBusy`. Two calls joined in one task are fine. |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
 | `TcpStream::into_split` | `TcpStream::split()`, and `reunite` to get the stream back |
 | `tokio-rustls` | `futures-rustls` |

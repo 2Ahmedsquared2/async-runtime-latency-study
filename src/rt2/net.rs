@@ -551,21 +551,57 @@ fn start_connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     }
 }
 
-/// Marks the listener as free again when an `accept` is done or given up.
-struct Accepting<'a>(&'a Cell<bool>);
+/// The `accept` calls that wait on one listener, and the waker of the task that makes them.
+#[derive(Default)]
+struct Accepting {
+    count: Cell<usize>,
+    waker: Cell<Option<Waker>>,
+}
 
-impl Drop for Accepting<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
+/// One `accept` call.
+struct Accept<'a> {
+    on: &'a Accepting,
+    counted: bool,
+}
+
+impl Accept<'_> {
+    /// False if the calls before this one are to wake another task. The socket has room for one waker, so with this
+    /// task's in it they would never be woken.
+    fn may_wait(&mut self, waker: &Waker) -> bool {
+        let others = self.on.count.get() > usize::from(self.counted);
+        // Out of the cell while `will_wake` and `clone` run, which may be code of another library.
+        let old = self.on.waker.take();
+        let same = old.as_ref().is_some_and(|w| w.will_wake(waker));
+        if others && !same {
+            self.on.waker.set(old);
+            return false;
+        }
+        self.on.waker.set(if same { old } else { Some(waker.clone()) });
+        if !self.counted {
+            self.counted = true;
+            self.on.count.set(self.on.count.get() + 1);
+        }
+        true
     }
 }
 
-/// Async TCP listener. One [`TcpListener::accept`] at a time.
+impl Drop for Accept<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.on.count.set(self.on.count.get() - 1);
+            if self.on.count.get() == 0 {
+                drop(self.on.waker.take());
+            }
+        }
+    }
+}
+
+/// Async TCP listener. One task at a time may wait in [`TcpListener::accept`].
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
     reg: Reg,
     inner: std::net::TcpListener,
-    accepting: Cell<bool>,
+    accepting: Accepting,
 }
 
 impl TcpListener {
@@ -577,21 +613,24 @@ impl TcpListener {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;
         let inner = std::net::TcpListener::bind(addr)?;
         inner.set_nonblocking(true)?;
-        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner, accepting: Cell::new(false) })
+        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner, accepting: Accepting::default() })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
-    /// While one `accept` waits, another on the same listener is an error of the kind `ResourceBusy`: only one of them
-    /// could be woken.
+    /// While one task waits here, a call from another task is an error of the kind `ResourceBusy`: only one of them
+    /// could be woken. Calls that one task polls with one waker, as `join` and `select` do, may wait together.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        if self.accepting.replace(true) {
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener"));
-        }
-        let _accepting = Accepting(&self.accepting);
-        let (s, a) = poll_fn(|cx| self.reg.poll(cx, false, || self.inner.accept())).await?;
+        let mut call = Accept { on: &self.accepting, counted: false };
+        let (s, a) = poll_fn(|cx| {
+            if !call.may_wait(cx.waker()) {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another task waits in accept on this listener")));
+            }
+            self.reg.poll(cx, false, || self.inner.accept())
+        })
+        .await?;
         s.set_nonblocking(true)?;
         Ok((TcpStream::from_std(s)?, a))
     }

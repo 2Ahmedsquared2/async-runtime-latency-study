@@ -99,7 +99,7 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 Urgent data is the exception to the short read: Linux ends a read at the urgent mark also when more bytes wait behind it. So the runtime asks epoll for `EPOLLPRI` too, and after such an event it reads until a call finds nothing. The urgent byte itself is left out of the stream, as the kernel does by default.
 
-One `accept` at a time may wait on a listener. A second one is an error of the kind `ResourceBusy`, because there is room for one waker and the first task would never be woken. Tokio and `async-io` keep a list of wakers and wake them all.
+One task at a time may wait in `accept` on a listener. For a second task the call is an error of the kind `ResourceBusy`, because there is room for one waker and the first task would never be woken. Two calls in one task share its waker, so with `join` or `select` they may wait together. That goes by the waker, not by the task: a library that gives each of its futures a waker of its own, such as `FuturesUnordered`, gets the error for the second call. Tokio and `async-io` keep a list of wakers and wake them all.
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 

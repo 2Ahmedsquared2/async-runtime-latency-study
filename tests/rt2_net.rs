@@ -566,7 +566,7 @@ fn a_task_that_waits_for_many_quiet_sockets_sees_the_one_with_data() {
 
 /// tokio wakes every task that waits in `accept` on one listener. `rt2` has room for one, and says so to the second.
 #[test]
-fn a_second_accept_is_refused_and_the_first_gets_its_connection() {
+fn a_second_task_in_accept_is_refused_and_the_first_gets_its_connection() {
     in_every_mode(10, || async {
         let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let addr = listener.local_addr().unwrap();
@@ -580,15 +580,91 @@ fn a_second_accept_is_refused_and_the_first_gets_its_connection() {
     });
 }
 
+/// One waker is enough for two calls of one task.
 #[test]
-fn an_accept_that_was_given_up_or_is_done_leaves_the_listener_free() {
+fn two_accepts_in_one_task_both_get_a_connection() {
     in_every_mode(10, || async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         for _ in 0..3 {
+            let clients = rt2::spawn(async move {
+                let mut clients = Vec::new();
+                for _ in 0..2 {
+                    // Both calls wait by now, and later the one that is left waits again.
+                    rt2::sleep(Duration::from_millis(5)).await;
+                    clients.push(std::net::TcpStream::connect(addr).unwrap());
+                }
+                clients
+            });
+            let both = rt2::join(listener.accept(), listener.accept());
+            let (a, b) = rt2::timeout(Duration::from_secs(1), both).await.expect("an accept hangs");
+            assert_ne!(a.unwrap().1, b.unwrap().1);
+            clients.await;
+        }
+    });
+}
+
+/// The first task keeps its place while it is woken but has not run yet, and while one of its two calls is over.
+#[test]
+fn a_task_with_two_accepts_keeps_its_place_until_both_are_over() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let (l, one) = (listener.clone(), Rc::new(Cell::new(false)));
+        let seen = one.clone();
+        let first = rt2::spawn(async move {
+            let mark = async {
+                l.accept().await.unwrap();
+                seen.set(true);
+            };
+            rt2::join(mark, async { l.accept().await.map(drop) }).await.1
+        });
+        rt2::yield_now().await;
+        let refused = |r: io::Result<(TcpStream, std::net::SocketAddr)>| assert_eq!(r.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        refused(listener.accept().await);
+        let _a = std::net::TcpStream::connect(addr).unwrap();
+        while !one.get() {
+            rt2::yield_now().await;
+            if !one.get() {
+                refused(listener.accept().await);
+            }
+        }
+        refused(listener.accept().await);
+        let _b = std::net::TcpStream::connect(addr).unwrap();
+        rt2::timeout(Duration::from_secs(1), first).await.expect("the second accept hangs").unwrap();
+        // Now the listener is free for this task.
+        let _c = std::net::TcpStream::connect(addr).unwrap();
+        listener.accept().await.unwrap();
+    });
+}
+
+/// An `accept` that moves to another task takes its place along.
+#[test]
+fn an_accept_may_go_on_in_another_task() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let l = listener.clone();
+        let mut call = Box::pin(async move { l.accept().await.map(drop) });
+        assert!(rt2::timeout(Duration::from_millis(1), &mut call).await.is_err());
+        let moved = rt2::spawn(call);
+        rt2::yield_now().await;
+        assert_eq!(listener.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        rt2::timeout(Duration::from_secs(1), moved).await.expect("the accept hangs").unwrap();
+    });
+}
+
+#[test]
+fn an_accept_that_was_given_up_or_is_done_leaves_the_listener_free() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        for _ in 0..3 {
             assert!(rt2::timeout(Duration::from_millis(1), listener.accept()).await.is_err());
             let _client = std::net::TcpStream::connect(addr).unwrap();
-            listener.accept().await.unwrap();
+            let l = listener.clone();
+            rt2::spawn(async move { l.accept().await.map(drop) }).await.unwrap();
         }
     });
 }
