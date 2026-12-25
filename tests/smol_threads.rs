@@ -29,7 +29,14 @@ fn no_smol_thread_starts_after_the_pin() {
     assert_eq!(threads(), at_pin, "smol started threads after the pin");
 }
 
-/// The real binary, seen from outside: the main thread on core 1, smol's threads not held to it.
+/// `0-2,5` as the kernel writes it.
+#[cfg(target_os = "linux")]
+fn cpus(list: &str) -> Vec<usize> {
+    let ends = list.split(',').map(|r| r.split_once('-').unwrap_or((r, r)));
+    ends.flat_map(|(a, b)| a.parse::<usize>().unwrap()..=b.parse().unwrap()).collect()
+}
+
+/// The real binary, seen from outside: the main thread on core 1, smol's threads on the others.
 #[cfg(target_os = "linux")]
 #[test]
 fn smol_pin_core_leaves_the_pool_unpinned() {
@@ -45,5 +52,7 @@ fn smol_pin_core_leaves_the_pool_unpinned() {
     }
     assert!(c.wait().unwrap().success());
     assert!(masks.iter().any(|(_, n, _)| n.starts_with("smol-")), "{masks:?}");
-    for (main, name, cpus) in &masks { assert_eq!(*main, cpus == "1", "{name} on {cpus}: {masks:?}"); }
+    for (main, name, on) in &masks {
+        if *main { assert_eq!(on, "1", "{masks:?}") } else { assert!(!cpus(on).contains(&1), "{name} may run on {on}: {masks:?}") }
+    }
 }

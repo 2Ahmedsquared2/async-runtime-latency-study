@@ -543,13 +543,13 @@ fn refuse_unknown_env() {
 }
 
 /// smol has no builder, so its Round 1 knobs come from env vars:
-/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin),
+/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin and stay off that core),
 /// ARL_SMOL_NODELAY=0 turns Nagle on for both ends of the echo,
 /// ARL_SMOL_RCVBUF / SNDBUF / BUSY_POLL_US / QUICKACK set echo client socket options.
 fn smol_env() {
     if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
         let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
-        wl_lib::start_smol_threads();
+        async_runtime_latency::placement::start_off_cpu(id, wl_lib::start_smol_threads).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         if !core_affinity::set_for_current(core_affinity::CoreId { id }) { eprintln!("could not pin to core {id}"); std::process::exit(2) }
     }
     match std::env::var("ARL_SMOL_NODELAY").as_deref() {
