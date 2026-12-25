@@ -88,7 +88,7 @@ Live timers sit in slots, their deadlines in a binary heap, so arming and firing
 
 ## Sockets
 
-`TcpListener` and `TcpStream` are non-blocking from the first call. `bind` takes an IP address and a port and refuses a host name, because looking one up would block the core.
+`TcpListener` and `TcpStream` are non-blocking from the first call. `bind` takes an IP address and a port and refuses a host name, because looking one up would block the core. `Resolver`, behind the feature `rt2-dns`, looks names up on other threads ([guide](rt2-guide.md)).
 
 The runtime reaches its sockets in one of two ways:
 
@@ -167,7 +167,7 @@ Pinning (`pin_core`) uses `core_affinity`, already a dependency. A failed pin re
 
 ## What this step does not do
 
-There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring, no TSC deadline, no DNS lookup and no TLS. `fanout64` and `uneven` stay refused.
+There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no io_uring, no TSC deadline and no TLS. `fanout64` and `uneven` stay refused.
 
 ## References
 

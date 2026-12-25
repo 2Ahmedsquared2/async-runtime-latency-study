@@ -88,8 +88,9 @@ async fn timeout<T>(d: Duration, work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// The system's host lookup blocks its thread and `rt2` has none of its own, so it runs on another thread. That one
-/// sends the result through a channel of tokio, which wakes this task and needs no tokio runtime.
+/// The system's host lookup blocks its thread, so it runs on another one. (`rt2::Resolver`, behind the feature `rt2-dns`,
+/// does this and more; this example shows it with ordinary parts.) That thread sends the result through a channel of
+/// tokio, which wakes this task and needs no tokio runtime.
 async fn lookup(host: &'static str, port: u16) -> io::Result<SocketAddr> {
     let (done, found) = oneshot::channel();
     let work = move || done.send((host, port).to_socket_addrs().map(|all| all.collect::<Vec<_>>()));
