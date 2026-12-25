@@ -1321,12 +1321,23 @@ and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `to
 5. **Like against like:** `rt2-nagle` over each rival's trial with TCP_NODELAY off, and `rt2-buffered` over each rival's joined writes. Ahead, behind (the same bar the other way) or level.
 6. **Best against best.** `rt2` is ahead of a rival only when one named option of `rt2` is ahead of both options of that rival on both hosts. It is behind when one option of the rival is ahead of both options of `rt2` on both hosts. Otherwise level. No "better option" is picked from the data.
    - **Competitive with smol:** the median ratio of `rt2-nagle` over `smol-final`, or of `rt2-buffered` over `smol-buffered`, is 0.95 or more on both hosts. Each is said for its option alone, with the interval beside it.
-   - **NO RESULT, never level:** a host, a trial or the floor is missing, a trial has under 20 usable runs, or a search was capped or ended by the generator. The floor run shows that the last can happen with joined writes.
+   - **NO RESULT, never level:** a host, a trial or the floor is missing, a trial has under 20 usable runs, or a search was capped. For a search that the generator ended, point 10 holds; the floor run shows that it can happen with joined writes.
    - Level means that neither side cleared the bar. It does not mean equal.
 7. **What an option costs.** p50 and p99 of `rt2-nagle` and `rt2-buffered` beside `rt2-base` at `ladder1` to `ladder3` and at `burst-common`. `ladder4` is close to the peak and is left out, as in A24. An option **trades latency for rate** when a p99 is worse than that of `rt2-base` by more than the latency floor, at any of these points on either host.
    That floor is how far `rt2-twin` and `rt2-base` are apart in the p99 at the same point on the same host, with the interval, built like the floor of the rate. A point with under 20 valid runs has no result. With requests lost the p99 is a lower bound: it can be worse, and never "no worse". The sentence stands beside every rate of that option.
 8. **What it cannot say.** Tick to order always has TCP_NODELAY on, so this round cannot say what the option costs an order. It says nothing about more than one core or other message sizes.
 9. **Money.** The estimate is $11.40 to $11.70, the limit $14. The scorer is `scripts/tput_verdict.py --options`.
+10. **A search that the generator ended** (changed 2026-12-25 20:15Z, before any run of this round). The first version of this page gave NO RESULT to every pair of a trial with one such search.
+    That would probably have lost the answer on joined writes, for a limit of the generator and not of a server. Such a search still says something: the server held the rate that is recorded, so its own limit is at least that. The recorded rate now counts as the value, in one direction only:
+    - **In a trial of `rt2`** it can only understate `rt2`. "Ahead" and "competitive" stay possible; "behind", "level" and "not competitive" are NO RESULT.
+    - **In a trial of a rival** it can only understate the rival. "Behind" and "not competitive" stay possible; "ahead", "level" and "competitive" are NO RESULT.
+    - **On both sides** the pair is NO RESULT. The searches of both hosts count together, so one on each side on different hosts is also NO RESULT.
+    - Each cell gives the number of such searches, and says "at least" or "at most" for its ratio.
+
+    Checked against the statistics: with a lower value in a trial of `rt2`, its median, the ratio and both ends of the bootstrap interval can only fall or stay; with one in a rival's trial they can only rise or stay. The p does not follow the median. It tests the mean of the logarithms, two-sided, so a few very low bounds can give a small p in the wrong direction while the median still leads.
+    The stricter reading holds: when the mean points to a side that cannot lead by the list above, the p of that pair is 1. It also stands as 1 in the Holm correction, so it makes no other pair easier.
+    For a lead of `rt2-nagle`, a bound in `rt2-nagle-noahead` can only understate the control: a lead that the control has counts, and one that it does not have is NO RESULT.
+    A bound in `rt2-base`, `smol-final` or one of their twins still leaves no floor, because a floor from it could be too low, and then nothing has a result. A capped search, a dropped run and a missing run void what they voided before.
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
