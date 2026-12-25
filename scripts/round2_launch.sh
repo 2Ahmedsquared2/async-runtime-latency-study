@@ -25,6 +25,8 @@
 #      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=rounds (A23): rounds.trials, RUNS 20, BUDGET_USD 10, else as t0. TPUT_STAGE=rt2 (A22): rt2.trials, RUNS 20, BUDGET_USD 12.50, else as t1. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
+#      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials, c7i.4xlarge, HOSTS 2, RUNS 20, BUDGET_USD 18, one phase, no reboot. No other number is taken.
+#      Run ids art2-rorder-.
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -40,8 +42,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VERB=${1:-plan}
 TYPE=c7i.2xlarge RATE=0.357; [ "${ROUND:-}" != tput ] || TYPE=c7i.4xlarge RATE=0.714   # the registered type and its rate; tput: A14, twice the 2xlarge rate, a PLACEHOLDER until priced
+[ "${ROUND:-}" != order ] || TYPE=c7i.4xlarge RATE=0.714
 INSTANCE_TYPE=${INSTANCE_TYPE:-$TYPE}   # another type is refused in every round, rounds 3, 4, 5 and cmp at the "one type, one rate" check in plan and launch below
-case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp|plan:rt2|launch:rt2|plan:tput|launch:tput) ;; *) BUDGET_USD=${BUDGET_USD:-15} ;; esac   # plan and launch of cmp take 20, tput 0.55, 1.50 or 10, from `registered` below
+case "$VERB:${ROUND:-2}" in plan:cmp|launch:cmp|plan:rt2|launch:rt2|plan:tput|launch:tput|plan:order|launch:order) ;; *) BUDGET_USD=${BUDGET_USD:-15} ;; esac   # plan and launch of cmp take 20, tput 0.55, 1.50 or 10, from `registered` below
 # A number of the registration: used when NAME is not set, and named (after the checks below) when NAME is set to something else.
 # A launch stops at such a line unless the registration page names it (as_registered).
 DEVIATIONS=""
@@ -58,6 +61,11 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
   case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;; *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency or t2o" >&2; exit 1 ;; esac
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
   registered MEASURE_S_timer1ms 30; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
+esac
+# order: not registered (exploratory), so no page can allow another number: order_ready refuses every one
+case "$VERB:${ROUND:-2}" in plan:order|launch:order)
+  registered BUDGET_USD 18; registered RUNS 20; registered PHASES 1; registered HOSTS 2; registered WORKLOADS "order-calm order-alone order-burst-8 order-burst-32 order-burst-64"
+  registered WARMUP_S 1; registered MEASURE_S 10; registered SEED 1; registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
@@ -114,12 +122,13 @@ load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STA
   done < "$f"
   use_region; }
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rtput)-[0-9]+-[0-9]+'; }   # rnext, rcmp and rtput, not next, cmp and tput: the host role may upload only under art2-r*
+check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rtput|rorder)-[0-9]+-[0-9]+'; }   # rnext, rcmp and rtput, not next, cmp and tput: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
-round_files() { check ROUND '([1-5]|cmp|next|rt2|tput)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
+round_files() { check ROUND '([1-5]|cmp|next|rt2|tput|order)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
   case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; AA=configs/comparison/aa.trials; RID=rcmp ;;
     rt2) DIR=rt2-${RT2_STAGE:-latency}; TRIALS=configs/rt2/${RT2_STAGE:-latency}.trials; AA=configs/rt2/${RT2_STAGE:-latency}-aa.trials; RID=rrt2 ;;
     next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=rnext ;;
+    order) DIR=order-burst; TRIALS=configs/order-burst/trials; RID=rorder ;;
     tput) DIR=throughput; RID=rtput; TRIALS=configs/throughput/${TPUT_STAGE:-t0}.trials; [ "${TPUT_STAGE:-}" != cal ] || TRIALS=configs/throughput/t0.trials ;; esac
   # rounds 3, 4, 5 and cmp: the script that writes the trials file, its verb, what its check is told (KIND, then CHECK_MORE), and the decisions list
   DECISIONS=configs/$DIR/decisions.md; MAKER=scripts/finetune_trials.py MAKE=make-round$ROUND KIND=round$ROUND CHECK_MORE=(--round3-trials configs/round3/trials)
@@ -220,13 +229,14 @@ on_origin() { local want=${GIT_SHA:-HEAD} url origin tips tip
   tips=$(git ls-remote --heads "$url") || { echo "REFUSED: cannot read the branches of $url" >&2; exit 1; }
   while read -r tip _; do ! git merge-base --is-ancestor "$GIT_SHA" "$tip" 2>/dev/null || return 0; done <<<"$tips"
   echo "REFUSED: $GIT_SHA is on no branch of origin that this checkout knows; push it, or git fetch origin" >&2; exit 1; }
-# The host builds these two binaries and no other (round2_user_data.sh).
-unbuilt() { awk -F'|' '$1=="" || /^#/ {next} $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
+# The host builds these two binaries and no other (round2_user_data.sh); in ROUND=order the trials run a third, order_burst.
+unbuilt() { awk -F'|' -v round="$ROUND" '$1=="" || /^#/ {next} round=="order" && $2=="target/release/order_burst" {next}
+  $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
   print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$1" >&2; }
 # $1 workloads, $2 trials file -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
 estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
   -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'BEGIN{c=split(wls,wl," ")} $1=="" || /^#/ {next} {n++
-  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:m)}
+  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-burst-32"?20:wl[i]=="order-burst-64"?30:m)}   # order-*: as in the user data
   END{printf "%d %d\n",n,s*k}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
 #   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
@@ -297,6 +307,15 @@ tput_registered() { local f line page=docs/round3-registration.md
 rt2_ready() { local b=16.90; [ "$RT2_STAGE" != t2o ] || b=8
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
+# ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
+order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
+  for v in MEASURE_S_order_burst_32 MEASURE_S_order_burst_64 MEASURE_S_order_calm MEASURE_S_order_alone MEASURE_S_order_burst_8; do
+    [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
+  [ -f "$TRIALS" ] || { echo "REFUSED: $TRIALS is not there" >&2; exit 1; }; }
+order_committed() { local f
+  for f in "$TRIALS" scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done; }
 rt2_registered() { local f line page=docs/round3-registration.md
   grep -q '^## Amendment A22:' $page || { echo "REFUSED: $page has no Amendment A22, which ROUND=rt2 needs" >&2; exit 1; }
   for f in "$TRIALS" "$AA" scripts/rt2_trials.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_host_tune.sh scripts/round2_pick_cpus.sh scripts/round2_user_data.sh scripts/round2_launch.sh $page; do
@@ -317,10 +336,11 @@ case "$VERB" in
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     [ "$ROUND" != tput ] || { tput_ready; PASS="$PASS TPUT_STAGE='$TPUT_STAGE'"; }
     [ "$ROUND" != rt2 ] || { rt2_ready; PASS="$PASS RT2_STAGE='$RT2_STAGE'"; }
+    [ "$ROUND" != order ] || order_ready
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
       [ -n "${!v:-}" ] || continue
       case $v in MEASURE_S*) check $v "$POS" ;; WORKLOADS) check $v '[a-z0-9 -]*[a-z0-9][a-z0-9 -]*' ;; *) check $v "(0|$POS)" ;; esac
-      case $ROUND:$v in cmp:SEED|rt2:SEED|tput:SEED) ;; *) PASS="$PASS $v='${!v}'" ;; esac   # cmp and tput: one seed per host, below
+      case $ROUND:$v in cmp:SEED|rt2:SEED|tput:SEED|order:SEED) ;; *) PASS="$PASS $v='${!v}'" ;; esac   # cmp and tput: one seed per host, below
     done
     # one type, one rate: another type has no registered rate, so no registration line can unlock it (rounds 1, 2 and next are refused below)
     case $ROUND in [3-5]|cmp|rt2|tput) [ "$INSTANCE_TYPE" = $TYPE ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered $TYPE" >&2; exit 1; } ;; esac
@@ -336,7 +356,7 @@ case "$VERB" in
     awk -v r="$HOURLY_USD" -v m=$RATE 'BEGIN{exit !(r>=m)}' || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is below the registered $RATE; a lower rate would stretch the deadline and the budget guard" >&2; exit 1; }
     # the type and the rate set the cost, the deadline and the budget guard. Rounds 3, 4, 5 and cmp refuse another type above and register the rate
     # (a rate deviation needs the registration page); rounds 1, 2 and next have no such page, so any other type or rate is refused, before any aws call
-    case $ROUND in [3-5]|cmp|rt2|tput) ;; *)
+    case $ROUND in [3-5]|cmp|rt2|tput|order) ;; *)
       [ "$INSTANCE_TYPE" = c7i.2xlarge ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered c7i.2xlarge" >&2; exit 1; }
       [ "$HOURLY_USD" = 0.357 ] || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is not the registered 0.357" >&2; exit 1; } ;; esac
     CAP_MIN=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b*54/(r*h)}')   # 60 min/h less 10% headroom, all hosts
@@ -345,7 +365,7 @@ case "$VERB" in
       check MAX_RUN_MIN "$POS"
       [ "$MAX_RUN_MIN" -ge 10 ] && [ "$MAX_RUN_MIN" -le "$CAP_MIN" ] || { echo "bad MAX_RUN_MIN: $MAX_RUN_MIN (10 to $CAP_MIN, the budget's limit)" >&2; exit 64; }
     fi
-    case $ROUND in [12]|next|tput) ;; *) trials_ready ;; esac
+    case $ROUND in [12]|next|tput|order) ;; *) trials_ready ;; esac
     WLS=${WORKLOADS:-spawn wake timer1ms echo64}
     if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
     elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2) sec=86 ;; nagle) sec=92 ;; esac
@@ -365,13 +385,13 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
-    case $ROUND in [12]) ;; next) next_registered ;; rt2) rt2_registered ;; tput) tput_registered ;; *) as_registered ;; esac
+    case $ROUND in [12]) ;; next) next_registered ;; rt2) rt2_registered ;; order) order_committed ;; tput) tput_registered ;; *) as_registered ;; esac
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
-      S=""; case $ROUND in cmp|rt2|tput) S=" SEED='$((${SEED:-1}+i))'" ;; esac
+      S=""; case $ROUND in cmp|rt2|tput|order) S=" SEED='$((${SEED:-1}+i))'" ;; esac
       UD=$(mktemp "${TMPDIR:-/tmp}/user-data.XXXXXX"); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS$S"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
       id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
@@ -388,9 +408,9 @@ case "$VERB" in
   status)
     load_state; check_run_id
     # Nothing here may refuse: a refusal would also stop the teardown below. A value that is not what it should be counts toward the teardown, never toward leaving the run up.
-    # The rate must look like a number (awk would compare 'abc' as text) and is at least the registered one (0.714 for a tput run id, else 0.357); the budget is at most the launcher's ceiling of 50, and 0 if it is no number.
+    # The rate must look like a number (awk would compare 'abc' as text) and is at least the registered one (0.714 for a tput or order run id, else 0.357); the budget is at most the launcher's ceiling of 50, and 0 if it is no number.
     num='^[0-9]{1,6}([.][0-9]{1,6})?$'; now_s=$(date +%s); unreadable=0
-    RATE=0.357; [[ $RUN_ID != art2-rtput-* ]] || RATE=0.714
+    RATE=0.357; [[ $RUN_ID != art2-rtput-* && $RUN_ID != art2-rorder-* ]] || RATE=0.714
     [[ $HOURLY_USD =~ $num ]] && awk -v r="$HOURLY_USD" -v m=$RATE 'BEGIN{exit !(r>=m)}' || HOURLY_USD=$RATE
     if [[ $BUDGET_USD =~ $num ]]; then awk -v b="$BUDGET_USD" 'BEGIN{exit !(b<=50)}' || BUDGET_USD=50; else BUDGET_USD=0; fi
     [[ $START =~ ^[0-9]{1,12}$ ]] && [ "$((10#$START))" -le "$now_s" ] || unreadable=1

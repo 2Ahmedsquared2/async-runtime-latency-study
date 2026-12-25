@@ -18,6 +18,7 @@ case $ROUND in
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
   rt2) case ${RT2_STAGE:-} in latency|t2o) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
+  order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
@@ -136,8 +137,8 @@ if [ ! -f "$MARK" ]; then
   git checkout "$GIT_SHA"
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
-  # tput and rt2: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
-  if [ "$ROUND" = tput ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
+  # tput, rt2 and order: one build for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
+  if [ "$ROUND" = tput ] || [ "$ROUND" = order ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
     cargo build --release --locked --features mimalloc --target-dir target/mm-build
@@ -187,6 +188,9 @@ if [ ! -f "$MARK" ]; then
   if [ "$ROUND" = next ]; then run_passes; PHASE_KEY=phase1; exit 0; fi
   if [ "$ROUND" = tput ]; then ROUND_DIR=$ROUND_DIR TRIALS_FILE=$TRIALS_FILE HOST_INDEX=$HOST_INDEX TPUT_STAGE=${TPUT_STAGE:-} WORKLOADS=${WORKLOADS:-} \
     RUNS=${RUNS:-} SEED=${SEED:-1} scripts/round2_tput_run.sh || exit $?; PHASE_KEY=phase1; exit 0; fi
+  # The trials name their own CPUs. The longer runs give more than 900 orders where the groups are further apart.
+  if [ "$ROUND" = order ]; then TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_order_burst_32=20 MEASURE_S_order_burst_64=30 LABEL=aws VERSION=$ROUND_DIR \
+    REPS=${RUNS:-20} scripts/knob_sweep.sh || exit $?; PHASE_KEY=phase1; exit 0; fi
   TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
   if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
