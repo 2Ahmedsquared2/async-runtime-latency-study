@@ -26,7 +26,7 @@ use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -595,6 +595,13 @@ impl TcpListener {
     }
 }
 
+/// For socket options.
+impl AsFd for TcpListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
 /// Async TCP stream. It belongs to the runtime that opened it.
 /// One task at a time may wait to read, and one to write: of two that wait for the same, only the last is woken.
 pub struct TcpStream {
@@ -764,6 +771,13 @@ impl TcpStream {
             }
         }
         Ok(())
+    }
+}
+
+/// For socket options, such as keepalive and buffer sizes.
+impl AsFd for TcpStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
     }
 }
 
