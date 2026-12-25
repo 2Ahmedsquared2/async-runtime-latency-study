@@ -1,0 +1,27 @@
+# The tests that read public prices over the network, through ordinary libraries on the runtime.
+# Nightly and by hand only: a venue that is down must never block a pull request.
+# No key, no account, no order: public market data. Same rules as rt2.yml.
+name: rt2-live
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rt2-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: "live: public prices through the libraries"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/piece.sh live

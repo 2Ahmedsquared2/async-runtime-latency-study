@@ -18,7 +18,7 @@ case $ROUND in
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
   rt2) case ${RT2_STAGE:-} in latency|t2o|main) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 # A24, two commits on one host: the runners check every binary against this list, in both boots.
@@ -140,6 +140,7 @@ if [ ! -f "$MARK" ]; then
   [ "$head" = "$GIT_SHA" ]
   # tput and rt2: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
   if [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
+  elif [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
   elif [ "$ROUND" = tput ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked

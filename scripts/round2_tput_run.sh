@@ -5,12 +5,13 @@
 # Time of a run at most: mst 2 s of probe, 12 steps of 3.5 s, and 2 s of drain on the 8 of them that can fail = 60 s, limit 90 s;
 # full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s. TPUT_STAGE=nagle (A20) is full with one more point, the burst at
 # the second ladder rate = 132 s. TPUT_STAGE=rounds (A23) is mst, as t0; rt2 (A22) is full, as t1.
+# TPUT_STAGE=floor is mst, and then scripts/floor_run.sh takes the profiles.
 # TPUT_STAGE=main (A24) is full too, with two commits of rt2: it needs BINARIES, the list that scripts/before_after_build.sh writes. Each line of
 # the host file then also has rep, commit and bin_sha256, and a binary that is not on the list ends the host with exit 5 before the run.
 set -euo pipefail
 ladder=""; rates=""; burst=""
-case ${TPUT_STAGE:-} in t0|cal|rounds) mode=mst lim=90 ;; t1|nagle|rt2|main) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2 or main" >&2; exit 64 ;; esac
-case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|main:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+case ${TPUT_STAGE:-} in t0|cal|rounds|floor) mode=mst lim=90 ;; t1|nagle|rt2|main) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor or main" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|floor:echo64r|main:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
 [ "$TPUT_STAGE" != main ] || [ -n "${BINARIES:-}" ] || { echo "round2: TPUT_STAGE=main needs BINARIES, the list of the two binaries" >&2; exit 64; }
 eval "$(scripts/round2_pick_cpus.sh)"
 gen=""
@@ -65,6 +66,7 @@ print(s)' "$d/rep$r.json" "${made[@]}" >> "$host" 2>/dev/null; then rc=1 why=" (
   [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$d" "$r" < /dev/null || echo "trial hook failed for $d rep$r" >&2
 done < "$order"
 [ -s "$host" ] || { echo "round2: every run failed, see $out/status.txt" >&2; exit 1; }
+[ "$TPUT_STAGE" != floor ] || { GEN_CPUS=$gen scripts/floor_run.sh profile "$host" "$out/floor"; exit; }
 [ "$TPUT_STAGE" = cal ] || exit 0
 # cal only, after the measuring: this builds the binary again without mini-knob. The outcome is for the reader and does not change the status of
 # the host. No --foreground: at the limit the test processes must stop too, not only cargo.

@@ -536,6 +536,8 @@ fn refuse_unknown_env() {
         "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL", "ARL_T2O_CPU"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
+        #[cfg(feature = "floor")]
+        if matches!(k.as_ref(), "ARL_TPUT_RATE" | "ARL_TPUT_SECS") { continue; }
         if k.starts_with("ARL_") && !KNOWN.contains(&k.as_ref()) { eprintln!("unsupported environment variable {k}"); std::process::exit(2); }
     }
 }

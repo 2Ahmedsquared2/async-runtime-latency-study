@@ -104,6 +104,19 @@ run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS="echo64r echo4kr"
 t "plan rounds: both workloads in one launch are refused" refused
 run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS=echo64r BUDGET_USD=10.01
 t "plan rounds: more than 10 dollars are refused" eval 'refused && grep -q "above the registered 10" "$Q/err"'
+# ---- floor (docs/floor-profile.md): 10 trials x 20 runs x 40 s + 4800 s of counts and profiles = 12800 s; 2 hosts x 3.556 h x $0.714 = $5.08; 8*54/(0.714*2) = 302 min ----
+cp "$Q/no-ladder" "$R/configs/throughput/ladder"
+rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+t "plan floor: 10 trials, 20 runs, 80 minutes of counts and profiles, 2 hosts, \$8, no deviation, no ladder, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+  grep -q "^PLAN run_id=art2-rtput-.* type=c7i.4xlarge hosts=2 .* cap=\$8 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/floor.trials trials=10 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=12800 est_cost_usd=5.08 .* max_run_min=302\$" "$Q/out"'
+cp "$Q/ladder" "$R/configs/throughput/ladder"
+for wl in echo4kr "echo64r echo4kr"; do
+  run plan ROUND=tput TPUT_STAGE=floor WORKLOADS="$wl"
+  t "plan floor: '$wl' is refused" eval 'refused && grep -q "is not echo64r, the one workload of floor" "$Q/err"'
+done
+run plan ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r BUDGET_USD=8.01
+t "plan floor: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
 grep -Ev '^(#|$)' configs/throughput/rounds.trials > "$Q/rounds" || true
 # trial, runtime, settings; the names are also those of the pairs in scripts/tput_verdict.py
 cat > "$Q/want" <<'N'
@@ -233,6 +246,8 @@ t "t1.trials: smol-final is pin_core 3 and nodelay off, as the comparison final"
 t "one binary for every trial" eval '
   [ "$(awk -F"|" '\''$1=="" || /^#/ {next} {print $2}'\'' configs/throughput/t0.trials | sort -u)" = "target/release/async-runtime-latency" ] &&
   [ "$(awk -F"|" '\''$1=="" || /^#/ {next} {print $2}'\'' configs/throughput/t1.trials | sort -u)" = "target/release/async-runtime-latency" ]'
+t "host floor: the scripts that are called by their path can be run" eval '[ -x scripts/floor_run.sh ] && [ -x scripts/perf_profile.sh ]'
+t "host floor: it builds with its own script" grep -q '= tput:floor \]; then scripts/floor_run.sh build$' scripts/round2_user_data.sh
 t "host table: ROUND=tput is wired like cmp" grep -q 'tput)' scripts/round2_user_data.sh
 t "host: mini-knob feature, server CPU 3, pick_cpus, ARL_TPUT_MODE, ladder" eval '
   grep -q "mini-knob" scripts/round2_user_data.sh && grep -q "scripts/round2_tput_run.sh" scripts/round2_user_data.sh &&
@@ -290,6 +305,16 @@ for c in t0:90 t1:180 nagle:180 rounds:90; do
   t "host ${c%:*}: mode, ladder and common burst are '$want'" eval '[ "$(sort -u "$H/stage")" = "$want" ]'
   t "host ${c%:*}: a record goes into the host file as the binary printed it (only the stage main adds the commit)" eval '[ "$(sort -u "$J")" = "{\"x\":1}" ]'
 done
+# floor: the runs of t0, and then its own script gets the host file, a folder beside it and the generator's CPUs
+cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/floor.trials"
+floor_says() { printf '#!/bin/sh\necho "$* gen=$GEN_CPUS after $(wc -l < "$2" | tr -d " ") runs" > floor-said\nexit %s\n' "$1" > "$H/scripts/floor_run.sh"; chmod +x "$H/scripts/floor_run.sh"; rm -f "$H/floor-said"; }
+floor_says 0; host t0 "" ""
+t "host t0: no profiles" eval '[ $rc = 0 ] && [ ! -e "$H/floor-said" ]'
+floor_says 0; host floor "" ""
+t "host floor: the search only, 90 s a run, then the profiles" eval '[ $rc = 0 ] && [ "$(sort -u "$H/stage")" = "mst none none" ] && [ "$(grep -c "^--foreground -k 5 90 " "$H/limits")" = 3 ] &&
+  [ "$(cat "$H/floor-said")" = "profile results/throughput/host-0.jsonl results/throughput/floor gen=1,2,4,5,6,7 after 3 runs" ]'
+floor_says 7; host floor "" ""
+t "host floor: profiles that fail give the host their status, and the runs stay" eval '[ $rc = 7 ] && [ "$(wc -l < "$J")" -eq 3 ]'
 cp "$H/configs/throughput/t0.trials" "$Q/t0.keep"
 printf 'a|fake|tokio|bad-name=1\nc|fake|null|\n' > "$H/configs/throughput/t0.trials"; host t0 "" ""
 t "host: a run whose settings cannot be exported does not start and is a failed run" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "FAILED a/echo64r/rep1" ] && [ "$(wc -l < "$J")" -eq 1 ] && [ "$(wc -l < "$H/limits")" -eq 1 ]'
@@ -378,6 +403,15 @@ sed -i.bak 's/^## Amendment A23:/## A23:/' "$R/docs/round3-registration.md"; rm 
 nag TPUT_STAGE=rounds
 t "launch rounds: refused while the page has no A23" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A23" "$Q/err"'
 cp docs/round3-registration.md "$R/docs/"; g commit -qam "A23"; g push -q origin HEAD:refs/heads/main
+# floor is on no registration page, but every file that measures must be the one of the launched commit
+nag TPUT_STAGE=floor WORKLOADS=echo64r
+t "launch floor: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
+  [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS\"")" = "floor echo64r 20" ]'
+for f in floor_run.sh perf_profile.sh perf_table.py floor_table.py; do
+  echo "# changed" >> "$R/scripts/$f"; nag TPUT_STAGE=floor WORKLOADS=echo64r
+  t "launch floor: refused when scripts/$f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "scripts/$f is not the one in" "$Q/err"'
+  g checkout -q -- "scripts/$f"
+done
 seed() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\${SEED:-none}\""; }
 for c in :1/2 40:40/41; do
   rm -f "$Q"/ud-*; rc=0
@@ -395,7 +429,7 @@ t "launch cal: one host, which gets the stage and both workloads" eval '[ $rc = 
 # the ROUND table of the user data, as the host reads it
 table() { bash -c "ROUND=tput TPUT_STAGE=$1; $(sed -n '/^case $ROUND in/,/^esac/p' scripts/round2_user_data.sh)"'; echo "$ROUND_DIR $TRIALS_FILE"'; }
 t "host table: cal reads t0.trials, t0 and t1 their own" eval '[ "$(table cal)" = "throughput configs/throughput/t0.trials" ] &&
-  [ "$(table t0)" = "throughput configs/throughput/t0.trials" ] && [ "$(table t1)" = "throughput configs/throughput/t1.trials" ] && [ "$(table t2)" = "unknown " ]'
+  [ "$(table floor)" = "throughput configs/throughput/floor.trials" ] && [ "$(table t0)" = "throughput configs/throughput/t0.trials" ] && [ "$(table t1)" = "throughput configs/throughput/t1.trials" ] && [ "$(table t2)" = "unknown " ]'
 t "host table: main reads main.trials" eval '[ "$(table main)" = "throughput configs/throughput/main.trials" ]'
 
 # ---- status: an unreadable rate counts as the registered one of the type that was launched, 0.714 ----
