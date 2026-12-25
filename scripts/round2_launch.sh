@@ -59,13 +59,14 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
   case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;;
     main) n=12 b=6.25 w="spawn wake timer1ms echo64 t2o-steady t2o-burst" ;;   # A24
     *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o or main" >&2; exit 1 ;; esac
+  [ "$RT2_STAGE" != main ] || registered RUST_VERSION 1.88.0
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
   registered MEASURE_S_timer1ms 30; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
   n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; cal) n=1 h=1 b=0.55 ;; esac
-  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.75; }   # A24
+  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.75; registered RUST_VERSION 1.88.0; }   # A24
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -319,11 +320,15 @@ tput_registered() { local f line page=docs/round3-registration.md
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
   done <<<"$DEVIATIONS"; }
-# A24, before the first aws call: the scripts that only the stage main uses are the ones of GIT_SHA too, for ROUND=rt2 and for ROUND=tput.
-pair_registered() { local f
-  for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py; do
+# A24, before the first aws call: the scripts that only the stage main uses, and what its scorer imports, are the ones of GIT_SHA too, for ROUND=rt2
+# and for ROUND=tput. The two commits are the ones in the table of A24 (rt2_registered and tput_registered compare the page with GIT_SHA).
+pair_registered() { local f named page=docs/round3-registration.md
+  for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
-  done; }
+  done
+  grep -q "^## Amendment A24:" $page || { echo "REFUSED: $page has no Amendment A24, which the stage main needs" >&2; exit 1; }
+  named=$(awk -F'|' '/^## /{on=/^## Amendment A24:/} on && ($2==" `before` " || $2==" `after` ") {gsub(/[ `]/, "", $3); print $3}' $page)
+  [ "$named" = "$BEFORE"$'\n'"$AFTER" ] || { echo "REFUSED: $BEFORE (before) and $AFTER (after) are not the two that Amendment A24 of $page names" >&2; exit 1; }; }
 # ROUND=rt2 (A22, and A24 for the stage main). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
 rt2_ready() { local b=16.90; case $RT2_STAGE in t2o) b=8 ;; main) b=6.25 ;; esac
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }

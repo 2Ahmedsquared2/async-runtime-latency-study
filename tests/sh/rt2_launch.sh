@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
-  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
+  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE RUST_VERSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null AWS_ENV_FILE=/dev/null
 export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 Q=$(mktemp -d "${TMPDIR:-/tmp}/rt2-launch.XXXXXX"); trap 'rm -rf "${Q:?}"' EXIT
@@ -65,6 +65,8 @@ t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$3.75, no deviation or w
 t "plan throughput main: 25 minutes are left for the two builds" eval '[ $(( 6880 + 25 * 60 )) -lt $(( 141 * 60 )) ]'
 t "plan throughput main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
 run plan ROUND=rt2 RT2_STAGE=t2o; t "plan t2o: no pair of commits in another stage" eval '[ $rc = 0 ] && ! grep -q "^PAIR" "$Q/out"'
+run plan ROUND=rt2 RT2_STAGE=main RUST_VERSION=1.80.0; t "plan main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r RUST_VERSION=1.80.0; t "plan throughput main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
 run plan ROUND=rt2 RT2_STAGE=main HOSTS=4; t "plan main: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=main BUDGET_USD=6.26; t "plan main: more than 6.25 dollars are refused" eval 'refused && grep -q "above the registered 6.25" "$Q/err"'
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r HOSTS=3; t "plan throughput main: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
@@ -218,7 +220,9 @@ launch ROUND=rt2 RT2_STAGE=t2o; t "launch t2o: with the files of the commit agai
 
 # ---- launch of the stage main: the pair is read from the build script, which here names two commits of the made-up origin ----
 [ -f "$R/scripts/rt2_before_after.py" ] || echo "# stand-in for the scorer" > "$R/scripts/rt2_before_after.py"
-pair() { sed -i.bak "s/^before=.*/before=$1/; s/^after=.*/after=$2/" "$R/scripts/before_after_build.sh"; rm "$R/scripts/before_after_build.sh.bak"; }
+build() { sed -i.bak "s/^before=.*/before=$1/; s/^after=.*/after=$2/" "$R/scripts/before_after_build.sh"; rm "$R/scripts/before_after_build.sh.bak"; }
+page() { sed "s/^| .before. | .[0-9a-f]*. |/| \`before\` | \`$1\` |/; s/^| .after. | .[0-9a-f]*. |/| \`after\` | \`$2\` |/" docs/round3-registration.md > "$R/docs/round3-registration.md"; }
+pair() { build "$1" "$2"; page "$1" "$2"; }   # the build script and the table of A24 name the same two
 main1() { launch ROUND=rt2 RT2_STAGE=main "$@"; }
 main2() { launch ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r "$@"; }
 both_no() { main1; no_host "$1" || return 1; main2; no_host "$1"; }
@@ -238,8 +242,14 @@ main1 MAX_RUN_MIN=316; t "launch main: a deadline above the budget's starts no h
 main2 MAX_RUN_MIN=142; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 142"
 sed -i.bak 's/^## Amendment A24:/## A24:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A24"
 t "launch main: refused while the page has no A24" both_no "Amendment A24"
-cp docs/round3-registration.md "$R/docs/"; save "A24"
-for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py; do
+pair "$OLD" "$NEW"; save "A24"
+for c in "$NEW $NEW" "$OLD $OLD" "$NEW $OLD"; do page $c; save "a page with $c"; t "launch main: refused when A24 names other commits than the build script" both_no "are not the two that Amendment A24"; done
+page "$NEW" "$OLD"; awk -v b="| \`before\` | \`$OLD\` |" -v a="| \`after\` | \`$NEW\` |" '/^## Amendment A24:/ {print b; print a} {print}' "$R/docs/round3-registration.md" > "$Q/page"; cp "$Q/page" "$R/docs/round3-registration.md"; save "the right rows above A24"
+t "launch main: rows outside A24 do not count" both_no "are not the two that Amendment A24"
+pair "$OLD" "$NEW"; save "A24 again"
+main1 RUST_VERSION=1.80.0; t "launch main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)"
+main2 RUST_VERSION=1.80.0; t "launch throughput main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)"
+for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do   # the last two are imported by the scorer
   echo "# changed and not committed" >> "$R/$f"
   t "launch main: refused with a $f that is not the one in the commit" both_no "REFUSED: $f is not the one in "
   g checkout -q -- "$f"
