@@ -260,11 +260,20 @@ unbuilt() { local a=release b=release-mimalloc; ! pair_stage || { a=release-befo
   awk -F'|' -v round="$ROUND" -v a="target/$a/async-runtime-latency" -v b="target/$b/async-runtime-latency" '$1=="" || /^#/ {next} round=="order" && $2=="target/release/order_burst" {next}
   $2!=a && $2!=b {
   print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$1" >&2; }
-# $1 workloads, $2 trials file -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
+# $1 workloads, $2 trials file or pipe -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only; a "# only:" line: that workload alone, and a line that
+# is nearly one is refused with status 2) and the same defaults as it and round2_user_data.sh. Added up at the end, because such a line may stand after its trial.
 estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
-  -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'BEGIN{c=split(wls,wl," ")} $1=="" || /^#/ {next} {n++
-  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"?5:m)}   # order-*: as in order_run.sh
-  END{printf "%d %d\n",n,s*k}' "$2"; }
+  -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'function no(line, why) {print "REFUSED: " line ": " why > "/dev/stderr"; bad=1}
+  BEGIN{c=split(wls,wl," "); for(i=1;i<=c;i++) known[wl[i]]=1}
+  tolower($0) ~ /^#+[ \t]*only([^a-z]|$)/ {if($0 ~ /^# only: [^| \t]+[|][^| \t]+$/) scope[++o]=$0; else no($0, "not of the form \"# only: trial|workload\""); next}
+  $1=="" || /^#/ {next} {n++; name[n]=$1; rt[n]=$3; here[$1]=1}
+  END{for(j=1;j<=o;j++) {split(substr(scope[j],9),p,"|")
+      if(!(p[1] in here)) no(scope[j], p[1] " is not a trial of this file"); else if(p[1] in only) no(scope[j], p[1] " has such a line already")
+      else if(!(p[2] in known)) no(scope[j], p[2] " is not one of the workloads of this run"); else only[p[1]]=p[2]}
+    if(bad) exit 2
+    for(j=1;j<=n;j++) for(i=1;i<=c;i++) if((rt[j]!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") && (!(name[j] in only) || only[name[j]]==wl[i]))
+      s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"?5:m)   # order-*: as in order_run.sh
+    printf "%d %d\n",n,s*k}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
 #   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
 #   its first character is #, so a line that starts with white space is refused; label aws-[a-z0-9-]+; trials file configs/screening-next/[a-z0-9-]+.trials; WORKLOADS words of
