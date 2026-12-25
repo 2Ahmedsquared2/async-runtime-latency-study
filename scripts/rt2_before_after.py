@@ -15,7 +15,7 @@ where there is one, and every host on the same side. "faster" is the same the ot
 "could see": the smallest slowdown that this rule finds four times in five, from the spread of this run; never under 2%.
 "left open": the largest slowdown that the corrected interval does not exclude.
 
-The last line is NO SLOWDOWN, SLOWDOWN <cells> or NO RESULT <why>. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call.
+The last line is NO SLOWDOWN, SLOWDOWN <cells> or NO RESULT <why>. Where it says "no slowdown" it names the cells that were too noisy to judge. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call.
 --rehearsal takes any number of hosts and repeats and any measuring time, and "-" for a stage that was not run. It is never a result."""
 import argparse, collections, csv, functools, gzip, io, json, math, os, re, statistics, sys, tarfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -386,9 +386,14 @@ def table(stage, cells, scored):
     return out
 
 
-def summary(scored):
+def not_judged(noisy):
+    """What has to stand beside every "no slowdown": the cells it does not speak of."""
+    return f"; not judged, too noisy: {', '.join(noisy)}" if noisy else ""
+
+
+def summary(scored, noisy):
     """Per test, the sentence that may be published: no slowdown larger than X was found."""
-    print("\n## What the run could see\n\nThe worst scored cell of each test. A slowdown under \"could see\" may be there and not be found. One above \"left open\" is outside the corrected 95% interval.\n")
+    print("\n## What the run could see\n\nThe worst scored cell of each test. A slowdown under \"could see\" may be there and not be found. One above \"left open\" is outside the corrected 95% interval" + (not_judged(noisy) or ".") + "\n")
     print("| test | figure | cells | could see | left open |\n|---|---|---|---|---|")
     groups = collections.defaultdict(list)
     for c, j in scored:
@@ -399,7 +404,7 @@ def summary(scored):
     return [x for xs in groups.values() for x in xs]
 
 
-def last_line(scored, seen):
+def last_line(scored, seen, noisy):
     """(the last line, the exit code)"""
     by = collections.defaultdict(list)
     for c, j in scored:
@@ -413,9 +418,9 @@ def last_line(scored, seen):
         rest = f"; no result for {names('no result')}" if by["no result"] else ""
         return f"SLOWDOWN {what}: {'over the limit, nothing is published' if stop else 'published as a cost of the fixes'}{rest}", 0
     if by["no result"]:
-        return f"NO RESULT for {len(by['no result'])} of {len(scored)} scored cells: {names('no result')}; no slowdown in the other {len(scored) - len(by['no result'])}", 1
+        return f"NO RESULT for {len(by['no result'])} of {len(scored)} scored cells: {names('no result')}; no slowdown in the other {len(scored) - len(by['no result'])}{not_judged(noisy)}", 1
     see, left = zip(*seen)
-    return (f"NO SLOWDOWN in {len(scored)} scored cells. By cell it could see {min(see):.1%} to {max(see):.1%}, and slowdowns up to {max(left):.1%} are left open", 0)
+    return (f"NO SLOWDOWN in {len(scored)} scored cells. By cell it could see {min(see):.1%} to {max(see):.1%}, and slowdowns up to {max(left):.1%} are left open{not_judged(noisy)}", 0)
 
 
 def main(argv=None):
@@ -439,11 +444,12 @@ def main(argv=None):
         return 1
     if a.rehearsal:
         print("\nREHEARSAL: the number of hosts and repeats and the measuring time were not checked. This is not a result.")
-    scored = []
+    scored, noisy = [], []
     for stage, hosts in data:
         cells = (latency_cells if stage is LATENCY else tput_cells)(hosts)
         scored += table(stage, cells, sum(not c.unscored for c in cells))
-    line, code = last_line(scored, summary(scored))
+        noisy += [c.name for c in cells if c.unscored in NOISY.values()]
+    line, code = last_line(scored, summary(scored, noisy), noisy)
     print(f"\nNO RESULT: rehearsal; with registered data the last line would be: {line}" if a.rehearsal else f"\n{line}")
     return 1 if a.rehearsal else code
 

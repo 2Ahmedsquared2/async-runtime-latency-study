@@ -314,6 +314,28 @@ def test_a_noisy_twin_of_a_cell_without_a_verdict_does_not_take_the_result_away(
     assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
 
 
+NOT_JUDGED = ("not judged, too noisy: aws-unpinned/wake/p50/direct, aws-unpinned/wake/p50/epoll, aws-unpinned/wake/p99/direct, "
+              "aws-unpinned/wake/p99/epoll, aws-unpinned/t2o-steady/p99/park")
+
+
+def test_no_slowdown_is_never_said_without_the_cells_that_were_not_judged(score):
+    code, out, last = score()
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells") and last.endswith("; " + NOT_JUDGED), last
+    # the table with the sentence for each test has no row for spinning wake, so it says why
+    assert NOT_JUDGED in out.split("## What the run could see")[1].split("\n| test |")[0]
+    # "no slowdown in the other 84" is the same claim
+    code, _, last = score(latency(effect={("after-direct-aa", ("aws-pinned", "echo64", "p50")): 0.93}))
+    assert code == 1 and last.endswith("no slowdown in the other 84; " + NOT_JUDGED), last
+
+
+def test_a_rehearsal_names_the_cells_that_were_not_judged_only_with_the_stage_that_has_them(score):
+    _, _, last = score(None, None, "--rehearsal")
+    assert "NO SLOWDOWN" in last and last.endswith(NOT_JUDGED), last
+    import rt2_before_after as S
+    line, _ = S.last_line([(None, {"verdict": "no change"})], [(0.02, 0.02)], [])
+    assert line.startswith("NO SLOWDOWN in 1 ") and "not judged" not in line, line
+
+
 def test_late_ticks_leave_the_trials_cells_without_a_result(score):
     r = latency()
     for h in r.hosts[:1]:

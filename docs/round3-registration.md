@@ -1255,7 +1255,7 @@ The author has not reviewed this amendment yet.
 
 | result | what follows |
 |---|---|
-| no slowdown in any scored cell | the new version may be published with its own figures and the sentence "no slowdown larger than X was found", X for each test from this run, beside the three costs of point 7 |
+| no slowdown in any scored cell | the new version may be published with its own figures and the sentence "no slowdown larger than X was found", X for each test from this run, beside the three costs of point 7. The same place says that spinning `wake` in the ordinary pass (p50 and p99, `direct` and `epoll`) and the p99 of `t2o-steady` with parking there were not judged |
 | a slowdown up to 5%, and in a p99 up to 10% | it is published as a cost of the fixes |
 | a slowdown above 5% in a p50 or in the peak, or above 10% in a p99 | nothing of the new version is published. The cause is looked for and fixed, and this round is run again |
 | faster | reported as a difference and not as a speed-up, because none was planned |
