@@ -297,8 +297,8 @@ if libc.syscall(425, 1, ctypes.create_string_buffer(120)) < 0:  # io_uring_setup
     die "this host has no io_uring ($err)"
   fi
   # not `tests`: without the feature the test files of rt2 are empty targets, so "running 0 tests" is right here.
-  # 383 on 2026-12-25 (371 and the 12 of many_timers); fewer than 377 means that a part of the suite no longer runs. Raise it as the suite grows.
-  suite 377 cargo test --release --locked --no-fail-fast -- "${skips[@]}"
+  # 392 on 2026-12-25, of them 12 unit tests of many_timers and 8 in its test file; fewer than 381 means that a part of the suite no longer runs. Raise it as the suite grows.
+  suite 381 cargo test --release --locked --no-fail-fast -- "${skips[@]}"
 }
 
 piece_timing() {

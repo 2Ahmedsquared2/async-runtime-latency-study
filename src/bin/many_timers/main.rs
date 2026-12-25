@@ -10,7 +10,7 @@
 //! Three parts, one after the other. Flood: 64 messages at a time, blocks with and without a timeout in turn; the difference is the cost of
 //! a timeout that is cancelled and set again. Paced: 32 messages every millisecond over TCP, for the delay. Silence: every timeout must
 //! fire, on time. A run that breaks a check ends with exit code 1, and its record says why in `failed`. One that hangs and cannot be
-//! stopped ends with exit code 4 and leaves no record.
+//! stopped ends with exit code 4 and leaves no record. A record that <out.json> already holds is deleted before anything else.
 //!
 //! A binary of its own, so that the study's program does not change by it.
 mod program;
@@ -28,6 +28,16 @@ use serde_json::{json, Map, Value};
 fn refuse(e: &str) -> ! {
     eprintln!("refused: {e}");
     std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 })
+}
+
+/// Delete the record of an earlier run. A run that is refused, hangs or is killed writes none, and the old one would count as its record.
+/// Only a plain file is deleted: /dev/null and a pipe hold nothing. A link stays, and one to a file is refused, because that file would stay too.
+fn clear(out: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(out) {
+        Ok(m) if m.is_file() => std::fs::remove_file(out).map_err(|e| format!("{out}: {e}")),
+        Ok(m) if m.is_symlink() && std::fs::metadata(out).is_ok_and(|to| to.is_file()) => Err(format!("{out} is a link to a file")),
+        _ => Ok(()),
+    }
 }
 
 /// Neither the warm-up nor the measured part may be longer than this, in seconds.
@@ -134,6 +144,7 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let [rt, wl, warm, measure, out] = &a[..] else { refuse("usage: many_timers <runtime> <workload> <warmup_s> <measure_s> <out.json>") };
+    clear(out).unwrap_or_else(|e| refuse(&e));
     let (record, failed) = run(rt, wl, seconds(warm), seconds(measure)).unwrap_or_else(|e| refuse(&e));
     if let Err(e) = std::fs::write(out, record.to_string()) {
         refuse(&format!("{out}: {e}"));

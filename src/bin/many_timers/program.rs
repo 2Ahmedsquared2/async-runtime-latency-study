@@ -495,7 +495,8 @@ impl Driver {
             }
             let now = Instant::now();
             if s.stop && now >= s.stop_at + end {
-                eprintln!("many-timers: the run hangs and could not be stopped: no record");
+                // Not eprintln: that panics when nobody reads stderr any more, and then nothing would end the process.
+                let _ = writeln!(std::io::stderr(), "many-timers: the run hangs and could not be stopped: no record");
                 std::process::exit(HUNG);
             }
             if !s.stop && now >= s.stop_at {
@@ -601,12 +602,14 @@ const FILL: [u8; MSG - 24] = [0xa5; MSG - 24];
 
 /// The sending thread: one write of 32 messages every millisecond, bursts for connections with and without a timeout in turn.
 fn send(l: &TcpListener, mut pick: Pick, epoch: Instant, bursts: u64, cpu: Option<usize>) -> Result<Histogram<u64>, String> {
+    // Before anything else that can fail. When a listener closes while the runtime connects to it, Linux can leave the runtime with an open
+    // connection that has no other end: its read never returns, and the run hangs instead of saying why the sender failed.
+    let (mut s, _) = l.accept().map_err(|e| e.to_string())?;
     if let Some(id) = cpu {
         if !core_affinity::set_for_current(core_affinity::CoreId { id }) {
             return Err(format!("could not run on CPU {id}"));
         }
     }
-    let (mut s, _) = l.accept().map_err(|e| e.to_string())?;
     s.set_nodelay(true).map_err(|e| e.to_string())?;
     let mut late = hist();
     let first = Instant::now() + Duration::from_millis(5);

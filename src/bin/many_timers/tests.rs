@@ -98,7 +98,8 @@ fn a_flood_that_hangs_is_stopped_and_says_so() {
     assert!(start.elapsed() < Duration::from_secs(20), "it took {:?}", start.elapsed());
 }
 
-/// The first read never ends. That process cannot go on, so it is another one: this test again, with a variable set.
+/// The first read never ends. That process cannot go on, so it is another one: this test again, with a variable set. It must also end when
+/// nobody reads what it says: a write to a closed stderr fails.
 #[test]
 fn a_paced_part_that_hangs_ends_the_process() {
     const CHILD: &str = "MANY_TIMERS_TEST_HANGS";
@@ -113,21 +114,26 @@ fn a_paced_part_that_hangs_ends_the_process() {
         );
         return;
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["tests::a_paced_part_that_hangs_ends_the_process", "--exact", "--nocapture"])
-        .envs([(CHILD, "1")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
-    while child.try_wait().unwrap().is_none() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["tests::a_paced_part_that_hangs_ends_the_process", "--exact", "--nocapture"])
+            .envs([(CHILD, "1")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if closed {
+            drop(child.stderr.take());
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.code() == Some(HUNG) && (closed || err.contains("the run hangs")), "stderr closed: {closed}, {:?}: {err}", o.status);
     }
-    let _ = child.kill();
-    let o = child.wait_with_output().unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(o.status.code() == Some(HUNG) && err.contains("the run hangs"), "{:?}: {err}", o.status);
 }
 
 /// CPU 1023 fits in the set of CPUs, and no machine that runs this has it.
