@@ -84,7 +84,8 @@ rt2-io = ["rt2", "dep:futures-io"]
 rt2-hyper = ["rt2-io", "dep:hyper"]
 rt2-dns = ["rt2"]
 rt2-full = ["rt2-hyper", "rt2-dns"]
-# To look at the server core of the throughput harness (docs/floor-profile.md): two echo servers with no runtime, and a mode
-# with one fixed rate. `floor-count` also counts the server's kernel calls, which costs time.
+# To look at the server core of the throughput harness (docs/floor-profile.md): two echo servers with no runtime,
+# servers with a buffer for each runtime (`<runtime>-buffered` and `tokio-joined`), and a mode with one fixed rate.
+# `floor-count` also counts the server's kernel calls, which costs time.
 floor = []
 floor-count = ["floor", "rt2"]
