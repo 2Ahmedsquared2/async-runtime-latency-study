@@ -281,10 +281,34 @@ def test_an_interval_that_holds_one_is_open(tmp_path):
 
 
 @pytest.mark.parametrize("what, gain", [("padding", "ring4"), ("lifetime", "fanin")])
-@pytest.mark.parametrize("worse", ["ring4", "pairs2", "fanin"])
-def test_a_slower_cell_is_never_kept(tmp_path, what, gain, worse):
-    text = all_say(compare(tmp_path, what, {("rt2", gain): 200, ("rt2", worse, "burst"): 290}), "OPEN")
-    assert f"slower: {worse}-burst 0.97x" in text
+@pytest.mark.parametrize("cell", [("ring4", "burst"), ("pairs2", "idle"), ("pairs2", "peak"), ("fanin", "expected")])
+def test_a_cell_worse_by_five_percent_is_never_kept(tmp_path, what, gain, cell):
+    text = all_say(compare(tmp_path, what, {("rt2", gain): 200, ("rt2", *cell): 300}), "OPEN")
+    assert f"; worse: {'-'.join(cell)} 0.93x" in text and "cost:" not in text
+
+
+@pytest.mark.parametrize("cell", [("ring4", "burst"), ("pairs2", "peak"), ("fanin", "idle")])
+def test_a_cell_worse_by_less_is_a_cost_and_blocks_nothing(tmp_path, cell):
+    text = all_say(compare(tmp_path, "padding", {("rt2", "ring4"): 200, ("rt2", *cell): 290}), "KEPT")
+    assert f"; cost: {'-'.join(cell)} 0.97x" in text and "worse:" not in text
+
+
+def test_worse_begins_at_five_percent(tmp_path):
+    """Five percent more time for a hop than in the base."""
+    at = lambda x: {("rt2", "ring4"): 200, ("rt2", "fanin", "idle"): 280 * x}
+    assert "worse: fanin-idle 0.95x" in all_say(compare(tmp_path / "a", "padding", at(1.0501), spread=0), "OPEN")
+    assert "cost: fanin-idle 0.95x" in all_say(compare(tmp_path / "b", "padding", at(1.0499), spread=0), "KEPT")
+
+
+def test_worse_needs_the_whole_interval(tmp_path):
+    """7% slower at the median, in runs that lie 20% apart: neither worse nor a cost."""
+    text = all_say(compare(tmp_path, "padding", {("rt2", "ring4"): 140, ("rt2", "fanin", "idle"): 300}, spread=0.1), "KEPT")
+    assert "worse:" not in text and "cost:" not in text
+
+
+def test_worse_and_cost_are_named_apart(tmp_path):
+    text = all_say(compare(tmp_path, "padding", {("rt2", "ring4"): 200, ("rt2", "fanin", "idle"): 300, ("rt2", "fanin", "peak"): 290}), "OPEN")
+    assert "; worse: fanin-idle 0.93x" in text and "; cost: fanin-peak 0.97x" in text
 
 
 def test_a_slower_build_is_not_kept(tmp_path):

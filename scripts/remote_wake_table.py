@@ -10,7 +10,8 @@ The figure of a run is its hop p50, or at peak its hops a second; the figure of 
 Stop 1. STOP: rt2 is within 1.1x of the floor in ring4, pairs2 and fanin at every load, and its pair 0 and 1 in pairs2 within 1.1x of the same pair in pair1-busy, each with
 its whole interval. Then no change to the wake can gain 1.1x. Otherwise GO ON.
 Two builds. Padding is decided by ring4 and pairs2, a lifetime change by fanin. KEPT: one deciding cell is 1.1x faster or more with its whole interval above 1.0, and no cell of
-the three layouts is slower (whole interval below 1.0). NOT KEPT: no deciding cell reaches 1.1x. Otherwise OPEN.
+the three layouts is worse. NOT KEPT: no deciding cell reaches 1.1x. Otherwise OPEN. A cell is worse when a hop costs 1.05x or more of the base and the whole interval of
+base over candidate is below 1.0. With such an interval and less than 1.05x it is printed as a cost and blocks nothing.
 NO RESULT: a trial is missing or has under 5 runs in a cell, a run has under 10,000 hops (100 above its p99), the sender was over 10 us late (median of its p99), the runs of a
 host differ in their arguments, the floor's own pair 0 and 1 in pairs2 is not within 0.95 to 1.05 of pair1-busy, there is one host only, or the hosts disagree.
 Exit code: 0 with a decision, 1 without a result, 2 for input that is refused. A run with two of its threads on one core, or where that is not known, is refused."""
@@ -24,7 +25,7 @@ LAYOUTS, LOADS = ("ring4", "pairs2", "pair1", "pair1-busy", "fanin"), ("idle", "
 CELLS = [(a, b) for a in LAYOUTS for b in LOADS]
 WIDE = ("ring4", "pairs2", "fanin")      # four runtimes with something to do
 DECIDES = {"padding": ("ring4", "pairs2"), "lifetime": ("fanin",)}
-LIMIT, COUPLED, LEAST = 1.1, (0.95, 1.05), 10_000
+LIMIT, WORSE, COUPLED, LEAST = 1.1, 1.05, (0.95, 1.05), 10_000
 FIGURES = ("p50", "p99", "hops_per_s", "count", "wake_mean_ns", "wake_p50_ns", "wake_p99_ns", "warmup_s", "measure_s")
 median = statistics.median
 
@@ -168,8 +169,10 @@ def two_builds(host, base, candidate, what):
     deciding = [c for c in gains if c[0] in DECIDES[what]]
     reach = [c for c in deciding if gains[c][0] >= LIMIT]
     sure, slower = [c for c in reach if gains[c][1] > 1], [c for c in gains if gains[c][2] < 1]
-    say = f"base over candidate: {show(deciding)}" + (f"; slower: {show(slower)}" if slower else "")
-    return ("NOT KEPT: " if not reach else "KEPT: " if sure and not slower else "OPEN: ") + say
+    worse = [c for c in slower if gains[c][0] * WORSE <= 1]
+    cost = [c for c in slower if c not in worse]
+    say = f"base over candidate: {show(deciding)}" + (f"; worse: {show(worse)}" if worse else "") + (f"; cost: {show(cost)}" if cost else "")
+    return ("NOT KEPT: " if not reach else "KEPT: " if sure and not worse else "OPEN: ") + say
 
 
 def tables(host, cells):
