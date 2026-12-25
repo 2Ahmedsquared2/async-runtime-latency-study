@@ -107,7 +107,7 @@ A call holds the listener until it is done or dropped, also when nobody polls it
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
-A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too, and so does a `bind`, a `connect` or a host lookup that fails without a wait. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 
@@ -153,7 +153,7 @@ Three ordinary libraries were run on these sockets as published, with no change 
 
 `hyper` has read and write traits of its own. `rt2::hyper_io::HyperIo` gives them to any stream with the standard ones. A read goes to a buffer of 16 KB first and is copied from there, so the adapter has no `unsafe`. The feature `rt2-hyper` turns on `rt2-io` and `rt2`. WebSocket and TLS libraries are dev-dependencies only: a program brings its own.
 
-The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
+The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. `tests/rt2_feeds.rs` does the same for `examples/rt2_feeds`, and reads a recording of the exchange; `tests/rt2_feeds_live.rs` is its look at the real one, ignored by default. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
 
 ## Waiting, a channel, a stop signal
 

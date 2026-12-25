@@ -1,32 +1,37 @@
 //! The checks must be able to fail: each fault is made from tokio's timeout, or put into the counts by hand.
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::program::{shape, Counts, Plan, Program};
+use crate::program::{shape, Counts, Patience, Plan, Program, HUNG, PATIENCE};
 use crate::serve::{program, text};
 
 fn plan(wl: &str) -> Plan {
-    Plan { shape: shape(wl).unwrap(), warm: Duration::from_millis(50), measure: Duration::from_millis(200), sender_cpu: None }
+    Plan { shape: shape(wl).unwrap(), warm: Duration::from_millis(50), measure: Duration::from_millis(200), sender_cpu: None, patience: PATIENCE }
 }
 
-/// The program on tokio, with the given way to wait for a message no longer than the limit.
+/// The program on tokio, with the given way to wait for a message no longer than the limit. Also with another plan and another way to read.
 macro_rules! on_tokio {
-    (|$i:ident, $d:ident, $f:ident| $wait:expr) => {{
+    (|$i:ident, $d:ident, $f:ident| $wait:expr) => {
+        on_tokio!(plan("timers-100-usual"), |s, b| s.read_exact(&mut b).await.map(|_| ()).map_err(text), |$i, $d, $f| $wait)
+    };
+    ($plan:expr, |$s:ident, $b:ident| $read:expr, |$i:ident, $d:ident, $f:ident| $wait:expr) => {{
+        #[allow(unused_imports)]
         use tokio::io::AsyncReadExt;
         async_runtime_latency::placement::remember_start_cpus();
-        let p = Program::new(plan("timers-100-usual"));
+        let p = Program::new($plan);
         let all = p.all.clone();
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
             program!(
                 p,
                 |t| tokio::spawn(t),
                 tokio::net::TcpStream::connect,
-                |s, b| (s.read_exact(&mut b).await.map(|_| ()).map_err(text), b),
+                |$s, $b| ($read, $b),
                 |$i, $d, $f| $wait
             )
         });
-        let c = all.outcome().counts;
-        (c.failures().join("; "), c)
+        let o = all.outcome();
+        (o.failures().join("; "), o.counts)
     }};
 }
 
@@ -76,6 +81,64 @@ fn a_timeout_that_fires_while_messages_run_is_found() {
         tokio::time::timeout(d, f).await.ok()
     });
     assert!(why.contains("while messages ran") && c.while_running > 0, "{why:?} {c:?}");
+}
+
+const SHORT: Patience = Patience { stop: Duration::from_millis(500), end: Duration::from_millis(500) };
+
+/// Connection 3 never takes its message, so the flood waits for it forever.
+#[test]
+fn a_flood_that_hangs_is_stopped_and_says_so() {
+    let start = Instant::now();
+    let (why, c) = on_tokio!(
+        Plan { patience: Patience { end: Duration::from_secs(60), ..SHORT }, ..plan("timers-100-usual") },
+        |s, b| s.read_exact(&mut b).await.map(|_| ()).map_err(text),
+        |i, d, f| if i == 3 { std::future::pending().await } else { tokio::time::timeout(d, f).await.ok() }
+    );
+    assert!(why.contains("the messages did not end") && !c.finished && c.handled < c.sent, "{why:?} {c:?}");
+    assert!(start.elapsed() < Duration::from_secs(20), "it took {:?}", start.elapsed());
+}
+
+/// The first read never ends. That process cannot go on, so it is another one: this test again, with a variable set.
+#[test]
+fn a_paced_part_that_hangs_ends_the_process() {
+    const CHILD: &str = "MANY_TIMERS_TEST_HANGS";
+    if std::env::var_os(CHILD).is_some() {
+        let _ = on_tokio!(
+            Plan { patience: SHORT, ..plan("timers-100-usual") },
+            |s, b| {
+                std::future::pending::<()>().await;
+                s.read_exact(&mut b).await.map(|_| ()).map_err(text)
+            },
+            |_i, d, f| tokio::time::timeout(d, f).await.ok()
+        );
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["tests::a_paced_part_that_hangs_ends_the_process", "--exact", "--nocapture"])
+        .envs([(CHILD, "1")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(HUNG) && err.contains("the run hangs"), "{:?}: {err}", o.status);
+}
+
+/// CPU 1023 fits in the set of CPUs, and no machine that runs this has it.
+#[test]
+fn a_sender_that_fails_is_the_reason() {
+    let (why, _) = on_tokio!(
+        Plan { sender_cpu: Some(1023), ..plan("timers-100-usual") },
+        |s, b| s.read_exact(&mut b).await.map(|_| ()).map_err(text),
+        |_i, d, f| tokio::time::timeout(d, f).await.ok()
+    );
+    assert!(why.contains("the sender: could not run on CPU 1023"), "{why:?}");
 }
 
 /// In a run as many connections wait without a timeout as with one, so a count of the wrong ones would look right. Here the numbers differ.

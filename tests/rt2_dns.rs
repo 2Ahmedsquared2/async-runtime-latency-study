@@ -177,6 +177,112 @@ fn one_lookup_too_many_is_refused_at_once_and_abandoned_ones_count() {
     });
 }
 
+/// The modes of `rt2_net.rs`: every way a runtime reaches its sockets, each on a fresh runtime with a time limit.
+fn in_every_socket_mode<Fut: Future<Output = ()> + 'static>(f: impl Fn() -> Fut + Copy + Send + 'static) {
+    let spin = Config { idle: Idle::NeverPark, ..Config::default() };
+    let park = Config { idle: Idle::Park, ..Config::default() };
+    for (name, cfg) in [
+        ("spin, direct", Config { direct_sockets: 1024, ..spin.clone() }),
+        ("spin, epoll", Config { direct_sockets: 0, ..spin.clone() }),
+        ("spin, changes to epoll on the way", Config { direct_sockets: 2, ..spin }),
+        ("park", park.clone()),
+        ("spin, not reading ahead", Config { read_ahead: false, ..Config::default() }),
+        ("park, not reading ahead", Config { read_ahead: false, ..park }),
+        ("prewake", Config { idle: Idle::Prewake, ..Config::default() }),
+    ] {
+        println!("mode: {name}");
+        with_timeout(move || Runtime::with_config(cfg).block_on(f()));
+    }
+}
+
+/// A resolver with as many lookups under way as there may be. They end when the sender is dropped.
+fn at_the_limit() -> (Resolver, mpsc::Sender<()>) {
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let r = Resolver::with(&[], move |_, port| {
+        let _ = wait.lock().unwrap().recv();
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    })
+    .unwrap();
+    for _ in 0..Resolver::MAX_LOOKUPS {
+        // Asked once, which starts the lookup, and then given up.
+        assert!(pin!(r.resolve("slow", 1)).poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    }
+    (r, release)
+}
+
+/// Asks again and again until there is room, and counts the refusals.
+async fn retry_resolve(r: &Resolver, refused: &Cell<u64>) -> Vec<SocketAddr> {
+    loop {
+        match r.resolve("slow", 7).await {
+            Ok(found) => return found,
+            Err(e) => assert_eq!(e.kind(), ErrorKind::ResourceBusy),
+        }
+        refused.set(refused.get() + 1);
+    }
+}
+
+/// `tasks` tasks that retry at once, beside one that waits for a connection and a main future that sleeps.
+fn tasks_that_retry_resolve(tasks: usize) {
+    in_every_socket_mode(move || async move {
+        let (r, release) = at_the_limit();
+        let mut retry = Vec::new();
+        for _ in 0..tasks {
+            let (r, refused) = (r.clone(), Rc::new(Cell::new(0)));
+            let n = refused.clone();
+            retry.push((refused, rt2::spawn(async move { retry_resolve(&r, &n).await })));
+        }
+        let listener = rt2::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let waits = rt2::spawn(async move { listener.accept().await.map(drop) });
+        sleep(20 * MS).await;
+        let before: Vec<u64> = retry.iter().map(|(refused, _)| refused.get()).collect();
+        let _client = TcpStream::connect(to).unwrap();
+        timeout(LONG / 10, waits).await.expect("the client is not served").unwrap();
+        sleep(5 * MS).await;
+        for ((refused, _), before) in retry.iter().zip(before) {
+            assert!(refused.get() > before, "a task that retries had no other turn after {before} refusals");
+        }
+        drop(release);
+        for (_, task) in retry {
+            assert_eq!(timeout(LONG / 2, task).await.expect("no lookup, though there is room again"), [addr("127.0.0.1:7")]);
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "opens sockets")]
+fn a_task_that_retries_a_refused_lookup_at_once_does_not_stop_the_runtime() {
+    tasks_that_retry_resolve(1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "opens sockets")]
+fn two_tasks_that_retry_a_refused_lookup_at_once_do_not_stop_the_runtime() {
+    tasks_that_retry_resolve(2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no timerfd for the modes that park")]
+fn a_timeout_ends_a_loop_that_retries_a_refused_lookup_at_once() {
+    in_every_socket_mode(|| async {
+        let (r, _release) = at_the_limit();
+        let t = Instant::now();
+        assert!(timeout(20 * MS, retry_resolve(&r, &Cell::new(0))).await.is_err());
+        assert!(t.elapsed() < LONG / 10, "ended after {:?}", t.elapsed());
+    });
+}
+
+/// Nothing gives a new share of calls there, so the error must not wait for one.
+#[test]
+fn outside_a_runtime_a_refused_lookup_says_so_every_time() {
+    let (r, _release) = at_the_limit();
+    for n in 0..300 {
+        let first = pin!(r.resolve("slow", 1)).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(&first, Poll::Ready(Err(e)) if e.kind() == ErrorKind::ResourceBusy), "call {n}: {first:?}");
+    }
+}
+
 struct Count;
 impl Wake for Count {
     fn wake(self: Arc<Self>) {}

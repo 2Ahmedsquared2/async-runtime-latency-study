@@ -61,14 +61,14 @@ macro_rules! program {
             };
             let mut $s = match $connect(at).await {
                 Ok(s) => s,
-                Err(e) => return driver.fail(text(e)),
+                Err(e) => return driver.lost(text(e)),
             };
             let mut $b = vec![0u8; BURST_BYTES];
             for _ in 0..driver.bursts() {
                 let (r, back): (Result<(), String>, Vec<u8>) = $read;
                 $b = back;
                 if let Err(e) = r {
-                    return driver.fail(e);
+                    return driver.lost(e);
                 }
                 driver.burst(&$b);
             }
@@ -115,6 +115,9 @@ impl Setup {
             }
         }
         let pin = knobs.get("pin_core").and_then(Value::as_u64).map(|c| usize::try_from(c).expect("64 bit"));
+        if let Some(cpu) = pin.filter(|&id| !core_affinity::get_core_ids().unwrap_or_default().contains(&core_affinity::CoreId { id })) {
+            return Err(format!("pin_core: CPU {cpu} is not one that this process may use"));
+        }
         Ok(Setup { rt, knobs: knobs.clone(), pin })
     }
 

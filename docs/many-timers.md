@@ -16,6 +16,8 @@ In the `usual` order each new deadline is later than all others, as with one fix
 
 A run fails when a timeout fires early, over 2 s late, or while messages still run, when a message is lost or out of order, when a task is woken for nothing, or when not all N timeouts are live at the start and the end. Its record is still written, with the reason in `failed`.
 
+A run that hangs is stopped 30 s after its time. If it has not ended 10 s after that, the process ends itself and leaves no record.
+
 The runtimes are tokio, smol, glommio, monoio, compio and `rt2`, each with its own timeout function. smol has none, so the test uses the form from its documentation, `or` with `Timer::after`.
 
 ## How to run it
@@ -27,17 +29,17 @@ cargo build --release --locked --features rt2 --bin many_timers
 ARL_TIMERS_CPU=1 ARL_KNOBS='{"pin_core":2}' target/release/many_timers tokio timers-10000-usual 0.5 2 /tmp/host-0/tokio-1.json
 ```
 
-The arguments are the runtime, the workload (`timers-<N>-<usual or mixed>`), the warm-up and the measured time in seconds, and the file for the record. `ARL_TIMERS_CPU` is the CPU of the sending thread. `rt2` also takes `"idle":"park"`. With 0.5 and 2 s a run takes about 6 s in the usual order and up to 10 s in the mixed one, most of it silence.
+The arguments are the runtime, the workload (`timers-<N>-<usual or mixed>`), the warm-up and the measured time in seconds (at most 600 each), and the file for the record. `ARL_TIMERS_CPU` is the CPU of the sending thread. `rt2` also takes `"idle":"park"`. With 0.5 and 2 s a run takes about 6 s in the usual order and up to 10 s in the mixed one, most of it silence.
 
-Exit code 0 is a good run, 1 a run that broke a check, 2 a refused command and 3 a kernel that refused io_uring.
+Exit code 0 is a good run, 1 a run that broke a check, 2 a refused command, 3 a kernel that refused io_uring and 4 a run that hung.
 
 Then, with one folder of records for each host:
 
 ```
-python3 scripts/many_timers_table.py /tmp/host-0 /tmp/host-1
+python3 scripts/many_timers_table.py --runs 20 --hosts 2 /tmp/host-0 /tmp/host-1
 ```
 
-It exits with 0 when there is a decision, 1 with NO RESULT and 2 when it refuses the input.
+`--runs` and `--hosts` are the numbers that were planned, whatever came back: the runs of each runtime, size and order on one host, and the hosts. Both are required. It exits with 0 when there is a decision, 1 with NO RESULT and 2 when it refuses the input.
 
 ## The rules
 
@@ -52,11 +54,26 @@ They were written before the first run that was scored.
 - All hosts and both orders must give the same answer. Otherwise it is OPEN. Hosts and orders are never pooled.
 - Runs that failed do not count. For a runtime with fewer than 5 good runs the comparison is made a second time with its failed runs in. If the answer changes, it is OPEN. This is there for compio, see below.
 - `rt2` with `idle=park` is shown and never decides.
-- **OPEN means that the runs are repeated once with twice the rounds.** If it is still OPEN, no wheel is built.
+- **OPEN means that the runs are repeated once with twice the rounds.** The repeat is scored alone, with `--runs` doubled, and never pooled with the first runs. If it is still OPEN, no wheel is built.
 
-**NO RESULT** is not an answer. It is printed when a runtime is missing or has fewer than 5 runs, when `rt2` has fewer than 5 good ones, when a run has fewer than 10,000 paced messages of either group or fewer than 100,000 in the flood, when a cost is not above zero, or when the runs of a host differ in times or CPUs.
+The first runs are 20 rounds on 2 hosts, and the repeat is 40 rounds on 2 hosts.
+
+**NO RESULT** is not an answer. It is printed, with the reason, in these cases:
+
+- **Something that was planned is not there.** At 10,000 timers one of the six has fewer runs than planned, or there are fewer hosts. A failed run is there, because it left a record. A run that crashed, hung or was killed is not. More than planned is NO RESULT too, because then two sets of runs may be mixed.
+- **A run of `rt2` failed at 10,000 timers**, even one. A runtime that loses a timeout or fires it early is not one whose heap is good enough, whatever it costs.
+- A runtime has fewer than 5 runs.
+- A run has fewer than 10,000 paced messages of either group or fewer than 100,000 in the flood, or a cost is not above zero.
+- The runs of a host differ in times or CPUs, or were made without `pin_core` or `ARL_TIMERS_CPU`.
+- The hosts were measured for different times. Their CPUs may differ.
+
+The first four look only at the runs that decide. Missing or failed runs at 100 and 1,000 timers, or with `idle=park`, show in the table.
+
+A record with a field that is missing or cannot be right, such as a cost that is no finite number or a runtime that is not one of the six, is refused with exit code 2.
 
 The delay decides nothing. A run whose sender was late is left out of the delay table, and when that is more than a tenth of the runs the table says SENT LATE.
+
+The longest time inside a poll decides nothing either. It runs from the moment a paced message was taken to the end of that poll. The table shows the largest of all runs that count, with a timeout and without.
 
 ## compio
 
@@ -69,6 +86,10 @@ Its cost is still measured, and it is in the second comparison above. If it were
 ## What it cannot show
 
 - **The timer structure alone.** The cost holds the whole timeout: its future, its waker, and the clock reads. A runtime can lose here for another reason than its heap or wheel.
+- **A stall in `rt2`.** A cancelled timer stays in `rt2`'s heap until the heap holds more than 4 times the live ones. Then one cancel sweeps them all out: with 10,000 live, some 40,000 entries, at most once in 30,000 messages. The rule uses the mean, which spreads that pause over all messages. NO WHEEL says that the mean cost is fine and not that nothing stalls. The paced part of one run has about 16,000 messages with a timeout, so it holds one sweep or none, and no p99 shows it. The longest time inside a poll is the place to look.
+- **Another load.** The cost comes from the flood alone: 64 messages ready at a time, with warm caches. There is no figure for one message after a quiet time, or for larger bursts. The paced part is one rate, and it gives a delay and not a cost.
+- **A fine p99 of the delay.** The 32 messages of a burst are late together. In 2 s there are 500 bursts of each kind, so the p99 of 16,000 messages rests on about the 5 worst bursts. At the minimum of 10,000 messages, which is 313 bursts, it rests on about 3.
+- **Delays of runtimes that wait in the same way.** `rt2` never parks by default and the others keep their own default. The row with `idle=park` is there for that.
 - **Other patterns.** Every connection has one timeout and nearly all are cancelled. Many timers that do fire are another load.
 - **More than 10,000 timers.** A heap gets slower with more.
 - **A real network.** The paced messages come over loopback.

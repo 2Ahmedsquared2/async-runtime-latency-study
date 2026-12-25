@@ -37,19 +37,26 @@ case $me in
     exec "$TAR" "$@" ;;
   logger) cat > /dev/null ;;
   journalctl) cat "$H/log" ;;   # the phase-2 unit's output goes to the journal; in the mock that is the second boot's log
-  git) case $1 in
+  git) at=$H; [ "$1" != -C ] || { at=$2; shift 2; }   # each checkout has its own head
+    case $1 in
     clone) cp -R "$Q/repo" "$3"; echo default-branch > "$H/head" ;;
-    checkout) echo "$2" > "$H/head" ;;
-    rev-parse) cat "$H/head" ;;
+    worktree) mkdir -p "$4"; echo "$5" > "$4/head" ;;
+    checkout) echo "${!#}" > "$at/head" ;;
+    rev-parse) [ "$at" = "$H" ] || [ -z "${WRONG_HEAD:-}" ] || { echo "$WRONG_HEAD"; exit; }; cat "$at/head" ;;
+    status) [ "$at" = "$H" ] || [ -z "${DIRTY:-}" ] || echo "$DIRTY" ;;
   esac ;;
-  cargo) d=target/release; [[ "$*" != *mm-build* ]] || d=target/mm-build/release
-    mkdir -p $d; cp "$Q/fakebin" $d/async-runtime-latency ;;
+  cargo) d=target p=""; for a; do [ "$p" != --target-dir ] || d=$a; p=$a; done; d=$d/release
+    mkdir -p $d; cp "$Q/fakebin" $d/async-runtime-latency
+    [ ! -f head ] || [ -n "${EQUAL:-}" ] || echo "# built from $(cat head)" >> $d/async-runtime-latency ;;   # in the checkout of the pair: another binary per commit
 esac
 S
 cat > "$q/fakebin" <<'B'
 #!/bin/bash
-echo "$1 $2" >> "$Q/host/runs"
-[ "${CUT:-}" != "trial$(wc -l < "$Q/host/runs" | tr -d ' ')" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
+echo "$1 $2" >> "$Q/host/runs"; n=$(wc -l < "$Q/host/runs" | tr -d ' ')
+# SWAP=<n>: during run n both binaries of the pair become others
+[ "${SWAP:-}" != "$n" ] || for b in target/release-before target/release-after; do { cat $b/async-runtime-latency; echo "# swapped"; } > $b/new; chmod +x $b/new; mv -f $b/new $b/async-runtime-latency; done
+[ "${CUT:-}" != "trial$n" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
+[ -n "${5:-}" ] || { echo "{\"trial\":\"$ARL_TRIAL\",\"built\":\"$(sed -n 's/^# built from //p' "$0")\"}"; exit; }   # a throughput run prints its record
 echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
 B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
@@ -297,6 +304,98 @@ for r in 7 '' 'cmp2'; do
   done_is 64 && ran '^shutdown -h now$' && ! ran '^(dnf|git|cargo)' && [ ! -s "$q/host/runs" ] && grep -qF "round2: unknown ROUND '$r'" "$q/host/log" || fail "ROUND='$r' on the host: $(why)"
 done
 UD=""
+
+# A24, the stage main: two commits of rt2 on one host. Every record names the commit and the sha256 of the binary that made it, and a
+# host with another binary than it built ends there.
+OLD=$(sed -n 's/^before=//p' scripts/before_after_build.sh 2>/dev/null || true); NEW=$(sed -n 's/^after=//p' scripts/before_after_build.sh 2>/dev/null || true)
+[[ "$OLD$NEW" =~ ^[0-9a-f]{80}$ && "$OLD" != "$NEW" ]] || fail "A24: the build script does not name two commits"
+UDM=$q/ud.main; sed "s/ ROUND=1 / ROUND=rt2 RT2_STAGE=main /" "$q/ud.local" > "$UDM"
+UDT=$q/ud.tmain; sed "s/ ROUND=1 WORKLOADS=spawn/ ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r/" "$q/ud.local" > "$UDT"
+for ((c=0; c<16; c++)); do mkdir -p "$q/sys16/cpu$c/topology"; echo "$((c%8)),$((c%8+8))" > "$q/sys16/cpu$c/topology/thread_siblings_list"; done
+hostm() { UD=$UDM; host PHASES=2 "$@"; UD=""; }
+hostt() { UD=$UDT; host SYSFS_CPU="$q/sys16" "$@"; UD=""; }
+nruns() { wc -l < "$q/host/runs" | tr -d ' '; }
+sha() { sha256sum "$q/host/opt/b/target/release-$1/async-runtime-latency" | cut -d' ' -f1; }
+# rows of the index as "<version> <commit> <sha256>", each kind once, with their number; the columns are counted from the end, because the settings hold commas
+kinds() { tar xzOf "$q/host/s3/$1" results/rt2-main/index.csv 2>/dev/null | awk -F, 'NR>1 {split($3, v, "-"); print v[1], $(NF-6), $(NF-3)}' | sort | uniq -c | awk '{$1=$1; print}'; }
+ended() { done_is "$1" && ran '^shutdown -h now$' && [ ! -e "$q/host/s3/phase$2.tgz" ]; }
+sysfs; hostm
+want="4 after $NEW $(sha after 2>/dev/null || true)
+3 before $OLD $(sha before 2>/dev/null || true)"
+[ "$(nruns)" = 7 ] && [ "$(kinds phase1.tgz)" = "$want" ] && [ "$(sha before)" != "$(sha after)" ] || fail "A24: first boot: $(kinds phase1.tgz) $(why)"
+for v in before:$OLD after:$NEW; do grep -qx "# built from ${v#*:}" "$q/host/opt/b/target/release-${v%:*}/async-runtime-latency" 2>/dev/null || fail "A24: release-${v%:*} is not built from ${v#*:}"; done
+pairf="target/release-before/async-runtime-latency|$OLD|$(sha before 2>/dev/null || true)
+target/release-after/async-runtime-latency|$NEW|$(sha after 2>/dev/null || true)"
+[ "$(tar xzOf "$q/host/s3/phase1.tgz" results/rt2-main/binaries.txt 2>/dev/null)" = "$pairf" ] || fail "A24: binaries.txt does not hold both"
+[ "$(tar xzOf "$q/host/s3/phase1.tgz" results/rt2-main/env.txt 2>/dev/null | grep -F 'target/release-')" = "$pairf" ] || fail "A24: env.txt does not hold both binaries"
+[ "$(grep -c '^cargo build --release --locked --features mini-knob,rt2 --target-dir ' "$q/host/cmds")" = 2 ] && [ "$(grep -c '^cargo' "$q/host/cmds")" = 2 ] || fail "A24: not two builds with the same features: $(grep '^cargo' "$q/host/cmds")"
+boot2
+want="8 after $NEW $(sha after 2>/dev/null || true)
+6 before $OLD $(sha before 2>/dev/null || true)"
+done_is 0 && [ "$(nruns)" = 7 ] && ! ran '^cargo' && [ "$(kinds phase2.tgz)" = "$want" ] || fail "A24: second boot: $(kinds phase2.tgz) $(why)"
+hostt
+rows() { tar xzOf "$q/host/s3/phase1.tgz" results/throughput/host-0.jsonl 2>/dev/null | python3 -c 'import json,sys
+for d in sorted((json.loads(l) for l in sys.stdin), key=lambda d: d["trial"]): print(d["trial"], d.get("rep"), d.get("commit"), d.get("bin_sha256"), d["built"] == d.get("commit"))'; }
+S0=$(sha before 2>/dev/null || true) S1=$(sha after 2>/dev/null || true)
+done_is 0 && [ "$(nruns)" = 4 ] && [ "$(rows)" = "after-park 1 $NEW $S1 True
+after-spin 1 $NEW $S1 True
+before-park 1 $OLD $S0 True
+before-spin 1 $OLD $S0 True" ] || fail "A24: throughput host: $(rows) $(why)"
+for h in hostm hostt; do
+  $h FAIL='^cargo .*build-after'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A24: $h: a failed second build: $(why)"
+  $h FAIL='^cargo .*build-before'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A24: $h: a failed first build: $(why)"
+  $h EQUAL=1; ended 65 1 && [ "$(nruns)" = 0 ] && grep -q 'the same binary' "$q/host/log" || fail "A24: $h: two equal binaries were measured: $(why)"
+  $h WRONG_HEAD=$OLD; ended 65 1 && [ "$(nruns)" = 0 ] && grep -q 'is not at' "$q/host/log" || fail "A24: $h: a checkout at another commit was built: $(why)"
+  $h DIRTY=' M src/rt2/mod.rs'; ended 65 1 && [ "$(nruns)" = 0 ] && ! ran '^cargo' || fail "A24: $h: a changed checkout was built: $(why)"
+  $h SWAP=2; ended 5 1 && [ "$(nruns)" = 2 ] && grep -q 'is not the binary' "$q/host/log" && grep -q '^FAILED .*(another binary)' "$q/host/s3/DONE" || fail "A24: $h: a swapped binary was measured: $(why)"
+done
+sysfs; hostm
+for v in before after; do echo "# other" >> "$q/host/opt/b/target/release-$v/async-runtime-latency"; done
+boot2; ended 5 2 && [ "$(nruns)" = 0 ] || fail "A24: a binary changed between the boots was measured: $(why)"
+sysfs; hostm; rm "$q/host/opt/b/results/rt2-main/binaries.txt"; boot2; ended 5 2 && [ "$(nruns)" = 0 ] || fail "A24: measured without the list of binaries: $(why)"
+# a trials file that gives a version the binary of the other, or one that is not of the pair, or that holds one version only
+for c in 'hostm rt2 s/release-after/release-before/' 'hostm rt2 s/release-before/release/' 'hostt throughput s/release-before/release-after/' 'hostm rt2 /^before-/d' 'hostt throughput /^after-/d'; do
+  read -r h d e <<< "$c"; cp "$q/repo/configs/$d/main.trials" "$q/keep"; sed "$e" "$q/keep" > "$q/repo/configs/$d/main.trials"
+  $h; cp "$q/keep" "$q/repo/configs/$d/main.trials"
+  ended 64 1 && [ "$(nruns)" = 0 ] && ! ran '^cargo' || fail "A24: $c: $(why)"
+done
+
+# A24: the runs of the two versions are mixed. Each repeat is a block that holds every cell once, the runs go in the order of the file, and
+# over the pairs of a host the old version comes first in 20 to 80%.
+M=$q/mix; mkdir -p "$M"; cp -R scripts configs "$M/"
+for v in before:$OLD after:$NEW; do d=$M/target/release-${v%:*}; mkdir -p "$d"; { cat "$q/fakebin"; echo "# built from ${v#*:}"; } > "$d/async-runtime-latency"; chmod +x "$d/async-runtime-latency"
+  echo "target/release-${v%:*}/async-runtime-latency|${v#*:}|$(sha256sum "$d/async-runtime-latency" | cut -d' ' -f1)" >> "$M/binaries.txt"; done
+cat > "$q/mixed.py" <<'P'
+import csv, json, re, sys
+order, ran, cells, reps = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+rows = [l.rstrip("\n").split("|") for l in open(order)]
+rows = [(r[0], r[4], int(r[5])) for r in rows]
+if ran.endswith(".csv"): got = [(r["trial"], r["workload"], int(r["rep"])) for r in csv.DictReader(open(ran))]
+else: got = [(d["trial"], "echo64r", d["rep"]) for d in map(json.loads, open(ran))]
+if got != rows: sys.exit("the runs did not go in the order of the file")
+if len(rows) != cells * reps: sys.exit(f"{len(rows)} runs, not {cells * reps}")
+first = pairs = 0
+for i in range(reps):
+    block = rows[i * cells:(i + 1) * cells]
+    if {r for _, _, r in block} != {i + 1} or len({b[:2] for b in block}) != cells: sys.exit(f"block {i + 1} does not hold every cell once")
+    at = {b[:2]: n for n, b in enumerate(block)}
+    for (t, wl), n in at.items():
+        if t.startswith("before-"):
+            pairs += 1; first += n < at[t.replace("before", "after"), wl]
+if not 0.2 <= first / pairs <= 0.8: sys.exit(f"the old version came first in {first} of {pairs} pairs")
+P
+mix() { env Q="$q" PATH="$q/bin:$PATH" SYSFS_CPU="$q/sys16" BINARIES=binaries.txt "$@" > "$q/mix.log" 2>&1; }
+: > "$q/host/runs"
+for s in 1 2 3; do
+  (cd "$M"; mix TRIALS=configs/rt2/main.trials LABEL=aws-unpinned VERSION=m$s REPS=12 SEED=$s WORKLOADS="spawn wake" scripts/knob_sweep.sh) || fail "A24: sweep with seed $s: $(tail -2 "$q/mix.log")"
+  python3 "$q/mixed.py" "$M/results/m$s/order-aws-unpinned-seed$s.txt" "$M/results/m$s/index.csv" 14 12 || fail "A24: the sweep with seed $s is not mixed"
+done
+for s in 1 2; do
+  (cd "$M"; mix ROUND_DIR=t$s HOST_INDEX=0 TPUT_STAGE=main WORKLOADS=echo64r RUNS=20 SEED=$s TRIALS_FILE=configs/throughput/main.trials scripts/round2_tput_run.sh) || fail "A24: throughput with seed $s: $(tail -2 "$q/mix.log")"
+  python3 "$q/mixed.py" "$M/results/t$s/order-tput-seed$s.txt" "$M/results/t$s/host-0.jsonl" 4 20 || fail "A24: throughput with seed $s is not mixed"
+done
+rc=0; (cd "$M"; env Q="$q" PATH="$q/bin:$PATH" SYSFS_CPU="$q/sys16" ROUND_DIR=t9 HOST_INDEX=0 TPUT_STAGE=main WORKLOADS=echo64r RUNS=1 TRIALS_FILE=configs/throughput/main.trials scripts/round2_tput_run.sh) > "$q/mix.log" 2>&1 || rc=$?
+[ $rc = 64 ] && [ ! -e "$M/results/t9" ] || fail "A24: throughput of the stage main without the list of binaries: exit $rc"
 
 # B4: a hung binary is stopped and recorded, also one that ignores SIGTERM, and the sweep goes on. Real sleep and timeout here.
 printf '#!/bin/bash\n[ "$1" != deaf ] || trap "" TERM\n[ "$1" = good ] || exec sleep 20\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":4}" > "$5"\n' > "$q/hang"; chmod +x "$q/hang"

@@ -1,5 +1,5 @@
 # Load-generator mutants. A Linux check applies each one to src/loadgen.rs (sed, one match)
-# and cargo test --test loadgen must fail the named test. Patterns are unique in that file.
+# and cargo test --test loadgen must fail the named test. Patterns are unique in that file; one that starts with spaces matches from the start of its line.
 # An "in:" line names another file and test for the mutants after it.
 #
 # M1 the schedule moves after a late send (three replacements, made together)
@@ -115,7 +115,7 @@ let l = ns(reached).saturating_sub(ns(due)).saturating_sub(blocked); // also tri
 #
 # M25 a step that times out loses the receiver load
 # fails: a_step_that_times_out_still_reports_receiver_load
-    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy })); }
+    if !errs.is_empty() { return Err(io::Error::new(io::ErrorKind::TimedOut, StepTimedOut { recv_busy, gen_cpu_ns: gen_cpu_ns.into_inner() })); }
     if !errs.is_empty() { return Err(errs.remove(0)); }
 #
 # The next ones apply to the search.

@@ -6,12 +6,14 @@
 //! - the record has the cost of a re-arm, the delays with and without a timeout, and what the clock costs;
 //! - what a runtime does not have, or this program does not know, is refused.
 use serde_json::Value;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Output};
 
 /// One run at a time: each has a thread that must send on time, and cargo starts the tests of a file side by side.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn run_with(rt: &str, wl: &str, measure_s: &str, env: &[(&str, &str)]) -> (Output, Option<Value>) {
+fn run_with(rt: &str, wl: &str, measure_s: &str, env: &[(&str, &OsStr)]) -> (Output, Option<Value>) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
     let out = std::env::temp_dir().join(format!("timers-{rt}-{wl}-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_file(&out);
@@ -35,7 +37,7 @@ fn runtimes() -> Vec<&'static str> {
 
 /// The record of a run that must be good, or `None` when the kernel refused io_uring.
 fn record(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> Option<Value> {
-    let (o, j) = run_with(rt, wl, measure_s, &[("ARL_KNOBS", knobs)]);
+    let (o, j) = run_with(rt, wl, measure_s, &[("ARL_KNOBS", knobs.as_ref())]);
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     if o.status.code() == Some(3) {
         assert!(["glommio", "monoio", "compio"].contains(&rt), "{rt} needs no io_uring: {err}");
@@ -76,6 +78,9 @@ fn check(rt: &str, wl: &str, timers: u64, j: &Value) {
     for k in ["p50", "p99", "delay_control_p50_ns", "delay_control_p99_ns", "inside_timed_p50_ns", "inside_timed_p99_ns", "inside_control_p50_ns", "inside_control_p99_ns", "send_late_p99_ns", "clock_read_ns"] {
         assert!(n(k) > 0.0, "{rt} {wl}: {k}");
     }
+    for kind in ["timed", "control"] {
+        assert!(n(&format!("inside_{kind}_max_ns")) >= n(&format!("inside_{kind}_p99_ns")), "{rt} {wl}: {kind}");
+    }
     assert!(n("p50") > n("inside_timed_p50_ns"), "{rt} {wl}: the delay holds the time inside the poll");
     for k in ["hist_base64_v2", "delay_control_hist_base64_v2", "inside_timed_hist_base64_v2", "inside_control_hist_base64_v2"] {
         assert!(j[k].as_str().is_some_and(|h| h.starts_with("HISTE")), "{rt} {wl}: {k}");
@@ -114,14 +119,20 @@ fn rt2_that_parks_does_the_same() {
 
 #[test]
 fn what_is_not_known_is_refused() {
-    let knobs = |k| vec![("ARL_KNOBS", k)];
+    let one = |k: &'static str, v: &'static str| vec![(k, OsStr::new(v))];
+    let knobs = |v| one("ARL_KNOBS", v);
+    let no_utf8 = OsStr::from_bytes(b"{}\xff");
     for (rt, wl, env, says) in [
         ("tokio", "timers-100-usual", knobs(r#"{"idle":"park"}"#), "unsupported setting idle"),
         ("tokio", "timers-100-usual", knobs(r#"{"pin_core":"0"}"#), "pin_core"),
         ("tokio", "timers-100-usual", knobs("{"), "ARL_KNOBS"),
-        ("tokio", "timers-100-usual", vec![("ARL_TIMER", "1")], "unsupported environment variable ARL_TIMER"),
-        ("tokio", "timers-100-usual", vec![("ARL_TIMERS_CPU", "x")], "ARL_TIMERS_CPU"),
-        ("tokio", "timers-100-usual", vec![("ARL_TIMERS_CPU", "0"), ("ARL_KNOBS", r#"{"pin_core":0}"#)], "ARL_TIMERS_CPU"),
+        ("tokio", "timers-100-usual", one("ARL_TIMER", "1"), "unsupported environment variable ARL_TIMER"),
+        ("tokio", "timers-100-usual", one("ARL_TIMERS_CPU", "x"), "ARL_TIMERS_CPU"),
+        ("tokio", "timers-100-usual", [one("ARL_TIMERS_CPU", "0"), knobs(r#"{"pin_core":0}"#)].concat(), "ARL_TIMERS_CPU"),
+        ("tokio", "timers-100-usual", vec![("ARL_KNOBS", no_utf8)], "ARL_KNOBS"),
+        ("tokio", "timers-100-usual", vec![("ARL_TIMERS_CPU", no_utf8)], "ARL_TIMERS_CPU"),
+        ("tokio", "timers-100-usual", knobs(r#"{"pin_core":1023}"#), "pin_core: CPU 1023"),
+        ("tokio", "timers-100-usual", knobs(r#"{"pin_core":1024}"#), "pin_core: CPU 1024"),
         ("nothing", "timers-100-usual", vec![], "no runtime nothing"),
         ("tokio", "timers-200-usual", vec![], "no workload timers-200-usual"),
         ("tokio", "timers-100-other", vec![], "no workload timers-100-other"),
@@ -130,6 +141,17 @@ fn what_is_not_known_is_refused() {
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
         assert_eq!(o.status.code(), Some(2), "{rt} {wl} {env:?}: {err}");
         assert!(j.is_none() && err.contains(says), "{rt} {wl} {env:?}: {err}");
+    }
+}
+
+/// The largest first: without a limit it ends in a panic, and 601 would run for ten minutes.
+#[test]
+fn a_time_that_makes_no_sense_is_refused() {
+    for s in ["1e19", "601", "-1", "nan", "inf", "x", ""] {
+        let (o, j) = run_with("tokio", "timers-100-usual", s, &[]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{s:?}: {err}");
+        assert!(j.is_none() && err.contains("not a time"), "{s:?}: {err}");
     }
 }
 

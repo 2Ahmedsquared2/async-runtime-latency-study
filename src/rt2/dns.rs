@@ -10,7 +10,7 @@
 
 use super::channel::{channel, Sender};
 use super::combine::timeout;
-use super::net::TcpStream;
+use super::net::{failed_at_once, TcpStream};
 use super::yield_now;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -102,7 +102,8 @@ impl Resolver {
         }
         let one_more = |n: usize| (n < Self::MAX_LOOKUPS).then_some(n + 1);
         if self.running.fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more).is_err() {
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: too many host lookups at a time"));
+            let e = io::Error::new(io::ErrorKind::ResourceBusy, "rt2: too many host lookups at a time");
+            return Err(failed_at_once(e).await);
         }
         let slot = Slot(self.running.clone());
         let (answer, mut found) = channel(1);

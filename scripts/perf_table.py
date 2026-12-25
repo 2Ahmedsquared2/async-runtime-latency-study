@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Where the time of the server core goes: the tables of scripts/perf_profile.sh.
 
-Usage: perf_table.py --hz N [--json FILE] DIR TRIAL...
+Usage: perf_table.py --hz N [--json FILE] [--no-calls] DIR TRIAL...
 N is the rate at which the core was sampled: one sample stands for 1000/N ms. FILE gets the samples of each row and what else
-scripts/floor_table.py reads.
+scripts/floor_table.py reads. With --no-calls there was no second run, and the table of calls is left out.
 
 DIR holds for each trial
   TRIAL.perf        `perf script -F comm,tid,ip,sym,dso` of the server's core, with call chains
@@ -100,8 +100,8 @@ def row(thread, chain):
     return "other user code"
 
 
-def read(d, trial, hz):
-    """The samples of each row, the innermost functions of each row, the profiled run and the one that counted."""
+def read(d, trial, hz, counted):
+    """The samples of each row, the innermost functions of each row, the profiled run and the one that counted, or None."""
     with open(os.path.join(d, trial + ".perf")) as f:
         rows, leaves = collections.Counter(), collections.defaultdict(collections.Counter)
         for thread, chain in samples(f.read()):
@@ -110,8 +110,10 @@ def read(d, trial, hz):
             leaves[r][chain[0][1]] += 1
     with open(os.path.join(d, trial + ".json")) as f:
         run = json.load(f)
-    with open(os.path.join(d, trial + ".calls.json")) as f:
-        calls = json.load(f)
+    calls = None
+    if counted:
+        with open(os.path.join(d, trial + ".calls.json")) as f:
+            calls = json.load(f)
     n = sum(rows.values())
     if n == rows["idle"]:
         raise ValueError("no sample in which the core was busy")
@@ -119,7 +121,7 @@ def read(d, trial, hz):
         raise ValueError(f"samples are missing: {n} samples in {run['wall_ms']} ms at {hz} a second")
     if not run["server_cpu_ms"]:
         raise ValueError("no time of the server core in /proc/stat")
-    if not calls["calls"]:
+    if counted and not calls["calls"]:
         raise ValueError("the second run is not from the build that counts calls")
     return rows, leaves, run, calls
 
@@ -135,7 +137,7 @@ def top(functions):
     return ", ".join(f"{s} {n}" for s, n in functions.most_common(6)) or "none"
 
 
-def report(got, ms):
+def report(got, ms, counted):
     """Print the tables. `got` holds what read() gave for each trial, `ms` is the time that one sample stands for."""
     busy = {t: sum(g[0].values()) - g[0]["idle"] for t, g in got.items()}
     outside = {t: sum(g[0][r] for r in USER) for t, g in got.items()}
@@ -160,16 +162,17 @@ def report(got, ms):
         lines.append([t, *(str(round(x)) for x in (by_samples, by_stat, by_stat - by_samples, g[0]["idle"] * ms)), *(f"{100 * ms * s:.1f}" for s in shares)])
     table(["", "busy by samples", "busy by /proc/stat", "gap", "idle by samples", "outside, of the larger", "outside, of the smaller",
            "the smaller, with all unknown"], lines)
-    print("Messages that a read found waiting, in percent of the reads that found any, and calls for one echo\n")
-    lines = []
-    for t, (_, _, _, run) in got.items():
-        c, w = run["calls"], run["calls"]["waiting"]
-        parts, n, e = [sum(w[:1]), sum(w[1:2]), sum(w[2:4]), sum(w[4:])], sum(w) or 1, run["echoes"] or 1
-        lines.append([t, *(f"{100 * p / n:.1f}" for p in parts), *(f"{c[k] / e:.2f}" for k in ("reads", "reads_empty", "writes", "epolls"))])
-    table(["", "1", "2", "3 to 4", "more", "reads", "of them empty", "writes", "epoll_wait"], lines)
-    print("The two runs of each trial: the profiled one, and the one that counted\n")
+    if counted:
+        print("Messages that a read found waiting, in percent of the reads that found any, and calls for one echo\n")
+        lines = []
+        for t, (_, _, _, run) in got.items():
+            c, w = run["calls"], run["calls"]["waiting"]
+            parts, n, e = [sum(w[:1]), sum(w[1:2]), sum(w[2:4]), sum(w[4:])], sum(w) or 1, run["echoes"] or 1
+            lines.append([t, *(f"{100 * p / n:.1f}" for p in parts), *(f"{c[k] / e:.2f}" for k in ("reads", "reads_empty", "writes", "epolls"))])
+        table(["", "1", "2", "3 to 4", "more", "reads", "of them empty", "writes", "epoll_wait"], lines)
+    print("The two runs of each trial: the profiled one, and the one that counted\n" if counted else "The profiled run of each trial\n")
     lines = [[f"{t}{x}", *(f"{r[k]:,.0f}" for k in ("offered", "achieved")), str(r["lost"]), f"{r['p99'] / 1000:.0f}", f"{r['server_cpu_ms']} of {r['wall_ms']}", "yes" if r["valid"] else "**no**"]
-             for t, g in got.items() for x, r in (("", g[2]), (", counted", g[3]))]
+             for t, g in got.items() for x, r in (("", g[2]), (", counted", g[3])) if r]
     table(["", "offered", "achieved", "lost", "p99, us", "server core, ms", "generator on time"], lines)
     # Another kernel may halt in a function that IDLE does not know. It would be the first name of the second line.
     for t, (_, leaves, _, _) in got.items():
@@ -184,6 +187,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--hz", type=int, required=True)
     p.add_argument("--json")
+    p.add_argument("--no-calls", action="store_true")
     p.add_argument("dir")
     p.add_argument("trial", nargs="+")
     a = p.parse_args()
@@ -192,7 +196,7 @@ def main():
     ms, got = 1000 / a.hz, {}
     for t in a.trial:
         try:
-            got[t] = read(a.dir, t, a.hz)
+            got[t] = read(a.dir, t, a.hz, not a.no_calls)
         except (OSError, ValueError) as e:
             print(f"FAILED {t}: {e}", file=sys.stderr)
     if a.json:
@@ -200,7 +204,7 @@ def main():
             json.dump({t: {"rows": {r: rows[r] for r in ROWS}, "busy": sum(rows.values()) - rows["idle"], "idle": rows["idle"], "sample_ms": ms,
                            **{k: run[k] for k in ("server_cpu_ms", "offered", "achieved", "p99", "lost", "valid")}} for t, (rows, _, run, _) in got.items()}, f)
     if got:
-        report(got, ms)
+        report(got, ms, not a.no_calls)
     return 0 if len(got) == len(set(a.trial)) else 1
 
 

@@ -303,6 +303,7 @@ for c in t0:90 t1:180 nagle:180 rounds:90; do
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
   case $c in t0*|rounds*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
   t "host ${c%:*}: mode, ladder and common burst are '$want'" eval '[ "$(sort -u "$H/stage")" = "$want" ]'
+  t "host ${c%:*}: a record goes into the host file as the binary printed it (only the stage main adds the commit)" eval '[ "$(sort -u "$J")" = "{\"x\":1}" ]'
 done
 # floor: the runs of t0, and then its own script gets the host file, a folder beside it and the generator's CPUs
 cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/floor.trials"
@@ -429,6 +430,7 @@ t "launch cal: one host, which gets the stage and both workloads" eval '[ $rc = 
 table() { bash -c "ROUND=tput TPUT_STAGE=$1; $(sed -n '/^case $ROUND in/,/^esac/p' scripts/round2_user_data.sh)"'; echo "$ROUND_DIR $TRIALS_FILE"'; }
 t "host table: cal reads t0.trials, t0 and t1 their own" eval '[ "$(table cal)" = "throughput configs/throughput/t0.trials" ] &&
   [ "$(table floor)" = "throughput configs/throughput/floor.trials" ] && [ "$(table t0)" = "throughput configs/throughput/t0.trials" ] && [ "$(table t1)" = "throughput configs/throughput/t1.trials" ] && [ "$(table t2)" = "unknown " ]'
+t "host table: main reads main.trials" eval '[ "$(table main)" = "throughput configs/throughput/main.trials" ]'
 
 # ---- status: an unreadable rate counts as the registered one of the type that was launched, 0.714 ----
 printf 'RUN_ID=art2-rtput-1-1\nSTART=%s\nHOSTS=1\nHOURLY_USD=abc\nBUDGET_USD=1\nRESULTS_BUCKET=b\nAWS_REGION=r\nROUND=tput\nPHASES=1\n' $(($(date +%s)-3600)) > "$Q/st/art2-rtput-1-1.state"

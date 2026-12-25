@@ -50,7 +50,22 @@ pub struct Plan {
     pub warm: Duration,
     pub measure: Duration,
     pub sender_cpu: Option<usize>,
+    pub patience: Patience,
 }
+
+/// What happens to a run that hangs.
+#[derive(Clone, Copy)]
+pub struct Patience {
+    /// So long after its time it is stopped: the driver returns, and the record says that the messages did not end.
+    pub stop: Duration,
+    /// So long after that the process ends itself, because the driver did not return: it waits for a socket that never wakes it, or the
+    /// runtime's loop spins.
+    pub end: Duration,
+}
+
+pub const PATIENCE: Patience = Patience { stop: Duration::from_secs(30), end: Duration::from_secs(10) };
+/// The exit code of a process that ended itself. It leaves no record.
+pub const HUNG: i32 = 4;
 
 /// What the checks look at.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -113,6 +128,15 @@ pub struct Outcome {
     pub late: Histogram<u64>,
 }
 
+impl Outcome {
+    /// Why the run failed. Empty for a good run.
+    pub fn failures(&self) -> Vec<String> {
+        let mut v = self.counts.failures();
+        v.extend(self.error.clone());
+        v
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Flood,
@@ -132,7 +156,7 @@ struct State {
     spoke: bool,
     /// The paced messages of the poll that runs now: when each was due and when it was taken.
     seen: Vec<(Instant, Instant)>,
-    /// A run that hangs is ended here.
+    /// A run that hangs is stopped here.
     stop_at: Instant,
     stop: bool,
     over: bool,
@@ -395,7 +419,7 @@ impl Program {
             driver: None,
             spoke: false,
             seen: Vec::with_capacity(BURST),
-            stop_at: now + plan.warm + plan.measure + Duration::from_secs(30),
+            stop_at: now + plan.warm + plan.measure + plan.patience.stop,
             stop: false,
             over: false,
         };
@@ -461,16 +485,24 @@ impl Driver {
 
     /// Everything before the paced part. False when the run was ended from outside.
     pub async fn flood(&mut self) -> bool {
-        let all = self.all.clone();
+        let (all, end) = (self.all.clone(), self.plan.patience.end);
         // Placed like the study's other helper threads: away from the CPU of a pinned runtime.
         spawn_notifier(move || loop {
             std::thread::sleep(Duration::from_millis(50));
             let mut s = all.lock();
-            s.stop = Instant::now() >= s.stop_at;
-            if s.stop || s.over {
+            if s.over {
+                return;
+            }
+            let now = Instant::now();
+            if s.stop && now >= s.stop_at + end {
+                eprintln!("many-timers: the run hangs and could not be stopped: no record");
+                std::process::exit(HUNG);
+            }
+            if !s.stop && now >= s.stop_at {
+                s.stop = true;
                 let w = s.driver.take();
                 drop(s);
-                return w.into_iter().for_each(Waker::wake);
+                w.into_iter().for_each(Waker::wake);
             }
         });
         // Every task has been polled once, so every timeout is set.
@@ -491,6 +523,28 @@ impl Driver {
 
     pub fn fail(&self, e: String) {
         self.all.lock().out.error.get_or_insert(e);
+    }
+
+    /// The connection to the sender broke. When the sender failed, its own error is the reason, and the socket only shows it.
+    pub fn lost(&mut self, e: String) {
+        // It may still be on its way out. If it is not, it is left alone: nobody reads any more, so it could write forever.
+        let until = Instant::now() + Duration::from_secs(1);
+        while self.sender.as_ref().is_some_and(|s| !s.is_finished()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.sender.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+            self.sent();
+        }
+        self.fail(e);
+    }
+
+    /// The sender has ended: take its result.
+    fn sent(&mut self) {
+        match self.sender.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(Ok(late))) => self.all.lock().out.late = late,
+            Some(Ok(Err(e))) => self.fail(format!("the sender: {e}")),
+            _ => self.fail("the sender is gone".into()),
+        }
     }
 
     /// Start the thread that sends the paced messages. It starts when somebody has connected to the address.
@@ -539,11 +593,7 @@ impl Driver {
         self.goal += self.plan.shape.timers as u64;
         self.all.reach(self.goal).await;
         // The sender ended with its last burst.
-        match self.sender.take().map(std::thread::JoinHandle::join) {
-            Some(Ok(Ok(late))) => self.all.lock().out.late = late,
-            Some(Ok(Err(e))) => self.fail(format!("the sender: {e}")),
-            _ => self.fail("the sender is gone".into()),
-        }
+        self.sent();
     }
 }
 
