@@ -105,7 +105,7 @@ def test_a_run_in_which_plain_is_slow_says_nothing(tmp_path):
     assert result(report(tmp_path, {("plain", "order-burst-8x10"): 400})).startswith("NONE: plain")
 
 
-# ---- what a lane could save: rt2-base minus rt2-biased ----
+# ---- the saving: rt2-base minus rt2-biased ----
 
 def test_the_page_says_how_much_later_rt2_base_is_than_rt2_biased_for_each_workload_and_host(tmp_path):
     # From the hand-over: 0.99 of 300 and of 100 us, times 1.0105 for the median of 20 runs. 300.1 - 100.0 = 200.1.
