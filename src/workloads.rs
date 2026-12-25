@@ -19,7 +19,7 @@ pub static SMOL_SNDBUF: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 pub static SMOL_BUSY_POLL_US: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub static SMOL_QUICKACK: AtomicBool = AtomicBool::new(false);
 
-fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
+pub(crate) fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
     use std::sync::atomic::Ordering::Relaxed;
     let set = |level, opt, v: libc::c_int| {
         // SAFETY: valid fd, pointer to a live c_int of the declared size.
@@ -38,7 +38,7 @@ fn smol_sockopts<S: std::os::fd::AsRawFd>(s: &S) {
 
 /// Re-arm only TCP_QUICKACK (one setsockopt), so the per-iteration call does not
 /// also reset buffer and busy-poll options inside the timed region.
-fn smol_quickack<S: std::os::fd::AsRawFd>(s: &S) {
+pub(crate) fn smol_quickack<S: std::os::fd::AsRawFd>(s: &S) {
     let v: libc::c_int = 1;
     // SAFETY: valid fd, pointer to a live c_int of the declared size.
     let r = unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_QUICKACK, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };

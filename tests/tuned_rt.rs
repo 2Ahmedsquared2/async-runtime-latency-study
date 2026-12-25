@@ -87,6 +87,8 @@ fn the_calling_thread_is_not_a_runtime_worker() {
 fn a_frozen_tuned_config_with_worker_driven_is_refused() {
     let c = knob_cfg(serde_json::json!({"flavor":"multi_thread","worker_driven":true}));
     assert!(tuned_rt::refuse_worker_driven(&c).unwrap_err().contains("worker_driven"));
+    let c = knob_cfg(serde_json::json!({"flavor":"current_thread","pin_core":0}));
+    assert!(tuned_rt::refuse_worker_driven(&c).unwrap_err().contains("pin_core"));
     let c = knob_cfg(serde_json::json!({"flavor":"multi_thread"}));
     assert!(tuned_rt::refuse_worker_driven(&c).is_ok());
 }

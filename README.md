@@ -79,7 +79,7 @@ Knobs are environment variables: `RUNS`, `WARMUP_S`, `MEASURE_S`, `HOST_LABEL`, 
 
 ## Known limits
 
-- In the first study, the pinned variant only pins the whole process to a CPU set. Runtime worker threads aren't pinned one by one. In the second study, `pin_core` pins the runtime's thread; on smol it pins only the thread that calls into smol, and smol's own threads stay free.
+- In the first study, the pinned variant only pins the whole process to a CPU set. Runtime worker threads aren't pinned one by one. In the second study, `pin_core` pins the runtime's thread; on smol it pins only the thread that calls into smol, and smol's own threads may use every other CPU.
 - On Tokio, `timer100us` measures Tokio's timer granularity (about 1 ms), not a 100 us timer: Tokio rounds sleeps up to its 1 ms wheel tick, so read that cell as granularity overshoot, not runtime quality.
 - On smol, `spawn` and `fanout` cross threads: tasks go to the global executor's worker threads, so those cells include a cross-thread handoff that the single-threaded runtimes don't pay.
 - Timer overshoot is clamped at 0, so a timer that fires early is recorded as 0 ns. Early fires are counted in `early_wakeups` in the output.
