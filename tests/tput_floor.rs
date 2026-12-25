@@ -210,6 +210,27 @@ fn the_histogram_says_how_many_messages_a_read_found() {
     }
 }
 
+/// Only a read that filled its buffer makes the counter ask the kernel for the rest. The table prints what that costs.
+#[test]
+fn the_counter_says_how_often_it_asked_the_kernel() {
+    let _g = serial();
+    for (rt, knobs, asked) in [("null-et", json!({}), 0), ("rt2", json!({"read_ahead":false}), 60), ("tokio", json!({"flavor":"multi_thread"}), 60)] {
+        let c = serde_json::to_value(ping_pong(&spec(rt, knobs.clone()), 20, 3)).unwrap();
+        assert_eq!(c["asked"], json!(asked), "{rt} {knobs}: {c}");
+    }
+}
+
+/// The kernel refuses these before it looks at the list, so the counter must not look at it either.
+#[test]
+fn a_refused_readv_is_only_passed_on() {
+    let _g = serial();
+    for parts in [0, 1] {
+        // SAFETY: -1 is no descriptor, so nothing is read.
+        let n = unsafe { libc::readv(-1, std::ptr::null(), parts) };
+        assert_eq!((n, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::EBADF)), "{parts} parts");
+    }
+}
+
 #[test]
 fn settings_are_refused_or_used_and_the_port_is_freed() {
     let _g = serial();
@@ -251,6 +272,8 @@ fn fixed_mode_runs_one_step_and_prints_its_counts() {
         // Half a second of warm-up at 5,000 a second, then the second that was asked for.
         assert_eq!(v["echoes"], json!(7_500), "{v}");
         let c: Calls = serde_json::from_value(v["calls"].clone()).unwrap();
+        // One system call: more than 10 ns and, also on a busy machine, less than 100 us.
+        assert!(v["ask_ns"].as_f64().is_some_and(|n| (10.0..100_000.0).contains(&n)), "{v}");
         // These three take all that waits in one read, so the messages their reads found are the messages echoed.
         let found: u64 = c.waiting.iter().zip(1..).map(|(n, k)| n * k).sum();
         assert_eq!((found, c.bytes_read, c.bytes_written), (7_500, 7_500 * 64, 7_500 * 64), "{v}");
@@ -262,7 +285,9 @@ fn fixed_mode_runs_one_step_and_prints_its_counts() {
 #[test]
 fn fixed_mode_names_a_bad_variable() {
     let _g = serial();
-    for (k, v) in [("ARL_TPUT_RATE", "0"), ("ARL_TPUT_RATE", "x"), ("ARL_TPUT_SECS", "0"), ("ARL_TPUT_SECS", ""), ("ARL_TPUT_GEN_CPUS", "1,2")] {
+    for (k, v) in [("ARL_TPUT_RATE", "0"), ("ARL_TPUT_RATE", "x"), ("ARL_TPUT_SECS", "0"), ("ARL_TPUT_SECS", ""), ("ARL_TPUT_GEN_CPUS", "1,2"),
+        // Two generator threads that spin on one core, and a setting that these servers do not read.
+        ("ARL_TPUT_GEN_CPUS", "2,2"), ("ARL_SMOL_NODELAY", "1")] {
         let (code, _, err) = fixed("null-et", &[(k, v)]);
         assert!(code == 2 && err.contains(k), "{k}={v}: exit {code}: {err}");
     }
