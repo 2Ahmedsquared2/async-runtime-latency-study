@@ -16,7 +16,9 @@ In the `usual` order each new deadline is later than all others, as with one fix
 
 A run fails when a timeout fires early, over 2 s late, or while messages still run, when a message is lost or out of order, when a task is woken for nothing, or when not all N timeouts are live at the start and the end. Its record is still written, with the reason in `failed`.
 
-A run that hangs is stopped 30 s after its time. If it has not ended 10 s after that, the process ends itself and leaves no record.
+A run that hangs is stopped 30 s after its time. If it has not ended 10 s after that, the process ends itself and leaves no record. This watch starts with the flood, so a runtime that hangs before that is not seen. `scripts/timers_run.sh` therefore gives each run a limit of 60 s from outside.
+
+A record that the output file already holds is deleted before the run starts. Otherwise it would count as the record of a run that hung.
 
 The runtimes are tokio, smol, glommio, monoio, compio and `rt2`, each with its own timeout function. smol has none, so the test uses the form from its documentation, `or` with `Timer::after`.
 
@@ -43,7 +45,7 @@ python3 scripts/many_timers_table.py --runs 20 --hosts 2 /tmp/host-0 /tmp/host-1
 
 ## The rules
 
-They were written before the first run that was scored.
+They were written before the first run that was scored. Three of them were added after a first review and one trial on a shared machine, also before any scored run: the planned numbers of runs and hosts, no failed run of `rt2`, and the same times on all hosts.
 
 **No wheel when `rt2`'s heap is within 1.1 times the best of the six runtimes at 10,000 timers.** In detail:
 
@@ -69,11 +71,13 @@ The first runs are 20 rounds on 2 hosts, and the repeat is 40 rounds on 2 hosts.
 
 The first four look only at the runs that decide. Missing or failed runs at 100 and 1,000 timers, or with `idle=park`, show in the table.
 
+After NO RESULT the whole set is run again, on all hosts. No single run is repeated to fill a gap, because the scorer could not tell, and a failure of `rt2` would be hidden that way. The first records are kept.
+
 A record with a field that is missing or cannot be right, such as a cost that is no finite number or a runtime that is not one of the six, is refused with exit code 2.
 
 The delay decides nothing. A run whose sender was late is left out of the delay table, and when that is more than a tenth of the runs the table says SENT LATE.
 
-The longest time inside a poll decides nothing either. It runs from the moment a paced message was taken to the end of that poll. The table shows the largest of all runs that count, with a timeout and without.
+The longest time inside a poll decides nothing either. It runs from the moment a paced message was taken to the end of that poll. The table shows the largest of all runs that count, with a timeout and without. Read the two side by side: one interrupt on the host can set either of them, so a large value with a timeout is no proof of a sweep.
 
 ## compio
 
