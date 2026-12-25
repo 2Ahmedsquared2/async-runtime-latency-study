@@ -157,8 +157,10 @@ impl Setup {
     /// smol ships no timeout function. Its documentation builds one from `Timer::after` and `or`, and so does this.
     fn smol(&self, p: Program) -> Done {
         use futures_lite::{AsyncReadExt, FutureExt};
-        async_runtime_latency::workloads::start_smol_threads();
+        use async_runtime_latency::{placement::spawn_notifier, workloads::start_smol_threads};
         self.pin_here()?;
+        // smol's own threads get the CPUs of the thread that starts them, so that is a thread placed like the watch: not on the runtime's CPU.
+        spawn_notifier(start_smol_threads).join().map_err(|_| "smol's threads did not start")?;
         // One thread, as for the others: the executor runs where `block_on` is.
         let ex = smol::LocalExecutor::new();
         smol::block_on(ex.run(async {
