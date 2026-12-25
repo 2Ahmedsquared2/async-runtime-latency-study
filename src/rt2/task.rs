@@ -6,6 +6,7 @@
 //! for that task only.
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of, MaybeUninit};
@@ -133,6 +134,12 @@ impl Slab {
         self.cells[usize::try_from(index).expect("slot index")]
     }
 
+    /// The slot that a cell belongs to. Looks through the whole slab, so only for a task that panicked.
+    fn index_of(&self, cell: *mut Cell) -> u32 {
+        let i = self.cells.iter().position(|&c| c == cell).expect("a cell of this slab");
+        u32::try_from(i).expect("slot index")
+    }
+
     /// Take a free slot, growing the `Vec` by doubling when none remain.
     pub(crate) fn alloc(&mut self) -> u32 {
         if let Some(i) = self.free.pop() {
@@ -187,8 +194,13 @@ impl Slab {
 impl Drop for Slab {
     fn drop(&mut self) {
         for &cell in &self.cells {
+            // A body that `Runtime::drop` gave up on was never dropped. It may be pinned, so its memory must stay.
+            // SAFETY: the cell is live until the line below, and no reference to it is.
+            if unsafe { (*cell).slot.state } != ST_EMPTY {
+                continue;
+            }
             // SAFETY: each pointer came from `Box::into_raw` in `alloc` and is freed only here.
-            // Bodies are not dropped here: `Runtime::drop` has already dropped every live one.
+            // Bodies are not dropped here: `Runtime::drop` has already dropped them.
             drop(unsafe { Box::from_raw(cell) });
         }
     }
@@ -254,20 +266,37 @@ impl<T> Drop for DeallocOnUnwind<T> {
 }
 
 /// Marks the task as failed when its poll unwinds, and wakes whoever awaits it: a runtime can be used again after a
-/// panic, and a handle that waits for a task which never runs again would hang.
+/// panic, and a handle that waits for a task which never runs again would hang. Holds no more than the cell: what it
+/// holds has to outlive the poll, and every poll would pay for that.
 struct FailOnUnwind(*mut Cell);
 
 impl Drop for FailOnUnwind {
     fn drop(&mut self) {
         // SAFETY: the owner holds the cell exclusively, the poll of the future in it has just ended, and no reference
         // to the slot is live.
-        let joiner = unsafe {
+        let (joiner, detached, state, generation) = unsafe {
             (*self.0).slot.failed = true;
-            (*self.0).slot.join_waker.take()
+            ((*self.0).slot.join_waker.take(), (*self.0).slot.detached, (*self.0).slot.state, (*self.0).slot.generation)
         };
         if let Some(w) = joiner {
-            // A second panic during an unwind would end the process.
-            let _ = catch_unwind(AssertUnwindSafe(|| w.wake()));
+            // A second panic that leaves this `Drop`, also one of the payload's own `Drop`, would end the process.
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.wake())) {
+                crate::rt2::discard(p);
+            }
+        }
+        if !detached {
+            return;
+        }
+        // No handle is left to give the slot back.
+        let (runtime_id, index) = crate::rt2::with_local(|local| (local.runtime_id, local.slab.index_of(self.0)));
+        if state == ST_FUTURE {
+            // The future's `Drop` is user code and does not run in the middle of an unwind: `poll_slot` drops it.
+            crate::rt2::schedule_wake(runtime_id, generation, index);
+        } else {
+            crate::rt2::with_local(|local| {
+                local.slab.get_mut(index).vtable = None;
+                local.slab.release(index);
+            });
         }
     }
 }
@@ -392,17 +421,19 @@ unsafe fn take_output<T>(cell: *mut Cell, dst: *mut ()) {
 /// Does not hold a `Local` borrow across the future poll: the future may
 /// `spawn` or wake, which re-enters the runtime.
 pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
-    let (generation, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
+    let (generation, failed, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
         let slot = local.slab.get(index);
-        // A task that panicked stays in its slot and is not polled again.
-        let state = if slot.failed { ST_EMPTY } else { slot.state };
-        let (generation, vtable, pending_free) = (slot.generation, slot.vtable, slot.pending_free);
+        let (generation, failed, state, vtable, pending_free) = (slot.generation, slot.failed, slot.state, slot.vtable, slot.pending_free);
         if pending_free {
             // The task finished while its index was still queued; this is that entry.
             local.slab.free_slot(index);
         }
-        (generation, state, vtable, local.slab.ptr_mut(index))
+        (generation, failed, state, vtable, local.slab.ptr_mut(index))
     });
+    if failed {
+        drop_abandoned(index);
+        return false;
+    }
     if state != ST_FUTURE {
         return false;
     }
@@ -426,6 +457,20 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// A task that panicked is not polled again. It stays in its slot for its handle, or is dropped now if it has none.
+/// Apart from `poll_slot`, so that a poll does not pay for it.
+#[cold]
+#[inline(never)]
+fn drop_abandoned(index: u32) {
+    let abandoned = crate::rt2::with_local(|local| {
+        let slot = local.slab.get(index);
+        slot.failed && slot.detached && slot.state == ST_FUTURE
+    });
+    if abandoned {
+        drop_slot(index);
     }
 }
 
@@ -650,10 +695,12 @@ impl<T> Drop for JoinHandle<T> {
         enum Action {
             DropOutput,
             DropWaker(Option<Waker>),
+            DropLater(u8),
+            Elsewhere,
         }
         let action = crate::rt2::with_local_if_present(|local| {
             if local.uid != self.runtime_uid {
-                return None;
+                return Some(Action::Elsewhere);
             }
             usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity())?;
             let slot = local.slab.get_mut(self.index);
@@ -668,9 +715,12 @@ impl<T> Drop for JoinHandle<T> {
                 return None;
             }
             // A task that panicked is over too, but its `Drop` is not run in the middle of an unwind, where a second
-            // panic would end the process. It then goes with the runtime.
+            // panic would end the process. Then `poll_slot` drops it.
             if slot.state == ST_OUTPUT || (slot.failed && !std::thread::panicking()) {
                 Some(Action::DropOutput)
+            } else if slot.failed {
+                slot.detached = true;
+                Some(Action::DropLater(local.runtime_id))
             } else if slot.state == ST_FUTURE || (slot.state == ST_EMPTY && slot.vtable.is_some()) {
                 // The second case: the future has returned Ready and is being dropped inside its poll (`poll_f`), and
                 // its output is not in the slot yet. Without the mark nobody would drop that output, and the waker of
@@ -681,13 +731,49 @@ impl<T> Drop for JoinHandle<T> {
                 None
             }
         })
-        .flatten();
+        .unwrap_or(Some(Action::Elsewhere));
         // The output's `Drop` and the waker's `Drop` are user code: no borrow is live here.
         match action {
             Some(Action::DropOutput) => drop_slot(self.index),
             Some(Action::DropWaker(w)) => drop(w),
+            Some(Action::DropLater(runtime_id)) => crate::rt2::schedule_wake(runtime_id, self.generation, self.index),
+            Some(Action::Elsewhere) => leave_handle(self.runtime_uid, self.index, self.generation),
             None => {}
         }
+    }
+}
+
+/// The runtime with this uid, and index and generation of its handles that were dropped outside its `block_on`.
+type LeftHandles = (u64, Vec<(u32, u32)>);
+
+thread_local! {
+    /// One entry for each live runtime of this thread. A handle and its runtime cannot leave the thread.
+    static LEFT_HANDLES: RefCell<Vec<LeftHandles>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` on what `uid` has in the list. `None` if the runtime is gone, or the thread is at its end.
+fn with_left<R>(uid: u64, f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> Option<R> {
+    LEFT_HANDLES.try_with(|l| l.borrow_mut().iter_mut().find(|e| e.0 == uid).map(|e| f(&mut e.1))).ok().flatten()
+}
+
+pub(crate) fn expect_handles(uid: u64) {
+    let _ = LEFT_HANDLES.try_with(|l| l.borrow_mut().push((uid, Vec::new())));
+}
+
+pub(crate) fn forget_handles(uid: u64) {
+    let _ = LEFT_HANDLES.try_with(|l| l.borrow_mut().retain(|e| e.0 != uid));
+}
+
+/// The slab cannot be reached from here: the next `block_on` of that runtime drops the handle again.
+#[cold]
+fn leave_handle(uid: u64, index: u32, generation: u32) {
+    with_left(uid, |left| left.push((index, generation)));
+}
+
+/// To be called inside `block_on`. One at a time: the `Drop` of an output is user code and may panic.
+pub(crate) fn drop_handles(runtime_uid: u64) {
+    while let Some((index, generation)) = with_left(runtime_uid, Vec::pop).flatten() {
+        drop(JoinHandle::<()> { index, generation, runtime_uid, taken: false, _t: PhantomData });
     }
 }
 

@@ -222,6 +222,36 @@ fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
     }
 }
 
+/// An event for urgent data costs a call or two that find nothing. It does not leave the reader trying again and again.
+#[test]
+#[cfg(target_os = "linux")] // epoll
+fn urgent_data_with_nothing_behind_it_does_not_keep_the_reader_busy() {
+    const BYTES: u64 = 20;
+    for idle in [Idle::NeverPark, Idle::Park] {
+        Runtime::with_config(Config { idle, direct_sockets: 0, ..Config::default() }).block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (mut near, _) = l.accept().await.unwrap();
+            // Linux may hand out an urgent byte as an ordinary one when the next one is here before it was passed.
+            let reader = spawn(async move { while near.read(&mut [0; 64]).await.unwrap() > 0 {} });
+            yield_now().await;
+            let calls = || with_local_if_present(|l| l.io.kernel_calls.get()).unwrap();
+            let before = calls();
+            for _ in 0..BYTES {
+                // SAFETY: sends one byte from a live buffer on a live socket.
+                let sent = unsafe { libc::send(std::os::fd::AsRawFd::as_raw_fd(&far), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+                assert_eq!(sent, 1);
+                sleep(Duration::from_millis(2)).await;
+            }
+            let made = calls() - before;
+            println!("{idle:?}: {made} calls for {BYTES} urgent bytes");
+            assert!((1..=4 * BYTES).contains(&made), "{idle:?}: {made} calls for {BYTES} urgent bytes");
+            drop(far);
+            reader.await;
+        });
+    }
+}
+
 /// Eight messages that wait together are taken with one call, and the short read shows that the socket is empty: the
 /// ninth read asks nothing. Without reading ahead every message costs a call, and so does finding out that it was the last.
 #[test]

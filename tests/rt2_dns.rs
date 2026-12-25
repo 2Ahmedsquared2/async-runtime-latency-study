@@ -224,9 +224,10 @@ fn answers_may_come_while_their_callers_go_away() {
             let (rounds, step) = if cfg!(miri) { (20, 10 * MS) } else { (500, Duration::from_micros(1)) };
             let t = Instant::now();
             // On until both have happened. On a slow machine that takes longer waits, so they grow.
-            // Not under Miri: a lookup takes 50 ms and more there, not 30 us, and with waits that start at 1 us no answer
-            // had come in time after 50 minutes. There it is a fixed number of rounds, with waits from 0 to 190 ms, and
-            // nothing checks how many answers came in time.
+            // Not under Miri: a lookup takes 40 ms and more there, not 30 us, and each one makes the next a little slower.
+            // Measured with waits that start at 1 us: no answer in time in 8 minutes. A CI job did not end in 50; it
+            // printed no counts, so that this was the reason is a conclusion. There it is now a fixed number of rounds,
+            // with waits from 0 to 190 ms. Nothing checks how many answers came in time: on a slower machine, maybe none.
             while i < rounds || !cfg!(miri) && (answered == 0 || gave_up == 0) {
                 assert!(t.elapsed() < LONG, "{answered} answers in time, {gave_up} too late");
                 let wait = step * (i % 100 * (1 + i / rounds));
