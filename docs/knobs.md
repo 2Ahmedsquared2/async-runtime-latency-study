@@ -18,6 +18,12 @@ On `tokio-knob`, `pin_core=<cpu>` pins the measured thread to that CPU: the work
 
 On smol, the tasks that `spawn`, `echo64` and `echo4k` start run on a `LocalExecutor` on the measured thread, with the same loop and socket options as before. Without it they run on smol's own executor thread. It is refused together with `timer` or `spinner_us`, and in workloads other than these, `wake` and the two timers.
 
+## `awake` = `"turn"`
+
+On smol together with `local_executor`, and on `compio-knob`, the loop that drives the runtime never sleeps and looks at events once per turn. A turn runs the tasks that are ready (at most 200 on smol, `event_interval` on compio) and then takes the ready sockets and the due timers. With `spinner_us` the thread stays awake too, but an always-ready task runs 200 times on smol, and `event_interval` times on compio, between two looks at events, so a socket or a timer can wait that long.
+
+The loops are in `src/awake.rs` and use public functions only. On smol a future that wakes itself makes `block_on` poll the reactor without waiting. On compio the loop is that of `Runtime::block_on` with a wait of zero in place of an open one. The setting is refused beside `spinner_us` and `sqpoll_idle_ms`, on every other runtime, and in workloads other than `spawn`, `wake`, `timer1ms`, `timer100us`, `echo64` and `echo4k`.
+
 ## `spinner_us`
 
 On tokio, smol, monoio, compio and glommio knob adapters, one extra task loops `yield_now` until `spinner_us` microseconds have passed since the last real wake of the measured task, so the runtime thread does not park in that window. `0` means no spinner. `"forever"` means the spinner never stops (`u64::MAX`). A finite value is at most 1 000 000 (1 s); a larger one is refused, because a spin longer than the trial acts as `"forever"` and would get past the refusals below. `cpu_ms` already records the extra CPU cost. The record also carries `measured_thread_vcsw`, the measuring thread's voluntary context switches during the measured section.

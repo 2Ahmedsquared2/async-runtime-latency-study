@@ -155,6 +155,22 @@ pub fn refuse_tokio_missing_flavor(k: &Map<String, Value>) -> Result<(), String>
     }
 }
 
+/// `awake: "turn"` on smol and compio: the loop never sleeps and looks at events on every turn (`crate::awake`).
+pub fn parse_awake(k: &Map<String, Value>, wl: &str) -> Result<bool, String> {
+    match k.get("awake") {
+        None => return Ok(false),
+        Some(Value::String(s)) if s == "turn" => {}
+        Some(v) => return Err(format!("unsupported value awake={v}")),
+    }
+    if let Some(other) = ["spinner_us", "sqpoll_idle_ms"].into_iter().find(|o| k.contains_key(*o)) {
+        return Err(format!("awake beside {other} is not wired"));
+    }
+    if !matches!(wl, "spawn" | "wake" | "timer1ms" | "timer100us" | "echo64" | "echo4k") {
+        return Err(format!("awake is not wired for {wl}"));
+    }
+    Ok(true)
+}
+
 /// smol's `local_executor`: the spawned tasks run on a `LocalExecutor` on the `block_on` thread, not on smol's own one.
 pub fn parse_local_executor(k: &Map<String, Value>, wl: &str) -> Result<bool, String> {
     match k.get("local_executor") {
