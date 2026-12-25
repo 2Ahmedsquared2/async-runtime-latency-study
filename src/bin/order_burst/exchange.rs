@@ -6,7 +6,7 @@
 //! Local, made-up data. No exchange, account or key is involved.
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,8 +19,9 @@ use hdrhistogram::Histogram;
 pub const MSG: usize = 64;
 /// Messages that a feed gets at one time in a flood.
 const GROUP: usize = 200;
-/// In a flood the feeds get their groups one after the other, this far apart: 12,800 bytes in 8 us are 12.8 Gbit/s.
-const SLOT_NS: u64 = 8_000;
+/// In a flood the groups of all feeds are due at the same moment. One thread cannot write them all in a moment, so it starts this much
+/// earlier for each feed, and the program gets no message of a burst before the burst is due and all of it is in the kernel.
+const LEAD_PER_FEED_NS: u64 = 25_000;
 /// Time per feed and group in a flood: 400,000 messages a second whatever the number of feeds, so that only the number of feeds changes.
 const NS_PER_FEED: u64 = 500_000;
 const QUIET_PERIOD_NS: u64 = 4_000_000;
@@ -35,16 +36,19 @@ pub struct Shape {
     pub feeds: usize,
     group: usize,
     period_ns: u64,
+    /// Time from one feed's group to the next one's. 0: all at once.
     slot_ns: u64,
+    /// How long before it is due the exchange starts to write a burst that is held back until then. 0: nothing is held back.
+    lead_ns: u64,
     /// Every feed gets its group; otherwise only the marked one does, and the others are open and silent.
     all: bool,
 }
 
 pub fn shape(wl: &str) -> Option<Shape> {
-    let flood = |feeds: usize| Shape { feeds, group: GROUP, period_ns: feeds as u64 * NS_PER_FEED, slot_ns: SLOT_NS, all: true };
+    let flood = |feeds: usize| Shape { feeds, group: GROUP, period_ns: feeds as u64 * NS_PER_FEED, slot_ns: 0, lead_ns: feeds as u64 * LEAD_PER_FEED_NS, all: true };
     Some(match wl {
         // One message at a time, evenly spread: nothing ever waits for anything.
-        "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, all: true },
+        "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, lead_ns: 0, all: true },
         "order-alone" => Shape { all: false, ..flood(8) },
         "order-burst-8" => flood(8),
         "order-burst-32" => flood(32),
@@ -135,7 +139,7 @@ impl Plan {
     }
 }
 
-/// A counter on a cache line of its own: the program writes it after each message, the exchange reads it twice in a run.
+/// A counter on a cache line of its own. The program writes one per feed after each message, and the exchange reads those twice in a run.
 #[repr(align(128))]
 #[derive(Default)]
 struct Count(AtomicU64);
@@ -144,14 +148,32 @@ struct Shared {
     plan: Plan,
     start: OnceLock<Instant>,
     read: Vec<Count>,
-    /// When the message that asks for the order of a group was handed to the kernel, in nanoseconds after the start.
+    /// How many groups of every feed are out: in the kernel, and free for the program to read.
+    out: Count,
+    /// When the message that asks for the order of a group was handed over, in nanoseconds after the start: just before the write, and
+    /// for a burst that is held back, when all of it was in the kernel and the program got it.
     handed: Vec<AtomicU64>,
-    /// How long after its due time a feed's group was read to the end.
-    feed_delay: Mutex<Histogram<u64>>,
+    /// Of all feeds together, added when a feed ends.
+    seen: Mutex<Seen>,
     /// CPU clock of the order thread, for the feed thread to read.
     order_clock: AtomicI32,
     /// Its CPU time when it ended.
     order_ended_us: AtomicU64,
+}
+
+/// What the program's side writes down in the measured part.
+#[derive(Clone)]
+struct Seen {
+    /// How long after its due time a feed's group was read to the end.
+    delay: Histogram<u64>,
+    /// Entry n: the marked messages that were taken while n other feeds had unread messages.
+    waiting: Vec<u64>,
+}
+
+impl Seen {
+    fn new(feeds: usize) -> Self {
+        Seen { delay: hist(), waiting: vec![0; feeds] }
+    }
 }
 
 /// The program's side of one feed: checks every byte, and says when to send an order.
@@ -159,13 +181,26 @@ pub struct Feed {
     shared: Arc<Shared>,
     feed: usize,
     next: usize,
-    delay: Histogram<u64>,
+    seen: Seen,
 }
 
 impl Feed {
+    /// The other feeds with messages that are out and not read. One load for each, once per order, in every runtime alike.
+    fn waiting(&self) -> usize {
+        let plan = &self.shared.plan;
+        let out = self.shared.out.0.load(Relaxed) * plan.shape.group as u64;
+        self.shared.read.iter().enumerate().filter(|(f, read)| *f != self.feed && plan.sends(*f) && read.0.load(Relaxed) < out).count()
+    }
+
     fn check(&mut self, b: &[u8; MSG]) -> Result<Option<[u8; MSG]>, String> {
         let plan = &self.shared.plan;
         let (seq, group) = (self.next, self.next / plan.shape.group);
+        if plan.shape.lead_ns > 0 && seq % plan.shape.group == 0 {
+            // The burst is not out yet. The time of the order starts after this wait.
+            while self.shared.out.0.load(Acquire) <= group as u64 {
+                std::hint::spin_loop();
+            }
+        }
         if *b != plan.message(self.feed, seq) {
             return Err(format!("feed {}: message {seq} is not the one that was sent", self.feed));
         }
@@ -173,9 +208,17 @@ impl Feed {
         self.shared.read[self.feed].0.store(self.next as u64, Relaxed);
         if self.next % plan.shape.group == 0 && group >= plan.skip {
             let now = self.shared.start.get().expect("a message came, so the start is set").elapsed();
-            record_ns(&mut self.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
+            record_ns(&mut self.seen.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
         }
-        Ok((b[16] != 0).then(|| Plan::order_of(group)))
+        if b[16] == 0 {
+            return Ok(None);
+        }
+        let order = Plan::order_of(group);
+        if group >= plan.skip {
+            let waiting = self.waiting();
+            self.seen.waiting[waiting] += 1;
+        }
+        Ok(Some(order))
     }
 
     /// Take a message. A wrong one ends the process: a runtime that lost or mixed up bytes has no result.
@@ -189,7 +232,11 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.shared.feed_delay.lock().expect("no holder panics").add(&self.delay).expect("the same bounds");
+        let mut all = self.shared.seen.lock().expect("no holder panics");
+        all.delay.add(&self.seen.delay).expect("the same bounds");
+        for (all, own) in all.waiting.iter_mut().zip(&self.seen.waiting) {
+            *all += own;
+        }
     }
 }
 
@@ -203,7 +250,9 @@ pub struct Outcome {
     pub delay: Histogram<u64>,
     pub from_sent: Histogram<u64>,
     pub feed_delay: Histogram<u64>,
-    /// How late the groups were handed to the kernel.
+    /// Entry n: the orders whose message was taken while n other feeds had unread messages.
+    pub waiting: Vec<u64>,
+    /// How late the groups, or the bursts that are held back, were handed over.
     pub late: Histogram<u64>,
     pub messages: u64,
     pub messages_per_s: f64,
@@ -253,13 +302,14 @@ impl Exchange {
         let shared = Arc::new(Shared {
             start: OnceLock::new(),
             read: (0..n).map(|_| Count::default()).collect(),
+            out: Count::default(),
             handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
-            feed_delay: Mutex::new(hist()),
+            seen: Mutex::new(Seen::new(n)),
             order_clock: AtomicI32::new(0),
             order_ended_us: AtomicU64::new(0),
             plan,
         });
-        let programs = (0..n).map(|feed| Feed { shared: shared.clone(), feed, next: 0, delay: hist() }).collect();
+        let programs = (0..n).map(|feed| Feed { shared: shared.clone(), feed, next: 0, seen: Seen::new(n) }).collect();
         let s = shared.clone();
         let feeder = spawn_notifier(move || {
             pin(cpus.map(|c| c.0))?;
@@ -295,11 +345,12 @@ impl Exchange {
         }
         let groups = plan.groups - plan.skip;
         let messages: u64 = (0..plan.shape.feeds).map(|f| plan.sent_to(f, groups)).sum();
-        let feed_delay = self.shared.feed_delay.lock().expect("no holder panics").clone();
+        let seen = self.shared.seen.lock().expect("no holder panics").clone();
         Ok(Outcome {
             delay,
             from_sent,
-            feed_delay,
+            feed_delay: seen.delay,
+            waiting: seen.waiting,
             late: sent.late,
             messages,
             messages_per_s: sent.read as f64 * 1e9 / (groups as f64 * plan.shape.period_ns as f64),
@@ -378,20 +429,40 @@ impl Out<'_> {
     }
 }
 
+/// Holds no burst back once the feed thread is done, also after an error: a program that waits for one would never end.
+struct AllOut<'a>(&'a Shared);
+
+impl Drop for AllOut<'_> {
+    fn drop(&mut self) {
+        self.0.out.0.fetch_max(self.0.plan.groups as u64, Release);
+    }
+}
+
 fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent, String> {
+    let _all_out = AllOut(s);
     let plan = &s.plan;
     let mut out: Vec<Out> = streams.iter().map(|to| Out { to, owed: Vec::new() }).collect();
-    // Until `at`, hand over what a full socket did not take before.
-    let wait = |out: &mut Vec<Out>, at: Instant| -> Result<(), String> {
-        while Instant::now() < at {
+    // Until `at`, hand over what a full socket did not take before. The clock is read after each write, so that many full sockets do not make
+    // the exchange late.
+    let wait = |out: &mut Vec<Out>, at: Instant| -> Result<Instant, String> {
+        loop {
+            let now = Instant::now();
+            if now >= at {
+                return Ok(now);
+            }
             for o in out.iter_mut().filter(|o| !o.owed.is_empty()) {
                 o.push()?;
+                if Instant::now() >= at {
+                    break;
+                }
             }
             std::hint::spin_loop();
         }
-        Ok(())
     };
     let at = |t: u64| start + Duration::from_nanos(t);
+    // When to start writing what is due at `t`.
+    let write_at = |t: u64| at(t) - Duration::from_nanos(plan.shape.lead_ns);
+    let held = plan.shape.lead_ns > 0;
     let (mut late, mut before) = (hist(), (0, 0));
     let mut bytes: Vec<Vec<u8>> = vec![Vec::new(); streams.len()];
     for g in 0..plan.groups {
@@ -401,28 +472,36 @@ fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent,
             b.extend((g * plan.shape.group..(g + 1) * plan.shape.group).flat_map(|seq| plan.message(feed, seq)));
         }
         if g == plan.skip {
-            wait(&mut out, at(g as u64 * plan.shape.period_ns))?;
+            wait(&mut out, write_at(g as u64 * plan.shape.period_ns))?;
             before = (s.read_so_far(), s.program_cpu_us());
         }
+        let mut handed_over = |feed: usize, now: Instant| {
+            if g >= plan.skip {
+                record_ns(&mut late, ns(now - at(plan.due(g, feed))));
+            }
+            if feed == plan.marked() {
+                s.handed[g].store(ns(now - start), Relaxed);
+            }
+        };
         for &feed in &plan.order[g * streams.len()..(g + 1) * streams.len()] {
             let feed = usize::from(feed);
             if !plan.sends(feed) {
                 continue;
             }
-            let due = at(plan.due(g, feed));
-            wait(&mut out, due)?;
-            let now = Instant::now();
-            if g >= plan.skip {
-                record_ns(&mut late, ns(now - due));
-            }
-            if feed == plan.marked() {
-                s.handed[g].store(ns(now - start), Relaxed);
+            let now = wait(&mut out, write_at(plan.due(g, feed)))?;
+            if !held {
+                handed_over(feed, now);
             }
             out[feed].owed.extend_from_slice(&bytes[feed]);
             out[feed].push()?;
         }
+        if held {
+            let now = wait(&mut out, at(plan.due(g, plan.marked())))?;
+            handed_over(plan.marked(), now);
+        }
+        s.out.0.store(g as u64 + 1, Release);
     }
-    let end = at(plan.groups as u64 * plan.shape.period_ns);
+    let end = write_at(plan.groups as u64 * plan.shape.period_ns);
     wait(&mut out, end)?;
     let (read, cpu_us) = (s.read_so_far() - before.0, s.program_cpu_us().saturating_sub(before.1));
     while out.iter().any(|o| !o.owed.is_empty()) {
@@ -485,17 +564,82 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn every_feed_gets_one_slot_in_a_group_and_the_marked_one_moves() {
+    fn all_groups_of_a_burst_are_due_at_once_and_the_marked_ones_place_in_it_moves() {
         let p = Plan::new(shape("order-burst-64").unwrap(), 64 * MS, 6_400 * MS);
         assert_eq!((p.skip, p.groups), (2, 202));
         let mut places = std::collections::HashSet::new();
         for g in 0..p.groups {
-            let mut due: Vec<u64> = (0..64).map(|f| p.due(g, f)).collect();
-            places.insert(p.due(g, p.marked()) % p.shape.period_ns);
-            due.sort_unstable();
-            assert!(due.iter().enumerate().all(|(i, d)| *d == g as u64 * 32_000_000 + i as u64 * 8_000), "group {g}: {due:?}");
+            assert!((0..64).all(|f| p.due(g, f) == g as u64 * 32_000_000), "group {g}");
+            let mut feeds = p.order[g * 64..(g + 1) * 64].to_vec();
+            places.insert(feeds.iter().position(|&f| usize::from(f) == p.marked()));
+            feeds.sort_unstable();
+            assert!((0..64).eq(feeds), "group {g}: every feed is written once");
         }
         assert!(places.len() > 50, "{} places in 202 groups", places.len());
+        let calm = Plan::new(shape("order-calm").unwrap(), MS, 40 * MS);
+        let mut due: Vec<u64> = (0..8).map(|f| calm.due(3, f)).collect();
+        due.sort_unstable();
+        assert!(due.iter().enumerate().all(|(i, d)| *d == 12_000_000 + i as u64 * 500_000), "one message each 0.5 ms: {due:?}");
+    }
+
+    /// The program's side alone, with nothing sent: `out` groups are free to read.
+    fn program(wl: &str, out: u64) -> (Arc<Shared>, Vec<Feed>) {
+        async_runtime_latency::placement::remember_start_cpus();
+        let (x, feeds) = Exchange::start(Plan::new(shape(wl).unwrap(), Duration::ZERO, 80 * MS), None).unwrap();
+        x.shared.start.set(Instant::now()).unwrap();
+        x.shared.out.0.store(out, Release);
+        (x.shared, feeds)
+    }
+
+    #[test]
+    fn no_message_of_a_burst_is_taken_before_all_of_it_is_out() {
+        let (s, mut feeds) = program("order-burst-8", 0);
+        let mut feed = feeds.remove(3);
+        let first = s.plan.message(3, 0);
+        let taken = std::thread::spawn(move || feed.check(&first));
+        std::thread::sleep(50 * MS);
+        assert!(!taken.is_finished(), "taken before the burst was out");
+        s.out.0.store(1, Release);
+        assert_eq!(taken.join().unwrap(), Ok(None));
+    }
+
+    #[test]
+    fn a_marked_message_counts_the_other_feeds_that_have_unread_messages() {
+        let (s, mut feeds) = program("order-burst-8", 1);
+        let read = |f: &mut Feed, n: usize| (0..n).for_each(|seq| drop(f.check(&s.plan.message(f.feed, seq)).unwrap()));
+        // Of the 7 others, two are read to the end, one all but the last message, and four not at all.
+        read(&mut feeds[0], 200);
+        read(&mut feeds[7], 200);
+        read(&mut feeds[1], 199);
+        read(&mut feeds[4], 200);
+        assert_eq!(feeds[4].seen.waiting, [0, 0, 0, 0, 0, 1, 0, 0]);
+        let (s, mut feeds) = program("order-alone", 1);
+        (0..200).for_each(|seq| drop(feeds[4].check(&s.plan.message(4, seq)).unwrap()));
+        assert_eq!(feeds[4].seen.waiting[0], 1, "silent feeds do not wait");
+        drop(feeds);
+        assert_eq!(s.seen.lock().unwrap().waiting, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// The first feed is closed by the program, so the exchange fails in the middle of a burst that the other feeds wait for.
+    #[test]
+    fn a_program_that_waits_for_a_burst_is_let_go_when_the_exchange_fails() {
+        let (x, feeds) = start("order-burst-8");
+        let streams: Vec<_> = feeds.iter().map(|_| TcpStream::connect(x.feeds).unwrap()).collect();
+        let _orders = TcpStream::connect(x.orders).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        for (i, (mut f, mut s)) in feeds.into_iter().zip(streams).enumerate() {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; MSG];
+                while i > 0 && s.read_exact(&mut b).is_ok() {
+                    f.take(&b);
+                }
+                drop(done);
+            });
+        }
+        drop(done);
+        let ended = ended.recv_timeout(Duration::from_secs(20));
+        assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "a feed is still waiting for a burst");
     }
 
     /// Where the mark stands decides whether a share of calls is used up before it, so it must be anywhere in the group.
