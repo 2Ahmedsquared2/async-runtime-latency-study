@@ -353,8 +353,8 @@ sysfs; hostm
 for v in before after; do echo "# other" >> "$q/host/opt/b/target/release-$v/async-runtime-latency"; done
 boot2; ended 5 2 && [ "$(nruns)" = 0 ] || fail "A24: a binary changed between the boots was measured: $(why)"
 sysfs; hostm; rm "$q/host/opt/b/results/rt2-main/binaries.txt"; boot2; ended 5 2 && [ "$(nruns)" = 0 ] || fail "A24: measured without the list of binaries: $(why)"
-# a trials file that gives a version the binary of the other, or one that is not of the pair
-for c in 'hostm rt2 s/release-after/release-before/' 'hostm rt2 s/release-before/release/' 'hostt throughput s/release-before/release-after/'; do
+# a trials file that gives a version the binary of the other, or one that is not of the pair, or that holds one version only
+for c in 'hostm rt2 s/release-after/release-before/' 'hostm rt2 s/release-before/release/' 'hostt throughput s/release-before/release-after/' 'hostm rt2 /^before-/d' 'hostt throughput /^after-/d'; do
   read -r h d e <<< "$c"; cp "$q/repo/configs/$d/main.trials" "$q/keep"; sed "$e" "$q/keep" > "$q/repo/configs/$d/main.trials"
   $h; cp "$q/keep" "$q/repo/configs/$d/main.trials"
   ended 64 1 && [ "$(nruns)" = 0 ] && ! ran '^cargo' || fail "A24: $c: $(why)"
