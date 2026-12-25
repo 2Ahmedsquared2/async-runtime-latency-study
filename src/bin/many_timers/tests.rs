@@ -103,7 +103,14 @@ fn a_flood_that_hangs_is_stopped_and_says_so() {
 fn a_paced_part_that_hangs_ends_the_process() {
     const CHILD: &str = "MANY_TIMERS_TEST_HANGS";
     if std::env::var_os(CHILD).is_some() {
-        let _ = on_tokio!(Plan { patience: SHORT, ..plan("timers-100-usual") }, |s, b| std::future::pending().await, |_i, d, f| tokio::time::timeout(d, f).await.ok());
+        let _ = on_tokio!(
+            Plan { patience: SHORT, ..plan("timers-100-usual") },
+            |s, b| {
+                std::future::pending::<()>().await;
+                s.read_exact(&mut b).await.map(|_| ()).map_err(text)
+            },
+            |_i, d, f| tokio::time::timeout(d, f).await.ok()
+        );
         return;
     }
     let mut child = Command::new(std::env::current_exe().unwrap())

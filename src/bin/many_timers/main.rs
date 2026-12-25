@@ -44,7 +44,7 @@ fn var(name: &str) -> Result<Option<String>, String> {
 
 /// A time on the command line.
 fn seconds(s: &str) -> Duration {
-    let x = s.parse().ok().filter(|x| (0.0..=LONGEST).contains(x)).unwrap_or_else(|| refuse(&format!("not a time from 0 to {LONGEST} seconds: {s}")));
+    let x = s.parse::<f64>().ok().filter(|x| (0.0..=LONGEST).contains(x)).unwrap_or_else(|| refuse(&format!("not a time from 0 to {LONGEST} seconds: {s}")));
     Duration::from_secs_f64(x)
 }
 
