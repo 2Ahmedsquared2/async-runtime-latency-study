@@ -369,6 +369,14 @@ trials() { sed -n 's/^\([a-z0-9-]*\)|.*/\1/p' "$q/repo/configs/throughput/option
 [ "$(rows | cut -d' ' -f1)" = "$(trials)" ] && [ "$(trials | wc -l | tr -d ' ')" = 16 ] || fail "A26: the host file does not hold each trial once: $(rows)"
 ! grep -qF "${OLD:0:8}" "$q/host/cmds" || fail "A26: the old commit of A24 was used"
 hosto FAIL='^cargo'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A26: a failed build: $(why)"
+# Two rounds. A round without a good run of a trial that the floor needs ends the host; one without another trial does not.
+sed "s/ RUNS=1 / RUNS=2 /" "$UDO" > "$UDO.2"; UDO=$UDO.2
+reps() { tar xzOf "$q/host/s3/$1" results/throughput/host-0.jsonl | python3 -c 'import json, sys; from collections import Counter; print(*(f"{r}:{n}" for r, n in sorted(Counter(json.loads(l)["rep"] for l in sys.stdin).items())))'; }
+hosto; done_is 0 && [ "$(nruns)" = 32 ] && [ "$(reps phase1.tgz)" = "1:16 2:16" ] || fail "A26: two rounds: $(why)"
+hosto FAIL='^taskset .* smol echo64r'; done_is 6 && ran '^shutdown -h now$' && [ "$(nruns)" = 14 ] && grep -qx 'STOPPED after round 1: no good run of smol-final in it' "$q/host/s3/DONE" || fail "A26: went on without a floor: $(why)"
+hosto FAIL='^taskset .* tokio echo64r'; done_is 0 && [ "$(nruns)" = 30 ] || fail "A26: stopped for a trial that the floor does not need: $(why)"
+# The deadline in the second round: DONE says 143, the run that it ended is no failed run, and the records so far are there with their round.
+hosto CUT=trial20; done_is 143 && ! grep -q FAILED "$q/host/s3/DONE" && [ "$(reps results.tgz)" = "1:16 2:3" ] || fail "A26: cut off: $(cat "$q/host/s3/DONE") $(why)"
 
 # A24: the runs of the two versions are mixed. Each repeat is a block that holds every cell once, the runs go in the order of the file, and
 # over the pairs of a host the old version comes first in 20 to 80%.

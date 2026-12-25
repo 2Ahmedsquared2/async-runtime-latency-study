@@ -1326,7 +1326,11 @@ and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `to
 7. **What an option costs.** p50 and p99 of `rt2-nagle` and `rt2-buffered` beside `rt2-base` at `ladder1` to `ladder3` and at `burst-common`. `ladder4` is close to the peak and is left out, as in A24. An option **trades latency for rate** when a p99 is worse than that of `rt2-base` by more than the latency floor, at any of these points on either host.
    That floor is how far `rt2-twin` and `rt2-base` are apart in the p99 at the same point on the same host, with the interval, built like the floor of the rate. A point with under 20 valid runs has no result. With requests lost the p99 is a lower bound: it can be worse, and never "no worse". The sentence stands beside every rate of that option.
 8. **What it cannot say.** Tick to order always has TCP_NODELAY on, so this round cannot say what the option costs an order. It says nothing about more than one core or other message sizes.
-9. **Money.** The estimate is $11.40 to $11.70, the limit $14. The scorer is `scripts/tput_verdict.py --options`.
+   - The settings of the rivals were chosen with neither option on, so another setting may be better with joined writes. monoio's joined server exists on epoll only and its ring was not tried. `rt2` was not tuned for the options either.
+   - The cost of point 7 holds for steady loads from `ladder1` up and for that burst. A few messages close together on a quiet connection are not measured. The p99.9 at `burst-common`, in the curve of each host, shows the longest waits.
+   - The binary has the feature `floor`, which that of A22 did not have, so rates are compared inside this round only.
+9. **Money.** The estimate is $12.00 to $12.10, the limit $14. That is 95 s a run and 8.4 hours a host. The scorer is `scripts/tput_verdict.py --options`.
+   The first version said $11.40 to $11.70, from 92 s a run. In the stored runs a full run with that burst took 86 to 96 s, and joined writes should take about 97 s. The limit leaves each host 529 minutes, which is enough up to about 98 s a run.
 10. **A search that the generator ended** (changed 2026-12-25 20:15Z, before any run of this round). The first version of this page gave NO RESULT to every pair of a trial with one such search.
     That would probably have lost the answer on joined writes, for a limit of the generator and not of a server. Such a search still says something: the server held the rate that is recorded, so its own limit is at least that. The recorded rate now counts as the value, in one direction only:
     - **In a trial of `rt2`** it can only understate `rt2`. "Ahead" and "competitive" stay possible; "behind", "level" and "not competitive" are NO RESULT.
@@ -1338,6 +1342,14 @@ and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `to
     The stricter reading holds: when the mean points to a side that cannot lead by the list above, the p of that pair is 1. It also stands as 1 in the Holm correction, so it makes no other pair easier.
     For a lead of `rt2-nagle`, a bound in `rt2-nagle-noahead` can only understate the control: a lead that the control has counts, and one that it does not have is NO RESULT.
     A bound in `rt2-base`, `smol-final` or one of their twins still leaves no floor, because a floor from it could be too low, and then nothing has a result. A capped search, a dropped run and a missing run void what they voided before.
+11. **Runs that are missing** (added 2026-12-25 23:05Z, after a review of the scorer and before any run of this round).
+    - **The floor.** `rt2-base`, `smol-final` and their twins need as many usable runs as every other trial. With fewer there is no floor, and nothing has a result. Before, 5 were enough for them.
+    - **A host that its deadline cut off** (`exit=143` in its `status.txt`) is scored on the rounds that all 16 trials have finished, and there must be at least 18 of the 20. Every trial then needs a usable run in each of those rounds, where points 4, 6 and 7 say 20. What the cut round measured counts nowhere. The other host keeps its 20.
+    - Any other missing run counts as before: its trial is a run short, and its pairs have no result. A run that failed in a finished round is one of these, also on a host that was cut off.
+    - A host ends itself after a round in which one of the four floor trials had no good run, because the answer is lost then.
+    - A record without its settings or its round is refused.
+12. **Two readings of one pair.** "Behind" needs an interval wholly under 1/1.05 = 0.952 and "competitive" a ratio of 0.95 or more, so a pair between the two can be both. Then both are said.
+13. **Order of the runs.** Host 0 has seed 1 and host 1 seed 2. A repeat takes a seed of 3 or more, so that no order comes twice.
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.

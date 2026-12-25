@@ -117,11 +117,17 @@ for wl in echo4kr "echo64r echo4kr"; do
 done
 run plan ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r BUDGET_USD=8.01
 t "plan floor: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
-# ---- options (A26): 16 trials x 20 runs x 92 s = 29440 s; 2 hosts x 8.178 h x $0.714 = $11.68; 14*54/(0.714*2) = 529 min ----
+# ---- options (A26): 16 trials x 20 runs x 95 s = 30400 s; 2 hosts x 8.444 h x $0.714 = $12.06; 14*54/(0.714*2) = 529 min ----
+for s in 0 1 2; do
+  run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r SEED=$s
+  t "plan options: SEED=$s, which an earlier host had, is refused" eval 'refused && grep -q "SEED=$s gives a host an order" "$Q/err"'
+done
+run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r SEED=3
+t "plan options: SEED=3 is taken" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ]'
 run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r
-t "plan options: 16 trials, 20 runs, 92 s a run, 2 hosts, \$14, no deviation, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+t "plan options: 16 trials, 20 runs, 95 s a run, 2 hosts, \$14, no deviation, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
   grep -q "^PLAN run_id=art2-rtput-.* type=c7i.4xlarge hosts=2 .* cap=\$14 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/throughput/options.trials trials=16 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=29440 est_cost_usd=11.68 .* max_run_min=529\$" "$Q/out"'
+  grep -q "trials_file=configs/throughput/options.trials trials=16 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=30400 est_cost_usd=12.06 .* max_run_min=529\$" "$Q/out"'
 for wl in echo4kr "echo64r echo4kr" ''; do
   run plan ROUND=tput TPUT_STAGE=options WORKLOADS="$wl"
   t "plan options: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r, the one workload of the stage options" "$Q/err"'
@@ -327,7 +333,8 @@ for c in t0:90 t1:180 nagle:180 rounds:90 options:180; do
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
   case $c in t0*|rounds*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
   t "host ${c%:*}: mode, ladder and common burst are '$want'" eval '[ "$(sort -u "$H/stage")" = "$want" ]'
-  t "host ${c%:*}: a record goes into the host file as the binary printed it (only the stage main adds the commit)" eval '[ "$(sort -u "$J")" = "{\"x\":1}" ]'
+  line='{"x":1}'; [ $c != options:180 ] || line='{"x": 1, "rep": 1}'
+  t "host ${c%:*}: a record goes into the host file as the binary printed it (options adds the round, main also the commit)" eval '[ "$(sort -u "$J")" = "$line" ]'
 done
 # floor: the runs of t0, and then its own script gets the host file, a folder beside it and the generator's CPUs
 cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/floor.trials"
@@ -440,6 +447,18 @@ done
 nag TPUT_STAGE=options WORKLOADS=echo64r
 t "launch options: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
   [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS \$MAX_RUN_MIN\"")" = "options echo64r 20 529" ]'
+t "launch options: prints its commit" grep -qx "commit $(g rev-parse HEAD)" "$Q/out"
+# the host builds the commit, so a checkout with another source is refused: a changed file, a new one, and a commit that is not the head
+mkdir -p "$R/src/tput"; echo 1 > "$R/src/tput/a.rs"; echo 1 > "$R/Cargo.toml"; g add src Cargo.toml; g commit -qm src; g push -q origin HEAD:refs/heads/main
+nag TPUT_STAGE=options WORKLOADS=echo64r; t "launch options: a clean source is taken" eval '[ $rc = 0 ]'
+source_refused() { nag TPUT_STAGE=options WORKLOADS=echo64r "$@"; [ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "src/ or a Cargo or toolchain file is not the one in" "$Q/err"; }
+for f in src/tput/a.rs Cargo.toml src/tput/new.rs; do
+  echo 2 >> "$R/$f"; t "launch options: refused when $f is not the committed one" source_refused
+  nag TPUT_STAGE=rounds; t "launch rounds: as before with another $f" eval '[ $rc = 0 ] && ! grep -q "^commit " "$Q/out"'
+  rm "$R/$f"; g checkout -q -- src Cargo.toml
+done
+old=$(g rev-parse HEAD); echo 3 > "$R/src/tput/a.rs"; g commit -qam newer; g push -q origin HEAD:refs/heads/main
+t "launch options: refused when the commit is an older one than the source here" source_refused GIT_SHA="$old"
 for f in configs/throughput/options.trials scripts/tput_verdict.py scripts/round2_verdict.py; do
   echo "# changed" >> "$R/$f"; nag TPUT_STAGE=options WORKLOADS=echo64r
   t "launch options: refused when $f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "$f is not the one in" "$Q/err"'

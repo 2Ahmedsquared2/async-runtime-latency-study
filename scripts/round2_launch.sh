@@ -24,7 +24,7 @@
 #      HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1). Run ids art2-rtput-. plan: 40 s per mst run (t0, cal), 86 s per full run (t1). t1 needs a line for
 #      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=rounds (A23): rounds.trials, RUNS 20, BUDGET_USD 10, else as t0. TPUT_STAGE=rt2 (A22): rt2.trials, RUNS 20, BUDGET_USD 12.50, else as t1.
 #      TPUT_STAGE=floor (docs/floor-profile.md): exploratory, on no registration page; floor.trials, echo64r only, RUNS 20, BUDGET_USD 8, as t0 and then 80 minutes for counts and profiles. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
-#      TPUT_STAGE=options (A26): options.trials, echo64r only, RUNS 20, BUDGET_USD 14, 92 s a run, as nagle.
+#      TPUT_STAGE=options (A26): options.trials, echo64r only, RUNS 20, BUDGET_USD 14, 95 s a run, else as nagle. A repeat needs SEED=3 or more.
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials, c7i.4xlarge, HOSTS 2, RUNS 20, BUDGET_USD 18, one phase, no reboot. No other number is taken.
@@ -305,7 +305,8 @@ tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS
     main:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage main" >&2; exit 1 ;;
     floor:echo64r) b=8 ;;
     floor:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of floor" >&2; exit 1 ;;
-    options:echo64r) b=14 ;;
+    options:echo64r) b=14
+      case ${SEED:-} in [012]) echo "REFUSED: ROUND=tput: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1 and 2); a repeat takes 3 or more" >&2; exit 1 ;; esac ;;
     options:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage options" >&2; exit 1 ;;
     t0:echo64r|t0:echo4kr|t1:echo64r|t1:echo4kr) ;;
     cal:"echo64r echo4kr") h=1 b=0.55 ;;
@@ -341,6 +342,10 @@ tput_registered() { local f line page=docs/round3-registration.md
   for f in "$TRIALS" ${more[@]+"${more[@]}"} configs/throughput/ladder scripts/round2_tput_run.sh scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh $page; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
+  # options: the host builds GIT_SHA, so what is built must not be something else in this checkout, a new file included
+  if [ "$TPUT_STAGE" = options ]; then local built=(src Cargo.toml Cargo.lock rust-toolchain.toml)
+    git diff --quiet "$GIT_SHA" -- "${built[@]}" && [ -z "$(git ls-files --others --exclude-standard -- "${built[@]}")" ] ||
+      { echo "REFUSED: src/ or a Cargo or toolchain file is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }; fi
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
   done <<<"$DEVIATIONS"; }
@@ -458,7 +463,7 @@ case "$VERB" in
     elif [ "$ROUND" = timers ]; then N=7 EST_S=$((RUNS*300)); WLS=$(echo timers-{100,1000,10000}-{usual,mixed})   # three rounds took 904 s on a CI machine
     elif [ "$ROUND" = wake ]; then unbuilt "$TRIALS"; WLS=$(echo {ring4,pairs2,pair1,pair1-busy,fanin}-{idle,expected,burst,peak})   # as in wake_run.sh, and the times too
       read -r N EST_S < <(WARMUP_S=0.5 MEASURE_S=3 estimate "$WLS" "$TRIALS")
-    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle|options) sec=92 ;; esac
+    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle) sec=92 ;; options) sec=95 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
@@ -498,6 +503,7 @@ case "$VERB" in
       "$RUN_ID" "$(date +%s)" "$HOSTS" "$HOURLY_USD" "$BUDGET_USD" "$RESULTS_BUCKET" "$AWS_REGION" "$ROUND" "$PHASES" > "$STATE_DIR/$RUN_ID.state"
     [ "$ROUND" != rt2 ] || echo "RT2_STAGE=$RT2_STAGE" >> "$STATE_DIR/$RUN_ID.state"   # collect: the results folder of the stage
     trap - EXIT
+    [ "$ROUND:${TPUT_STAGE:-}" != tput:options ] || echo "commit $GIT_SHA"
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
     load_state; check_run_id
