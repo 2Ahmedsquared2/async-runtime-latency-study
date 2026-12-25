@@ -45,12 +45,20 @@ impl Turns {
     }
 }
 
+/// All smol loops of a process share one reactor, and a loop that finds it taken waits for the other one to pass its events on.
+/// A measured process has one loop, so the tests here take turns.
+static ONE_SMOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn alone<T>(run: impl FnOnce() -> T) -> T {
+    let _turn = ONE_SMOL.lock().unwrap_or_else(|e| e.into_inner()); // the panic test poisons it
+    run()
+}
+
 /// `body` runs as a spawned task, which is polled only when something wakes it. The body itself is polled on every turn, and smol's
 /// sockets and timers then try again by themselves, so a loop that never looks at events would pass.
 fn on_smol<'a, T: 'a>(turns: &Turns, body: impl std::future::Future<Output = T> + 'a) -> T {
     let (ex, t) = (smol::LocalExecutor::new(), turns.clone());
     let task = ex.spawn(body);
-    awake::smol(&ex, task, move || t.turn())
+    alone(|| awake::smol(&ex, task, move || t.turn()))
 }
 fn on_compio<T: 'static>(turns: &Turns, body: impl std::future::Future<Output = T> + 'static) -> T {
     // The interval of the measured trials.
@@ -177,7 +185,7 @@ fn smol_runs_spawned_tasks_and_ends_cleanly() {
     let [busy, idle] = flags.clone().map(Dropped);
     let e = &ex;
     let t = ends.clone();
-    let sum = awake::smol(&ex, async {
+    let sum = alone(|| awake::smol(&ex, async {
         e.spawn(async move { let _held = busy; loop { futures_lite::future::yield_now().await } }).detach();
         e.spawn(async move { let _held = idle; std::future::pending::<()>().await }).detach();
         let tasks: Vec<_> = (0..1000u64).map(|i| e.spawn(async move {
@@ -188,7 +196,7 @@ fn smol_runs_spawned_tasks_and_ends_cleanly() {
         let mut sum = 0;
         for t in tasks { sum += t.await; }
         sum
-    }, move || t.turn());
+    }, move || t.turn()));
     assert_eq!(sum, 499_500);
     drop(ex);
     assert!(flags.iter().all(|f| f.load(SeqCst)), "a task outlived its executor");
