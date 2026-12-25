@@ -41,12 +41,12 @@ On Linux with io_uring, and six CPUs on different cores: one for each runtime, o
 ```
 cargo build --release --locked --features rt2 --bin remote_wake
 mkdir -p /tmp/host-0
-ARL_WAKE_CPUS=1,2,3,4,5 ARL_KNOBS='{}' target/release/remote_wake tokio ring4-idle 0.5 3 /tmp/host-0/tokio-ring4-idle-1.json
+ARL_WAKE_CPUS=1,2,3,4,5 ARL_KNOBS='{}' timeout 60 target/release/remote_wake tokio ring4-idle 0.5 3 /tmp/host-0/tokio-ring4-idle-1.json
 ```
 
-The arguments are the runtime, `<layout>-<load>`, the warm-up and the measured time in seconds, and the file for the record. `ARL_WAKE_CPUS` is the CPU of each runtime, then the one of the sending thread. `pair1` takes three: the first two of the others and the same last one. For `rt2` that parks, `ARL_KNOBS` is `{"idle":"park"}`.
+The arguments are the runtime, `<layout>-<load>`, the warm-up and the measured time in seconds, each at most 3600, and the file for the record. `ARL_WAKE_CPUS` is the CPU of each runtime, then the one of the sending thread. `pair1` takes three, or the same five as the others: then it uses the first two and the last, and its record names those three. So one list serves a whole sweep. For `rt2` that parks, `ARL_KNOBS` is `{"idle":"park"}`.
 
-Exit code 0 is a good run, 1 a run that broke a check, 2 a refused command, and 3 a runtime that cannot run here: the kernel refused io_uring, or the waker of a task changed. monoio's does when the program is built in several codegen units, because a waker and its clone then do not compare as the same. The release profile of this repository builds one.
+Exit code 0 is a good run, 1 a run that failed: it broke a check, or a runtime did not start or panicked. Both leave a record with the reason in `failed`, the second without figures. 2 is a refused command, and 3 a runtime that cannot run here: the kernel refused io_uring, or the waker of a task changed. monoio's does when the program is built in several codegen units, because a waker and its clone then do not compare as the same. The release profile of this repository builds one.
 
 Then, with one folder of records for each host:
 

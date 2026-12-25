@@ -280,6 +280,7 @@ impl All {
         let link = self.links[from][to].as_ref().expect("the way of a message has only links");
         let fault = out.fault();
         let m = Msg { nth: out.nth, sent: self.now() };
+        assert!(fault != Some(Fault::Panic), "planted by a test");
         if fault != Some(Fault::Lost) {
             link.put(out.at, m);
             out.at += 1;
@@ -303,6 +304,7 @@ pub enum Fault {
     Lost,
     Twice,
     NoWake,
+    Panic,
 }
 
 /// The sending end of a link. The number of a message and its place are the same as long as none is lost or doubled.
@@ -380,7 +382,8 @@ impl Tally {
 pub struct Node {
     pub id: usize,
     all: Arc<All>,
-    ins: Vec<In>,
+    /// Made on the main thread for all runtimes, and written by each for every message.
+    ins: Vec<Padded<In>>,
     outs: [Out; NODES],
     tally: Tally,
 }
@@ -388,7 +391,7 @@ pub struct Node {
 impl Node {
     pub fn all(all: &Arc<All>) -> Vec<Node> {
         let links = all.shape.links();
-        let ins = |id| links.iter().filter(|l| l.1 == id).map(|l| In { from: l.0, at: 0, nth: 0 }).collect();
+        let ins = |id| links.iter().filter(|l| l.1 == id).map(|l| Padded(In { from: l.0, at: 0, nth: 0 })).collect();
         (0..all.shape.nodes()).map(|id| Node { id, all: all.clone(), ins: ins(id), outs: Default::default(), tally: Tally::new(id) }).collect()
     }
 
@@ -396,6 +399,12 @@ impl Node {
     #[cfg(test)]
     pub fn plant(&mut self, to: usize, nth: u64, fault: Fault) {
         self.outs[to].fault = Some((fault, nth));
+    }
+
+    /// Where the receiving ends lie, and how many bytes each takes.
+    #[cfg(test)]
+    pub fn ins_at(&self) -> Vec<(usize, usize)> {
+        self.ins.iter().map(|i| (std::ptr::from_ref(i) as usize, size_of_val(i))).collect()
     }
 }
 
@@ -414,7 +423,7 @@ impl Future for Node {
         }
         let times = &all.times.0;
         let before = tally.taken;
-        for link in ins {
+        for Padded(link) in ins {
             let from = link.from;
             let slots = all.links[from][*id].as_ref().expect("made with the same list");
             // One that was sent after the start of this poll stays: its wake comes after the start too, and so brings another poll.

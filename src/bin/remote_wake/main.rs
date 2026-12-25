@@ -9,11 +9,12 @@
 //! that load, and in fanin each of the three senders, except that in idle one message visits them in turn.
 //! ARL_KNOBS: `idle` for rt2.
 //! ARL_WAKE_CPUS=<cpu>,...: the CPU of each runtime, then the one of the thread that sends the first messages. All other threads of the
-//! process stay off them.
+//! process stay off them. pair1 takes three, or five and uses the first two and the last.
 //!
 //! A hop is timed from just before a message is put in its link to the start of the poll that takes it, and a wake around the wake call,
 //! with the three plain stores that hand over the message. Every message is numbered. A run in which one is lost, doubled, out of order or
-//! over a second on its way ends with exit code 1, and its record says why in `failed`.
+//! over a second on its way ends with exit code 1, and its record says why in `failed`. So does one in which a runtime does not start or
+//! panics.
 //!
 //! A binary of its own, so that the study's program does not change by it.
 mod program;
@@ -30,22 +31,26 @@ use hdrhistogram::Histogram;
 use program::{shape, All, Counts, Node};
 use serde_json::{json, Map, Value};
 
+/// For the warm-up and for the measured time. A longer one is a slip.
+const LONGEST_S: f64 = 3600.0;
+
 fn refuse(e: &str) -> ! {
     eprintln!("refused: {e}");
     std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 })
 }
 
-/// The CPUs of the runtimes, then the one of the sending thread.
-fn cpus(needed: usize) -> Result<Option<Vec<usize>>, String> {
-    let Ok(v) = std::env::var("ARL_WAKE_CPUS") else { return Ok(None) };
+/// The CPUs of the runtimes, then the one of the sending thread, from ARL_WAKE_CPUS. Two runtimes also take the five of the other layouts, so
+/// that one list serves a whole sweep: they run on the first two and the sender on the last.
+fn cpus_from(v: &str, nodes: usize) -> Result<Vec<usize>, String> {
     let list: Vec<usize> = v.split(',').map(str::parse).collect::<Result<_, _>>().map_err(|_| format!("ARL_WAKE_CPUS: not a list of CPUs: {v}"))?;
-    if list.len() != needed {
-        return Err(format!("ARL_WAKE_CPUS: {needed} CPUs are needed here, not {}", list.len()));
-    }
     if let Some((_, c)) = list.iter().enumerate().find(|&(i, c)| list[..i].contains(c)) {
         return Err(format!("ARL_WAKE_CPUS: CPU {c} is there twice"));
     }
-    Ok(Some(list))
+    match (nodes, &list[..]) {
+        (2, &[a, b, _, _, sender]) => Ok(vec![a, b, sender]),
+        _ if list.len() == nodes + 1 => Ok(list),
+        _ => Err(format!("ARL_WAKE_CPUS: {} CPUs are needed here, not {}", if nodes == 2 { "3 or 5" } else { "5" }, list.len())),
+    }
 }
 
 /// True when two of the CPUs are the two halves of one core. `None` when the kernel does not say.
@@ -79,7 +84,7 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
     let (layout, load) = wl.rsplit_once('-').expect("a shape has both");
     let knobs: Map<String, Value> =
         serde_json::from_str(&std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into())).map_err(|e| format!("ARL_KNOBS: {e}"))?;
-    let cpus = cpus(shape.nodes() + 1)?;
+    let cpus = std::env::var("ARL_WAKE_CPUS").ok().map(|v| cpus_from(&v, shape.nodes())).transpose()?;
     let setup = serve::Setup::new(rt, &knobs, cpus.clone())?;
     // Threads that start from here on stay off the CPUs of the run, unless they are given one.
     for &c in cpus.iter().flatten() {
@@ -93,7 +98,28 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
     }
     let clock = clock_read_ns();
     let all = Arc::new(All::new(shape));
-    let (sent, tallies) = setup.run(&all, Node::all(&all), warm, measure)?;
+    let about = [
+        ("layout", json!(layout)),
+        ("load", json!(load)),
+        ("warmup_s", json!(warm.as_secs_f64())),
+        ("measure_s", json!(measure.as_secs_f64())),
+        ("knobs", Value::Object(knobs)),
+        ("cpus", json!(cpus)),
+        ("shared_core", json!(cpus.as_deref().and_then(shared_core))),
+        ("clock_read_ns", json!(clock)),
+    ];
+    let (sent, tallies) = match setup.run(&all, Node::all(&all), warm, measure) {
+        Ok(ran) => ran,
+        Err(e) if e.starts_with("NOT RUN") => return Err(e),
+        // The command was good and the run broke, so it leaves a record like any other that failed, without figures.
+        Err(e) => {
+            let mut r = json!({"runtime": rt, "workload": wl, "failed": e, "nodes": []});
+            for (k, v) in about {
+                r[k] = v;
+            }
+            return Ok((r, Some(e)));
+        }
+    };
 
     let counts = Counts::of(&sent, &tallies);
     let mut why = counts.failures();
@@ -122,16 +148,9 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
         })
         .collect();
     let mut r = serde_json::to_value(summarize(rt, wl, &hops)).map_err(|e| e.to_string())?;
-    for (k, v) in [
+    for (k, v) in about.into_iter().chain([
         ("failed", json!(failed)),
         ("checks", json!(counts)),
-        ("layout", json!(layout)),
-        ("load", json!(load)),
-        ("warmup_s", json!(warm.as_secs_f64())),
-        ("measure_s", json!(measure.as_secs_f64())),
-        ("knobs", Value::Object(knobs)),
-        ("cpus", json!(cpus)),
-        ("shared_core", json!(cpus.as_deref().and_then(shared_core))),
         ("hops_per_s", json!(hops.len() as f64 / measure.as_secs_f64())),
         ("wake_count", json!(wakes.len())),
         ("wake_mean_ns", json!(wakes.mean())),
@@ -143,8 +162,7 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
         ("entry_p99_ns", q(&entry, 0.99)),
         ("nodes", json!(nodes)),
         ("send_late_p99_ns", if sent.late.is_empty() { Value::Null } else { q(&sent.late, 0.99) }),
-        ("clock_read_ns", json!(clock)),
-    ] {
+    ]) {
         r[k] = v;
     }
     Ok((r, failed))
@@ -153,7 +171,10 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let [rt, wl, warm, measure, out] = &a[..] else { refuse("usage: remote_wake <runtime> <layout>-<load> <warmup_s> <measure_s> <out.json>") };
-    let secs = |s: &str| s.parse().ok().and_then(|x| Duration::try_from_secs_f64(x).ok()).unwrap_or_else(|| refuse(&format!("not a time in seconds: {s}")));
+    let secs = |s: &str| match s.parse::<f64>() {
+        Ok(x) if (0.0..=LONGEST_S).contains(&x) => Duration::from_secs_f64(x),
+        _ => refuse(&format!("not a time from 0 to {LONGEST_S} seconds: {s}")),
+    };
     let (record, failed) = run(rt, wl, secs(warm), secs(measure)).unwrap_or_else(|e| refuse(&e));
     if let Err(e) = std::fs::write(out, record.to_string()) {
         refuse(&format!("{out}: {e}"));

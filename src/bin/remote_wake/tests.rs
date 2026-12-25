@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::Map;
 
+use crate::cpus_from;
 use crate::program::{shape, All, Counts, Fault, Link, Msg, Node, Sent, Tally};
 use crate::serve::Setup;
 
@@ -83,6 +84,59 @@ fn a_wake_that_is_not_sent_is_found() {
     // The control polls all the time and needs no wake: what is found above is the wake, not the message.
     let (why, c, _) = run("floor", "ring4-idle", Some((1, 2, 100, Fault::NoWake)));
     assert_eq!(why, "", "{c:?}");
+}
+
+/// The program turns this into a record with the reason. Only what begins with NOT RUN leaves none.
+#[test]
+fn a_panic_in_a_runtime_is_a_failed_run() {
+    let mut runtimes = vec!["floor", "tokio", "smol"];
+    if cfg!(feature = "rt2") {
+        runtimes.push("rt2");
+    }
+    for rt in runtimes {
+        let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
+        let all = Arc::new(All::new(shape("pair1-idle").unwrap()));
+        let mut nodes = Node::all(&all);
+        nodes[0].plant(1, 100, Fault::Panic);
+        let setup = Setup::new(rt, &Map::new(), None).unwrap();
+        let ran = setup.run(&all, nodes, Duration::from_millis(32), Duration::from_millis(64));
+        let why = ran.err().unwrap_or_else(|| panic!("{rt}: a good run"));
+        assert!(why.contains("panicked"), "{rt}: {why}");
+    }
+}
+
+#[test]
+fn the_cpus_of_a_run() {
+    let ok = |v: &str, nodes, want: &[usize]| assert_eq!(cpus_from(v, nodes).as_deref(), Ok(want), "{v} for {nodes}");
+    ok("1,2,3,4,5", 4, &[1, 2, 3, 4, 5]);
+    ok("1,2,3,4,5", 2, &[1, 2, 5]);
+    ok("7,0,3", 2, &[7, 0, 3]);
+    for (v, nodes, says) in [
+        ("1,2,3", 4, "5 CPUs are needed here, not 3"),
+        ("1,2,3,4", 2, "3 or 5 CPUs are needed here, not 4"),
+        ("1,2,3,4,5,6", 2, "3 or 5 CPUs are needed here, not 6"),
+        // Two that `pair1` does not use.
+        ("1,2,3,3,5", 2, "CPU 3 is there twice"),
+        ("1,2,-3", 2, "not a list of CPUs"),
+        ("", 2, "not a list of CPUs"),
+    ] {
+        let why = cpus_from(v, nodes).expect_err(v);
+        assert!(why.starts_with("ARL_WAKE_CPUS: ") && why.contains(says), "{v} for {nodes}: {why}");
+    }
+}
+
+/// The program tells padding from no padding, so what its own threads write must not share a line either.
+#[test]
+fn what_a_runtime_counts_of_its_links_is_alone_on_its_lines() {
+    for wl in ["ring4-idle", "fanin-peak"] {
+        let nodes = Node::all(&Arc::new(All::new(shape(wl).unwrap())));
+        let at: Vec<(usize, usize)> = nodes.iter().flat_map(Node::ins_at).collect();
+        // From outside, and between the runtimes: in `fanin` 0 has three and the others two.
+        assert_eq!(at.len(), if wl == "ring4-idle" { 5 } else { 9 }, "{wl}");
+        for (address, size) in at {
+            assert_eq!((address % 128, size), (0, 128), "{wl}");
+        }
+    }
 }
 
 /// Each count alone, one off.
