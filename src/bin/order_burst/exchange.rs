@@ -153,6 +153,8 @@ struct Shared {
     /// When the message that asks for the order of a group was handed over, in nanoseconds after the start: just before the write, and
     /// for a burst that is held back, when all of it was in the kernel and the program got it.
     handed: Vec<AtomicU64>,
+    /// Of each measured group, how many feeds other than the marked one were read to its end.
+    done: Vec<AtomicU64>,
     /// Of all feeds together, added when a feed ends.
     seen: Mutex<Seen>,
     /// CPU clock of the order thread, for the feed thread to read.
@@ -166,7 +168,7 @@ struct Shared {
 struct Seen {
     /// How long after its due time a feed's group was read to the end.
     delay: Histogram<u64>,
-    /// Entry n: the marked messages that were taken while n other feeds had unread messages.
+    /// Entry n: the marked messages that were taken while n other feeds had unread messages of the same or an earlier group.
     waiting: Vec<u64>,
 }
 
@@ -185,11 +187,11 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// The other feeds with messages that are out and not read. One load for each, once per order, in every runtime alike.
-    fn waiting(&self) -> usize {
-        let plan = &self.shared.plan;
-        let out = self.shared.out.0.load(Relaxed) * plan.shape.group as u64;
-        self.shared.read.iter().enumerate().filter(|(f, read)| *f != self.feed && plan.sends(*f) && read.0.load(Relaxed) < out).count()
+    /// The other feeds that are not read to the end of this group. The order waits for this, so it is one load whatever the number of feeds:
+    /// a load per feed would cost a runtime with several threads more than the others.
+    fn waiting(&self, group: usize) -> usize {
+        let others = if self.shared.plan.shape.all { self.shared.plan.shape.feeds - 1 } else { 0 };
+        others - usize::try_from(self.shared.done[group].load(Relaxed)).expect("few feeds")
     }
 
     fn check(&mut self, b: &[u8; MSG]) -> Result<Option<[u8; MSG]>, String> {
@@ -209,13 +211,16 @@ impl Feed {
         if self.next % plan.shape.group == 0 && group >= plan.skip {
             let now = self.shared.start.get().expect("a message came, so the start is set").elapsed();
             record_ns(&mut self.seen.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
+            if self.feed != plan.marked() {
+                self.shared.done[group].fetch_add(1, Relaxed);
+            }
         }
         if b[16] == 0 {
             return Ok(None);
         }
         let order = Plan::order_of(group);
         if group >= plan.skip {
-            let waiting = self.waiting();
+            let waiting = self.waiting(group);
             self.seen.waiting[waiting] += 1;
         }
         Ok(Some(order))
@@ -304,6 +309,7 @@ impl Exchange {
             read: (0..n).map(|_| Count::default()).collect(),
             out: Count::default(),
             handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
+            done: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             seen: Mutex::new(Seen::new(n)),
             order_clock: AtomicI32::new(0),
             order_ended_us: AtomicU64::new(0),
@@ -606,7 +612,7 @@ mod tests {
     #[test]
     fn a_marked_message_counts_the_other_feeds_that_have_unread_messages() {
         let (s, mut feeds) = program("order-burst-8", 1);
-        let read = |f: &mut Feed, n: usize| (0..n).for_each(|seq| drop(f.check(&s.plan.message(f.feed, seq)).unwrap()));
+        let read = |f: &mut Feed, n: usize| (0..n).for_each(|seq| { f.check(&s.plan.message(f.feed, seq)).unwrap(); });
         // Of the 7 others, two are read to the end, one all but the last message, and four not at all.
         read(&mut feeds[0], 200);
         read(&mut feeds[7], 200);
@@ -614,10 +620,28 @@ mod tests {
         read(&mut feeds[4], 200);
         assert_eq!(feeds[4].seen.waiting, [0, 0, 0, 0, 0, 1, 0, 0]);
         let (s, mut feeds) = program("order-alone", 1);
-        (0..200).for_each(|seq| drop(feeds[4].check(&s.plan.message(4, seq)).unwrap()));
+        (0..200).for_each(|seq| { feeds[4].check(&s.plan.message(4, seq)).unwrap(); });
         assert_eq!(feeds[4].seen.waiting[0], 1, "silent feeds do not wait");
         drop(feeds);
         assert_eq!(s.seen.lock().unwrap().waiting, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// The marks of three groups, with one other feed a group behind, the rest up to date, and the marked feed's own end not counted.
+    #[test]
+    fn a_feed_that_is_a_group_behind_waits_in_every_group_it_has_not_ended() {
+        let (s, mut feeds) = program("order-burst-8", 3);
+        let read = |f: &mut Feed, seqs: std::ops::Range<usize>| seqs.for_each(|seq| { f.check(&s.plan.message(f.feed, seq)).unwrap(); });
+        for g in 0..3 {
+            for f in [0, 1, 2, 3, 5, 6] {
+                read(&mut feeds[f], g * 200..(g + 1) * 200);
+            }
+            if g > 0 {
+                read(&mut feeds[7], (g - 1) * 200..g * 200);
+            }
+            read(&mut feeds[4], g * 200..(g + 1) * 200);
+        }
+        assert_eq!(feeds[4].seen.waiting, [0, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(s.done.iter().take(3).map(|d| d.load(Relaxed)).collect::<Vec<_>>(), [7, 7, 6]);
     }
 
     /// The first feed is closed by the program, so the exchange fails in the middle of a burst that the other feeds wait for.
