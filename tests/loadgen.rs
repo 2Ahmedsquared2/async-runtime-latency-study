@@ -231,36 +231,39 @@ fn record_carries_v2_histograms_and_the_achieved_rate() {
 
 #[test]
 fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
-    // 100,000 requests per second in 10 ms windows: 1000 requests per window, all due at the window's start.
+    // 25,000 requests per second in 40 ms windows: 1000 requests per window, all due at the window's start.
     // Writing a window takes milliseconds (about 4 ms in the Docker check), so the window-mates are far
     // behind their intended time and a sender that judged every request would show a lag p50 of
     // milliseconds. Lag is judged where the window starts: one sample per window, and it is small.
-    // (200,000/s was tried: one thread cannot write 2000 requests in 10 ms there, so the windows run into
-    // each other and the step is rightly invalid.)
-    let mut c = cfg(100_000, 500);
+    // The window has to be longer than the writes, or the windows run into each other and the step is rightly
+    // invalid. It was 10 ms, and on some of GitHub's runners 1000 plain writes alone took up to 24 ms.
+    let mut c = cfg(25_000, 2000);
+    c.warmup = Duration::from_millis(200);
     c.conns = 1;
     c.msg_len = 16;
-    c.burst_window = Some(Duration::from_millis(10));
+    c.burst_window = Some(Duration::from_millis(40));
     // Spin the whole gap, as a pinned sender does: a timer wake-up that is late by 100 us in a VM is not
     // what this check is about.
-    c.spin = Duration::from_millis(20);
+    c.spin = Duration::from_millis(40);
     // Only 50 lag samples exist, so p99 is the single worst one and one preemption of the test thread on a
     // loaded CI host fails the default 50 us limit. The p50 below is the check that is not loosened.
     c.lag_p99_limit_ns = 3 * MS;
     let r = run_step(echo_server(16, None), &c).unwrap();
     assert_eq!(r.sent, r.received);
-    assert!(!r.gen_invalid, "lag p99 {} ns", r.lag.value_at_quantile(0.99));
-    assert_eq!(r.lag.len(), 50, "one lag sample per measured window");
-    assert!(r.lag.value_at_quantile(0.5) < 50_000, "lag p50 {} ns", r.lag.value_at_quantile(0.5));
+    // In every failure text: writes that take as long as the window are the machine's fault, not the code's.
+    let write = r.window_write.value_at_quantile(0.5);
+    assert!(!r.gen_invalid, "lag p99 {} ns, window write p50 {write} ns", r.lag.value_at_quantile(0.99));
+    assert_eq!(r.lag.len(), 50, "one lag sample per measured window, window write p50 {write} ns");
+    assert!(r.lag.value_at_quantile(0.5) < 50_000, "lag p50 {} ns, window write p50 {write} ns", r.lag.value_at_quantile(0.5));
     // The time to write a window is measured, one value per window, and is not zero: it is part of the
     // burst point's corrected latency.
-    assert_eq!(r.window_write.len(), 50, "one write time per measured window");
-    assert!(r.window_write.value_at_quantile(0.5) > 500_000, "window write p50 {} ns", r.window_write.value_at_quantile(0.5));
+    assert_eq!(r.window_write.len(), 50, "one write time per measured window, p50 {write} ns");
+    assert!(write > 500_000, "window write p50 {write} ns");
 }
 
 #[test]
 fn a_burst_window_gives_one_lag_sample_near_its_start() {
-    // The rule of the check above with four times the room: 500 requests per 20 ms window, where the slowest
+    // The rule of the check above at the same rate in shorter windows: 500 requests per 20 ms window, where the slowest
     // machine measured needed at most 10 ms to write them. It has no limit on the single worst window. A sender that
     // judged every request would give 25,000 samples; one that judged the last would show a whole window's writes.
     let mut c = cfg(25_000, 1000);
