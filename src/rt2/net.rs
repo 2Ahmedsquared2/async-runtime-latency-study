@@ -162,7 +162,9 @@ fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
 #[cold]
 fn wake_all(wakers: impl Iterator<Item = Waker>) {
     for w in wakers {
-        let _ = catch_unwind(AssertUnwindSafe(|| w.wake()));
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.wake())) {
+            super::discard(p);
+        }
     }
 }
 
