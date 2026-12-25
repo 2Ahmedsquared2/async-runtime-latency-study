@@ -120,6 +120,33 @@ The two halves of a split can live in two tasks, one that reads and one that wri
 
 `connect` takes an address. `rt2` does not look up host names, because the system's lookup blocks the thread. Do it before `block_on` with `std::net::ToSocketAddrs`, as the two sketches further down do, or on a thread of your own that sends the answer through a channel, as `examples/rt2_ws_prices.rs` does.
 
+## Socket options
+
+`TcpStream` has `set_nodelay`. Every other option is set through the descriptor: a stream and a listener have `AsFd`, and the crate `socket2` (`socket2 = { version = "0.6", features = ["all"] }`) takes that. Tokio's streams work the same way.
+
+```rust
+use async_runtime_latency::rt2::{self, TcpListener, TcpStream};
+use socket2::{SockRef, TcpKeepalive};
+use std::time::Duration;
+
+fn main() -> std::io::Result<()> {
+    rt2::Runtime::new().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        SockRef::from(&listener).set_recv_buffer_size(1 << 16)?; // the streams it accepts inherit this
+
+        let stream = TcpStream::connect(listener.local_addr()?).await?;
+        let socket = SockRef::from(&stream);
+        // The first question after 10 s of silence, then one every 5 s.
+        socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(10)).with_interval(Duration::from_secs(5)))?;
+        socket.set_send_buffer_size(1 << 16)?;
+        assert!(socket.keepalive()?);
+        Ok(())
+    })
+}
+```
+
+Keepalive finds a peer that went away while nobody sends. Linux asks for the first time after two hours unless you set the time. It doubles the buffer size you ask for, up to a limit of the system (`net.core.rmem_max`, `net.core.wmem_max`). Set the options before a `split`. Leave the socket non-blocking: a blocking one stops the whole core.
+
 ## Time limits, the first of two, and both
 
 `rt2::timeout(d, f)` gives `Ok` with the result of `f`, or `Err(Elapsed)` when `d` has passed. The clock starts when you call `timeout`, not when you await it. `rt2::select(a, b)` gives `Either::Left` or `Either::Right`, whichever is ready first. `rt2::join(a, b)` waits for both.

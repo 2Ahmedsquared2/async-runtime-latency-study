@@ -1004,6 +1004,108 @@ fn children_that_panicked_in_their_poll_give_their_slots_back() {
     failed_children_give_their_slots_back(End::PanicsInPoll);
 }
 
+/// Many tasks one after the other, none of which has a handle when it ends: the slab stays at its size.
+const MANY: usize = if cfg!(miri) { 30 } else { 1000 };
+
+#[test]
+fn detached_children_that_panicked_give_their_slots_back() {
+    with_timeout(20, || {
+        for (end, yields) in [(End::PanicsInPoll, 0), (End::PanicsInPoll, 1), (End::PanicsInDrop, 0), (End::PanicsInDrop, 1)] {
+            let r = rt();
+            for _ in 0..MANY {
+                let stopped = run(&r, async {
+                    drop(rt2::spawn(Child::new(yields, end)));
+                    turns().await;
+                });
+                assert_eq!(stopped, end.in_block_on());
+            }
+            let high = r.block_on(async { rt2::slab_capacity() });
+            assert!(high <= 2, "{end:?}, {yields} yields: {high} slots");
+        }
+        // The handle goes in the unwind of the panic itself.
+        let r = rt();
+        for _ in 0..MANY {
+            assert_eq!(run(&r, async { rt2::spawn(Child::new(0, End::PanicsInPoll)).await }), Err("in its poll".into()));
+        }
+        let high = r.block_on(async { rt2::slab_capacity() });
+        assert!(high <= 2, "in the unwind: {high} slots");
+    });
+}
+
+/// Panics in its poll and again when it is dropped.
+struct PanicsTwice;
+
+impl Future for PanicsTwice {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        panic!("in its poll");
+    }
+}
+
+impl Drop for PanicsTwice {
+    fn drop(&mut self) {
+        panic!("in its drop");
+    }
+}
+
+/// The future of a detached task that panicked is dropped by the next `block_on`, and its panic comes out like any other.
+#[test]
+fn a_detached_child_that_panicked_is_dropped_once_and_outside_the_unwind() {
+    with_timeout(5, || {
+        let r = rt();
+        let spawned = run(&r, async {
+            drop(rt2::spawn(PanicsTwice));
+            turns().await;
+        });
+        assert_eq!(spawned, Err("in its poll".into()));
+        assert_eq!(run(&r, turns()), Err("in its drop".into()));
+        assert_eq!(run(&r, turns()), Ok(()));
+    });
+}
+
+#[test]
+fn handles_dropped_outside_block_on_give_their_slots_back() {
+    with_timeout(20, || {
+        for end in ENDS {
+            for in_another in [false, true] {
+                let (r, other) = (rt(), rt());
+                for _ in 0..MANY {
+                    let h = r.block_on(async { [rt2::spawn(Child::new(0, end))] });
+                    assert_eq!(run(&r, turns()), end.in_block_on());
+                    if in_another {
+                        other.block_on(async { drop(h) });
+                    } else {
+                        drop(h);
+                    }
+                }
+                let high = r.block_on(async { rt2::slab_capacity() });
+                assert!(high <= 2, "{end:?}, in another runtime: {in_another}: {high} slots");
+            }
+        }
+    });
+}
+
+/// The same for a task that is not finished: it runs on, and its output goes when it ends.
+#[test]
+fn a_handle_dropped_outside_block_on_detaches_its_task() {
+    with_timeout(5, || {
+        let (r, out) = (rt(), Rc::new(()));
+        let o = out.clone();
+        let h = r.block_on(async {
+            [rt2::spawn(async move {
+                turns().await;
+                o
+            })]
+        });
+        drop(h);
+        r.block_on(async {
+            turns().await;
+            turns().await;
+        });
+        assert_eq!(Rc::strong_count(&out), 1, "the output that nobody can read was kept");
+    });
+}
+
 /// Wakes itself, then panics: its slot is queued when it fails.
 struct WakesThenPanics(Rc<Cell<u32>>);
 

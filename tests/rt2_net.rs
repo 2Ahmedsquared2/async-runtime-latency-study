@@ -563,3 +563,57 @@ fn a_task_that_waits_for_many_quiet_sockets_sees_the_one_with_data() {
         }
     });
 }
+
+/// tokio wakes every task that waits in `accept` on one listener. `rt2` has room for one, and says so to the second.
+#[test]
+fn a_second_accept_is_refused_and_the_first_gets_its_connection() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let l = listener.clone();
+        let first = rt2::spawn(async move { l.accept().await.map(drop) });
+        rt2::yield_now().await;
+        let second = rt2::timeout(Duration::from_secs(1), listener.accept()).await.expect("the second accept hangs");
+        assert_eq!(second.err().expect("no client has connected").kind(), io::ErrorKind::ResourceBusy);
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        rt2::timeout(Duration::from_secs(1), first).await.expect("the first accept hangs").unwrap();
+    });
+}
+
+#[test]
+fn an_accept_that_was_given_up_or_is_done_leaves_the_listener_free() {
+    in_every_mode(10, || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for _ in 0..3 {
+            assert!(rt2::timeout(Duration::from_millis(1), listener.accept()).await.is_err());
+            let _client = std::net::TcpStream::connect(addr).unwrap();
+            listener.accept().await.unwrap();
+        }
+    });
+}
+
+/// Linux ends a read at the urgent mark, so a short read does not always mean that the socket is empty.
+#[test]
+fn bytes_behind_urgent_data_are_read() {
+    in_every_mode(10, || async {
+        // Another task waits for a socket all the time: a spinning runtime looks at its sockets only then.
+        let (_quiet, mut waits) = pair().await;
+        drop(rt2::spawn(async move { waits.read(&mut [0u8; 1]).await.map(drop) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_nodelay(true).unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        peer.write_all(b"abc").unwrap();
+        // SAFETY: sends one byte from a live buffer on a live socket.
+        let sent = unsafe { libc::send(std::os::fd::AsRawFd::as_raw_fd(&peer), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(sent, 1);
+        peer.write_all(b"def").unwrap();
+        // By then everything is here and the runtime has taken the events for it: no other one will come.
+        rt2::sleep(Duration::from_millis(50)).await;
+        let mut got = [0u8; 6];
+        let read = rt2::timeout(Duration::from_secs(1), stream.read_exact(&mut got)).await;
+        read.expect("the bytes behind the urgent one are never read").unwrap();
+        assert_eq!(&got, b"abcdef");
+    });
+}
