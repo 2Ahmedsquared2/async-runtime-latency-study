@@ -17,7 +17,7 @@ A flood has a queue when in every valid run, at half of the orders or more, at l
 marked one came. Without that the row says NO QUEUE. smol-biased and glommio-latency can read the other feeds before the marked one, so few are
 left waiting: their rows say FEEDS READ FIRST when their median p50 from the hand-over is over twice the one of their control.
 A run hung when orders or feed messages were still missing 10 s after its end, or when it had to be stopped. Hung runs are among the failed ones.
-No failed run is repeated. Each is counted in its row and named at the end.
+No failed run is repeated. Each is counted in its row and named at the end. A ratio names the runs that it does not have, of the flood and of its control.
 First line: NO RESULT (a host or a needed trial is incomplete), NONE (a needed trial had no queue, plain is slow, or plain-held is not), or valid.
 The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls. plain and plain-held run first. A host on which
 plain is not "none" in every flood stops there, and the first line is NONE, or NO RESULT when plain has no figure."""
@@ -59,15 +59,25 @@ def failures(folder):
 
 def read(paths):
     """{(host, workload): {trial: [run]}}, {(host, workload, trial, run): (hung, why)} of the failed runs, and the runs that are there.
-    A run's file is the one beside its own index, never one found from the current folder: every host has the same names."""
-    cells, seen, lost = {}, set(), {}
+    A run's file is the one beside its own index, never one found from the current folder: every host has the same names.
+    All runs are of one commit. Two hosts have two seeds, as the launcher gives them; the same seed twice is one host under two names."""
+    cells, seen, lost, commits, seeds, binaries = {}, set(), {}, set(), {}, {}
     for path in paths:
         path = os.path.abspath(path)
         host = re.search(r"/(host-\d+)/", path)
+        if not host and len(paths) > 1:
+            sys.exit(f"error: {path}: of several hosts, each has its files in a folder host-<n>")
         host = host[1] if host else "one host"
         with open(path, newline="") as f:
             for r in csv.DictReader(f):
                 k = (host, r["workload"], r["trial"], r["rep"])
+                commits.add(r["commit"])
+                if len(commits) > 1:
+                    sys.exit(f"error: {path}: run {k}: more than one commit: {', '.join(sorted(commits))}")
+                if seeds.setdefault(r["seed"], host) != host:
+                    sys.exit(f"error: {path}: {seeds[r['seed']]} and {host} have the same seed, {r['seed']}")
+                if binaries.setdefault(host, r["bin_sha256"]) != r["bin_sha256"]:
+                    sys.exit(f"error: {path}: run {k}: more than one binary on {host}")
                 if k in seen:
                     sys.exit(f"error: {path}: run {k} is there twice")
                 seen.add(k)
@@ -138,6 +148,14 @@ def saving(cell):
     if why_not(base) or why_not(biased):
         return "no result"
     return f"{(med(on_time(base), 'sent99') - med(on_time(biased), 'sent99')) / 1e3:.1f}"
+
+
+def lost_runs(there, lost, host, wl, trial):
+    """How many of the runs hung, failed otherwise, or left nothing at all, as words; those that are 0 are not named."""
+    runs = [(host, wl, trial, str(r)) for r in range(1, RUNS + 1)]
+    hung = [lost[k][0] for k in runs if k in lost]
+    counts = {"hung": sum(hung), "failed": len(hung) - sum(hung), "missing": sum(k not in there and k not in lost for k in runs)}
+    return [f"{n} {what}" for what, n in counts.items() if n]
 
 
 def not_as_wanted(seen, host, wl, trial, want):
@@ -229,7 +247,9 @@ def main(a):
         for t in names:
             for wl in FLOODS:
                 v, x, lo, hi, why, note = seen[host, t, wl]
-                print(f"| {t} | {wl} | no result: {why} | - | - |" if why else f"| {t} | {wl} | {x:.2f} | {lo:.2f} to {hi:.2f} | {v}{note and ', ' + note} |")
+                left_out = lost_runs(there, lost, host, wl, t) + [f"{x} in the control" for x in lost_runs(there, lost, host, control(wl), t)]
+                last = ", ".join(filter(None, ("" if why else v, note, *left_out))) or "-"
+                print(f"| {t} | {wl} | " + (f"no result: {why} | -" if why else f"{x:.2f} | {lo:.2f} to {hi:.2f}") + f" | {last} |")
         print()
     print("## Failed runs\n\n| host | trial | workload | run | | why |\n|---|---|---|---|---|---|")
     for (host, wl, t, r), (h, why) in sorted(lost.items()):
