@@ -59,7 +59,9 @@ The first compares all trials on one build. The second compares two builds of `r
 
 `--runs` and `--hosts` are the numbers that were planned, whatever came back: the runs of each trial, layout and load on one host, and the hosts. Both are required.
 
-The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, and beside it the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. `rt2` that parks is the trial `rt2-idle=park` there. The scorer takes the commit and the seed from the index.
+The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, a status file with a line for each that did not, and beside them the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. `rt2` that parks is the trial `rt2-idle=park` there. The scorer takes the commit, the hash of the binary and the seed from the index. For two builds, set `BINARIES` for the sweep. Without it the index holds the commit of the checkout that the sweep runs in, which is the same for both, and the scorer refuses that.
+
+**Still open:** how two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. That comes with the launcher, before two builds are compared.
 
 `python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
 
@@ -67,7 +69,15 @@ The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts
 
 Fixed before the first scored run. The rule on lost data, under "No result", was added after the rest of this registration and before any run was scored. Until then a failed run was only printed, so a build that lost wakes in a few runs could still be kept. No threshold, trial or load changed with it.
 
-- **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. Two builds of `rt2` take turns on the same host.
+A review then found three places where the rules said more than the runs would show. They were changed before any run was scored too:
+
+- A fault that the program found in the candidate prevents KEPT in every cell that was run, not only in those that decide. A lost message is a fault of the build wherever it shows.
+- NOT KEPT needs the whole interval under 1.1x. Before, 1.08x with an interval up to 1.25x was NOT KEPT, although such runs cannot tell.
+- KEPT needs one deciding cell that all hosts have in common. Before, each host could keep the change for another cell, which chance does more easily.
+
+Hosts that measured for different times also give no result now.
+
+- **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. That is 160 x 20 x 3.5 s, at least 3 h 7 min on each host, and the start of each run comes on top. Two builds of `rt2` take turns on the same host.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
 - **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost.
 - **A repeat is scored alone.** It has a seed and a folder of its own and is never pooled with the first runs.
@@ -76,7 +86,9 @@ Fixed before the first scored run. The rule on lost data, under "No result", was
 
 `rt2` that never parks is compared with the control in `ring4`, `pairs2` and `fanin` at every load, which is 12 ratios. Four more compare it with itself: `pairs2` over `pair1-busy`, at every load.
 
-**STOP** when the whole interval is at or below 1.1 in all 16. Then no change to the wake can gain 1.1x, and none is built. Otherwise **GO ON**.
+**STOP** when the whole interval is at or below 1.1 in all 16. Then no change to the wake can gain 1.1x in this program, and none is built. Otherwise **GO ON**.
+
+A hop holds some work of the program itself, so a gain in the wake shows smaller here than it is: about one read of the clock at low load, and about three at `peak`, with the counting. The control pays the same. The scorer prints what one read costs on each host.
 
 `pairs2` over `pair1-busy` asks what a second pair at work costs the first. It compares only runtimes 0 and 1, in both layouts. Runtimes 2 and 3 are on other cores, and two cores can be slower between them for that reason alone. With them in the figure, a difference between cores would look like a cost of the neighbours.
 
@@ -87,9 +99,13 @@ The same comparison is made again on the padded build before the lifetime change
 The base over the candidate, for `rt2` that never parks.
 
 - **Padding** is decided by `ring4` and `pairs2`, the **lifetime** change by `fanin`, where several cores wake one.
-- **KEPT:** one deciding cell is 1.1x faster or more with its whole interval above 1.0, and no cell of `ring4`, `pairs2` and `fanin` is worse.
-- **NOT KEPT:** no deciding cell reaches 1.1x.
+- **KEPT:** one deciding cell, the same on all hosts, is 1.1x faster or more with its whole interval above 1.0. No cell of `ring4`, `pairs2` and `fanin` is worse. And the program found no fault in `rt2` of the candidate, parked or not, in any cell that was run, `pair1` and `pair1-busy` too.
+- **NOT KEPT:** the whole interval is under 1.1x in every deciding cell.
 - **OPEN:** anything else. The rules then do not decide.
+
+A run that left no record in a cell that does not decide is printed and blocks nothing: nobody knows what ended it.
+
+The p99 of the two builds is printed as a note with no verdict. A change that keeps the p50 and makes the tail longer can be KEPT, so read it.
 
 **Worse** needs both: the ratio of medians is worse by 5% or more, so a hop costs at least 1.05 times what it did, and the whole interval is on the worse side of 1.0. A cell that is worse by less, with its whole interval on that side, is printed as a **cost**. It blocks nothing.
 
@@ -99,19 +115,21 @@ The 5% are there because of the number of cells. When nothing has changed, about
 
 **NO RESULT** is not an answer.
 
-**No decision is made with lost data.** One lost run is enough, on either host and in either build, in a cell that a ratio of the decision uses. A run is lost when it failed, hung, left no record or one that cannot be read, did not end well, or has fewer than 10,000 hops. The answer names the build, the cell and the number of runs, in the line of the host. When the program itself found the fault in `rt2`, it says so: a lost wake or message is a fault of that build and not noise. More runs than planned, or another number of hosts, are NO RESULT too.
+**No decision is made with lost data.** One lost run is enough, on either host and in either build, in a cell that a ratio of the decision uses. A run is lost when it failed, hung, left no record or one that cannot be read, did not end well, or has fewer than 10,000 hops. A record with a figure that no measurement gives, such as zero or NaN, is one that cannot be read. The answer names the build, the cell and the number of runs, in the line of the host. When the program itself found the fault in `rt2`, it says so: a lost wake or message is a fault of that build and not noise. More runs than planned, or another number of hosts, are NO RESULT too.
 
 These cells are used:
 
 - for the first question, `rt2` that never parks and the control in `ring4`, `pairs2`, `fanin` and `pair1-busy`,
 - for two builds, `rt2` that never parks in `ring4`, `pairs2` and `fanin` of both, and the control in `pairs2` and `pair1-busy` of the base.
 
+Lost runs of the other runtimes and of `rt2` with `idle=park` do not block the first question, as long as 5 runs count in each cell. Their figures then come from the runs that are left.
+
 Beyond that, NO RESULT is printed when
 
 - a trial is missing in a cell or has fewer than 5 runs that count there,
 - a run has fewer than 10,000 hops,
 - messages were sent late: the median over the runs of the sender's p99 lateness is above 10 us,
-- the runs of a host differ in times or CPUs,
+- the runs of a host differ in times or CPUs, or the hosts in times,
 - the control's own `pairs2` over `pair1-busy` is not within 0.95 to 1.05, because then the machine itself ties the cores together,
 - there is only one host, or the hosts disagree.
 
@@ -122,13 +140,17 @@ Input is refused, with no table and no decision, when
 - two threads of a run shared a core, or that is not known,
 - two hosts have the same seed, because then they may be one host under two names,
 - one build has runs of more than one commit, or of a commit that is not known,
+- base and candidate have the same commit or the same binary, because then nothing was compared,
+- one folder has runs of more than one binary (two hosts may each have built their own),
 - one folder has more than one seed, because then a repeat may be mixed with the first runs,
-- a folder has no record at all or no index.
+- a run has a number above `--runs`, or failed by the status file and ended well by the index: a repeat in the place of a lost run would hide the loss,
+- a folder has no record at all, no index or no status file, or a `.json` file that is no record.
 
 ## What it cannot show
 
 - **A single lost wake in a paced load.** The next message wakes the task again, and it finds both. So the lost wake shows only as a long hop, unless it was the last message: then nothing comes after it and the run fails. Where messages go round, a lost wake can hide in the same way behind other messages; in `idle` there is only one, and the run fails.
 - **The wake alone.** A hop holds the way through the runtime's queue and the start of the poll too.
+- **What the second thread of a core did.** The program only checks that no two of its own CPUs are halves of one core. Whatever else runs on the other half slows a hop, and no record shows it. So switch the sibling threads off on the host, or keep the process off them with `PIN_CPUS` of the sweep; the second still leaves them to the rest of the system.
 - **Which runtime is best.** The five others sleep and `rt2` in the decision does not.
 - **Tasks that share a runtime.** Each has one task here, and one waker that is stored once and never dropped.
 - **Anything from a shared machine.** A run there shows that the test works. The rules are for hosts that run nothing else.

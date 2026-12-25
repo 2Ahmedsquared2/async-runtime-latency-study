@@ -1,9 +1,12 @@
 """scripts/remote_wake_table.py on made-up records. By hand: a hop of 280 ns over one of 100 ns is 2.80x, and 100 over 80 is 1.25x."""
-import json, os, subprocess, sys
+import json, os, shutil, subprocess, sys
 
 import pytest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import remote_wake_table  # noqa: E402
+
 LAYOUTS = ("ring4", "pairs2", "pair1", "pair1-busy", "fanin")
 LOADS = ("idle", "expected", "burst", "peak")
 PARK = "rt2 idle=park"
@@ -12,6 +15,7 @@ HOP = {"floor": 100, "tokio": 9000, "smol": 8500, "glommio": 20_000, "monoio": 1
 NEAR = {"rt2": 104}      # within 1.1x of the floor in every cell
 COMMIT = {(): "a" * 40, ("base",): "b" * 40, ("candidate",): "c" * 40}
 SEEDS = {"host-0": 1, "host-1": 2, "host-2": 3}
+SHA = {(): "1" * 64, ("base",): "2" * 64, ("candidate",): "3" * 64}
 
 
 def record(trial, layout, load, hop, **more):
@@ -30,9 +34,9 @@ def record(trial, layout, load, hop, **more):
 
 def write(folder, trials, hop, change, reps, spread, where):
     """hop: {trial, (trial, layout) or (trial, layout, load): ns}. The runs lie evenly around it, so it is their median.
-    A run that failed has a record and no row in the index, as knob_sweep.sh leaves it. change may also give `text` for the whole file, `commit` and `seed`
-    for the row of the run, and row=False for no row."""
-    rows = []
+    A run that failed has a record, a line in the status file and no row in the index, as knob_sweep.sh leaves it. change may also give `text` for the whole
+    file, `commit`, `seed` and `sha` for the row of the run, and row=False for no row."""
+    rows, failed = [], []
     for t in trials:
         for layout in LAYOUTS:
             for load in LOADS:
@@ -40,18 +44,23 @@ def write(folder, trials, hop, change, reps, spread, where):
                 for r in range(1, reps + 1):
                     more = change(*where, t, layout, load, r) if change else {}
                     if more is False:
+                        failed.append(f"FAILED {t.replace(' ', '-')}/{layout}-{load}/rep{r} (stopped after 63.5s)\n")
                         continue
-                    f = folder / "aws" / t.replace(" ", "-") / f"{layout}-{load}" / f"rep{r}.json"
+                    f =folder / "aws" / t.replace(" ", "-") / f"{layout}-{load}" / f"rep{r}.json"
                     f.parent.mkdir(parents=True, exist_ok=True)
                     rec = record(t, layout, load, ns * (1 + (r - (reps + 1) / 2) * spread))
                     more = dict(more or {})
                     row, commit, seed = more.pop("row", True), more.pop("commit", COMMIT[where[1:]]), more.pop("seed", SEEDS[where[0]])
+                    sha = more.pop("sha", SHA[where[1:]])
                     # no two runs are the same to the last digit
                     f.write_text(more.pop("text", None) or json.dumps(rec | {"clock_read_ns": 20 + r / 100, "at": str(folder)} | more))
                     if row and more.get("failed") is None:
-                        rows.append(f"aws,{t.replace(' ', '-')},{layout}-{load},{r},{commit},{seed}\n")
+                        rows.append(f"aws,{t.replace(' ', '-')},{layout}-{load},{r},{commit},{seed},{sha}\n")
+                    else:
+                        failed.append(f"FAILED {t.replace(' ', '-')}/{layout}-{load}/rep{r}\n")
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "index.csv").write_text("label,trial,workload,rep,commit,seed\n" + "".join(rows))
+    (folder / "index.csv").write_text("label,trial,workload,rep,commit,seed,bin_sha256\n" + "".join(rows))
+    (folder / "status-aws.txt").write_text("".join(failed))
 
 
 def table(*args, runs=5, hosts=2):
@@ -172,7 +181,7 @@ def test_a_failed_run_of_another_runtime_is_left_out_and_shown(tmp_path):
     bad = lambda good: lambda h, t, a, b, r: {"failed": LOST, "p50": 1, "hops_per_s": 9e9} if (t, a, b) == ("tokio", "ring4", "idle") and r > good else {}
     r = report(tmp_path / "five", change=bad(5), reps=7, spread=0)
     assert "ring4-idle 2.80x of the floor" in all_say(r, "GO ON")
-    assert r.stdout.count(f"FAILED tokio ring4-idle, 2 of 7 runs: {LOST}") == 2
+    assert r.stdout.count(f'FAILED tokio ring4-idle, 2 of 7 runs: "{LOST}"\n') == 2
     rows = r.stdout.splitlines()
     assert rows.count("| tokio | 5, 7, 7, 7 of 7, 7, 7, 7 | 9000 / 18000 (2 lost) | 9000 / 18000 | 9000 / 18000 | 9000 / 18000 | 11.111 |") == 2
     assert rows.count("| tokio | 4500 / 4500 / 9000 (2 lost) | 4500 / 4500 / 9000 | 4500 / 4500 / 9000 | 4500 / 4500 / 9000 |") == 2
@@ -255,15 +264,26 @@ def test_wrong_input_is_refused(tmp_path):
     refused(table(host, host), "host-0 is given twice")
     refused(table(tmp_path / "no-such"), "no record in")
     refused(table("--decide", "padding", host), "no record in")
-    one, copy = host / "aws" / "tokio" /"ring4-idle" / "rep1.json", other / "aws" / "tokio" / "copy.json"
-    copy.write_text(one.read_text())
-    refused(table(host, other), "are the same record")
+    one, two, copy = host / "aws/tokio/ring4-idle/rep1.json", other / "aws/tokio/ring4-idle/rep2.json", other / "aws/tokio/rep3.json"
     good = json.loads(one.read_text())
+    # with other white space and in another order it is still the same run
+    for same in (one.read_text(), json.dumps(good, indent=1), json.dumps(dict(reversed(good.items())))):
+        two.write_text(same)
+        refused(table(host, other), "are the same record")
+    two.unlink()
     no_failed = {k: v for k, v in good.items() if k != "failed"}
     for text in ["{", "[]", *map(json.dumps, ({"runtime": "tokio"}, no_failed, good | {"layout": "pair2"}, good | {"load": "busy"}, good | {"runtime": "async-std"},
                                               good | {"knobs": {"idle": "park"}}, good | {"nodes": []}))]:
         copy.write_text(text)
-        refused(table(host, other), "copy.json is not a record of remote_wake")
+        refused(table(host, other), "rep3.json is not a record of remote_wake")
+    copy.unlink()
+    # a file that is no record, also by a path that is short
+    for name in ("notes.json", "rep1.json", "aws/tokio/ring4-idle/rep0.json", "aws/tokio/ring4-idle/copy.json"):
+        (other / name).write_text("{}")
+        r = subprocess.run([sys.executable, os.path.abspath(os.path.join(ROOT, "scripts/remote_wake_table.py")), "--runs", "5", "--hosts", "2", "host-0", "host-1"],
+                           capture_output=True, text=True, cwd=tmp_path)
+        refused(r, f"{name} is not a record of remote_wake")
+        (other / name).unlink()
 
 
 # ---- the tables ----
@@ -365,7 +385,7 @@ def test_two_builds_on_hosts_that_disagree(tmp_path):
 
 # What can become of a run, and what is said of it.
 GONE = {
-    "failed": ({"failed": LOST}, f"1 failed ({LOST})"),
+    "failed": ({"failed": LOST}, f'1 failed ("{LOST}")'),
     "no record": (False, "1 left no record"),
     "cut off": ({"text": '{"runtime": "rt2", '}, "1 failed (its record cannot be read)"),
     "empty": ({"text": " "}, "1 failed (its record cannot be read)"),
@@ -418,10 +438,11 @@ def test_short_runs_are_counted(tmp_path):
 
 
 def test_a_lost_run_that_no_decision_uses_stands_beside_its_figure(tmp_path):
-    gone = {("candidate", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("base", "floor", "fanin", "peak", 6): False}
+    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("candidate", "rt2", "pair1", "idle", 6): False, ("base", "floor", "fanin", "peak", 6): False}
     r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: gone.get(c, {}), reps=6, spread=0)
     all_say(r, "KEPT")
-    assert r.stdout.count(f"FAILED rt2 of candidate pair1-idle, 1 of 6 runs: {LOST}\n") == 2
+    assert r.stdout.count(f'FAILED rt2 of base pair1-idle, 1 of 6 runs: "{LOST}"\n') == 2
+    assert r.stdout.count("FAILED rt2 of candidate pair1-idle, 1 of 6 runs: no record\n") == 2
     assert r.stdout.count("FAILED floor of base fanin-peak, 1 of 6 runs: no record\n") == 2
     assert "| 140 / 280 (1 lost) |" in r.stdout and "| 1000.000 (1 lost) |" in r.stdout
 
@@ -441,9 +462,39 @@ def test_a_run_that_is_missing_everywhere_is_seen(tmp_path):
     all_say(report(tmp_path / "b", NEAR, runs=6), "NO RESULT")
 
 
+def test_a_run_number_above_the_plan_is_refused(tmp_path):
+    """Also with as many runs as planned: a seventh in the place of a lost third would hide the loss."""
+    refused(compare(tmp_path / "a", "padding", {"rt2": 140}, reps=7, runs=6), "rep7.json is a run above the 6 planned")
+    refused(compare(tmp_path / "b", "padding", {"rt2": 140}, lambda h, *c: False if c[-1] == 3 else {}, reps=7, runs=6), "rep7.json is a run above the 6 planned")
+    refused(report(tmp_path / "c", NEAR, lambda *c: False if c[-1] == 7 else {}, reps=7, runs=6), "rep7 is a run above the 6 planned")
+
+
 def test_more_runs_than_planned_are_no_result(tmp_path):
-    assert "rt2 of candidate has 7 runs in ring4-idle, more than the 6 planned" in all_say(compare(tmp_path / "a", "padding", {"rt2": 140}, reps=7, runs=6), "NO RESULT")
-    assert "rt2 has 7 runs in ring4-idle, more than the 6 planned" in all_say(report(tmp_path / "b", NEAR, reps=7, runs=6), "NO RESULT")
+    """The same run numbers under a second label."""
+    def twice(folder):
+        shutil.copytree(folder / "aws", folder / "again")
+        for f in (folder / "again").rglob("*.json"):
+            f.write_text(json.dumps(json.loads(f.read_text()) | {"at": str(f)}))
+        rows = (folder / "index.csv").read_text().splitlines(True)
+        (folder / "index.csv").write_text("".join(rows + ["again" + r.removeprefix("aws") for r in rows[1:]]))
+    report(tmp_path, NEAR)
+    twice(tmp_path / "host-0"), twice(tmp_path / "host-1")
+    assert "rt2 has 10 runs in ring4-idle, more than the 5 planned" in all_say(table(tmp_path / "host-0", tmp_path / "host-1"), "NO RESULT")
+
+
+@pytest.mark.parametrize("name", ["status-aws.txt", "status.txt"])
+def test_a_run_that_failed_and_was_repeated_in_its_place_is_refused(tmp_path, name):
+    compare(tmp_path, "padding", {"rt2": 140})
+    hosts, status = (tmp_path / "host-0", tmp_path / "host-1"), tmp_path / "host-1/candidate/status-aws.txt"
+    status.unlink()
+    refused(table("--decide", "padding", *hosts), "no status file")
+    for line in ("FAILED rt2/ring4-idle/rep3", "FAILED rt2/pair1-idle/rep3 (stopped after 63.5s)"):
+        status.with_name(name).write_text(f"exit=0 phase=results\n{line}\n")
+        refused(table("--decide", "padding", *hosts), "failed and is in index.csv")
+    status.with_name(name).write_text("FAILED something else\n")
+    refused(table("--decide", "padding", *hosts), "is not a status file of knob_sweep.sh")
+    status.with_name(name).write_text("exit=0 phase=results\n")
+    all_say(table("--decide", "padding", *hosts), "KEPT")
 
 
 @pytest.mark.parametrize("hosts, planned", [(("host-0", "host-1"), 3), (("host-0", "host-1", "host-2"), 2), (("host-0",), 2)])
@@ -475,7 +526,136 @@ def test_mixed_commits_in_one_build_are_refused(tmp_path):
     all_say(r, "KEPT")
     for h in ("host-0", "host-1"):
         for build in ("base", "candidate"):
-            assert f"{h} {build}: commit {COMMIT[build,]}, seed {SEEDS[h]}\n" in r.stdout
+            assert f"{h} {build}: commit {COMMIT[build,]}, binary {SHA[build,]}, seed {SEEDS[h]}\n" in r.stdout
+
+
+def test_two_builds_that_are_one_are_refused(tmp_path):
+    """One checkout, or one binary, measured twice. The candidate is faster, so without this it would be KEPT."""
+    refused(compare(tmp_path / "a", "padding", {"rt2": 140}, lambda *c: {"commit": "a" * 40}), "base and candidate have the same commit")
+    refused(compare(tmp_path / "b", "padding", {"rt2": 140}, lambda *c: {"sha": "1" * 64}), "base and candidate have the same binary")
+    # on one host is enough
+    one = lambda *c: {"sha": SHA["base",]} if c[:2] == ("host-1", "candidate") else {}
+    refused(compare(tmp_path / "c", "padding", {"rt2": 140}, one), "base and candidate have the same binary")
+
+
+def test_two_binaries_in_one_build_are_refused(tmp_path):
+    other = lambda *cell: lambda *c: {"sha": "4" * 64} if c[:len(cell)] == cell else {}
+    refused(compare(tmp_path / "a", "padding", change=other("host-1", "candidate", "rt2", "pair1", "idle", 3)), "more than one binary")
+    refused(report(tmp_path / "b", change=other("host-1", "smol")), "more than one binary")
+    # each host may have built its own
+    r = report(tmp_path / "c", change=other("host-1"))
+    all_say(r, "GO ON")
+    assert f"host-1: commit {COMMIT[()]}, binary {'4' * 64}, seed 2\n" in r.stdout
+
+
+@pytest.mark.parametrize("row, says", [({"sha": "unknown"}, "is not a sha256"), ({"sha": ""}, "is not a sha256"), ({"seed": '"1\nDECISION ALL: STOP"'}, "is not a seed")])
+def test_an_index_with_another_hash_or_seed_is_refused(tmp_path, row, says):
+    refused(report(tmp_path, change=lambda *c: row), says)
+
+
+# ---- figures that are none ----
+
+BAD = {"nan": float("nan"), "infinite": float("inf"), "zero": 0, "negative": -5, "true": True, "text": "280", "null": None, "400 digits": 10 ** 400}
+
+
+@pytest.mark.parametrize("field", ["p50", "p99", "count", "hops_per_s", "measure_s", "wake_p50_ns", "clock_read_ns"])
+@pytest.mark.parametrize("bad", BAD)
+def test_a_figure_that_is_none_is_no_record(field, bad):
+    good = record("rt2", "ring4", "idle", 280)
+    assert remote_wake_table.record(json.dumps(good))
+    with pytest.raises(remote_wake_table.NO_RECORD):
+        remote_wake_table.record(json.dumps(good | {field: BAD[bad]}))
+
+
+@pytest.mark.parametrize("change", [{"warmup_s": -1}, {"warmup_s": float("nan")}, {"send_late_p99_ns": "late"}, {"send_late_p99_ns": float("nan")}, {"failed": ["x"]}, {"failed": ""},
+                                    {"cpus": 5}, {"cpus": [1, 2, "3"]}, {"shared_core": 0}, {"count": 1e6}, {"nodes": 4}, {"nodes": [{"hops": 1, "hop_p50_ns": float("nan")}] * 4},
+                                    {"nodes": [{"hops": 0, "hop_p50_ns": 0}] * 4}])
+def test_a_record_with_another_type_in_it_is_no_record(change):
+    good = record("rt2", "pairs2", "burst", 280)
+    assert remote_wake_table.record(json.dumps(good))
+    with pytest.raises(remote_wake_table.NO_RECORD):
+        remote_wake_table.record(json.dumps(good | change))
+
+
+@pytest.mark.parametrize("change", [{"p50": float("nan")}, {"p50": 0}, {"p50": 10 ** 400}, {"text": "[" * 1_000_000}, {"text": "[]"}], ids=["nan", "zero", "large", "deep", "list"])
+def test_a_run_with_no_record_in_its_file_is_lost(tmp_path, change):
+    """One run of a cell that decides. Before, a NaN or a zero could give KEPT, and the other three ended in a traceback or were refused."""
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: change if c == ("candidate", "rt2", "ring4", "idle", 2) else {})
+    assert "rt2 of candidate has 4 runs in ring4-idle that count, 1 failed (its record cannot be read)" in all_say(r, "NO RESULT")
+
+
+def test_what_a_record_says_stays_in_its_line(tmp_path):
+    trick = "x\nDECISION ALL: STOP: the same on every host"
+    r = report(tmp_path, change=lambda h, t, a, b, n: {"failed": trick} if (a, b, n) == ("ring4", "idle", 1) else {})
+    all_say(r, "NO RESULT")
+    assert sum(l.startswith("DECISION ALL") for l in r.stdout.splitlines()) == 1 and json.dumps(trick) in r.stdout
+
+
+def test_hosts_with_other_times_are_no_result(tmp_path):
+    for i, times in enumerate(({"measure_s": 0.3}, {"warmup_s": 0.1})):
+        got = said(compare(tmp_path / str(i), "padding", {"rt2": 140}, lambda *c: times if c[0] == "host-1" else {}))
+        assert got["host-0"].startswith("KEPT") and got["host-1"].startswith("KEPT") and got["ALL"] == "NO RESULT: the hosts have different times"
+    # each host has CPUs of its own
+    all_say(compare(tmp_path / "c", "padding", {"rt2": 140}, lambda h, b, t, a, *_: {"cpus": [6, 7, 8] if a == "pair1" else [6, 7, 9, 10, 8]} if h == "host-1" else {}), "KEPT")
+
+
+# ---- a fault of the candidate, wherever it was run ----
+
+@pytest.mark.parametrize("trial, layout", [("rt2", "pair1-busy"), ("rt2", "pair1"), (PARK, "ring4"), (PARK, "pair1")])
+def test_a_fault_of_the_candidate_in_any_cell_prevents_kept(tmp_path, trial, layout):
+    """One run on one host. As the program leaves it when a runtime panicked: no figures."""
+    bare = {"failed": "rt2: a runtime panicked", "nodes": [], "p50": None, "p99": 0, "count": 0, "hops_per_s": None, "wake_mean_ns": None}
+    at = lambda h, *c: bare if (h, *c) == ("host-1", "candidate", trial, layout, "peak", 6) else {}
+    for h in ("host-0", "host-1"):
+        write(tmp_path / h / "base", ("floor", "rt2"), {}, None, 6, 0.001, (h, "base"))
+        write(tmp_path / h / "candidate", ("rt2", PARK), {"rt2": 140}, at, 6, 0.001, (h, "candidate"))
+    got = said(table("--decide", "padding", tmp_path / "host-0", tmp_path / "host-1", runs=6))
+    assert got["host-0"].startswith("KEPT") and got["ALL"].startswith("NO RESULT: the hosts disagree")
+    assert got["host-1"].startswith("OPEN") and f"; fault of candidate: {trial} {layout}-peak, 1 run" in got["host-1"]
+
+
+def test_what_is_no_fault_of_the_candidate_does_not_block(tmp_path):
+    """A fault of the base or the control, and runs of the candidate that nobody can say anything of."""
+    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("base", "floor", "pair1", "idle", 6): {"failed": LOST}, ("candidate", "rt2", "pair1", "idle", 6): {"text": " ", "row": False},
+            ("candidate", "rt2", "pair1", "peak", 6): {"row": False}, ("candidate", "rt2", "pair1", "burst", 6): False}
+    assert "fault" not in all_say(compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: gone.get(c, {}), reps=6), "KEPT")
+
+
+def test_a_fault_leaves_not_kept_as_it_is(tmp_path):
+    r = compare(tmp_path, "padding", {}, lambda h, *c: {"failed": LOST} if c == ("candidate", "rt2", "pair1", "idle", 6) else {}, reps=6)
+    assert "; fault of candidate: rt2 pair1-idle, 1 run" in all_say(r, "NOT KEPT")
+
+
+# ---- how sure an answer is ----
+
+def test_not_kept_needs_the_whole_interval_under_the_limit(tmp_path):
+    """1.08x that may as well be 1.2x: the runs could not tell."""
+    text = all_say(compare(tmp_path / "a", "padding", {("rt2", "ring4", "idle"): 260}, spread=0.05), "OPEN")
+    assert "ring4-idle 1.08x" in text
+    # surely faster, and still not by 1.1x: 280 over 258, in runs from 1.05x to 1.12x
+    some = lambda h, *c: {"p50": 258 + 4 * (c[4] - 3)} if c[:4] == ("candidate", "rt2", "ring4", "idle") else {}
+    assert "ring4-idle 1.09x (1.05 to 1.12)" in all_say(compare(tmp_path / "c", "padding", {}, some), "OPEN")
+    # a layout that does not decide is not asked
+    wide = lambda h, *c: {"p50": 260 * (1 + (c[4] - 3) * 0.05)} if c[:4] == ("candidate", "rt2", "fanin", "idle") else {}
+    all_say(compare(tmp_path / "b", "padding", {}, wide), "NOT KEPT")
+
+
+def test_kept_needs_one_cell_that_all_hosts_have_in_common(tmp_path):
+    apart = {"host-0": {("rt2", "ring4", "idle"): 200}, "host-1": {("rt2", "pairs2", "peak"): 200}}
+    got = said(compare(tmp_path / "a", "padding", apart))
+    assert got["host-0"].startswith("KEPT") and got["host-1"].startswith("KEPT")
+    assert got["ALL"] == "NO RESULT: the hosts disagree: each keeps the change for another cell"
+    apart["host-1"]["rt2", "ring4", "idle"] = 200
+    all_say(compare(tmp_path / "b", "padding", apart), "KEPT")
+
+
+def test_the_clock_and_the_tail_are_notes(tmp_path):
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, b, t, *c: {"p99": 1120} if (b, t, *c[:2]) == ("candidate", "rt2", "ring4", "idle") else {})
+    all_say(r, "KEPT")
+    for h in ("host-0", "host-1"):
+        for b in ("base", "candidate"):
+            assert f"NOTE {h} {b}: one read of the clock costs 20.0 ns\n" in r.stdout
+        assert f"NOTE {h}: hop p99, base over candidate, decides nothing: ring4-idle 0.50x, ring4-expected 2.00x, " in r.stdout
 
 
 @pytest.mark.parametrize("commit", ["unknown", "a" * 40 + "-dirty", ""])
