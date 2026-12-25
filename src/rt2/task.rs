@@ -24,8 +24,6 @@ pub(crate) const GEN_MASK: u32 = 0x00ff_ffff;
 pub(crate) const ST_EMPTY: u8 = 0;
 pub(crate) const ST_FUTURE: u8 = 1;
 pub(crate) const ST_OUTPUT: u8 = 2;
-/// Never in a slot: what `poll_slot` calls a task that panicked and has no handle.
-const ST_ABANDONED: u8 = 3;
 
 #[repr(align(16))]
 pub(crate) struct Storage(#[allow(dead_code, reason = "reached only through raw pointers to the cell")] pub [MaybeUninit<u8>; INLINE_SIZE]);
@@ -134,6 +132,12 @@ impl Slab {
 
     pub(crate) fn ptr_mut(&mut self, index: u32) -> *mut Cell {
         self.cells[usize::try_from(index).expect("slot index")]
+    }
+
+    /// The slot that a cell belongs to. Looks through the whole slab, so only for a task that panicked.
+    fn index_of(&self, cell: *mut Cell) -> u32 {
+        let i = self.cells.iter().position(|&c| c == cell).expect("a cell of this slab");
+        u32::try_from(i).expect("slot index")
     }
 
     /// Take a free slot, growing the `Vec` by doubling when none remain.
@@ -262,16 +266,17 @@ impl<T> Drop for DeallocOnUnwind<T> {
 }
 
 /// Marks the task as failed when its poll unwinds, and wakes whoever awaits it: a runtime can be used again after a
-/// panic, and a handle that waits for a task which never runs again would hang. Holds the task's own waker too.
-struct FailOnUnwind<'a>(*mut Cell, &'a Waker);
+/// panic, and a handle that waits for a task which never runs again would hang. Holds no more than the cell: what it
+/// holds has to outlive the poll, and every poll would pay for that.
+struct FailOnUnwind(*mut Cell);
 
-impl Drop for FailOnUnwind<'_> {
+impl Drop for FailOnUnwind {
     fn drop(&mut self) {
         // SAFETY: the owner holds the cell exclusively, the poll of the future in it has just ended, and no reference
         // to the slot is live.
-        let (joiner, detached, state) = unsafe {
+        let (joiner, detached, state, generation) = unsafe {
             (*self.0).slot.failed = true;
-            ((*self.0).slot.join_waker.take(), (*self.0).slot.detached, (*self.0).slot.state)
+            ((*self.0).slot.join_waker.take(), (*self.0).slot.detached, (*self.0).slot.state, (*self.0).slot.generation)
         };
         if let Some(w) = joiner {
             // A second panic that leaves this `Drop`, also one of the payload's own `Drop`, would end the process.
@@ -279,12 +284,15 @@ impl Drop for FailOnUnwind<'_> {
                 crate::rt2::discard(p);
             }
         }
+        if !detached {
+            return;
+        }
         // No handle is left to give the slot back.
-        if detached && state == ST_FUTURE {
+        let (runtime_id, index) = crate::rt2::with_local(|local| (local.runtime_id, local.slab.index_of(self.0)));
+        if state == ST_FUTURE {
             // The future's `Drop` is user code and does not run in the middle of an unwind: `poll_slot` drops it.
-            self.1.wake_by_ref();
-        } else if detached {
-            let (_, _, index) = unpack_waker(self.1.data());
+            crate::rt2::schedule_wake(runtime_id, generation, index);
+        } else {
             crate::rt2::with_local(|local| {
                 local.slab.get_mut(index).vtable = None;
                 local.slab.release(index);
@@ -303,7 +311,7 @@ unsafe fn poll_f<F: Future + 'static>(cell: *mut Cell, waker: &Waker) -> Poll<()
     // pinned `F` written by `spawn`.
     let fut = unsafe { body_ptr(cell) }.cast::<F>();
     let mut cx = Context::from_waker(waker);
-    let failed = FailOnUnwind(cell, waker);
+    let failed = FailOnUnwind(cell);
     // SAFETY: `fut` points at the live `F` in this cell; we pin it in place and poll it. The cell
     // is never moved or freed while the runtime lives.
     let poll = unsafe { Pin::new_unchecked(&mut *fut).poll(&mut cx) };
@@ -413,25 +421,20 @@ unsafe fn take_output<T>(cell: *mut Cell, dst: *mut ()) {
 /// Does not hold a `Local` borrow across the future poll: the future may
 /// `spawn` or wake, which re-enters the runtime.
 pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
-    let (generation, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
+    let (generation, failed, state, vtable, slot_ptr) = crate::rt2::with_local(|local| {
         let slot = local.slab.get(index);
-        // A task that panicked is not polled again. It stays in its slot for its handle, or is dropped now if it has none.
-        let state = match slot.failed {
-            false => slot.state,
-            true if slot.detached && slot.state == ST_FUTURE => ST_ABANDONED,
-            true => ST_EMPTY,
-        };
-        let (generation, vtable, pending_free) = (slot.generation, slot.vtable, slot.pending_free);
+        let (generation, failed, state, vtable, pending_free) = (slot.generation, slot.failed, slot.state, slot.vtable, slot.pending_free);
         if pending_free {
             // The task finished while its index was still queued; this is that entry.
             local.slab.free_slot(index);
         }
-        (generation, state, vtable, local.slab.ptr_mut(index))
+        (generation, failed, state, vtable, local.slab.ptr_mut(index))
     });
+    if failed {
+        drop_abandoned(index);
+        return false;
+    }
     if state != ST_FUTURE {
-        if state == ST_ABANDONED {
-            drop_slot(index);
-        }
         return false;
     }
     let waker = waker_for(runtime_id, generation, index);
@@ -454,6 +457,20 @@ pub(crate) fn poll_slot(index: u32, runtime_id: u8) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// A task that panicked is not polled again. It stays in its slot for its handle, or is dropped now if it has none.
+/// Apart from `poll_slot`, so that a poll does not pay for it.
+#[cold]
+#[inline(never)]
+fn drop_abandoned(index: u32) {
+    let abandoned = crate::rt2::with_local(|local| {
+        let slot = local.slab.get(index);
+        slot.failed && slot.detached && slot.state == ST_FUTURE
+    });
+    if abandoned {
+        drop_slot(index);
     }
 }
 
