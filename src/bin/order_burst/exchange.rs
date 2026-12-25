@@ -650,7 +650,7 @@ mod tests {
         let (x, feeds) = start("order-burst-8");
         let streams: Vec<_> = feeds.iter().map(|_| TcpStream::connect(x.feeds).unwrap()).collect();
         let _orders = TcpStream::connect(x.orders).unwrap();
-        let (done, ended) = std::sync::mpsc::channel();
+        let (done, ended) = std::sync::mpsc::channel::<()>();
         for (i, (mut f, mut s)) in feeds.into_iter().zip(streams).enumerate() {
             let done = done.clone();
             std::thread::spawn(move || {

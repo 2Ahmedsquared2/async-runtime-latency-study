@@ -25,7 +25,7 @@ fn cpu_list(s: &str) -> Option<Vec<usize>> {
     let mut v = Vec::new();
     for part in s.trim().split(',') {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
-        v.extend(a.parse().ok()?..=b.parse().ok()?);
+        v.extend(a.parse::<usize>().ok()?..=b.parse().ok()?);
     }
     Some(v)
 }
