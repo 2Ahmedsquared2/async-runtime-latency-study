@@ -44,6 +44,8 @@ fn record(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> Option<Value> {
     }
     let j = j.unwrap_or_else(|| panic!("{rt} {wl}: no record, exit {:?}: {err}", o.status.code()));
     eprintln!("RUN {rt} {wl} {knobs}: exit {:?}, failed {}, checks {}", o.status.code(), j["failed"], j["checks"]);
+    let keys = ["rearm_ns", "flood_timed_ns", "flood_control_ns", "flood_messages", "p50", "p99", "delay_control_p50_ns", "delay_control_p99_ns", "inside_timed_p50_ns", "inside_control_p50_ns", "send_late_p99_ns", "clock_read_ns"];
+    eprintln!("COST {rt} {wl} {knobs}: {}", keys.map(|k| format!("{k} {}", j[k])).join(", "));
     if rt == "compio" {
         // Its cancelled timers fire later ones: the run fails, for this reason alone, and the record is there.
         assert_eq!(o.status.code(), Some(1), "{wl}: {err}");
