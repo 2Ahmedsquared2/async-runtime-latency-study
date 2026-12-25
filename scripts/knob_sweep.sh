@@ -5,6 +5,8 @@
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
 # A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
 # samples); each row records the measure_s used and the sha256 of the binary that ran.
+# A24: with BINARIES set (the list that scripts/before_after_build.sh writes) each row's commit is the one its binary was built from, and a
+# binary that is not on the list ends the sweep with exit 5 before the run.
 set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
@@ -51,7 +53,10 @@ for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
   mv="MEASURE_S_${wl//-/_}"; ms="${!mv:-$MEASURE_S}"
-  bsha="$(sha256sum "$bin" | cut -d' ' -f1)"
+  if [ -n "${BINARIES:-}" ]; then
+    made="$(scripts/built_from.sh "$bin")" || { echo "FAILED $name/$wl/rep$r (another binary)" >> "$STATUS_FILE"; exit 5; }
+    read -r commit bsha <<< "$made"
+  else bsha="$(sha256sum "$bin" | cut -d' ' -f1)"; fi
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
   lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done

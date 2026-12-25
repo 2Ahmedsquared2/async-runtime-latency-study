@@ -59,7 +59,10 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
 case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
-  case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;; *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency or t2o" >&2; exit 1 ;; esac
+  case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;;
+    main) n=12 b=6.25 w="spawn wake timer1ms echo64 t2o-steady t2o-burst" ;;   # A24
+    *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o or main" >&2; exit 1 ;; esac
+  [ "$RT2_STAGE" != main ] || registered RUST_VERSION 1.88.0
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
   registered MEASURE_S_timer1ms 30; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
 esac
@@ -71,6 +74,7 @@ esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
   n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; cal) n=1 h=1 b=0.55 ;; esac
+  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.75; registered RUST_VERSION 1.88.0; }   # A24
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -230,9 +234,24 @@ on_origin() { local want=${GIT_SHA:-HEAD} url origin tips tip
   tips=$(git ls-remote --heads "$url") || { echo "REFUSED: cannot read the branches of $url" >&2; exit 1; }
   while read -r tip _; do ! git merge-base --is-ancestor "$GIT_SHA" "$tip" 2>/dev/null || return 0; done <<<"$tips"
   echo "REFUSED: $GIT_SHA is on no branch of origin that this checkout knows; push it, or git fetch origin" >&2; exit 1; }
-# The host builds these two binaries and no other (round2_user_data.sh); in ROUND=order the trials run a third, order_burst.
-unbuilt() { awk -F'|' -v round="$ROUND" '$1=="" || /^#/ {next} round=="order" && $2=="target/release/order_burst" {next}
-  $2!="target/release/async-runtime-latency" && $2!="target/release-mimalloc/async-runtime-latency" {
+# A24, the stage main of rt2 and of tput: two commits of rt2 on one host. The commits stand in the script that builds them and nowhere else, and no setting changes them.
+pair_stage() { case ${ROUND:-}:${RT2_STAGE:-}:${TPUT_STAGE:-} in rt2:main:*|tput:*:main) ;; *) return 1 ;; esac; }
+pair_commits() { local LC_ALL=C c f=scripts/before_after_build.sh
+  BEFORE=$(sed -n 's/^before=//p' $f) && AFTER=$(sed -n 's/^after=//p' $f) || { echo "REFUSED: $f cannot be read" >&2; exit 1; }
+  for c in "$BEFORE" "$AFTER"; do [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: $f names no whole commit for before or for after: '$c'" >&2; exit 1; }; done
+  [ "$BEFORE" != "$AFTER" ] || { echo "REFUSED: $f: before and after are the same commit" >&2; exit 1; }; }
+# After on_origin, which has checked the URL. A commit of another branch is not enough here: only what was merged is compared.
+pair_on_main() { local c url tip
+  url=$(sed -n 's/^ *git clone \(https:[^ ]*\) .*/\1/p' scripts/round2_user_data.sh)
+  tip=$(git ls-remote "$url" refs/heads/main) || { echo "REFUSED: cannot read main of $url" >&2; exit 1; }
+  tip=${tip%%[[:space:]]*}
+  for c in "$BEFORE" "$AFTER"; do
+    git merge-base --is-ancestor "$c" "$tip" 2>/dev/null || { echo "REFUSED: $c is not on main of origin, as far as this checkout knows; git fetch origin, or name a merged commit" >&2; exit 1; }
+  done; }
+# The host builds these two binaries and no other (round2_user_data.sh); in ROUND=order the trials run a third, order_burst. In the stage main it builds the pair and no other.
+unbuilt() { local a=release b=release-mimalloc; ! pair_stage || { a=release-before; b=release-after; }
+  awk -F'|' -v round="$ROUND" -v a="target/$a/async-runtime-latency" -v b="target/$b/async-runtime-latency" '$1=="" || /^#/ {next} round=="order" && $2=="target/release/order_burst" {next}
+  $2!=a && $2!=b {
   print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$1" >&2; }
 # $1 workloads, $2 trials file -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
 estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
@@ -271,18 +290,22 @@ tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS
   case ${TPUT_STAGE:-}:${WORKLOADS:-} in
     nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr) b=10 ;;
     rt2:echo64r|rt2:echo4kr) b=12.50 ;;
+    main:echo64r) b=3.75 ;;
+    main:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage main" >&2; exit 1 ;;
     floor:echo64r) b=8 ;;
     floor:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of floor" >&2; exit 1 ;;
     t0:echo64r|t0:echo4kr|t1:echo64r|t1:echo4kr) ;;
     cal:"echo64r echo4kr") h=1 b=0.55 ;;
     t0:*|t1:*|nagle:*|rounds:*|rt2:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r or echo4kr" >&2; exit 1 ;;
     cal:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not \"echo64r echo4kr\", which cal needs" >&2; exit 1 ;;
-    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2 or floor" >&2; exit 1 ;; esac
+    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor or main" >&2; exit 1 ;; esac
   # not DEVIATION lines: no line on the registration page starts another number of hosts or lifts the cap
   [ "$HOSTS" = $h ] || { echo "REFUSED: ROUND=tput: HOSTS=$HOSTS is not the registered $h" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=tput: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }
   [ -f "$TRIALS" ] || { echo "REFUSED: ROUND=tput has no trials file yet: $TRIALS" >&2; exit 1; }
   case $TPUT_STAGE in t1|nagle|rt2) tput_ladder "$WORKLOADS" >/dev/null ;; esac
+  [ "$TPUT_STAGE" != main ] || { tput_ladder "$WORKLOADS" >/dev/null
+    python3 scripts/rt2_trials.py check tput-main "$TRIALS" >&2 || { echo "REFUSED: ROUND=tput: scripts/rt2_trials.py does not pass $TRIALS" >&2; exit 1; }; }
   [ "$TPUT_STAGE" != rt2 ] || python3 scripts/rt2_trials.py check tput "$TRIALS" >&2 || { echo "REFUSED: ROUND=tput: scripts/rt2_trials.py does not pass $TRIALS" >&2; exit 1; }; }
 # $1 workload -> the four rates, or refuse. A line is workload|rate,rate,rate,rate; comments and blanks are skipped.
 tput_ladder() { local line rates=""
@@ -298,7 +321,7 @@ tput_ladder() { local line rates=""
 tput_estimate() { awk -F'|' -v k="$RUNS" -v s="$(($2*$(wc -w <<<"$WORKLOADS")))" '$1=="" || /^#/ {next} {n++} END{printf "%d %d\n", n, n*k*s}' "$1"; }
 # ROUND=tput, before the first aws call: files of GIT_SHA, and every DEVIATION line on the registration page.
 tput_registered() { local f line page=docs/round3-registration.md
-  local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; rt2) a=A22 ;; esac
+  local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; rt2) a=A22 ;; main) a=A24 ;; esac
   [ -z "$a" ] || grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which TPUT_STAGE=$TPUT_STAGE needs" >&2; exit 1; }
   local more=(); [ "$TPUT_STAGE" != floor ] || more=(scripts/floor_run.sh scripts/floor_table.py scripts/perf_profile.sh scripts/perf_table.py)
   for f in "$TRIALS" ${more[@]+"${more[@]}"} configs/throughput/ladder scripts/round2_tput_run.sh scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh $page; do
@@ -307,8 +330,17 @@ tput_registered() { local f line page=docs/round3-registration.md
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
   done <<<"$DEVIATIONS"; }
-# ROUND=rt2 (A22). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
-rt2_ready() { local b=16.90; [ "$RT2_STAGE" != t2o ] || b=8
+# A24, before the first aws call: the scripts that only the stage main uses, and what its scorer imports, are the ones of GIT_SHA too, for ROUND=rt2
+# and for ROUND=tput. The two commits are the ones in the table of A24 (rt2_registered and tput_registered compare the page with GIT_SHA).
+pair_registered() { local f named page=docs/round3-registration.md
+  for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done
+  grep -q "^## Amendment A24:" $page || { echo "REFUSED: $page has no Amendment A24, which the stage main needs" >&2; exit 1; }
+  named=$(awk -F'|' '/^## /{on=/^## Amendment A24:/} on && ($2==" `before` " || $2==" `after` ") {gsub(/[ `]/, "", $3); print $3}' $page)
+  [ "$named" = "$BEFORE"$'\n'"$AFTER" ] || { echo "REFUSED: $BEFORE (before) and $AFTER (after) are not the two that Amendment A24 of $page names" >&2; exit 1; }; }
+# ROUND=rt2 (A22, and A24 for the stage main). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
+rt2_ready() { local b=16.90; case $RT2_STAGE in t2o) b=8 ;; main) b=6.25 ;; esac
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
@@ -336,8 +368,9 @@ order_committed() { local f
   for f in "$TRIALS" scripts/order_run.sh scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done; }
-rt2_registered() { local f line page=docs/round3-registration.md
-  grep -q '^## Amendment A22:' $page || { echo "REFUSED: $page has no Amendment A22, which ROUND=rt2 needs" >&2; exit 1; }
+rt2_registered() { local f line a=A22 page=docs/round3-registration.md
+  ! pair_stage || a=A24
+  grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which ROUND=rt2 RT2_STAGE=$RT2_STAGE needs" >&2; exit 1; }
   for f in "$TRIALS" "$AA" scripts/rt2_trials.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_host_tune.sh scripts/round2_pick_cpus.sh scripts/round2_user_data.sh scripts/round2_launch.sh $page; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
@@ -356,6 +389,7 @@ case "$VERB" in
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     [ "$ROUND" != tput ] || { tput_ready; PASS="$PASS TPUT_STAGE='$TPUT_STAGE'"; }
     [ "$ROUND" != rt2 ] || { rt2_ready; PASS="$PASS RT2_STAGE='$RT2_STAGE'"; }
+    ! pair_stage || pair_commits
     [ "$ROUND" != order ] || order_ready
     for v in MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us WARMUP_S WORKLOADS SEED; do
       [ -n "${!v:-}" ] || continue
@@ -388,7 +422,7 @@ case "$VERB" in
     case $ROUND in [12]|next|tput|order) ;; *) trials_ready ;; esac
     WLS=${WORKLOADS:-spawn wake timer1ms echo64}
     if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
-    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2) sec=86 ;; nagle) sec=92 ;; esac
+    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle) sec=92 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
@@ -397,6 +431,7 @@ case "$VERB" in
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
+    ! pair_stage || echo "PAIR before=$BEFORE after=$AFTER"
     [ "$ROUND" != next ] || { printf '%s\n' "${PASSLINES[@]}"
       [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || echo "WARNING: the estimate is longer than the on-box deadline; the run will be cut off" >&2
@@ -407,6 +442,7 @@ case "$VERB" in
     [ "$CAP_MIN" -ge 10 ] || { echo "REFUSED: budget too small for $HOSTS host(s): $CAP_MIN min each" >&2; exit 1; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
+    ! pair_stage || { pair_on_main; pair_registered; }
     case $ROUND in [12]) ;; next) next_registered ;; rt2) rt2_registered ;; order) order_committed ;; tput) tput_registered ;; *) as_registered ;; esac
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
