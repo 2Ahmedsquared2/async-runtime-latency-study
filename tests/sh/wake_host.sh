@@ -86,9 +86,9 @@ host 2 0 BAD="tokio:1:1 smol:137:2"
 t "failed runs of another runtime stop nothing" eval 'ends 0 phase1 && [ "$(count)" = 320 ] && [ "$(grep -c "^FAILED tokio/" "$O/status.txt")" = 40 ] && [ "$(grep -c "^FAILED smol/.*/rep2 (killed" "$O/status.txt")" = 20 ] && [ "$(wc -l < "$q/put")" -eq 2 ]'
 rc=0; python3 scripts/remote_wake_table.py --runs 2 --hosts 1 "$O" > "$q/table" 2> "$q/err" || rc=$?
 t "and the scorer names them" eval '[ $rc = 1 ] && [ "$(grep -c "^FAILED tokio .*, 2 of 2 runs: \"told to\"" "$q/table")" = 20 ] && [ "$(grep -c "^FAILED smol .*, 1 of 2 runs: no record" "$q/table")" = 20 ]'
-for v in rt2:4:2:3 floor:1:1:1; do IFS=: read -r name code first rounds <<< "$v"
-  host "$rounds" 0 BAD="$name:$code:$first"
-  t "of $rounds rounds, number $first is without a good run of $name: the host ends there and says so" eval 'ends 6 && [ "$(count)" = $((first*160)) ] && grep -qx "STOPPED after round $first: no good run of $name in it" "$O/status.txt"'
+for v in rt2:4:2:3 floor:1:1:1; do IFS=: read -r trial code first rounds <<< "$v"
+  host "$rounds" 0 BAD="$trial:$code:$first"
+  t "of $rounds rounds, number $first is without a good run of $trial: the host ends there and says so" eval 'ends 6 && [ "$(count)" = $((first*160)) ] && grep -qx "STOPPED after round $first: no good run of $trial in it" "$O/status.txt"'
 done
 
 # before the paid runs
