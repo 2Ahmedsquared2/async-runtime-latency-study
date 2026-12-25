@@ -58,10 +58,10 @@ chmod +x "$H"/bin/* "$H/target/release/async-runtime-latency" "$H/target/floor-c
 rates() { # [trial to leave out]
   while IFS='|' read -r name _; do
     case $name in ''|'#'*|"${1:-}") continue ;; esac
-    echo '{"trial": "'"$name"'", "mst1ms": 200000, "mst_capped": false, "gen_limited": false}'
+    echo '{"trial": "'"$name"'", "mst1ms": '"$highest"', "mst_capped": false, "gen_limited": false}'
   done < configs/throughput/floor.trials > "$H/res/host-0.jsonl"
 }
-reps=2
+reps=2 highest=200000
 go() { # [trial without a highest rate]: $reps repetitions
   rm -rf "$H/res" "$H/limits" "$H/sent" "$H"/ran-*; mkdir -p "$H/res"; rates "${1:-}"; echo 1000000 > "$H/now"
   rc=0; ( cd "$H" && PATH="$H/bin:$PATH" DEADLINE_FILE="$H/deadline" ROUND2_PUT="$H/bin/put" GEN_CPUS=1,2 HZ=1000 REPS=$reps SECS=7 COUNT_SECS=4 bash scripts/floor_run.sh profile res/host-0.jsonl res/floor ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
@@ -76,6 +76,7 @@ t "all well: the status is 0 and nothing is noted" eval '[ $rc = 0 ] && [ ! -e "
 t "10 trials x 4 rates x 2 repetitions are 80 counts" lines "$d/counts.jsonl" 80
 t "a count runs at its part of the highest rate" grep -qx 'fixed null-et 150000 4' "$H/ran-counted"
 t "two rates, 137073 and 90% of the lower maximum, two repetitions" eval '[ "$(cd "$d" && echo profile-*)" = "profile-137073-1 profile-137073-2 profile-180000-1 profile-180000-2" ]'
+t "the 90% rate decides, so it comes first in each repetition" eval '[ "$(awk "{print \$3}" "$H/ran-timed" | uniq | xargs)" = "180000 137073 180000 137073" ]'
 t "each profile has the eight trials of the list, null among them" eval '[ "$(names "$d/profile-180000-2/shares.json")" = "$eight" ]'
 t "each report says which perf it was" eval '[ "$(grep -l "perf version 9.8.7" "$d"/profile-*/report.md | wc -l)" -eq 4 ]'
 t "the text of the samples stays, packed, and the recording goes" eval '[ "$(ls "$d"/profile-*/*.perf.gz | wc -l)" -eq 32 ] && [ -z "$(find "$d" -name "*.data" -o -name "*.perf")" ]'
@@ -114,11 +115,17 @@ reps=1
 touch "$H/no-bucket"; go; rm "$H/no-bucket"
 t "counts that cannot be sent: three tries, and nothing else changes" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/sent")" -eq 3 ] && [ ! -e "$S" ] && [ "$(ls "$d"/profile-*/report.md | wc -l)" -eq 2 ]'
 
+# 90% of 152304 are 137073, and perf_profile.sh takes no folder twice
+highest=152304; go; highest=200000
+t "a 90% rate that is the fixed one: one profile a repetition, and no failure" eval '[ $rc = 0 ] && [ ! -e "$S" ] && [ "$(cd "$d" && echo profile-*)" = profile-137073-1 ]'
+
 # The host stops at the time in the deadline file. The last 300 s before it are for the upload.
 ends() { [ "$(cat "$H/now")" -le "$1" ] && [ "$(cat "$H/now")" -gt $(($1 - 100)) ]; }
 echo 1003000 > "$H/deadline"; echo 'perf script' > "$H/late"; go
 t "a perf script that always hangs: over 300 s before the deadline, with every count sent" eval '[ $rc = 1 ] && ends 1002700 && lines "$d/counts.jsonl" 40 && [ "$(cat "$H/sent")" = "floor-counts.jsonl 40 0" ]'
-t "a perf script that always hangs: every profile has its line, and the last say that no time was left" eval 'lines "$S" 16 && grep -qx "FAILED profile 137073 1 null: perf script, exit 124" "$S" && grep -qx "FAILED profile 180000 1 tokio-buffered: no time left" "$S"'
+t "a perf script that always hangs: every profile has its line, and the last say that no time was left" eval 'lines "$S" 16 && grep -qx "FAILED profile 180000 1 null: perf script, exit 124" "$S" && grep -qx "FAILED profile 137073 1 tokio-buffered: no time left" "$S"'
+echo 'put res/floor/counts.jsonl' > "$H/late"; echo 1000400 > "$H/deadline"; go
+t "an upload of the counts that hangs is cut to the 100 s that are left" eval 'lines "$d/counts.jsonl" 40 && [ "$(grep "/put res" "$H/limits" | awk "{print \$3}" | xargs)" = "60 40" ] && [ "$(cat "$H/now")" = 1000100 ]'
 echo 'taskset .*floor-count-bin' > "$H/late"; echo 1002000 > "$H/deadline"; go
 t "counts that always hang: over 300 s before the deadline too" eval '[ $rc = 1 ] && ends 1001700 && grep -qx "FAILED counts tokio-buffered 100 1: no time left" "$S"'
 rm "$H/late"; echo 1000300 > "$H/deadline"; go
@@ -140,13 +147,14 @@ esac
 F
 chmod +x "$H/bin/cargo"
 build() { # <seconds that perf script takes>
-  rm -rf "$H/results" "$H/limits" "$H"/ran-*; echo 1000000 > "$H/now"; echo "$1" > "$H/slow"
-  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HZ=1000 bash scripts/floor_run.sh build ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
+  rm -rf "$H/results" "$H/limits" "$H/tmp" "$H"/ran-*; mkdir "$H/tmp"; echo 1000000 > "$H/now"; echo "$1" > "$H/slow"
+  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" TMPDIR="$H/tmp" ROUND_DIR=throughput HZ=1000 bash scripts/floor_run.sh build ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
 }
 build 45
 [ $rc = 0 ] || cat "$H/err"
 t "build: both programs are tried, as long as in a profile and at its fixed rate" eval '[ $rc = 0 ] && [ "$(cat "$H/ran-timed")" = "fixed rt2-park 137073 20" ] && [ "$(cat "$H/ran-counted")" = "fixed rt2-park 137073 20" ]'
 t "build: the time of perf script goes with the results" grep -q '^perf script took 45 s for a recording of 20 s' "$H/results/throughput/floor/try.txt"
+t "build: the recording of the try is gone before the paid runs" eval '[ -d "$H/tmp" ] && [ -z "$(ls -A "$H/tmp")" ]'
 build 46
 t "build: a perf script too slow for all the profiles ends the host before the paid runs" eval '[ $rc = 1 ] && grep -q "perf script took 46 s" "$H/err"'
 echo 'perf script' > "$H/late"; build 1
