@@ -340,6 +340,13 @@ def test_a_run_that_hangs_is_counted_in_the_table_and_named_with_its_reason(tmp_
     assert "| host-0 | compio-one | order-calm | 5 | failed | feed 3: message 7 is not the one that was sent |" in end
 
 
+def test_a_run_that_had_to_be_killed_is_hung_too(tmp_path):
+    # knob_sweep.sh writes this when a run does not even end at the first signal.
+    r = report(tmp_path, failed={("host-1", "compio-one", "order-calm", 2): (" (killed: over 71s, or out of memory)", "")})
+    assert "Failed runs: 1, of these hung: 1." in r.stdout
+    assert "| host-1 | compio-one | order-calm | 2 | hung | killed: over 71s, or out of memory |" in r.stdout
+
+
 def test_without_a_failed_run_the_page_says_that_too(tmp_path):
     assert "Failed runs: 0, of these hung: 0." in report(tmp_path).stdout
 
