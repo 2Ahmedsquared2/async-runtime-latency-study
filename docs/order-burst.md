@@ -18,22 +18,32 @@ A mock exchange inside the process sends 64-byte feed messages on 8, 32 or 64 co
 
 | workload | feeds | what they get | messages a second | orders in a run |
 |---|---|---|---|---|
-| `order-calm` | 8 | one message at a time, evenly spread, so nothing ever waits | 2,000 | 2,500 |
-| `order-alone-10` | 8 | bursts of 10 on the marked feed; the others are open and silent | 5,000 | 2,500 |
-| `order-alone-200` | 8 | the same with bursts of 200 | 50,000 | 2,500 |
-| `order-burst-8x10` | 8 | a burst of 10 for every feed at the same moment | 40,000 | 2,500 |
-| `order-burst-32x10` | 32 | the same | 40,000 | 1,250 |
-| `order-burst-64x10` | 64 | the same | 40,000 | 937 |
-| `order-burst-32x200` | 32 | a burst of 200 for every feed at the same moment | 400,000 | 1,250 |
+| `order-calm` | 8 | one message at a time, evenly spread, so nothing ever waits | 2,000 | 1,250 |
+| `order-alone-10` | 8 | bursts of 10 on the marked feed; the others are open and silent | 625 | 687 |
+| `order-alone-200` | 8 | the same with bursts of 200 | 12,500 | 687 |
+| `order-burst-8x10` | 8 | a burst of 10 for every feed at the same moment | 5,000 | 687 |
+| `order-burst-32x10` | 32 | the same | 20,000 | 687 |
+| `order-burst-64x10` | 64 | the same | 40,000 | 687 |
+| `order-burst-32x200` | 32 | a burst of 200 for every feed at the same moment | 400,000 | 687 |
 
-The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same burst size.** With more feeds the bursts come less often, so the messages a second stay the same. The 10 is a guess at an ordinary burst, not taken from recorded data. 200 is there because it is more than the 128 calls.
+The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same burst size.** The 10 is a guess at an ordinary burst, not taken from recorded data. 200 is there because it is more than the 128 calls.
+
+In every flood and in both controls a burst comes every 16 ms, and the measured part is 11 s. So a flood differs from its control in the other feeds and not in how long the program has waited, and the messages a second grow with the feeds. In `order-calm` an order is asked for every 4 ms, for 5 s. Until the first trials the time between bursts was not the same everywhere: see [what changed](#the-time-between-bursts-changed-after-the-first-trials).
 
 The schedule follows from a fixed seed, is the same for every runtime, and does not wait for the program.
 
-**How a flood is held back.** One thread cannot write to 64 connections at one moment. So it starts early, 25 us per feed, and writes the whole burst to the kernel. The program may already see the first message, but the check that every message goes through holds it there until the burst is out. Then all feeds are free at once. This has two effects, the same for every trial:
+**How a flood is held back.** One thread cannot write to 64 connections at one moment. So it starts early, 25 us per feed, and writes the whole burst to the kernel. The program may already see the first message, but the check that every message goes through holds it there until the burst is out. Then all feeds are free at once. The hold is 200 us with 8 feeds and 1.6 ms with 64. It has two effects on every trial:
 
 - a runtime that sleeps is already awake when the burst is released, so waking up is not in these delays;
 - the time it is held is in `cpu_ms`.
+
+All programs get the release at the same moment, but not with the same work behind them. This follows from the source and was not measured:
+
+- `rt2` and `tokio-buffered` can have read a feed's whole burst before the release, the others one message of it. In a control that feed is always the marked one, in a flood it is usually another.
+- `monoio` and `compio` hand their reads to the kernel beforehand, so the first read of each feed can finish during the hold.
+- The timer of `glommio-latency` is 100 us, shorter than any hold. It should always have fired by the release, and then the trial makes way after its first message.
+
+So a ratio is for one trial against its own control. Do not compare the ratios of two runtimes with each other.
 
 Every byte of every feed message and of every order is compared. A wrong, missing or extra one ends the run with exit code 1 and no record.
 
@@ -56,7 +66,7 @@ wrk2, the open-source HTTP load generator, does the same: it counts from the tim
 | `order_program_cpus` | the CPUs that the program could use |
 | `cpu_ms` | CPU time in the measured part without the exchange's two threads, which never sleep |
 
-Counting the feeds that wait costs each feed one atomic add per burst, and the marked message one load before its order leaves (two in `order-calm`), whatever the number of feeds.
+Counting the feeds that wait costs each feed one atomic add per burst, and the marked message one load before its order leaves (two in `order-calm`), whatever the number of feeds. At the end of its burst each feed also reads the clock and records its delay in a histogram of its own. In a flood up to 63 other feeds do that before the marked one, in a control none. The code is the same for every runtime. About 0.1 us a feed is an estimate, not a measurement.
 
 ## When a run or a trial has no result
 
@@ -66,7 +76,7 @@ Counting the feeds that wait costs each feed one atomic add per burst, and the m
 - **NO QUEUE**: a flood says something only if other feeds were waiting. In every valid run, at half of the orders or more, at least a quarter of the other feeds must have had unread messages when the marked one was taken.
 - **FEEDS READ FIRST**: `smol-biased` and `glommio-latency`, by name, can read the other feeds before the marked one, and then few are left to count. They get this note in place of NO QUEUE when their median p50 from the hand-over is over twice the one of their control. No other trial has this exception.
 
-**Runs that hang or fail** are counted in the row of their trial and named at the end of the page with their reason, and none is repeated. A run hung when orders or feed messages were still missing 10 s after its end, or when it had to be stopped from outside.
+**Runs that hang or fail** are counted in the row of their trial and named at the end of the page with their reason, and none is repeated. A run hung when orders or feed messages were still missing 10 s after its end, or when it had to be stopped from outside. That happens 20 s after its planned end.
 
 Expect some from `glommio-latency`. In glommio 0.9.0 the executor starts its preemption timer and looks at it before it has run a task. If the timer has fired by then, it takes the empty round for "nothing to do" and parks, with ready tasks in its queues. With `Latency::Matters(100 us)` that timer is 100 us, so a short pause of the thread is enough. In trials on shared CI machines:
 
@@ -80,11 +90,17 @@ Expect some from `glommio-latency`. In glommio 0.9.0 the executor starts its pre
 | a pause of 300 us planted at that place | 19 of 20 |
 | the same pause, with the change | 0 of 20 |
 
+These are from before the change of the interval. With the present one `glommio-latency` hung in 1 of 30 runs at 32x200; the cause of that one was not traced.
+
 The trial stays as it is, because this is the tool that glommio ships, used as meant.
 
 ## The table
 
 `scripts/order_burst_table.py` divides the median p99 from the hand-over in each flood by the same trial's in its control, per host, with a 95% bootstrap interval. Whole interval above 1.5: `delay`. Whole interval at or below 1.5: `none`. Otherwise `open`. In the row of `rt2-base` it also prints the saving: its p99 from the hand-over minus that of `rt2-biased`, in microseconds.
+
+The last column names the runs that a ratio does not have, of the flood and of its control: `none, 2 hung`, or `none, 1 failed in the control`.
+
+The table refuses to print anything when the files do not belong together. With more than one index each must be in a folder `host-<n>`. It also refuses more than one commit, the same seed on two hosts, two binaries on one host, a run that is there twice, and a run that failed and is there too. Two hosts may have different binaries, because each builds its own.
 
 Its first line says whether the run counts:
 
@@ -105,21 +121,67 @@ A valid run needs `plain` within its limit, so each host runs `plain` and `plain
 
 `plain-held` never stops a run. It is judged at the end with the rest. The price of the two stages is that the first two trials are not mixed in time with the others. Each trial is compared only with its own control, which is in the same stage.
 
-**A stop is a likely outcome.** In trials on shared CI machines `plain` came close to the limit with 64 feeds of 10 messages, and then went above it:
+**A stop is possible.** With the present design `plain` stayed under the limit in the trials below, on shared machines. How it does on the measured host is not known.
 
-| machine | runs | `plain` at 64x10 |
+## The time between bursts changed after the first trials
+
+No run on a measured host has been made yet. The interval changed after trials on shared CI machines had put `plain` above its limit, and the change makes a stop less likely. **The 1.5 did not move**, neither for `plain` nor for the others.
+
+Before, the messages a second were kept equal, so the bursts came less often with more feeds, and the control did not follow:
+
+| flood | between bursts, flood | between bursts, control | `plain`, machine 5 below |
+|---|---|---|---|
+| 8x10 | 2 ms | 2 ms | 1.02 (0.94 to 1.08) |
+| 32x10 | 8 ms | 2 ms | 1.46 (1.35 to 1.53) |
+| 64x10 | 16 ms | 2 ms | 1.95 (1.78 to 2.04) |
+| 32x200 | 16 ms | 4 ms | 1.12 (1.02 to 1.18) |
+
+A program that sends an order eight times less often may be slower for that alone. A review found this after the trials. These are the figures of `plain` at 64x10 from before the change:
+
+| machine | runs | `plain` at 64x10, old intervals |
 |---|---|---|
-| 1 | 5 | 1.49 |
+| 1 | 5 | 1.50 |
 | 2 | 5 | 1.26 |
 | 3 | 20, short | 1.54 (1.48 to 1.58): stop |
 | 4 | 20, short | 1.91 (1.75 to 2.01): stop |
 | 5 | 20, short | 1.95 (1.78 to 2.04), with wider limits set there to test the second stage |
 
-On machines 3 to 5 a run was 1 to 3 seconds long and the exchange's two threads shared one core. None of this is a result. It is here because the limit was written down first and was not moved after these trials.
+On machine 5 the 1.46 at 32x10 would have been a stop too, because its 95% interval reaches above 1.5. On machines 3 to 5 a run was 1 to 3 seconds long. Three more first stages ran beside them and say nothing about `plain`. In one the slow program was planted under the name `plain` (4.18 at 8x10). In one a busy program was planted on the CPU of the feed thread, and `plain` had no figure because its runs were sent late. In the third the program refused all 280 runs, because that machine pairs its CPUs 0,2 and 1,3.
 
-## The design changed before any measured run
+**Why 16 ms.** It is what 64x10 and 32x200 had already. 64 feeds are held for 1.6 ms, a tenth of it, which is the most that a test allows; of 8 ms it would be a fifth. A burst must also be read before the next one comes, and at 32x200 the p99 of `plain`'s feed delay was 10.3 ms on machine 3 (median of 20 runs).
 
-No run on a measured host has been made yet. The first design sent the bursts of the feeds one after the other, 8 us apart, 200 messages each. A program that needs under 40 ns a message would have finished each burst before the next one came. No queue would have formed, and "no delay" would have said nothing. That is why a flood is now released at once, and why the record counts the feeds that wait.
+### The trial of both designs
+
+Six shared CI machines, 20 runs of 5 s for each figure, old and new controls mixed in one random order. This is a trial and no claim about speed. The first figure is the flood against the new control, 16 ms in both. The second is the same flood against the old control, with 2 ms (10 messages) or 4 ms (200). Only 64x10 and 32x200 had 16 ms in the old design too, so only there is the second figure the old design's ratio.
+
+| machine | CPU | trial | 8x10 | 32x10 | 64x10 | 32x200 |
+|---|---|---|---|---|---|---|
+| A | Xeon 6973P-C | `plain` | 0.98, 1.55 | 1.02, 1.60 | 1.08, 1.71 | 1.04, 1.09 |
+| B | Xeon 6975P-C | `plain` | 1.03, 1.58 | 1.04, 1.60 | 1.08, 1.66 | 0.98, 1.06 |
+| C | EPYC 9V74 | `plain` | 1.04, 1.38 | 1.10, 1.46 | 1.16, 1.55 | 1.01, 1.03 |
+| D | EPYC 9V74 | `plain` | 1.01, 1.33 | 1.06, 1.39 | 1.09, 1.43 | 1.00, 1.03 |
+| E | Xeon 6975P-C | `plain` | 1.00, 1.50 | 1.06, 1.59 | 1.13, 1.70 | 1.02, 1.07 |
+| F | EPYC 9V74 | `plain` | 1.02, 1.30 | 1.05, 1.34 | 1.08, 1.38 | 1.01, 1.03 |
+| A | Xeon 6973P-C | `rt2-base` | 3.20, 3.96 | 10.40, 12.88 | 19.37, 23.98 | 19.86, 22.42 |
+| B | Xeon 6975P-C | `rt2-base` | 2.56, 3.26 | 7.21, 9.16 | 13.36, 16.97 | 15.57, 17.00 |
+| C | EPYC 9V74 | `rt2-base` | 3.65, 4.43 | 12.13, 14.73 | 23.19, 28.17 | 20.97, 23.86 |
+| D | EPYC 9V74 | `rt2-base` | 3.52, 4.22 | 11.99, 14.38 | 23.08, 27.68 | 21.65, 23.11 |
+| E | Xeon 6975P-C | `rt2-base` | 2.38, 3.12 | 7.18, 9.39 | 13.32, 17.43 | 16.03, 18.32 |
+| F | EPYC 9V74 | `rt2-base` | 3.52, 4.03 | 11.60, 13.30 | 22.73, 26.07 | 20.30, 21.42 |
+
+With the new control the 95% interval of `plain` is under 1.5 in all 24 cells; the highest upper end is 1.26. At 64x10 with the old control it is wholly above 1.5 on A, B, C and E, reaches above it on D, and is under it on F. The new control makes every ratio in the table smaller, also those of `rt2-base`.
+
+The new control against the old one, with no flood in either, shows the longer wait alone. Its p99 was 1.28 to 1.58 times as long for `plain` with 10 messages and 1.02 to 1.08 with 200; for `rt2-base` 1.15 to 1.31 and 1.05 to 1.14.
+
+A run of 5 s has 312 orders, so its p99 rests on about 3, and in the old controls on 25 or 12. Part of the difference between the two controls can come from that, and the trial cannot tell how much. One of the 1,920 runs was sent late, by 1.0 ms (`plain`, 64x10, machine D), and is left out.
+
+**Is a burst read before the next one comes?** All 20 trials ran at 32x200, 5 runs of 11 s on each of six machines, again shared ones. The slowest p99 of a feed's delay in any run was 10.1 ms (`plain-held`). `plain` had 9.4 ms there, and 11.3 ms in one of the 5 s runs above. All are under 16 ms. A p99 does not show the slowest 1% of bursts, so one of those may have run into the next. 599 of the 600 runs ended; the other is the hung one of `glommio-latency` named above, and it has no figure.
+
+On machines 3 to 5 and in the trials of this section the exchange's two threads shared one core. On the measured host each should have its own.
+
+## The first design had no queue
+
+The first design sent the bursts of the feeds one after the other, 8 us apart, 200 messages each. A program that needs under 40 ns a message would have finished each burst before the next one came. No queue would have formed, and "no delay" would have said nothing. That is why a flood is now released at once, and why the record counts the feeds that wait.
 
 Changed at the same time:
 
@@ -128,7 +190,7 @@ Changed at the same time:
 - both hosts and all four needed trials must be complete, with at most 2 of 20 runs lost;
 - the page no longer ends with a decision about building.
 
-The two stages and their stop rules came last, after the first two trials in the table above. The limit of 1.5 is from the first design.
+The two stages and their stop rules came later, after the trials on machines 1 and 2, and the one time between bursts came last. The limit of 1.5 is from the first design.
 
 ## What each runtime was given
 
@@ -156,7 +218,7 @@ Asking the marked feed first helps less than it sounds. Where a runtime has no s
 Linux with io_uring, and three free cores: two for the exchange, one for the runtime.
 
     cargo build --release --locked --features rt2
-    ARL_ORDER_CPUS=2,4 ARL_KNOBS='{"pin_core":3}' target/release/order_burst rt2 order-burst-64x10 1 15 out.json
+    ARL_ORDER_CPUS=2,4 ARL_KNOBS='{"pin_core":3}' target/release/order_burst rt2 order-burst-64x10 1 11 out.json
 
 The CPUs here and in `configs/order-burst/trials` are those of the measured host, where 2, 3 and 4 are three cores. Look at `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` before you run it elsewhere. The program refuses to run when `pin_core` is on a core of the exchange, or when it cannot read which CPUs share one.
 
@@ -166,7 +228,7 @@ Both stages, and then the table:
       WORKLOADS="order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200" scripts/order_run.sh run
     python3 scripts/order_burst_table.py results/order-burst/index.csv --trials configs/order-burst/trials
 
-The first stage takes about an hour, and all 20 trials about eleven. With the index of one host the first line is `NO RESULT: 1 of 2 hosts`, or `NONE` if `plain` was over its limit; the tables below it are printed either way.
+The first stage has 52 minutes of warm-up and measuring, and all 20 trials have 8 hours and 40 minutes. Starting the runs comes on top: with an assumed 2.1 s each, about 5 minutes and 1 hour 40. With the index of one host the first line is `NO RESULT: 1 of 2 hosts`, or `NONE` if `plain` was over its limit; the tables below it are printed either way.
 
 `ROUND=order scripts/round2_launch.sh plan` prints the plan for the same on two c7i.4xlarge hosts, with the cost of the whole and of the first stage. It takes no other numbers.
 
@@ -174,6 +236,6 @@ The first stage takes about an hour, and all 20 trials about eleven. With the in
 
 It is one machine, loopback and a mock exchange: no network card, no encryption, no WebSocket, and no real exchange or account. The kernel does the receiving side of loopback on the exchange's CPU, which a network card would not. The program does nothing with a message but check it; a handler that does real work builds a longer queue.
 
-A run has 937 to 2,500 orders, so its p99 rests on 9 to 25 of them; only medians over many runs say something, and there is no p99.9 worth reading. Every run has the same schedule, so 20 runs show the noise of the machine and not of the schedule.
+A run has 687 orders in a flood or a control, so its p99 rests on about 7 of them (1,250 and about 12 in `order-calm`); only medians over many runs say something, and there is no p99.9 worth reading. Every run has the same schedule, so 20 runs show the noise of the machine and not of the schedule.
 
 Runs on a shared machine, such as a CI runner, are called trials here. They show that the program works and nothing about speed.

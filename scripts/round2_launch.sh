@@ -71,7 +71,7 @@ esac
 # order: not registered (exploratory), so no page can allow another number: order_ready refuses every one
 case "$VERB:${ROUND:-2}" in plan:order|launch:order)
   registered BUDGET_USD 18; registered RUNS 20; registered PHASES 1; registered HOSTS 2; registered WORKLOADS "order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200"
-  registered WARMUP_S 1; registered MEASURE_S 10; registered SEED 1; registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
+  registered WARMUP_S 1; registered MEASURE_S 11; registered SEED 1; registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
@@ -263,7 +263,7 @@ unbuilt() { local a=release b=release-mimalloc; ! pair_stage || { a=release-befo
 # $1 workloads, $2 trials file -> "<trials> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only) and the same defaults as it and round2_user_data.sh.
 estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
   -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) 'BEGIN{c=split(wls,wl," ")} $1=="" || /^#/ {next} {n++
-  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:(wl[i]=="order-alone-10" || wl[i]=="order-burst-8x10")?5:wl[i]=="order-burst-64x10"?15:wl[i]=="order-burst-32x200"?20:m)}   # order-*: as in the user data
+  for(i=1;i<=c;i++) if($3!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") s+=w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"?5:m)}   # order-*: as in order_run.sh
   END{printf "%d %d\n",n,s*k}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
 #   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
@@ -352,7 +352,7 @@ rt2_ready() { local b=16.90; case $RT2_STAGE in t2o) b=8 ;; main) b=6.25 ;; esac
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
 order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
-  for v in "${!MEASURE_S_order_@}"; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
+  for v in "${!MEASURE_S_order_@}" MEASURE_S_timer1ms MEASURE_S_timer100us; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
   # A shorter limit passes the check of the estimate and leaves no time for the build; 680 is what the budget allows.
   [ "${MAX_RUN_MIN:-680}" = 680 ] || { echo "REFUSED: ROUND=order: MAX_RUN_MIN is fixed" >&2; exit 1; }
   [ "$RUST_VERSION" = 1.88.0 ] || { echo "REFUSED: ROUND=order: RUST_VERSION is fixed" >&2; exit 1; }
@@ -367,7 +367,8 @@ order_stopped() { local i s d stop=0 wait=0
     s=$(aws s3 cp "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/STAGE1" - 2>/dev/null) || s=""
     d=0; ! aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 || d=1
     echo "host-$i first stage: ${s:-no answer yet}"
-    case $s in "stop: "*) stop=1; [ $d = 1 ] || wait=1 ;; "go on: "*) ;; *) [ $d = 1 ] || wait=1 ;; esac
+    case $s in "stop: "*) stop=1; [ $d = 1 ] || wait=1 ;; "go on: "*) ;;
+      *) if [ $d = 1 ]; then echo "WARNING: host-$i is done and has no readable answer of its first stage (STAGE1); see its DONE and FAILED. The other host goes on" >&2; else wait=1; fi ;; esac
   done
   [ $stop = 1 ] && [ $wait = 0 ] || return 0
   echo "stopped after the first stage: tearing down"; teardown; exit 4; }

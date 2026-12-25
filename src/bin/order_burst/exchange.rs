@@ -20,6 +20,10 @@ pub const MSG: usize = 64;
 /// In a flood the groups of all feeds are due at the same moment. One thread cannot write them all in a moment, so it starts this much
 /// earlier for each feed, and the program gets no message of a burst before the burst is due and all of it is in the kernel.
 const LEAD_PER_FEED_NS: u64 = 25_000;
+/// From one burst to the next, in every flood and in every control: a program that has waited longer is colder, so with two different times a
+/// flood would differ from its control by more than the other feeds. 16 ms, because 64 feeds are held back for 1.6 ms, a tenth of it, and 32 feeds
+/// with 200 messages each take some programs over 8 ms to read on a shared machine.
+const BURST_PERIOD_NS: u64 = 16_000_000;
 const QUIET_PERIOD_NS: u64 = 4_000_000;
 /// How long after the last message the program may still read and send.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -41,28 +45,25 @@ pub struct Shape {
 }
 
 pub fn shape(wl: &str) -> Option<Shape> {
-    // `group` messages for every feed at one time. The time from one burst to the next grows with the number of feeds, so that the messages a
-    // second stay the same and only the number of feeds changes.
-    let flood = |feeds: usize, group: usize, ns_per_feed: u64| Shape {
+    // `group` messages for every feed at one time. The messages a second grow with the feeds: 5,000 with 8x10, 400,000 with 32x200.
+    let flood = |feeds: usize, group: usize| Shape {
         feeds,
         group,
-        period_ns: feeds as u64 * ns_per_feed,
+        period_ns: BURST_PERIOD_NS,
         slot_ns: 0,
         lead_ns: feeds as u64 * LEAD_PER_FEED_NS,
         all: true,
     };
-    // 40,000 and 400,000 messages a second.
-    let (of_10, of_200) = (|feeds| flood(feeds, 10, 250_000), |feeds| flood(feeds, 200, 500_000));
     // A name is feeds x messages. The list is fixed: a name that is not in it is refused, so no run has a shape that nobody described.
     Some(match wl {
         // One message at a time, evenly spread: nothing ever waits for anything.
         "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, lead_ns: 0, all: true },
-        "order-alone-10" => Shape { all: false, ..of_10(8) },
-        "order-alone-200" => Shape { all: false, ..of_200(8) },
-        "order-burst-8x10" => of_10(8),
-        "order-burst-32x10" => of_10(32),
-        "order-burst-64x10" => of_10(64),
-        "order-burst-32x200" => of_200(32),
+        "order-alone-10" => Shape { all: false, ..flood(8, 10) },
+        "order-alone-200" => Shape { all: false, ..flood(8, 200) },
+        "order-burst-8x10" => flood(8, 10),
+        "order-burst-32x10" => flood(32, 10),
+        "order-burst-64x10" => flood(64, 10),
+        "order-burst-32x200" => flood(32, 200),
         _ => return None,
     })
 }
@@ -613,12 +614,13 @@ mod tests {
         assert!(due.iter().enumerate().all(|(i, d)| *d == 12_000_000 + i as u64 * 500_000), "one message each 0.5 ms: {due:?}");
     }
 
-    /// Between floods of one burst size only the number of feeds differs, and the control has the bursts of its floods.
+    /// Between floods of one burst size only the number of feeds differs, and the control has the bursts of its floods. The time from one
+    /// burst to the next is the same in all of them: a program that has waited longer is colder, and that must not look like a delay.
     #[test]
     fn the_name_of_a_flood_holds_its_feeds_and_its_messages_per_feed() {
         for (wl, feeds, burst, per_s) in [
-            ("order-burst-8x10", 8, 10, 40_000),
-            ("order-burst-32x10", 32, 10, 40_000),
+            ("order-burst-8x10", 8, 10, 5_000),
+            ("order-burst-32x10", 32, 10, 20_000),
             ("order-burst-64x10", 64, 10, 40_000),
             ("order-burst-32x200", 32, 200, 400_000),
         ] {
@@ -628,7 +630,7 @@ mod tests {
             assert!(s.lead_ns * 10 <= s.period_ns, "{wl}: held back for {} of {} ns", s.lead_ns, s.period_ns);
             let alone = shape(&format!("order-alone-{burst}")).unwrap();
             assert_eq!((alone.feeds, alone.group, alone.all), (8, burst, false), "{wl}");
-            assert_eq!(alone.period_ns / 8, s.period_ns / feeds as u64, "{wl}");
+            assert_eq!((s.period_ns, alone.period_ns), (16_000_000, 16_000_000), "{wl} and its control: time between bursts");
         }
     }
 
@@ -721,9 +723,12 @@ mod tests {
         assert!((0..p.groups * 200).all(|s| !p.is_marked(0, s)));
     }
 
+    /// 4 groups before the measured part and 40 in it, whatever the time between them.
     fn start(wl: &str) -> (Exchange, Vec<Feed>) {
         async_runtime_latency::placement::remember_start_cpus();
-        Exchange::start(Plan::new(shape(wl).unwrap(), 8 * MS, 80 * MS), None).unwrap()
+        let shape = shape(wl).unwrap();
+        let groups = |n: u64| Duration::from_nanos(n * shape.period_ns);
+        Exchange::start(Plan::new(shape, groups(4), groups(40)), None).unwrap()
     }
 
     /// A plain program that sends `answer(group, order)`, and `end` after the last message.
