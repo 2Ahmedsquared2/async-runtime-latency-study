@@ -460,15 +460,16 @@ A server that is broken or hostile can send without end. These are the libraries
 | Handshake message of TLS | Built into `rustls`: 64 KiB. |
 | Time | **None, in any of them.** Put the connection, the handshakes, each read and each write into an `rt2::timeout`, as the two programs above do. A write waits too, when the server does not read and the buffers between the two are full. |
 
-A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also one `timerfd_settime` call each time the runtime goes to sleep, because the deadline is a new one.
+A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also up to one `timerfd_settime` call each time the runtime goes to sleep, when the earliest deadline has changed.
 
 Some answers that a strict client would refuse are accepted. The same tests hold what happens then:
 
-- **A WebSocket extension that you did not ask for.** The connection opens. The first frame that uses the extension has a reserved bit set, and that is an error.
+- **A WebSocket extension that you did not ask for.** The connection opens. With `permessage-deflate`, the first compressed frame has a reserved bit set, and that is an error. An extension that uses no reserved bit would be read as plain data. To refuse the connection yourself, look for `sec-websocket-extensions` in the answer that `client_async` returns.
 - **A close code that may not be sent, such as 1006.** You get a `Close` message with code 1002 in its place, not an error.
-- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks.
-- **`Transfer-Encoding: gzip, chunked`.** The body you get is still packed. Look at the header if your server may do this.
-- **A body with no length, which ends with the connection.** Over plain TCP a cut looks like its end. Over TLS a cut is an error.
+- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks. Your program cannot see that this happened, because the header is gone. With a proxy in between that goes by the length, this can be used to pass off one answer as another (RFC 9112, section 6.3). Do not share such a connection between requests that must not see each other's answers.
+- **`Transfer-Encoding: gzip, chunked`.** There is no error, and the body you get is still packed. Look at the header if your server may do this. If you unpack the body, limit the unpacked size too: `Limited` counts the packed bytes.
+- **A `Transfer-Encoding` that does not end in `chunked`, such as `chunked, gzip`.** `hyper` drops a `Content-Length` beside it and reads until the connection ends. You get the bytes as they came, chunk sizes included, and over plain TCP a cut goes unnoticed even if the server gave a length.
+- **A body with no length, which ends with the connection.** Over plain TCP a connection closed too early looks like its end. Over TLS a cut is an error.
 
 After an error in a frame `tungstenite` sends no close frame, so the server is not told why the connection ends.
 
