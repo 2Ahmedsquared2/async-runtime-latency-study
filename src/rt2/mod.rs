@@ -270,6 +270,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+        task::expect_handles(uid);
         let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, epoll));
         Runtime {
             cfg,
@@ -336,6 +337,7 @@ impl Runtime {
             l.poll_main = true;
             l.stack_base = task::stack_now();
         });
+        task::drop_handles(with_local(|l| l.uid));
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
         let io = with_local(|l| l.io.clone());
@@ -519,6 +521,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
         let runtime_id = local.runtime_id;
+        task::forget_handles(local.uid);
         // From here until `CURRENT` is restored, `Local` is reached only through this raw
         // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
         // from the `RefMut` would alias it.

@@ -6,6 +6,7 @@
 //! for that task only.
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of, MaybeUninit};
@@ -677,10 +678,11 @@ impl<T> Drop for JoinHandle<T> {
         enum Action {
             DropOutput,
             DropWaker(Option<Waker>),
+            Elsewhere,
         }
         let action = crate::rt2::with_local_if_present(|local| {
             if local.uid != self.runtime_uid {
-                return None;
+                return Some(Action::Elsewhere);
             }
             usize::try_from(self.index).ok().filter(|&i| i < local.slab.capacity())?;
             let slot = local.slab.get_mut(self.index);
@@ -712,13 +714,48 @@ impl<T> Drop for JoinHandle<T> {
                 None
             }
         })
-        .flatten();
+        .unwrap_or(Some(Action::Elsewhere));
         // The output's `Drop` and the waker's `Drop` are user code: no borrow is live here.
         match action {
             Some(Action::DropOutput) => drop_slot(self.index),
             Some(Action::DropWaker(w)) => drop(w),
+            Some(Action::Elsewhere) => leave_handle(self.runtime_uid, self.index, self.generation),
             None => {}
         }
+    }
+}
+
+/// The runtime with this uid, and index and generation of its handles that were dropped outside its `block_on`.
+type LeftHandles = (u64, Vec<(u32, u32)>);
+
+thread_local! {
+    /// One entry for each live runtime of this thread. A handle and its runtime cannot leave the thread.
+    static LEFT_HANDLES: RefCell<Vec<LeftHandles>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` on what `uid` has in the list. `None` if the runtime is gone, or the thread is at its end.
+fn with_left<R>(uid: u64, f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> Option<R> {
+    LEFT_HANDLES.try_with(|l| l.borrow_mut().iter_mut().find(|e| e.0 == uid).map(|e| f(&mut e.1))).ok().flatten()
+}
+
+pub(crate) fn expect_handles(uid: u64) {
+    let _ = LEFT_HANDLES.try_with(|l| l.borrow_mut().push((uid, Vec::new())));
+}
+
+pub(crate) fn forget_handles(uid: u64) {
+    let _ = LEFT_HANDLES.try_with(|l| l.borrow_mut().retain(|e| e.0 != uid));
+}
+
+/// The slab cannot be reached from here: the next `block_on` of that runtime drops the handle again.
+#[cold]
+fn leave_handle(uid: u64, index: u32, generation: u32) {
+    with_left(uid, |left| left.push((index, generation)));
+}
+
+/// To be called inside `block_on`. One at a time: the `Drop` of an output is user code and may panic.
+pub(crate) fn drop_handles(runtime_uid: u64) {
+    while let Some((index, generation)) = with_left(runtime_uid, Vec::pop).flatten() {
+        drop(JoinHandle::<()> { index, generation, runtime_uid, taken: false, _t: PhantomData });
     }
 }
 
