@@ -105,7 +105,8 @@ fn the_live_count_is_of_the_connections_with_a_timeout() {
 fn every_count_can_fail_the_run() {
     let good = Counts { timers: 100, live_start: 100, live_end: 100, fired: 100, sent: 9000, handled: 9000, finished: true, ..Counts::default() };
     assert_eq!(good.failures(), Vec::<String>::new());
-    let one_off: [(&str, fn(&mut Counts)); 11] = [
+    type Change = fn(&mut Counts);
+    let one_off: [(&str, Change); 11] = [
         ("did not end", |c| c.finished = false),
         ("99 of 100 timeouts fired", |c| c.fired = 99),
         ("101 of 100 timeouts fired", |c| c.fired = 101),
