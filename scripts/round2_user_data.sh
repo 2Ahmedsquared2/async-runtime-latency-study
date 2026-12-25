@@ -16,12 +16,14 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
-  rt2) case ${RT2_STAGE:-} in latency|t2o) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o|main) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
+# A24, two commits on one host: the runners check every binary against this list, in both boots.
+case $TRIALS_FILE in */main.trials) export BINARIES=results/$ROUND_DIR/binaries.txt ;; esac
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
@@ -138,7 +140,8 @@ if [ ! -f "$MARK" ]; then
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
   # tput, rt2 and order: one build for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
-  if [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
+  if [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
+  elif [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
   elif [ "$ROUND" = tput ] || [ "$ROUND" = order ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
@@ -147,6 +150,7 @@ if [ ! -f "$MARK" ]; then
     cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   fi
   mkdir -p results/$ROUND_DIR; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
+  [ -z "${BINARIES:-}" ] || cat "$BINARIES" >> results/$ROUND_DIR/env.txt
   # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
   # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
   # The rule for a line is the same one as read_passes in scripts/round2_launch.sh, and the whole file is checked before the first pass: a line that breaks it ends the host with exit 64.

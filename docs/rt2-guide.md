@@ -305,6 +305,8 @@ fn main() {
 
 Inside one poll a task may complete 128 socket calls, sleeps and channel receives. After that all of them answer `Pending`, and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
+A `bind`, an `accept`, a `connect` or a host lookup that fails at once counts as well, so a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
+
 One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.
 
 `rt2::timeout` is not caught by this: when the future inside has used up the share, it reads the clock itself. `rt2::select`, `join` and `join_all` are not either: when one future has used up the share and is still not ready, the one that was asked after it goes first in the next poll. That is the one time when `select` asks its second future first. If the share was gone before the `select` was polled at all, its first future stays first.
@@ -460,13 +462,13 @@ A server that is broken or hostile can send without end. These are the libraries
 
 A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also up to one `timerfd_settime` call each time the runtime goes to sleep, when the earliest deadline has changed.
 
-Some answers that a strict client would refuse are accepted. The same tests hold what happens then:
+Some answers that a strict client would refuse are accepted. The same tests hold most of what happens then; the rest was read in the sources of the libraries:
 
-- **A WebSocket extension that you did not ask for.** The connection opens. With `permessage-deflate`, the first compressed frame has a reserved bit set, and that is an error. An extension that uses no reserved bit would be read as plain data. To refuse the connection yourself, look for `sec-websocket-extensions` in the answer that `client_async` returns.
+- **A WebSocket extension that you did not ask for.** The connection opens. With `permessage-deflate`, the first compressed frame has a reserved bit set, and that is an error. An extension that uses neither a reserved bit nor a reserved opcode would be read as plain data. To refuse the connection yourself, look for `sec-websocket-extensions` in the answer that `client_async` returns.
 - **A close code that may not be sent, such as 1006.** You get a `Close` message with code 1002 in its place, not an error.
-- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks. Your program cannot see that this happened, because the header is gone. With a proxy in between that goes by the length, this can be used to pass off one answer as another (RFC 9112, section 6.3). Do not share such a connection between requests that must not see each other's answers.
+- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks. Your program cannot see that this happened, because the header is gone. With a proxy in between that goes by the length, this can be used to pass off one answer as another (RFC 9112, section 6.3). Do not share such a connection between requests that must not see each other's answers. That covers your own connection only: a proxy that shares its connection to the server between clients has to refuse or repair such an answer itself.
 - **`Transfer-Encoding: gzip, chunked`.** There is no error, and the body you get is still packed. Look at the header if your server may do this. If you unpack the body, limit the unpacked size too: `Limited` counts the packed bytes.
-- **A `Transfer-Encoding` that does not end in `chunked`, such as `chunked, gzip`.** `hyper` drops a `Content-Length` beside it and reads until the connection ends. You get the bytes as they came, chunk sizes included, and over plain TCP a cut goes unnoticed even if the server gave a length.
+- **A `Transfer-Encoding` that does not end in `chunked`, such as `chunked, gzip`.** `hyper` drops a `Content-Length` beside it and reads until the connection ends. You get the bytes as they came, chunk sizes included, and over plain TCP a cut goes unnoticed even if the server gave a length. To refuse this answer and the one before, treat a `Transfer-Encoding` that is there and is anything but `chunked` as an error.
 - **A body with no length, which ends with the connection.** Over plain TCP a connection closed too early looks like its end. Over TLS a cut is an error.
 
 After an error in a frame `tungstenite` sends no close frame, so the server is not told why the connection ends.

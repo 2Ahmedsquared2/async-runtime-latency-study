@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""The trials files of Amendment A22 (docs/round3-registration.md): rt2 beside tokio, smol, monoio, glommio and compio.
+"""The trials files of two amendments (docs/round3-registration.md). A22: rt2 beside tokio, smol, monoio, glommio and compio.
+A24, the stages main and tput-main: rt2 before and after its fixes, two binaries on one host.
 
-Usage: rt2_trials.py make                            writes configs/rt2/{latency,t2o}.trials, their -aa.trials and configs/throughput/rt2.trials
-       rt2_trials.py check latency|t2o|tput [FILE]   exit 1 unless FILE, and the -aa file beside it, are what make writes
+Usage: rt2_trials.py make                  writes configs/rt2/{latency,t2o,main}.trials, their -aa.trials and configs/throughput/{rt2,main}.trials
+       rt2_trials.py check STAGE [FILE]    exit 1 unless FILE, and the -aa file beside it, are what make writes
+                                           STAGE is latency, t2o, tput, main or tput-main
 
-The defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here. One is
+A22: the defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here. One is
 not: smol's tuned setup turns TCP_NODELAY off, which alone doubles throughput on three runtimes (A20). Here it is on in every trial, and that
 setup without this part is called smol-pin."""
 import os, sys
@@ -13,6 +15,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # rt2-base and rt2-park, reading one message per call as the five others do (A22, point 5). In the latency stage and in tick to order both, in throughput the first
 NOAHEAD = {"rt2-noahead": ["rt2", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'], "rt2-park-noahead": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}']}
 BIN = "target/release/async-runtime-latency"
+STAGES = ("latency", "t2o", "tput", "main", "tput-main")
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
 EXCHANGE_CPU = 2   # not CPU 3, where the pinned trials run, and not the core that the host keeps for itself
 NEVER = "never: sleeps when it has nothing to do"
@@ -81,8 +84,35 @@ def text(head, trials, pairs, awake=True):
     return "\n".join(out + [f"# contrast: {a}|{b}" for a, b in pairs]) + "\n"
 
 
+def versions_text(head, trials, pairs):
+    """A24: like text, but the version in the name of a trial decides its binary."""
+    out = [f"# {l}" for l in head]
+    out += [f"{t}|target/release-{t.split('-')[0]}/async-runtime-latency|rt2|{env}" for t, env in trials]
+    return "\n".join(out + [f"# contrast: {a}|{b}" for a, b in pairs]) + "\n"
+
+
+def versions_files(stage):
+    """{path: text} of the two stages of A24."""
+    built = "Two binaries, built on the host by scripts/before_after_build.sh. Written by scripts/rt2_trials.py."
+    spin, park = 'ARL_KNOBS={"pin_core":3}', 'ARL_KNOBS={"idle":"park","pin_core":3}'
+    if stage == "tput-main":
+        head = [f"Amendment A24, throughput stage main: name|binary|runtime|ENV=VAL. {built}",
+                "spin, not direct: with 64 connections the spinning server uses epoll. The pairs are in scripts/rt2_before_after.py."]
+        return {"configs/throughput/main.trials": versions_text(head, [(f"{v}-{m}", env) for m, env in (("spin", spin), ("park", park)) for v in ("before", "after")], ())}
+    cpu = f";ARL_T2O_CPU={EXCHANGE_CPU}"
+    direct, epoll = spin + cpu, 'ARL_KNOBS={"pin_core":3,"direct_sockets":0}' + cpu
+    trials = [("before-direct", direct), ("after-direct", direct), ("after-direct-aa", direct), ("before-epoll", epoll), ("after-epoll", epoll),
+              ("before-park", park + cpu), ("after-park", park + cpu)]
+    head = [f"Amendment A24, stage main: name|binary|runtime|ENV=VAL;ENV2=VAL2. {built}",
+            f"In tick to order the exchange has CPU {EXCHANGE_CPU} for itself."]
+    return {"configs/rt2/main.trials": versions_text(head, trials, [(f"after-{m}", f"before-{m}") for m in ("direct", "epoll", "park")]),
+            "configs/rt2/main-aa.trials": versions_text(["Amendment A24, stage main: the A/A pair, one binary twice."], trials[1:3], [("after-direct-aa", "after-direct")])}
+
+
 def files(stage):
     """{path: text} of one stage."""
+    if stage in ("main", "tput-main"):
+        return versions_files(stage)
     built = "One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py."
     if stage == "tput":
         head = [f"Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. {built}",
@@ -102,14 +132,14 @@ def files(stage):
 
 def main(a):
     if a == ["make"]:
-        for stage in ("latency", "t2o", "tput"):
+        for stage in STAGES:
             for path, s in files(stage).items():
                 path = os.path.join(ROOT, path)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w") as f:
                     f.write(s)
         return 0
-    if len(a) not in (2, 3) or a[0] != "check" or a[1] not in ("latency", "t2o", "tput"):
+    if len(a) not in (2, 3) or a[0] != "check" or a[1] not in STAGES:
         sys.exit(__doc__)
     want = files(a[1])
     first = a[2] if len(a) == 3 else os.path.join(ROOT, next(iter(want)))

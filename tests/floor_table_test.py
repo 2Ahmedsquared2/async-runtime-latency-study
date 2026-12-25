@@ -159,6 +159,45 @@ def test_no_right_rate_without_both_highest_rates(tmp_path, lacks):
     assert rules(report(tmp_path, {"rates": {t: m for t, m in RATES.items() if t != lacks}}))[1] == "NO RESULT"
 
 
+def with_runs(d, trial, change):
+    """Every run of the trial found its median, so that no change moves the 90% rate, and run number i, from 0, becomes change(i, run). None: it is gone."""
+    path, seen, out = d / "host-0.jsonl", 0, []
+    for r in map(json.loads, path.read_text().splitlines()):
+        if r["trial"] == trial:
+            r, seen = change(seen, r | {"mst1ms": RATES[trial]}), seen + 1
+        if r:
+            out.append(json.dumps(r) + "\n")
+    path.write_text("".join(out))
+    return d
+
+
+@pytest.mark.parametrize("bad_host", [0, 1])
+@pytest.mark.parametrize("outside, said", [(20, "no"), (40, "yes")])
+@pytest.mark.parametrize("trial", ["rt2-park", "tokio-base"])
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda i, r: r if i else None, id="19 runs"),
+    pytest.param(lambda i, r: r | {"mst_capped": i == 7}, id="one capped"),
+    pytest.param(lambda i, r: r | {"gen_limited": i == 7}, id="one with a late generator")])
+def test_a_rate_that_is_not_known_decides_nothing(tmp_path, change, trial, outside, said, bad_host):
+    dirs = [with_runs(host(tmp_path / str(i), outside=outside), trial, change if i == bad_host else lambda _, r: r) for i in (0, 1)]
+    assert rules(run("report", *dirs).stdout)[1] == "NO RESULT"
+    # the same two hosts with all 20 runs, none of them a lower bound
+    dirs = [with_runs(host(tmp_path / f"good {i}", outside=outside), trial, lambda _, r: r) for i in (0, 1)]
+    assert rules(run("report", *dirs).stdout)[1] == said
+
+
+def test_a_lower_bound_of_another_trial_does_not_matter_to_the_share(tmp_path):
+    assert rules(report(tmp_path, {"limited": ("rt2-base", "null-et", "null-batch")}))[1] == "no"
+
+
+@pytest.mark.parametrize("low, missing", [(152304, 0), (152306, 2)])
+def test_the_fixed_rate_can_be_the_right_one(tmp_path, low, missing):
+    # 90% of 152,304 are 137,073 and of 152,306 are 137,075. Only the profile at 137,073 is there.
+    text = report(tmp_path, {"rates": RATES | {"tokio-base": low}, "profiled": (137073,)})
+    assert text.count("| 90% of the lower maximum | every trial | NO RESULT |") == missing
+    assert rules(text)[1] == ("NO RESULT" if missing else "yes")
+
+
 def test_a_profile_that_is_not_there_has_a_line(tmp_path):
     assert "| 0 | 252,000 | rt2-park | NO RESULT |" in report(tmp_path, {"high": "tokio-base"})
 

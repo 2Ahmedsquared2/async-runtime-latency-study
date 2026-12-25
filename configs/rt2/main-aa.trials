@@ -1,0 +1,4 @@
+# Amendment A24, stage main: the A/A pair, one binary twice.
+after-direct|target/release-after/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+after-direct-aa|target/release-after/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_T2O_CPU=2
+# contrast: after-direct-aa|after-direct

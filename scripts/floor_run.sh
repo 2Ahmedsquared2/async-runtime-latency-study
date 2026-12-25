@@ -20,9 +20,10 @@ build)
   command -v perf > /dev/null || dnf install -y "perf$(uname -r | cut -d. -f1,2)" || dnf install -y perf
   # A recording of real length, because the time of perf script grows with it. 4800 s are set aside for 120 counts of 10 s and 48 profiles of
   # 20 s, and about 1.5 s go to the start and end of each: that leaves about 50 s for a perf script. A slower one would cost the last profiles.
-  try=$(mktemp -d "${TMPDIR:-/tmp}/floor-try.XXXXXX")/try secs=${SECS:-20} most=45 kept=results/${ROUND_DIR:-throughput}/floor
-  RATE=137073 SECS=$secs GEN_CPUS=${GEN_CPUS:-1,2} BIN=$bin COUNT_BIN=$count scripts/perf_profile.sh "$try" rt2-park > "$try.log"
-  took=$(awk '{print $2}' "$try/script-seconds.txt")
+  try=$(mktemp -d "${TMPDIR:-/tmp}/floor-try.XXXXXX") secs=${SECS:-20} most=45 kept=results/${ROUND_DIR:-throughput}/floor
+  RATE=137073 SECS=$secs GEN_CPUS=${GEN_CPUS:-1,2} BIN=$bin COUNT_BIN=$count scripts/perf_profile.sh "$try/run" rt2-park > "$try/log"
+  took=$(awk '{print $2}' "$try/run/script-seconds.txt")
+  rm -r "$try"   # /tmp may be in memory, and the searches come next
   mkdir -p "$kept"   # it goes to the bucket with the results
   echo "perf script took $took s for a recording of $secs s, at most $most are allowed" | tee "$kept/try.txt" >&2
   [ "$took" -le "$most" ] || exit 1
@@ -71,8 +72,9 @@ profile)
   # 137073 is the half load of the ladder of T1, so the profile can be put beside those runs
   rates=(137073) park=$(max rt2-park) tokio=$(max tokio-base)
   if [ -n "$park" ] && [ -n "$tokio" ]; then
-    low=$((park < tokio ? park : tokio))
-    rates+=($((low * 9 / 10)))
+    low=$((park < tokio ? park : tokio)) high=$((low * 9 / 10))
+    # First, because it decides: what runs out of time is the end of the list. It can be 137073 itself, and that folder is taken once.
+    [ "$high" = 137073 ] || rates=("$high" 137073)
   else
     failed "profile: no 90% rate, because rt2-park or tokio-base has no highest rate"
   fi

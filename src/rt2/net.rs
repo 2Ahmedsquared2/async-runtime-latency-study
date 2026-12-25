@@ -29,7 +29,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 
 /// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
 const READ_AHEAD: usize = 32 * 1024;
@@ -597,18 +597,34 @@ impl Drop for Accept<'_> {
     }
 }
 
-/// The answer to an `accept` that may not wait. It counts like a call into the kernel: a task that tries again at once
-/// has to leave its poll at some point, or the one that waits never gets its turn.
+/// Count an error that comes without a wait like a call into the kernel: a task that tries again at once has to leave
+/// its poll at some point, or the others never get their turn. Outside a runtime nothing gives a new share, so there
+/// it is not counted.
+#[cold]
+fn count_error(cx: &mut Context<'_>) -> Poll<()> {
+    if let Some(io) = crate::rt2::with_local_if_present(|l| l.io.clone()) {
+        if !io.may_go_on(cx) {
+            return Poll::Pending;
+        }
+        io.count();
+    }
+    Poll::Ready(())
+}
+
+/// Gives `e` back, an error that came without a wait, once the task has a call left for it.
+pub(super) async fn failed_at_once(e: io::Error) -> io::Error {
+    poll_fn(count_error).await;
+    e
+}
+
+/// The answer to an `accept` that may not wait.
 #[cold]
 fn refuse<T>(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
     // First, because only the runtime of this socket gives a new share.
     if !io.is_current() {
         return Poll::Ready(Err(outside()));
     }
-    if !io.may_go_on(cx) {
-        return Poll::Pending;
-    }
-    io.count();
+    ready!(count_error(cx));
     Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener with another waker")))
 }
 
@@ -622,8 +638,14 @@ pub struct TcpListener {
 
 impl TcpListener {
     /// `addr` is an IP address and a port. A host name is refused, since looking it up would block the core.
-    #[allow(clippy::unused_async, reason = "same shape as the other runtimes' listeners, which the harness macro awaits")]
     pub async fn bind(addr: &str) -> io::Result<Self> {
+        match Self::bind_now(addr) {
+            Ok(l) => Ok(l),
+            Err(e) => Err(failed_at_once(e).await),
+        }
+    }
+
+    fn bind_now(addr: &str) -> io::Result<Self> {
         let addr: SocketAddr = addr
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;
@@ -690,7 +712,10 @@ impl TcpStream {
     }
 
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        let s = Self::from_std(start_connect(addr)?)?;
+        let s = match start_connect(addr).and_then(Self::from_std) {
+            Ok(s) => s,
+            Err(e) => return Err(failed_at_once(e).await),
+        };
         poll_fn(|cx| {
             s.reg.poll(cx, true, || {
                 if let Some(e) = s.inner.take_error()? {
