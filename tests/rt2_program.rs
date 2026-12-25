@@ -348,7 +348,10 @@ fn a_signal_triggers_the_shutdown() {
     // In a process of its own: signals belong to the whole process.
     if std::env::var_os("RT2_SIGNAL_CHILD").is_some() {
         let stop = Shutdown::on_signals().unwrap();
-        println!("ready");
+        // The stubborn child says it later: its waiters have to be there before the signal.
+        if std::env::var_os("RT2_SIGNAL_STUBBORN").is_none() {
+            println!("ready");
+        }
         if std::env::var_os("RT2_SIGNAL_FORK").is_some() {
             // SAFETY: the child calls only `pause`, which a child of a program with threads may do.
             let child = unsafe { libc::fork() };
@@ -387,6 +390,7 @@ fn a_signal_triggers_the_shutdown() {
             for (wait, waker) in bad.iter_mut().zip([Arc::new(WorseWake).into(), Arc::new(BadWake).into()]) {
                 assert!(std::pin::Pin::new(wait).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
             }
+            println!("ready");
             Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
             // The panic of the first waker ends in the signal thread, which has to drop its payload.
             let t = Instant::now();
