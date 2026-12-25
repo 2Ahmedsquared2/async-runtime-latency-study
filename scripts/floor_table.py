@@ -22,16 +22,31 @@ TRIALS = pathlib.Path(__file__).resolve().parent.parent / "configs/throughput/fl
 BROKEN = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError)   # what a missing or damaged file raises
 
 
+def refuse(what, *figures):
+    """json reads NaN and Infinity, and max and min can drop a NaN without a word."""
+    for x in figures:
+        if not (math.isfinite(x) and x >= 0):
+            raise ValueError(f"{what} is {x}")
+
+
+def name_of(r):
+    if not isinstance(r["trial"], str):
+        raise ValueError(f"a trial is called {r['trial']}")
+    return r["trial"]
+
+
 def highest(path):
     """trial -> (median highest rate, runs, runs whose highest rate is only a lower bound)"""
     got = collections.defaultdict(list)
     with open(path) as f:
         for line in f:
             r = json.loads(line)
-            if not math.isfinite(r["mst1ms"]):
-                raise ValueError(f"a highest rate of {r['trial']} is {r['mst1ms']}")
+            refuse(f"a highest rate of {name_of(r)}", r["mst1ms"])
             got[r["trial"]].append((r["mst1ms"], r["mst_capped"] or r["gen_limited"]))
-    return {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
+    out = {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
+    for t, (m, *_) in out.items():
+        refuse(f"the median highest rate of {t}", m)   # the sum of two finite rates can be too large
+    return out
 
 
 def held(r):
@@ -41,6 +56,10 @@ def held(r):
 
 def shares_of(s):
     """One trial of a shares.json. The samples and /proc/stat do not agree on the busy time, so a share has a lower and an upper figure."""
+    for k in ("busy", "sample_ms", "server_cpu_ms", "offered", "achieved", "p99", "lost"):
+        refuse(k, s[k])
+    for k, n in s["rows"].items():
+        refuse(f"the row {k}", n)
     busy, cpu = s["busy"] * s["sample_ms"], s["server_cpu_ms"]
     out = sum(s["rows"].get(r, 0) for r in OUTSIDE) * s["sample_ms"]
     unknown = s["rows"].get("unknown", 0) * s["sample_ms"]
@@ -86,7 +105,10 @@ def counts(d, errors):
         try:
             r = json.loads(line)
             run, c = r["run"], r["run"]["calls"]
-            got[run["trial"], r["part"]].append({
+            for k in ("offered", "achieved", "p99", "lost", "echoes", "ask_ns", "server_cpu_ms"):
+                refuse(k, run[k])
+            refuse("a count", r["rep"], c["reads"], c["epolls"], c["asked"], *c["waiting"])
+            got[name_of(run), r["part"]].append({
                 "rep": r["rep"], "held": held(run), "valid": bool(run["valid"]), "kept": run["achieved"] / run["offered"], "p99": run["p99"], "lost": run["lost"],
                 "found": collections.Counter({k: n for k, n in enumerate(c["waiting"], 1)}), "echoes": run["echoes"], "reads": c["reads"],
                 "epolls": c["epolls"], "asked_ms": c["asked"] * run["ask_ns"] / 1e6, "cpu_ms": run["server_cpu_ms"]})

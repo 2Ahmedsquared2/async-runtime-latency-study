@@ -243,6 +243,53 @@ def test_a_rate_that_is_not_known_is_not_called_missing(tmp_path):
         assert f"| {i} | 90% of the lower maximum | every trial | NO RESULT | - | - | - | the rate is not known |" in text
 
 
+@pytest.mark.parametrize("unknown", [0, 1])
+def test_not_known_and_missing_stand_at_the_right_host(tmp_path, unknown):
+    hosts = [{"rates": RATES | {"tokio-base": 152306}, "profiled": (137073,), "limited": ("tokio-base",) if i == unknown else ()} for i in (0, 1)]
+    said = ["the rate is not known" if i == unknown else "0 of 3, 3 missing" for i in (0, 1)]
+    assert [l for l in report(tmp_path, *hosts).splitlines() if "90% of the lower maximum | every trial" in l] == [
+        f"| {i} | 90% of the lower maximum | every trial | NO RESULT | - | - | - | {said[i]} |" for i in (0, 1)]
+
+
+def damage_profile(d, change):
+    path = d / "floor" / "profile-252000-2" / "shares.json"
+    path.write_text(json.dumps({"rt2-park": change(json.loads(path.read_text())["rt2-park"])}))
+    return d
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1])
+@pytest.mark.parametrize("key", ["busy", "sample_ms", "server_cpu_ms", "offered", "achieved", "p99", "lost", "runtime", "unknown"])
+def test_a_profile_with_a_figure_that_is_no_number_is_refused(tmp_path, key, bad):
+    d = damage_profile(host(tmp_path / "a"), lambda s: s | ({key: bad} if key in s else {"rows": s["rows"] | {key: bad}}))
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode != 0 and "profile-252000-2" in r.stderr and "Traceback" not in r.stderr
+    assert "| 0 | 252,000 | rt2-park | 20.0 to 20.0 | 20.0 to 20.0 | 22.0 to 22.0 | 0.0 to 0.0 | 2 of 3, 1 missing |" in r.stdout
+    assert rules(r.stdout) == ["no", "NO RESULT", "NO RESULT", "no"]
+
+
+def test_rates_whose_median_is_no_number_cost_only_the_searches_of_their_host(tmp_path):
+    d = with_runs(host(tmp_path / "a"), "null-et", lambda i, r: r | {"mst1ms": 1e308})
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode != 0 and "host-0.jsonl" in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout
+    m = run("medians", d / "host-0.jsonl")
+    assert m.returncode != 0 and not m.stdout and "Traceback" not in m.stderr
+
+
+def test_a_trial_name_that_is_no_text_costs_only_the_searches_of_its_host(tmp_path):
+    r = run("report", with_runs(host(tmp_path / "a"), "null-et", lambda i, r: r | {"trial": 7}), host(tmp_path / "b"))
+    assert r.returncode != 0 and "host-0.jsonl" in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout
+
+
+@pytest.mark.parametrize("change", [{"echoes": "100"}, {"echoes": float("nan")}, {"server_cpu_ms": "100"}, {"trial": 7}])
+def test_a_damaged_count_costs_only_its_line(tmp_path, change):
+    r = run("report", host(tmp_path / "a", second=change), host(tmp_path / "b"))
+    assert r.returncode != 0 and "counts.jsonl, line 2" in r.stderr and "Traceback" not in r.stderr
+    assert "| 0 | rt2-park | 90% | 60.0 | 20.0 | 10.0 | 10.0 | 1.80 | 0.60 | 0.40 | 3.0 | **1 of 3** |" in r.stdout
+    assert rules(r.stdout) == ["no", "no", "stands", "no"]
+
+
 @pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
 @pytest.mark.parametrize("which", [range(20), [7]])
 def test_a_highest_rate_that_is_no_number_costs_only_the_searches_of_its_host(tmp_path, bad, which):
