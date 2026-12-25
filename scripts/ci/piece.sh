@@ -22,7 +22,7 @@ d       |test|rt2     |channel, select, timeout and shutdown
 d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders, and host lookup in one
 e       |test|rt2-dns |host lookup on other threads
 f       |test|rt2-full|the example feed: a recording of the exchange, and servers that fail
-g       |test|rt2     |tick to order
+g       |test|rt2     |tick to order, and an order in a flood of feeds
 h       |test|rt2     |rt2 in the throughput harness
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
@@ -82,6 +82,7 @@ e       need  tests/rt2_dns.rs
 f       need  tests/rt2_feeds.rs
 g       need  src/t2o.rs
 g       need  tests/t2o_cli.rs
+g       need  tests/order_burst.rs
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
