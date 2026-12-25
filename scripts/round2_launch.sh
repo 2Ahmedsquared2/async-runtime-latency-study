@@ -391,6 +391,10 @@ timers_ready() { local v no="REFUSED: ROUND=timers:"
   [ "$HOSTS" = 2 ] || { echo "$no HOSTS=$HOSTS is not 2" >&2; exit 1; }
   [ "$PHASES" = 1 ] || { echo "$no PHASES=$PHASES is not 1" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$TIMERS_CAP 'BEGIN{exit !(b<=m)}' || { echo "$no BUDGET_USD=$BUDGET_USD is above the limit of $TIMERS_CAP" >&2; exit 1; }
+  # as in ROUND=order: a shorter limit leaves no time for the build. These are what the two budgets allow.
+  v=302; [ "$RUNS" = 20 ] || v=453
+  [ "${MAX_RUN_MIN:-$v}" = $v ] || { echo "$no MAX_RUN_MIN is fixed" >&2; exit 1; }
+  [ "$RUST_VERSION" = 1.88.0 ] || { echo "$no RUST_VERSION is fixed" >&2; exit 1; }
   for v in WORKLOADS WARMUP_S MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us; do
     [ -z "${!v:-}" ] || { echo "$no $v is fixed in $TRIALS" >&2; exit 1; }
   done; }

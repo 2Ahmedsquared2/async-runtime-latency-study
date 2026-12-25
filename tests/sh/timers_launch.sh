@@ -48,6 +48,12 @@ run plan PHASES=2;                   t "plan: a second phase is refused" refused
 run plan INSTANCE_TYPE=c7i.4xlarge HOURLY_USD=0.714; t "plan: another type is refused" refused "INSTANCE_TYPE=c7i.4xlarge is not the registered c7i.2xlarge"
 run plan HOURLY_USD=0.1;             t "plan: a lower rate, which would stretch the deadline, is refused" refused "HOURLY_USD=0.1 is below"
 for v in WORKLOADS=spawn MEASURE_S=5 WARMUP_S=1; do run plan "$v"; t "plan: $v is refused, the host would not read it" refused "${v%%=*} is fixed"; done
+for v in "20 101" "20 301" "20 303" "40 302"; do run plan RUNS=${v% *} MAX_RUN_MIN=${v#* }; t "plan: ${v% *} rounds in ${v#* } minutes are refused" refused "MAX_RUN_MIN is fixed"; done
+run launch CONFIRM_LAUNCH=yes AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b MAX_RUN_MIN=101
+t "launch: a time limit that leaves no time for the build is refused too" refused "MAX_RUN_MIN is fixed"
+run plan RUST_VERSION=1.90.0;        t "plan: another compiler is refused" refused "RUST_VERSION is fixed"
+run plan MAX_RUN_MIN=302 RUST_VERSION=1.88.0; t "plan: the fixed values themselves are taken" eval '[ $rc = 0 ] && grep -q " max_run_min=302\$" "$q/out"'
+run plan RUNS=40 MAX_RUN_MIN=453;    t "plan: and those of the repeat" eval '[ $rc = 0 ] && grep -q " max_run_min=453\$" "$q/out"'
 
 URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
 g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
