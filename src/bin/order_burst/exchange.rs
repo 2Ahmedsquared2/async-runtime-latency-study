@@ -284,12 +284,7 @@ impl Exchange {
     /// The program has ended and dropped its feeds. Err says why the run does not count.
     pub fn finish(self) -> Result<Outcome, String> {
         let (sent, taker) = self.feeder.join().map_err(|_| "the feed thread panicked")??;
-        // A wrong order closes the order connection, and then the feeds often fail too: say both, the cause first.
-        let (sent, (delay, from_sent)) = match (sent, taker.join().map_err(|_| "the order thread panicked")?) {
-            (Ok(sent), Ok(orders)) => (sent, orders),
-            (Err(feeds), Err(orders)) => return Err(format!("{orders}; {feeds}")),
-            (Err(e), Ok(_)) | (Ok(_), Err(e)) => return Err(e),
-        };
+        let (sent, (delay, from_sent)) = both(sent, taker.join().map_err(|_| "the order thread panicked")?)?;
         let plan = &self.shared.plan;
         for (feed, read) in self.shared.read.iter().enumerate() {
             let (read, want) = (read.0.load(Relaxed), plan.sent_to(feed, plan.groups));
@@ -310,6 +305,15 @@ impl Exchange {
             kept_up_pct: sent.read as f64 * 100.0 / messages as f64,
             cpu_ms: sent.cpu_us / 1_000,
         })
+    }
+}
+
+/// A wrong order closes the order connection, and then the feeds often fail too: say both, the cause first.
+fn both<A, B>(feeds: Result<A, String>, orders: Result<B, String>) -> Result<(A, B), String> {
+    match (feeds, orders) {
+        (Ok(f), Ok(o)) => Ok((f, o)),
+        (Err(f), Err(o)) => Err(format!("{o}; {f}")),
+        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
     }
 }
 
@@ -549,6 +553,15 @@ mod tests {
         fails(trade(|g, o| if g == 5 { Vec::new() } else { o.to_vec() }, &[]), "a wrong order in place of order 5");
         fails(trade(|g, o| if g == 21 { Vec::new() } else { o.to_vec() }, &[]), "before order 21");
         fails(trade(|_, o| o.to_vec(), &[1]), "after the last one");
+    }
+
+    #[test]
+    fn a_wrong_order_is_named_before_the_feed_error_that_follows_from_it() {
+        let e = |s: &str| Err::<(), _>(s.to_string());
+        assert_eq!(both(e("feed: broken pipe"), e("a wrong order")).unwrap_err(), "a wrong order; feed: broken pipe");
+        assert_eq!(both(e("feed: broken pipe"), Ok(1)).unwrap_err(), "feed: broken pipe");
+        assert_eq!(both(Ok(1), e("a wrong order")).unwrap_err(), "a wrong order");
+        assert_eq!(both(Ok(1), Ok(2)), Ok((1, 2)));
     }
 
     /// Otherwise `cpu_ms` of a good run would hold the whole CPU time of a thread that never sleeps.
