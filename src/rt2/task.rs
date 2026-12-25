@@ -688,10 +688,20 @@ impl<T> Future for JoinHandle<T> {
 }
 
 impl<T> Drop for JoinHandle<T> {
+    #[inline]
     fn drop(&mut self) {
-        if self.taken {
-            return;
+        // The handle of an awaited task ends here. The rest is out of line, so that this way does not pay for the
+        // registers it saves.
+        if !self.taken {
+            self.detach();
         }
+    }
+}
+
+impl<T> JoinHandle<T> {
+    /// The handle is dropped before its output was taken.
+    #[inline(never)]
+    fn detach(&mut self) {
         enum Action {
             DropOutput,
             DropWaker(Option<Waker>),
