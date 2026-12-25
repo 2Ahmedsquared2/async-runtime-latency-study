@@ -32,6 +32,13 @@ def locked(asm):
     return re.fullmatch(r"xchg[bwlq]?", words[0]) is not None and ("(" in text or "[" in text or "%fs:" in text)
 
 
+def function(asm):
+    """The function that gdb names in front of an instruction. A wake that writes to the kernel passes through the C library, which has
+    locked instructions of its own."""
+    m = re.search(r"<(.*?)(\+\d+)?>:\t", asm)
+    return m[1] if m else "?"
+
+
 def wake_symbols(nm):
     """The names of rt2's two wake functions in the output of `nm`. The compiler may have made one of the two."""
     names = [line.split()[-1] for line in nm.splitlines() if re.match(r"^[0-9a-f]+ [tT] ", line)]
@@ -63,7 +70,7 @@ def inside_gdb():
         while not (reg("rip") == back and reg("rsp") > stack):
             asm = gdb.execute("x/i $pc", to_string=True)
             if locked(asm):
-                found.append(" ".join(asm.split("\t", 1)[-1].split()))
+                found.append(f"{' '.join(asm.split(chr(9), 1)[-1].split())} in {function(asm)}")
             gdb.execute("stepi", to_string=True)
         gdb.execute("set scheduler-locking off")
         seen.append(found)

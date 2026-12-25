@@ -2,6 +2,7 @@
 //! thread that sends the first messages, and the checks. Nothing here takes a lock or uses a locked instruction while messages run, so
 //! those that a run shows belong to the runtime.
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -219,8 +220,9 @@ pub struct All {
     times: Padded<Times>,
     /// From each runtime and from outside, to each runtime.
     links: [[Option<Link>; NODES]; NODES + 1],
-    /// The waker of the task of each runtime, stored at its first poll.
-    wakers: [Padded<OnceLock<Waker>>; NODES],
+    /// The waker of the task of each runtime, stored at its first poll. Never dropped: the last waker of a compio task ends the process
+    /// when it is dropped on another thread, and this one outlives the runtimes.
+    wakers: [Padded<ManuallyDrop<OnceLock<Waker>>>; NODES],
     /// Messages at the end of their way. Written by one runtime each.
     ended: [Padded<AtomicU64>; NODES],
     ready: Padded<AtomicUsize>,

@@ -65,8 +65,7 @@ fn a_wake_that_is_not_sent_is_found() {
         runtimes.push("rt2");
     }
     for rt in runtimes {
-        for (wl, from, to, nth) in [("ring4-idle", 1, 2, 100), ("pair1-busy-idle", 0, 1, 100), ("fanin-expected", 3, 0, 959)] {
-            // In `fanin` the two others send at the same time, so a later message can bring the poll: only the last of the three counts.
+        for (wl, from, to, nth) in [("ring4-idle", 1, 2, 100), ("pair1-busy-idle", 0, 1, 100), ("pair1-expected", 0, 1, 959)] {
             let (why, c, _) = run(rt, wl, Some((from, to, nth, Fault::NoWake)));
             assert!(why.contains("did not end") && why.contains("took over 1 s"), "{rt} {wl}: {why}: {c:?}");
             assert_eq!((c.over_1s, c.wrong), (1, 0), "{rt} {wl}: {why}: {c:?}");

@@ -43,6 +43,13 @@ fn record(rt: &str, knobs: &str, wl: &str, cpus: Option<&str>) -> Option<Value> 
     let (o, j) = run_with(rt, wl, &env);
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     if o.status.code() == Some(3) {
+        // Built in several units, monoio has several copies of the table behind a waker, and then a waker and its clone do not compare as
+        // the same. The release profile of this repository builds one unit, and there monoio must run.
+        let units = std::env::var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS").unwrap_or_else(|_| "1".into());
+        if rt == "monoio" && units != "1" && err.contains("the waker of a task changed") {
+            eprintln!("NOT RUN with {units} units: {err}");
+            return None;
+        }
         assert!(["glommio", "monoio", "compio"].contains(&rt) && err.contains("io_uring"), "{rt} {wl}: {err}");
         eprintln!("NOT RUN here: {rt}: {err}");
         return None;

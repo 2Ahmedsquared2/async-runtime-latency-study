@@ -47,6 +47,12 @@ def test_not_locked(asm):
     assert not m.locked(asm)
 
 
+def test_the_function_of_an_instruction():
+    assert m.function("=> 0x7f12 <__GI___libc_write+29>:\tlock cmpxchg %esi,(%rdi)") == "__GI___libc_write"
+    assert m.function("=> 0x5555 <<a::B as c::D>::wake+4>:\tlock incq (%rax)") == "<a::B as c::D>::wake"
+    assert m.function("=> 0x5555:\tlock incq (%rax)") == "?"
+
+
 def test_the_wake_functions_of_rt2_and_no_others():
     nm = "\n".join(
         [
