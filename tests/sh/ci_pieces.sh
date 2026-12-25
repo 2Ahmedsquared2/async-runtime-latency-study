@@ -209,8 +209,8 @@ grep -qx 'the feature new has no row in lint' <<<"$out" || fail "the feature wit
 copy; sed -i.bak -E 's/^i +(need|later) +tests\/rt2_net\.rs.*/i later tests\/rt2_net.rs/' "$t/r/$p"
 grep -qx 'i later tests/rt2_net.rs - rt2-io' <<<"$(bash "$t/r/$p" --table)" || fail "a later row with no pull request shows its feature in that place"
 # files are there and no command came of it: that is no pass (rows that are later in the copy: a missing need fails before that)
-copy; sed -i.bak -E 's/^(g +)need +(src\/t2o\.rs|tests\/t2o_cli\.rs|tests\/order_burst\.rs).*/\1later \2 x/' "$t/r/$p"
-rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs" "$t/r/tests/order_burst.rs"; echo '// no test' > "$t/r/src/t2o.rs"
+copy; sed -i.bak -E 's/^(g +)need +(src\/t2o\.rs|tests\/t2o_cli\.rs|tests\/many_timers\.rs|tests\/order_burst\.rs).*/\1later \2 x/' "$t/r/$p"
+rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs" "$t/r/tests/many_timers.rs" "$t/r/tests/order_burst.rs"; echo '// no test' > "$t/r/src/t2o.rs"
 for how in "--show g" g; do
   # shellcheck disable=SC2086
   if out="$(bash "$t/r/$p" $how 2>&1)"; then fail "a piece that runs no command passes ($how): $out"; fi
@@ -323,11 +323,11 @@ for x in shell python; do
   if grep -qv ' --version ' "$t/calls"; then fail "piece $x runs its tests without pytest"; fi
 done
 # harness: targets without tests are right there, a suite without tests is not
-fake "0 200 141" 0 harness || fail "piece harness fails though the suite passed: $(cat "$t/out")"
+fake "0 200 177" 0 harness ||fail "piece harness fails though the suite passed: $(cat "$t/out")"
 must_fail "0 0" 0 harness "no test ran"
-must_fail "0 340" 0 harness "a part of the suite did not run"
+must_fail "0 376" 0 harness "a part of the suite did not run"
 must_fail "0/400" 0 harness "every test was ignored"
-must_fail "0 200 141" 101 harness "cargo fails"
+must_fail "0 200 177" 101 harness "cargo fails"
 copy
 
 # ---- the build profile: quick unless the caller sets it, and printed ----
