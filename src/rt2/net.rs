@@ -26,7 +26,7 @@ use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -46,7 +46,8 @@ struct Dir {
     /// A call may do something: the last one did not empty the socket, or an event (epoll) or the next idle
     /// turn (direct) came since.
     ready: bool,
-    /// Epoll only: the peer closed this direction or the socket failed. That edge comes once, so it is kept.
+    /// Epoll only: the peer closed this direction, the socket failed or it has urgent data, at which a read ends early.
+    /// That edge comes once, so it is kept until a call finds nothing: a short read does not mean "empty" here.
     closed: bool,
     waker: Option<Waker>,
 }
@@ -151,7 +152,7 @@ pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, flags: i32, token: u64) -> io::Res
 #[cfg(target_os = "linux")]
 fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
     // Adding a descriptor that is already ready reports it, so an edge from before this call is not lost.
-    let flags = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP;
+    let flags = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLPRI;
     epoll_add(ep, source.fd, flags, u64::from(index) | (u64::from(source.generation) << 32))?;
     Ok(())
 }
@@ -161,7 +162,9 @@ fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
 #[cold]
 fn wake_all(wakers: impl Iterator<Item = Waker>) {
     for w in wakers {
-        let _ = catch_unwind(AssertUnwindSafe(|| w.wake()));
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.wake())) {
+            super::discard(p);
+        }
     }
 }
 
@@ -377,9 +380,9 @@ impl Io {
         let has = |f: i32| events & bits(f) != 0;
         let failed = has(libc::EPOLLERR | libc::EPOLLHUP);
         let mut out = [None, None];
-        if failed || has(libc::EPOLLIN | libc::EPOLLRDHUP) {
+        if failed || has(libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLPRI) {
             s.read.ready = true;
-            s.read.closed |= failed || has(libc::EPOLLRDHUP);
+            s.read.closed |= failed || has(libc::EPOLLRDHUP | libc::EPOLLPRI);
             out[0] = s.read.waker.take();
         }
         if failed || has(libc::EPOLLOUT) {
@@ -475,7 +478,8 @@ impl Drop for Reg {
             wakers
         };
         self.io.waiting.set(self.io.waiting.get() - wakers.iter().flatten().count());
-        // Closing the descriptor, which the owner of this `Reg` does next, takes it out of epoll.
+        // The owner of this `Reg` closes the descriptor next, which takes it out of epoll unless there is a duplicate.
+        // With one, events still come and may end a park, but `on_ready` drops them: the generation is an old one.
         drop(wakers);
     }
 }
@@ -548,11 +552,72 @@ fn start_connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     }
 }
 
-/// Async TCP listener. One task at a time may wait in [`TcpListener::accept`]: of two, only the last is woken.
+/// The `accept` calls that wait on one listener, and the waker of the task that makes them.
+#[derive(Default)]
+struct Accepting {
+    count: Cell<usize>,
+    waker: Cell<Option<Waker>>,
+}
+
+/// One `accept` call.
+struct Accept<'a> {
+    on: &'a Accepting,
+    counted: bool,
+}
+
+impl Accept<'_> {
+    /// False if the calls before this one are to wake another task. The socket has room for one waker, so with this
+    /// task's in it they would never be woken.
+    fn may_wait(&mut self, waker: &Waker) -> bool {
+        let others = self.on.count.get() > usize::from(self.counted);
+        // Out of the cell while `will_wake` and `clone` run, which may be code of another library.
+        let old = self.on.waker.take();
+        let same = old.as_ref().is_some_and(|w| w.will_wake(waker));
+        if others && !same {
+            self.on.waker.set(old);
+            return false;
+        }
+        self.on.waker.set(if same { old } else { Some(waker.clone()) });
+        if !self.counted {
+            self.counted = true;
+            self.on.count.set(self.on.count.get() + 1);
+        }
+        true
+    }
+}
+
+impl Drop for Accept<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.on.count.set(self.on.count.get() - 1);
+            if self.on.count.get() == 0 {
+                drop(self.on.waker.take());
+            }
+        }
+    }
+}
+
+/// The answer to an `accept` that may not wait. It counts like a call into the kernel: a task that tries again at once
+/// has to leave its poll at some point, or the one that waits never gets its turn.
+#[cold]
+fn refuse<T>(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+    // First, because only the runtime of this socket gives a new share.
+    if !io.is_current() {
+        return Poll::Ready(Err(outside()));
+    }
+    if !io.may_go_on(cx) {
+        return Poll::Pending;
+    }
+    io.count();
+    Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener with another waker")))
+}
+
+/// Async TCP listener. One task at a time may wait in [`TcpListener::accept`].
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
     reg: Reg,
     inner: std::net::TcpListener,
+    accepting: Accepting,
 }
 
 impl TcpListener {
@@ -564,17 +629,34 @@ impl TcpListener {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;
         let inner = std::net::TcpListener::bind(addr)?;
         inner.set_nonblocking(true)?;
-        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner })
+        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner, accepting: Accepting::default() })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
+    /// While one task waits here, a call from another task is an error of the kind `ResourceBusy`: only one of them
+    /// could be woken. Calls that one task polls with one waker, as `join` and `select` do, may wait together.
+    /// A call keeps its place until it is done or dropped, also if nobody polls it any more.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let (s, a) = poll_fn(|cx| self.reg.poll(cx, false, || self.inner.accept())).await?;
+        let mut call = Accept { on: &self.accepting, counted: false };
+        let (s, a) = poll_fn(|cx| {
+            if !call.may_wait(cx.waker()) {
+                return refuse(&self.reg.io, cx);
+            }
+            self.reg.poll(cx, false, || self.inner.accept())
+        })
+        .await?;
         s.set_nonblocking(true)?;
         Ok((TcpStream::from_std(s)?, a))
+    }
+}
+
+/// For socket options.
+impl AsFd for TcpListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
     }
 }
 
@@ -747,6 +829,13 @@ impl TcpStream {
             }
         }
         Ok(())
+    }
+}
+
+/// For socket options, such as keepalive and buffer sizes.
+impl AsFd for TcpStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
     }
 }
 

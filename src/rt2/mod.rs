@@ -16,6 +16,7 @@ mod fair_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
+use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
@@ -273,6 +274,7 @@ impl Runtime {
         });
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+        task::expect_handles(uid);
         let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, epoll));
         Runtime {
             cfg,
@@ -339,6 +341,7 @@ impl Runtime {
             l.poll_main = true;
             l.stack_base = task::stack_now();
         });
+        task::drop_handles(with_local(|l| l.uid));
         let mut f = std::pin::pin!(f);
         let main_waker = waker_for(runtime_id, 0, MAIN);
         let io = with_local(|l| l.io.clone());
@@ -506,6 +509,10 @@ impl Drop for EndTeardown {
 
 type Payload = Box<dyn std::any::Any + Send>;
 
+/// How often `Runtime::drop` drops what is live. Each round after the first is for tasks that a `Drop` of the round
+/// before has spawned.
+const DROP_ROUNDS: usize = 16;
+
 /// Drop the payload of a panic that nobody will see. Its `Drop` is user code and may panic too; that second payload is
 /// leaked, because its own `Drop` may do the same again.
 fn discard(p: Payload) {
@@ -518,6 +525,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         let mut local = self.local.borrow_mut();
         let runtime_id = local.runtime_id;
+        task::forget_handles(local.uid);
         // From here until `CURRENT` is restored, `Local` is reached only through this raw
         // pointer: a task's `Drop` re-enters the runtime through `CURRENT`, and a live `&mut`
         // from the `RefMut` would alias it.
@@ -533,10 +541,16 @@ impl Drop for Runtime {
         // A task whose `Drop` panics must not stop the others from being dropped or leave the
         // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
         let mut first_panic: Option<Payload> = None;
-        // A `Drop` may spawn a task, so repeat until nothing is live.
-        loop {
+        // A `Drop` may spawn a task, so repeat until nothing is live, but not for ever.
+        for round in 0.. {
             let live = with_local(|l| l.slab.live_indices());
             if live.is_empty() {
+                break;
+            }
+            if round == DROP_ROUNDS {
+                let (n, s) = (live.len(), if live.len() == 1 { "" } else { "s" });
+                // Not `eprintln`, which panics when stderr is closed.
+                let _ = writeln!(std::io::stderr(), "rt2: {n} task{s} left after {DROP_ROUNDS} rounds of drops, each spawned by the Drop of another: leaked");
                 break;
             }
             for index in live {
