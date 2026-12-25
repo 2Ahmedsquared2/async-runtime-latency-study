@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """The tables of a run of ROUND=tput TPUT_STAGE=floor (docs/floor-profile.md).
 
-Usage: floor_table.py medians HOST.jsonl        trial and median highest rate, a line each: what scripts/floor_run.sh reads
+Usage: floor_table.py medians HOST.jsonl        trial and median highest rate, a line each: what scripts/floor_run.sh reads. A median of 0 is no rate
        floor_table.py report HOST_DIR HOST_DIR  both hosts; each folder holds host-<i>.jsonl and floor/
 
+What was not measured is a line with NO RESULT. A file that is missing or cannot be read costs only its own lines: everything else is
+printed first, then the error, and the status is 1.
 The hosts are never pooled. Exploratory: the last lines say what the two questions of the page came to, and no trial is ranked.
 """
-import collections, glob, json, os, re, statistics, sys
+import collections, glob, json, os, pathlib, re, statistics, sys
 
-RUNS = 20
+RUNS = 20   # searches for the highest rate, a trial on a host
+REPS = 3    # profiles at a rate, and counts at a part of the highest rate
+PARTS = (50, 75, 90, 100)
+FIXED = 137073   # the lower rate of the profiles, the same on every host
+SPINS = ("rt2-base", "rt2-noahead")   # busy with nothing to do, so scripts/perf_profile.sh leaves them out
 OUTSIDE = ("runtime", "program", "other user code")
+NONE = "NO RESULT"
+TRIALS = pathlib.Path(__file__).resolve().parent.parent / "configs/throughput/floor.trials"
+BROKEN = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError)   # what a missing or damaged file raises
 
 
 def highest(path):
@@ -22,28 +31,64 @@ def highest(path):
     return {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
 
 
-def profiles(d):
-    """(rate, trial) -> [(percent outside the kernel, the same with unknown added, valid)], one for each repetition"""
-    got = collections.defaultdict(list)
-    for p in sorted(glob.glob(os.path.join(d, "floor", "profile-*", "shares.json"))):
-        rate = int(re.search(r"profile-(\d+)-\d+$", os.path.dirname(p))[1])
-        with open(p) as f:
-            for t, s in json.load(f).items():
-                out = sum(s["rows"].get(r, 0) for r in OUTSIDE)
-                got[rate, t].append((100 * out / s["busy"], 100 * (out + s["rows"].get("unknown", 0)) / s["busy"], s["valid"]))
-    return got
+def held(r):
+    """The generator was on time, no echo was lost, p99 is at most 1 ms, and at least 99% of the offered rate came back."""
+    return bool(r["valid"]) and r["lost"] == 0 and r["p99"] <= 1_000_000 and r["achieved"] * 100 >= r["offered"] * 99
 
 
-def counts(d):
-    """(trial, part) -> (reads by messages found, valid runs, runs), summed over the repetitions"""
-    got = collections.defaultdict(lambda: [collections.Counter(), 0, 0])
-    with open(os.path.join(d, "floor", "counts.jsonl")) as f:
-        for line in f:
+def shares_of(s):
+    """One trial of a shares.json. The samples and /proc/stat do not agree on the busy time, so a share has a lower and an upper figure."""
+    busy, cpu = s["busy"] * s["sample_ms"], s["server_cpu_ms"]
+    out = sum(s["rows"].get(r, 0) for r in OUTSIDE) * s["sample_ms"]
+    unknown = s["rows"].get("unknown", 0) * s["sample_ms"]
+    return {"lower": 100 * out / max(busy, cpu), "upper": 100 * out / min(busy, cpu), "unknown": 100 * (out + unknown) / min(busy, cpu),
+            "gap": 100 * (cpu - busy) / cpu, "valid": bool(s["valid"]), "held": held(s)}
+
+
+def profiles(d, errors):
+    """the rates that were tried, and (rate, trial) -> the shares of each repetition"""
+    rates, got = set(), collections.defaultdict(list)
+    for p in sorted(glob.glob(os.path.join(d, "floor", "profile-*-*"))):
+        m = re.search(r"profile-(\d+)-\d+$", p)
+        if not m:
+            continue
+        rates.add(int(m[1]))   # also without a table in it: then every trial at this rate failed
+        path = os.path.join(p, "shares.json")
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as f:
+                trials = json.load(f).items()
+        except BROKEN as e:
+            errors.append(f"{path}: {type(e).__name__}: {e}")
+            continue
+        for t, s in trials:
+            try:
+                got[int(m[1]), t].append(shares_of(s))
+            except BROKEN as e:
+                errors.append(f"{path}: {t}: {type(e).__name__}: {e}")
+    return sorted(rates), got
+
+
+def counts(d, errors):
+    """(trial, part) -> the runs that counted, one for each repetition"""
+    got, path = collections.defaultdict(list), os.path.join(d, "floor", "counts.jsonl")
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+    except BROKEN as e:
+        errors.append(f"{path}: {type(e).__name__}: {e}")
+        return got
+    for i, line in enumerate(lines, 1):
+        try:
             r = json.loads(line)
-            c = got[r["run"]["trial"], r["part"]]
-            c[0].update({i + 1: n for i, n in enumerate(r["run"]["calls"]["waiting"])})
-            c[1] += r["run"]["valid"]
-            c[2] += 1
+            run, c = r["run"], r["run"]["calls"]
+            got[run["trial"], r["part"]].append({
+                "rep": r["rep"], "held": held(run), "valid": bool(run["valid"]), "kept": run["achieved"] / run["offered"], "p99": run["p99"], "lost": run["lost"],
+                "found": collections.Counter({k: n for k, n in enumerate(c["waiting"], 1)}), "echoes": run["echoes"], "reads": c["reads"],
+                "epolls": c["epolls"], "asked_ms": c["asked"] * run["ask_ns"] / 1e6, "cpu_ms": run["server_cpu_ms"]})
+        except BROKEN as e:
+            errors.append(f"{path}, line {i}: {type(e).__name__}: {e}")
     return got
 
 
@@ -54,15 +99,15 @@ def table(head, lines):
     print()
 
 
-def span(values):
-    return f"{min(values):.1f} to {max(values):.1f}"
+def span(v, key):
+    return f"{min(x[key] for x in v):.1f} to {max(x[key] for x in v):.1f}"
 
 
 def ratio(hosts, a, b):
-    """a over b on each host. None where a run is missing or where b is only a lower bound."""
+    """a over b on each host. None where a run is missing, where a median is 0 or where b is only a lower bound."""
     out = []
     for h in hosts:
-        if a not in h or b not in h or h[a][1] < RUNS or h[b][1] < RUNS or h[b][2]:
+        if a not in h or b not in h or h[a][1] < RUNS or h[b][1] < RUNS or h[b][2] or not h[a][0] or not h[b][0]:
             return None
         out.append((h[a][0] / h[b][0], h[a][2] > 0))
     return out
@@ -71,7 +116,7 @@ def ratio(hosts, a, b):
 def at_least(r, limit):
     """yes and no only when both hosts say so. A lower bound can say yes and never no."""
     if r is None:
-        return "NO RESULT"
+        return NONE
     if all(x >= limit for x, _ in r):
         return "yes"
     if all(x < limit and not bound for x, bound in r):
@@ -79,76 +124,129 @@ def at_least(r, limit):
     return "open"
 
 
-def report(dirs):
-    hosts = [highest(sorted(glob.glob(os.path.join(d, "host-*.jsonl")))[0]) for d in dirs]
-    shares = [profiles(d) for d in dirs]
-    found = [counts(d) for d in dirs]
-    trials = list(hosts[0])
+def highest_table(hosts, trials):
     print("## Highest rate with a p99 of at most 1 ms, median of a host\n")
     lines = []
-    for t in sorted(trials):
+    for t in trials:
         l = [t]
         for h in hosts:
             m, n, bound = h.get(t, (0, 0, 0))
             base = h.get("rt2-base", (0, 0, 0))[0]
-            l += [f"{m:,.0f}", f"{n}" + (f", {bound} a lower bound" if bound else ""), f"{m / base:.2f}" if base else "-"]
+            l += [f"{m:,.0f}" if m else NONE, f"{n}" + (f", {bound} a lower bound" if bound else ""), f"{m / base:.2f}" if m and base else "-"]
         lines.append(l)
     table(["trial", "host 0", "runs", "over rt2-base", "host 1", "runs", "over rt2-base"], lines)
 
+
+def profile_table(shares, trials):
     print("## Percent of the busy server core outside the kernel, lowest and highest repetition\n")
-    print("In brackets: the same if every sample without a name were outside too. Rates in requests a second.\n")
+    print("The busy time is known from the samples and from /proc/stat. Lower divides by the longer of the two, upper by the shorter. With unknown:")
+    print("upper, if every sample without a name were outside too. Gap: how much longer /proc/stat is, in percent of it. Rates in requests a second.\n")
     lines = []
-    for i, s in enumerate(shares):
-        for (rate, t), v in sorted(s.items()):
-            bad = sum(not ok for *_, ok in v)
-            lines.append([str(i), f"{rate:,}", t, f"{span([a for a, *_ in v])} ({span([b for _, b, _ in v])})", f"{len(v)}" + (f", {bad} not valid" if bad else "")])
-    table(["host", "rate", "trial", "outside the kernel", "repetitions"], lines)
+    for i, (rates, s) in enumerate(shares):
+        for rate in sorted({FIXED, *rates}):
+            for t in [t for t in trials if t not in SPINS or (rate, t) in s]:
+                v = s.get((rate, t), [])
+                late, slow = sum(not x["valid"] for x in v), sum(x["valid"] and not x["held"] for x in v)
+                note = f"{len(v)} of {REPS}" + (f", {REPS - len(v)} missing" if len(v) < REPS else "")
+                note += (f", {late} not valid" if late else "") + (f", {slow} did not hold the rate" if slow else "")
+                lines.append([str(i), f"{rate:,}", t, *([span(v, k) for k in ("lower", "upper", "unknown", "gap")] if v else [NONE, "-", "-", "-"]), note])
+        if not set(rates) - {FIXED}:
+            lines.append([str(i), "90% of the lower maximum", "every trial", NONE, "-", "-", "-", f"0 of {REPS}, {REPS} missing"])
+    table(["host", "rate", "trial", "lower", "upper", "with unknown", "gap", "repetitions"], lines)
 
+
+def count_table(found, trials):
     print("## Messages that a read found waiting, percent of the reads that found any\n")
-    print("The rate is a part of the trial's own median highest rate on that host.\n")
-    lines = []
+    print("The rate is a part of the trial's own median highest rate on that host. Only runs that held their rate are in it. The counter: the time of")
+    print("its own calls that ask how much is left, in percent of the CPU time of the server.\n")
+    lines, apart = [], []
     for i, c in enumerate(found):
-        for (t, part), (w, ok, n) in sorted(c.items()):
-            all_, some = sum(w.values()), lambda lo, hi: sum(n for k, n in w.items() if lo <= k <= hi)
-            if not all_:
-                raise ValueError(f"host {i}: {t} at {part}%: no read found a message")
-            mean = sum(k * n for k, n in w.items()) / all_
-            lines.append([str(i), t, f"{part}%", *(f"{100 * some(*p) / all_:.1f}" for p in ((1, 1), (2, 2), (3, 4), (5, 10**9))), f"{mean:.2f}", f"{ok} of {n}"])
-    table(["host", "trial", "of its highest", "1", "2", "3 to 4", "more", "mean", "valid runs"], lines)
+        for t in trials:
+            for part in PARTS:
+                every = sorted(c.get((t, part), []), key=lambda r: r["rep"])
+                runs = [r for r in every if r["held"]]
+                w = sum((r["found"] for r in runs), collections.Counter())
+                echoes, cpu, all_ = sum(r["echoes"] for r in runs), sum(r["cpu_ms"] for r in runs), sum(w.values())
+                cells = [NONE] + ["-"] * 7
+                if all_ and echoes:
+                    cells = [f"{100 * sum(n for k, n in w.items() if lo <= k <= hi) / all_:.1f}" for lo, hi in ((1, 1), (2, 2), (3, 4), (5, 10**9))]
+                    cells += [f"{sum(k * n for k, n in w.items()) / all_:.2f}", *(f"{sum(r[k] for r in runs) / echoes:.2f}" for k in ("reads", "epolls"))]
+                    cells.append(f"{100 * sum(r['asked_ms'] for r in runs) / cpu:.1f}" if cpu else "-")
+                n = f"{len(runs)} of {REPS}"
+                lines.append([str(i), t, f"{part}%", *cells, n if len(runs) >= REPS else f"**{n}**"])
+                apart += [[str(i), t, f"{part}%", str(r["rep"]), f"{r['kept']:.3f}", f"{r['p99'] / 1000:.0f}", str(r["lost"]), "yes" if r["valid"] else "**no**"]
+                          for r in every if not r["held"]]
+    table(["host", "trial", "of its highest", "1", "2", "3 to 4", "more", "mean", "reads an echo", "epoll_wait an echo", "the counter, %", "runs that held"], lines)
+    if apart:
+        print("## Runs that counted and did not hold their rate\n")
+        print("Not in the table above: under 99% of the offered rate, a p99 over 1 ms, an echo lost, or the generator late.\n")
+        table(["host", "trial", "of its highest", "repetition", "achieved / offered", "p99 us", "lost", "generator on time"], apart)
 
+
+def rules(hosts, shares):
     print("## The rules of docs/floor-profile.md\n")
     null = at_least(ratio(hosts, "null-et", "rt2-base"), 1.2)
     print(f"- null-et at 1.2 times rt2-base or more, on both hosts: {null}")
-    top = []
-    for s in shares:
-        rates = [r for r, t in s if t == "rt2-park"]
-        top.append(s[max(rates), "rt2-park"] if rates else [])
-    if any(len(v) < 3 or not all(ok for *_, ok in v) for v in top):
-        out = "NO RESULT"
-    elif all(a > 25 for v in top for a, *_ in v):
+    park = ratio(hosts, "null-et", "rt2-park")
+    print("  null-et over rt2-park, which sleeps as null-et does: " + (" and ".join(("at least " if bound else "") + f"{x:.2f}" for x, bound in park) if park else NONE))
+    # With one rate there is no higher one: the profile at the fixed rate never stands in for it.
+    top = [s.get((max(rates), "rt2-park"), []) if len(rates) > 1 else [] for rates, s in shares]
+    if any(len(v) < REPS or not all(x["valid"] for x in v) for v in top):
+        out = NONE
+    elif all(x["lower"] > 25 for v in top for x in v):
         out = "yes"
-    elif all(b <= 25 for v in top for _, b, _ in v):
+    elif all(x["unknown"] <= 25 for v in top for x in v):
         out = "no"
     else:
         out = "open"
     print(f"- rt2-park over 25% outside the kernel at the higher rate, in every repetition on both hosts: {out}")
     said = (null, out)
-    end = "refuted" if "yes" in said else "stands" if said == ("no", "no") else "NO RESULT" if "NO RESULT" in said else "open"
+    end = "refuted" if "yes" in said else "stands" if said == ("no", "no") else NONE if NONE in said else "open"
     print(f"- so \"the kernel, and not rt2, limits the echo rate\": {end}")
     print(f"- null-batch at 1.5 times null-et or more, on both hosts (joined writes are worth building): {at_least(ratio(hosts, 'null-batch', 'null-et'), 1.5)}")
 
 
+def report(dirs):
+    """Prints everything there is and returns what could not be read."""
+    errors, hosts, failed = [], [], []
+    for i, d in enumerate(dirs):
+        paths = sorted(glob.glob(os.path.join(d, "host-*.jsonl")))
+        path = paths[0] if paths else os.path.join(d, "host-*.jsonl")
+        try:
+            hosts.append(highest(path))
+        except BROKEN as e:
+            hosts.append({})
+            errors.append(f"{path}: {type(e).__name__}: {e}")
+        status = pathlib.Path(d, "floor", "status.txt")
+        if status.exists():
+            failed += [f"- host {i}: {l}" for l in status.read_text().splitlines()]
+    shares, found = [profiles(d, errors) for d in dirs], [counts(d, errors) for d in dirs]
+    listed = [l.split("|")[0] for l in TRIALS.read_text().splitlines() if l and not l.startswith("#")]
+    seen = {t for h in hosts for t in h} | {t for _, s in shares for _, t in s} | {t for c in found for t, _ in c}
+    trials = listed + sorted(seen - set(listed))
+    highest_table(hosts, trials)
+    profile_table(shares, trials)
+    count_table(found, trials)
+    if failed:
+        print("## What failed on a host\n\n" + "\n".join(failed) + "\n")
+    rules(hosts, shares)
+    return errors
+
+
 def main(a):
-    try:
-        if len(a) == 2 and a[0] == "medians":
+    if len(a) == 2 and a[0] == "medians":
+        try:
             for t, (m, *_) in highest(a[1]).items():
-                print(t, int(m))
-        elif len(a) == 3 and a[0] == "report":
-            report(a[1:])
-        else:
-            sys.exit(__doc__)
-    except (OSError, ValueError, KeyError, IndexError) as e:
-        sys.exit(f"error: {type(e).__name__}: {e}")
+                if int(m):
+                    print(t, int(m))
+        except BROKEN as e:
+            sys.exit(f"error: {a[1]}: {type(e).__name__}: {e}")
+    elif len(a) == 3 and a[0] == "report":
+        errors = report(a[1:])
+        if errors:
+            sys.exit("\n".join(f"error: {e}" for e in errors))
+    else:
+        sys.exit(__doc__)
 
 
 if __name__ == "__main__":
