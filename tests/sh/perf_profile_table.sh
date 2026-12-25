@@ -67,6 +67,14 @@ s = json.load(open(sys.argv[1]))["real"]
 assert sum(s["rows"].values()) == s["busy"] == 5 and s["idle"] == 1 and s["valid"] is True and s["rows"]["other processes"] == 2, s
 assert (s["sample_ms"], s["server_cpu_ms"], s["offered"], s["achieved"], s["p99"], s["lost"]) == (1, 16, 1000, 1000, 25000, 0), s' "$t/shares.json" || fail "--json does not hold the same counts"
 
+# Without a run that counted there is no table of calls, and the other figures are the same.
+mkdir "$t/alone"; cp $f/sample.json $f/sample.perf "$t/alone/"
+python3 scripts/perf_table.py --hz 1000 --no-calls "$t/alone" sample > "$t/out" || fail "the table maker fails without a run that counted"
+has '| sample | 16 | 16 | 0 | 4 | 25.0 | 25.0 | 43.8 |'
+has '| sample | 1,000 | 1,000 | 0 | 25 | 16 of 20 | yes |'
+if grep -q 'counted\|epoll_wait' "$t/out"; then fail "a table of calls without a run that counted"; fi
+if python3 scripts/perf_table.py --hz 1000 "$t/alone" sample > /dev/null 2>&1; then fail "a missing count is accepted without --no-calls"; fi
+
 # A software interrupt that hits another program is still the network's work. No recording above has one.
 python3 -B -c 'import sys
 sys.path.insert(0, "scripts")
@@ -121,6 +129,8 @@ refused 'RATE is not set' RATE= "$t/new"
 refused 'not a number above 0: 0' RATE=0 "$t/new"
 refused 'not a number above 0: x' SECS=x "$t/new"
 refused 'no program' BIN=/nonexistent "$t/new"
+refused 'no program' COUNT_BIN=/nonexistent "$t/new"
+refused 'not a number above 0: soon' STOP_AT=soon "$t/new"
 refused "holds the server's CPU 3" GEN_CPUS=1,3 "$t/new"
 refused 'no trial nope' - "$t/new" nope
 refused 'is not empty' - "$t/c"
