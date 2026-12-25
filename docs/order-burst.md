@@ -51,6 +51,12 @@ These limits were written down before the first run on a measured host.
 - **GO ON:** `rt2-base` is `delay` on every host for at least one number of feeds.
 - **OPEN:** anything else.
 
+### Why the limit for `plain` is 1.5 too
+
+Every trial is called `delay` above 1.5, and that word should mean that other feeds held the order up. `plain` cannot hold it up for long: it asks the marked feed before every message of another one, so an order waits for one foreign message at most. What `plain` still loses in a flood is what the flood costs any program, for example reads that find their data in no cache. As long as that stays at or below 1.5, a ratio above 1.5 needs another cause. If `plain` itself were above it, a `delay` of a runtime could be that cost alone. So the two limits are one number, and `plain` cannot get a wider one of its own.
+
+This was settled before any run on a measured host, and after trials on shared machines in which `plain` came close: with 64 feeds its ratio was 1.49 on one machine and 1.26 on another (5 runs each), with 8 feeds 1.03 and 1.05. The limit stayed as it was. A measured run in which the interval of `plain` reaches above 1.5 in any flood therefore says NONE.
+
 ## What each runtime was given
 
 Each runtime runs once as a plain program, and once more with each tool it ships for work that must not wait.
@@ -68,7 +74,7 @@ Each runtime runs once as a plain program, and once more with each tool it ships
 
 Asking the marked feed first helps less than it sounds. Where a runtime has no share of calls (smol, monoio), one poll of the other feeds goes on until they have nothing left, and only then is the marked one asked again.
 
-`tokio-base` is tokio as it comes, with a thread per CPU. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2` also reads all that waits on a socket with one call, the others one message per call; `rt2-noahead` is without that. `rt2-aa` is `rt2-base` again and shows the noise.
+`tokio-base` is tokio as it comes, with a thread per CPU. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2` also reads all that waits on a socket with one call, the others one message per call; `rt2-noahead` is without that, and `tokio-buffered` is tokio with it: each feed is read through tokio's `BufReader` of 32 KiB, as much as `rt2` reads ahead. `rt2-aa` is `rt2-base` again and shows the noise.
 
 ## Running it
 
