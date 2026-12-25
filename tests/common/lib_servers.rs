@@ -189,7 +189,7 @@ pub struct Server<T> {
 }
 
 impl<T: Send + 'static> Server<T> {
-    fn start(over_tls: bool, serve: impl FnOnce(Conn) -> T + Send + 'static) -> Self {
+    pub fn start(over_tls: bool, serve: impl FnOnce(Conn) -> T + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let thread = std::thread::spawn(move || {
