@@ -21,7 +21,7 @@ c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under
 d       |test|rt2     |channel, select, timeout and shutdown
 d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders, and host lookup in one
 e       |test|rt2-dns |host lookup on other threads
-f       |test|rt2-net |the example feeds on recorded data
+f       |test|rt2-full|the example feed: a recording of the exchange, and servers that fail
 g       |test|rt2     |tick to order
 h       |test|rt2     |rt2 in the throughput harness
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
@@ -79,9 +79,7 @@ d-miri  need  tests/rt2_program.rs
 d-miri  need  tests/rt2_dns.rs
 e       need  src/rt2/dns.rs
 e       need  tests/rt2_dns.rs
-f       later src/rt2/feeds/mod.rs      PR-163
-f       later src/rt2/feeds/kraken.rs   PR-163
-f       later tests/rt2_feeds.rs        PR-163
+f       need  tests/rt2_feeds.rs
 g       need  src/t2o.rs
 g       need  tests/t2o_cli.rs
 h       need  src/tput/echo_std.rs
@@ -100,7 +98,7 @@ i       need  tests/rt2_channels.rs
 i       need  tests/rt2_deadline.rs
 i       need  docs/rt2-guide.md
 live    need  tests/rt2_live.rs
-live    later tests/rt2_feeds_live.rs   PR-163
+live    need  tests/rt2_feeds_live.rs
 lint    need  feature:rt2
 lint    need  feature:mini-knob
 lint    need  feature:mimalloc
@@ -269,7 +267,7 @@ piece_live() {
     if present "tests/$target.rs"; then
       tests 1 cargo test --release --locked --features "$feature" --test "$target" -- --ignored --test-threads 1
     fi
-  done <<<$'rt2_live rt2-hyper\nrt2_feeds_live rt2-net'
+  done <<<$'rt2_live rt2-hyper\nrt2_feeds_live rt2-full'
 }
 
 piece_lint() {
