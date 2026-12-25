@@ -736,7 +736,8 @@ fn of_two_accepts_that_move_to_another_task_the_first_is_refused() {
     });
 }
 
-/// A task that panicked keeps its future, and an `accept` in it keeps the listener, until its handle is dropped.
+/// A task that panicked keeps its future until its handle is dropped, and an `accept` in that future keeps the listener.
+/// The future here is the `Join` itself: an `async` block around it would drop it in the unwind.
 #[test]
 fn an_accept_in_a_task_that_panicked_ends_with_its_handle() {
     for (name, cfg) in modes() {
@@ -748,7 +749,8 @@ fn an_accept_in_a_task_that_panicked_ends_with_its_handle() {
             let mut handle = None;
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rt.block_on(async {
-                    handle = Some(rt2::spawn(async move { rt2::join(l.accept(), async { panic!("planted") }).await.0.map(drop) }));
+                    let accept = async move { l.accept().await.map(drop) };
+                    handle = Some(rt2::spawn(rt2::join(accept, async { panic!("planted") })));
                     rt2::sleep(Duration::from_secs(5)).await;
                 });
             }));

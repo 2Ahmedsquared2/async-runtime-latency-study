@@ -103,7 +103,7 @@ One task at a time may wait in `accept` on a listener. For a second task the cal
 
 A refused call counts towards the 128 below, so a task that tries again at once does not stop the others. It does keep the core busy until the listener is free; one task that accepts and hands the streams on is the better shape.
 
-A call holds the listener until it is done or dropped, also when nobody polls it any more. That is so for a call that was leaked with `mem::forget`, for good, and for one in a task that panicked: that task keeps its future until its handle is dropped, and until then `accept` is an error for everyone else.
+A call holds the listener until it is done or dropped, also when nobody polls it any more. A call that was leaked with `mem::forget` holds it for good. A task that panicked keeps its future until its handle is dropped, so with `spawn(join(accept, other))` and a panic in `other` the listener is taken until then. An `async` block drops what is in it when it panics, and with that the call.
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
