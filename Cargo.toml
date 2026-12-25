@@ -47,6 +47,8 @@ hyper = { version = "1.5", default-features = false, features = ["client", "http
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 webpki-roots = "1"
+# Socket options through the descriptor of a stream, as docs/rt2-guide.md shows.
+socket2 = { version = "0.6", features = ["all"] }
 
 # rt2 with ordinary libraries on public market data. No key, no account, no order.
 [[example]]
