@@ -273,6 +273,26 @@ fn a_timeout_ends_a_loop_that_retries_a_refused_lookup_at_once() {
     });
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no timerfd for the modes that park")]
+fn one_poll_completes_128_refused_lookups() {
+    in_every_socket_mode(|| async {
+        let (r, _release) = at_the_limit();
+        // The poll after this one starts with a whole share.
+        rt2::yield_now().await;
+        let refused = std::future::poll_fn(|cx| {
+            let mut n = 0;
+            while let Poll::Ready(found) = pin!(r.resolve("slow", 7)).poll(cx) {
+                assert_eq!(found.unwrap_err().kind(), ErrorKind::ResourceBusy);
+                n += 1;
+                assert!(n < 1_000, "no lookup waits");
+            }
+            Poll::Ready(n)
+        });
+        assert_eq!(refused.await, 128);
+    });
+}
+
 /// Nothing gives a new share of calls there, so the error must not wait for one.
 #[test]
 fn outside_a_runtime_a_refused_lookup_says_so_every_time() {
