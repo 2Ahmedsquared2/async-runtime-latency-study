@@ -59,9 +59,12 @@ The first compares all trials on one build. The second compares two builds of `r
 
 `--runs` and `--hosts` are the numbers that were planned, whatever came back: the runs of each trial, layout and load on one host, and the hosts. Both are required.
 
-The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, a status file with a line for each that did not, and beside them the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. `rt2` that parks is the trial `rt2-idle=park` there. The scorer takes the commit, the hash of the binary and the seed from the index. For two builds, set `BINARIES` for the sweep. Without it the index holds the commit of the checkout that the sweep runs in, which is the same for both, and the scorer refuses that.
+The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, a status file with a line for each that did not, and beside them the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. The trials have the names of the runtimes there, and `rt2` that parks is `rt2-idle=park`. One folder holds one sweep, with one label. The scorer takes the commit, the hash of the binary and the seed from the index. For two builds, set `BINARIES` for the sweep. Without it the index holds the commit of the checkout that the sweep runs in, which is the same for both, and the scorer refuses that.
 
-**Still open:** how two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. That comes with the launcher, before two builds are compared.
+**Still open**, both needed before two builds are compared:
+
+- How two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. That comes with the launcher.
+- `rt2` against itself. The scorer refuses one commit or one binary on both sides, so there is no way yet to see how far two sets of runs of the same build lie apart. The 1.1x and the 5% below stand against that distance.
 
 `python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
 
@@ -77,9 +80,13 @@ A review then found three places where the rules said more than the runs would s
 
 Hosts that measured for different times also give no result now.
 
+A second review found that a crash or a hang of the candidate could still pass. This rule was changed before any run was scored as well:
+
+- A lost run of `rt2` in the candidate prevents KEPT in every cell, whatever ended it. Before, only a fault that the program itself had found did so elsewhere than in the deciding layouts. A crash leaves no record, and a waker that outlives its runtime is most likely to go wrong in just that way.
+
 - **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. That is 160 x 20 x 3.5 s, at least 3 h 7 min on each host, and the start of each run comes on top. Two builds of `rt2` take turns on the same host.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
-- **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost.
+- **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost. Every trial counts as planned in all 20 cells, in each build. So a cell or a trial of which nothing came back is printed as lost too, also when no file names it.
 - **A repeat is scored alone.** It has a seed and a folder of its own and is never pooled with the first runs.
 
 ### Is there anything to gain?
@@ -99,11 +106,11 @@ The same comparison is made again on the padded build before the lifetime change
 The base over the candidate, for `rt2` that never parks.
 
 - **Padding** is decided by `ring4` and `pairs2`, the **lifetime** change by `fanin`, where several cores wake one.
-- **KEPT:** one deciding cell, the same on all hosts, is 1.1x faster or more with its whole interval above 1.0. No cell of `ring4`, `pairs2` and `fanin` is worse. And the program found no fault in `rt2` of the candidate, parked or not, in any cell that was run, `pair1` and `pair1-busy` too.
+- **KEPT:** one deciding cell, the same on all hosts, is 1.1x faster or more with its whole interval above 1.0. No cell of `ring4`, `pairs2` and `fanin` is worse. And no run of `rt2` in the candidate, parked or not, is lost in any of the 20 cells, `pair1` and `pair1-busy` too. So the candidate has to be run with `idle=park` as well.
 - **NOT KEPT:** the whole interval is under 1.1x in every deciding cell.
 - **OPEN:** anything else. The rules then do not decide.
 
-A run that left no record in a cell that does not decide is printed and blocks nothing: nobody knows what ended it.
+So a lost run of the candidate's `rt2` in a cell that no ratio uses makes KEPT into OPEN, and the answer names the cell. NOT KEPT stays, with the cell named. Lost runs of the base, the control and the other runtimes in such cells are printed and block nothing.
 
 The p99 of the two builds is printed as a note with no verdict. A change that keeps the p50 and makes the tail longer can be KEPT, so read it.
 
@@ -142,8 +149,9 @@ Input is refused, with no table and no decision, when
 - one build has runs of more than one commit, or of a commit that is not known,
 - base and candidate have the same commit or the same binary, because then nothing was compared,
 - one folder has runs of more than one binary (two hosts may each have built their own),
-- one folder has more than one seed, because then a repeat may be mixed with the first runs,
+- one folder has more than one seed, label or `index.csv`, because then a repeat may be mixed with the first runs,
 - a run has a number above `--runs`, or failed by the status file and ended well by the index: a repeat in the place of a lost run would hide the loss,
+- a record lies in the folder of another trial or workload, or the index or the status file names one that is not in this test,
 - a folder has no record at all, no index or no status file, or a `.json` file that is no record.
 
 ## What it cannot show

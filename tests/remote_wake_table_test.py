@@ -35,7 +35,7 @@ def record(trial, layout, load, hop, **more):
 def write(folder, trials, hop, change, reps, spread, where):
     """hop: {trial, (trial, layout) or (trial, layout, load): ns}. The runs lie evenly around it, so it is their median.
     A run that failed has a record, a line in the status file and no row in the index, as knob_sweep.sh leaves it. change may also give `text` for the whole
-    file, `commit`, `seed` and `sha` for the row of the run, and row=False for no row."""
+    file, `commit`, `seed` and `sha` for the row of the run, and row=False for no row. False leaves only the line in the status file, and "nothing" not even that."""
     rows, failed = [], []
     for t in trials:
         for layout in LAYOUTS:
@@ -43,6 +43,8 @@ def write(folder, trials, hop, change, reps, spread, where):
                 ns = next(d[k] for d in (hop, HOP) for k in ((t, layout, load), (t, layout), t) if k in d)
                 for r in range(1, reps + 1):
                     more = change(*where, t, layout, load, r) if change else {}
+                    if more == "nothing":
+                        continue
                     if more is False:
                         failed.append(f"FAILED {t.replace(' ', '-')}/{layout}-{load}/rep{r} (stopped after 63.5s)\n")
                         continue
@@ -75,11 +77,11 @@ def report(tmp_path, hop={}, change=None, hosts=("host-0", "host-1"), reps=5, on
     return table(*(tmp_path / h for h in hosts), runs=runs or reps, hosts=planned or len(hosts))
 
 
-def compare(tmp_path, what, candidate={}, change=None, hosts=("host-0", "host-1"), reps=5, spread=0.001, only=("floor", "rt2"), runs=None, planned=None):
+def compare(tmp_path, what, candidate={}, change=None, hosts=("host-0", "host-1"), reps=5, spread=0.001, runs=None, planned=None):
     """The base is as in HOP. change: called with (host, build, trial, layout, load, run)."""
     for h in hosts:
-        write(tmp_path / h / "base", only, {}, change, reps, spread, (h, "base"))
-        write(tmp_path / h / "candidate", ("rt2",), candidate.get(h, candidate), change, reps, spread, (h, "candidate"))
+        write(tmp_path / h / "base", ("floor", "rt2", PARK), {}, change, reps, spread, (h, "base"))
+        write(tmp_path / h / "candidate", ("rt2", PARK), candidate.get(h, candidate), change, reps, spread, (h, "candidate"))
     return table("--decide", what, *(tmp_path / h for h in hosts), runs=runs or reps, hosts=planned or len(hosts))
 
 
@@ -438,13 +440,100 @@ def test_short_runs_are_counted(tmp_path):
 
 
 def test_a_lost_run_that_no_decision_uses_stands_beside_its_figure(tmp_path):
-    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("candidate", "rt2", "pair1", "idle", 6): False, ("base", "floor", "fanin", "peak", 6): False}
+    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("base", PARK, "pair1", "idle", 6): False, ("base", "floor", "fanin", "peak", 6): False}
     r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: gone.get(c, {}), reps=6, spread=0)
     all_say(r, "KEPT")
     assert r.stdout.count(f'FAILED rt2 of base pair1-idle, 1 of 6 runs: "{LOST}"\n') == 2
-    assert r.stdout.count("FAILED rt2 of candidate pair1-idle, 1 of 6 runs: no record\n") == 2
+    assert r.stdout.count("FAILED rt2 idle=park of base pair1-idle, 1 of 6 runs: no record\n") == 2
     assert r.stdout.count("FAILED floor of base fanin-peak, 1 of 6 runs: no record\n") == 2
-    assert "| 140 / 280 (1 lost) |" in r.stdout and "| 1000.000 (1 lost) |" in r.stdout
+    assert "| 280 / 560 (1 lost) |" in r.stdout and "| 1000.000 (1 lost) |" in r.stdout
+
+
+@pytest.mark.parametrize("how", [False, "nothing"])
+def test_the_first_question_shows_a_cell_and_a_trial_without_any_record(tmp_path, how):
+    r = report(tmp_path, change=lambda h, t, a, b, n: how if t == "tokio" or (t, a, b) == (PARK, "ring4", "idle") else {}, spread=0)
+    text = all_say(r, "NO RESULT")
+    assert "tokio is missing in ring4-idle" in text and f"{PARK} is missing in ring4-idle: none of the 5 runs planned" in text
+    assert r.stdout.count(f"FAILED {PARK} ring4-idle, 5 of 5 runs: no record\n") == 2
+    assert r.stdout.count("FAILED tokio in every layout and load, 5 of 5 runs of each: no record\n") == 2
+    rows = r.stdout.splitlines()
+    assert sum(l.startswith(f"| {PARK} | 0, 5, 5, 5 of 5, 5, 5, 5 | - (5 lost) | 8700 / 17400 |") for l in rows) == 2
+    assert rows.count("| tokio | 0, 0, 0, 0 of 5, 5, 5, 5 | - (5 lost) | - (5 lost) | - (5 lost) | - (5 lost) | - (5 lost) |") == 5 * 2
+
+
+# What is lost, and what the page says of it for `--decide padding` with a candidate that is twice as fast. Written down before the first run of this test.
+#   In a cell that decides: NO RESULT, whoever lost it. Elsewhere: OPEN when it is rt2 of the candidate, parked or not, and KEPT otherwise.
+PLACES = {      # of a run and of a cell, and of a trial
+    ("candidate", "deciding"): (("candidate", "rt2", "fanin-burst"), ("candidate", "rt2"), "NO RESULT"),
+    ("candidate", "not deciding"): (("candidate", "rt2", "pair1-idle"), ("candidate", PARK), "OPEN"),
+    ("base", "deciding"): (("base", "rt2", "fanin-burst"), ("base", "rt2"), "NO RESULT"),
+    ("base", "not deciding"): (("base", "rt2", "pair1-idle"), ("base", PARK), "KEPT"),
+    ("control", "deciding"): (("base", "floor", "pairs2-peak"), ("base", "floor"), "NO RESULT"),
+    ("control", "not deciding"): (("base", "floor", "fanin-peak"), ("candidate", "floor"), "KEPT"),
+}
+
+
+@pytest.fixture(scope="module")
+def good_hosts(tmp_path_factory):
+    at = tmp_path_factory.mktemp("good")
+    for h in ("host-0", "host-1"):
+        for build, hop in (("base", {}), ("candidate", {"rt2": 140})):
+            write(at / h / build, ("floor", "rt2", PARK), hop, None, 5, 0.001, (h, build))
+    all_say(table("--decide", "padding", at / "host-0", at / "host-1"), "KEPT")
+    return at
+
+
+@pytest.mark.parametrize("place", PLACES, ids=" ".join)
+@pytest.mark.parametrize("how", ["no record", "fault", "FAILED line", "nothing"])
+@pytest.mark.parametrize("much", ["run", "cell", "trial"])
+def test_what_is_lost_and_what_is_said_of_it(good_hosts, tmp_path, much, how, place):
+    cell, whole, wanted = PLACES[place]
+    build, trial = (whole if much == "trial" else cell)[:2]
+    at = {f"{a}-{b}" for a in LAYOUTS for b in LOADS} if much == "trial" else {cell[2]}
+    # the files are links to the good ones, so each is replaced and never written to
+    shutil.copytree(good_hosts / "host-1", tmp_path / "host-1", copy_function=os.link)
+    folder, name = tmp_path / "host-1" / build, trial.replace(" ", "-")
+    gone = [(wl, n) for wl in sorted(at) for n in range(1, 2 if much == "run" else 6)]
+    for wl, n in gone:
+        f = folder / "aws" / name / wl / f"rep{n}.json"
+        text = f.read_text()
+        f.unlink()
+        if how == "fault":
+            f.write_text(json.dumps(json.loads(text) | {"failed": LOST}))
+    index, status = folder / "index.csv", folder / "status-aws.txt"
+    rows = index.read_text().splitlines(True)
+    index.unlink(), status.unlink()
+    index.write_text("".join(r for r in rows if how == "no record" or not any(r.startswith(f"aws,{name},{wl},{n},") for wl, n in gone)))
+    status.write_text("".join(f"FAILED {name}/{wl}/rep{n}\n" for wl, n in gone) if how in ("fault", "FAILED line") else "")
+
+    r = table("--decide", "padding", good_hosts / "host-0", tmp_path / "host-1")
+    got = said(r)
+    assert got["host-0"].startswith("KEPT") and got["host-1"].startswith(wanted), got["host-1"]
+    assert got["ALL"].startswith("KEPT" if wanted == "KEPT" else "NO RESULT")
+    n, wl = len(gone) // len(at), min(at)
+    if how != "fault" and much == "trial":
+        assert r.stdout.count(f"FAILED {trial} of {build} in every layout and load, 5 of 5 runs of each: no record\n") == 1
+    else:
+        why = json.dumps(LOST) if how == "fault" else "no record"
+        assert all(r.stdout.count(f"FAILED {trial} of {build} {x}, {n} of 5 runs: {why}\n") == 1 for x in at), r.stdout
+    if wanted == "OPEN":
+        assert (f"{trial} {wl}, {n} run" if how == "fault" else f"; lost in candidate: {trial} {wl}, {n} of 5 runs") in got["host-1"]
+        assert all(got["host-1"].count(f"{trial} {x}, ") == 1 for x in at)      # as a fault or as lost, not as both
+    if n == 5:
+        tables = r.stdout.split(f"host-1 {build}: commit")[1].split("host-1 candidate: commit")[0]
+        assert any(l.startswith(f"| {trial} | ") and "- (5 lost)" in l for l in tables.splitlines()), tables
+
+
+def test_a_trial_of_the_candidate_that_was_never_run_is_not_kept(tmp_path):
+    """rt2 that parks is in neither the records nor the status file, on both hosts."""
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, b, t, *_: "nothing" if (b, t) == ("candidate", PARK) else {})
+    assert f"; lost in candidate: {PARK} fanin-burst, 5 of 5 runs, " in all_say(r, "OPEN")
+
+
+def test_a_short_run_of_the_candidate_is_a_lost_one_in_every_cell(tmp_path):
+    few = lambda build: lambda h, *c: {"count": 9_999} if c == (build, PARK, "pair1", "idle", 2) else {}
+    assert f"; lost in candidate: {PARK} pair1-idle, 1 of 5 runs" in all_say(compare(tmp_path / "a", "padding", {"rt2": 140}, few("candidate")), "OPEN")
+    all_say(compare(tmp_path / "b", "padding", {"rt2": 140}, few("base")), "KEPT")
 
 
 # ---- what was planned ----
@@ -470,19 +559,53 @@ def test_a_run_number_above_the_plan_is_refused(tmp_path):
 
 
 def test_more_runs_than_planned_are_no_result(tmp_path):
-    """The same run numbers under a second label."""
-    def twice(folder):
-        shutil.copytree(folder / "aws", folder / "again")
-        for f in (folder / "again").rglob("*.json"):
-            f.write_text(json.dumps(json.loads(f.read_text()) | {"at": str(f)}))
-        rows = (folder / "index.csv").read_text().splitlines(True)
-        (folder / "index.csv").write_text("".join(rows + ["again" + r.removeprefix("aws") for r in rows[1:]]))
+    """Copies of the runs in another folder, which the index does not have."""
     report(tmp_path, NEAR)
-    twice(tmp_path / "host-0"), twice(tmp_path / "host-1")
+    for h in ("host-0", "host-1"):
+        shutil.copytree(tmp_path / h / "aws", tmp_path / h / "again")
+        for f in (tmp_path / h / "again").rglob("*.json"):
+            f.write_text(json.dumps(json.loads(f.read_text()) | {"at": str(f)}))
     assert "rt2 has 10 runs in ring4-idle, more than the 5 planned" in all_say(table(tmp_path / "host-0", tmp_path / "host-1"), "NO RESULT")
 
 
-@pytest.mark.parametrize("name", ["status-aws.txt", "status.txt"])
+@pytest.mark.parametrize("how, says", [("label", "more than one label: again, aws"), ("folder", "more than one index.csv"), ("trial", "is not a record of remote_wake"),
+                                       ("cell", "holds a run of rt2 in ring4-idle")])
+def test_a_lost_run_that_was_made_again_elsewhere_in_the_folder_is_refused(tmp_path, how, says):
+    """Run 1 of a cell that decides is lost, and another with the same seed stands beside it: under a second label, in a second sweep, as a trial of another name, or in the folder of another trial."""
+    lost = lambda h, *c: False if (h, *c) == ("host-1", "candidate", "rt2", "ring4", "idle", 1) else {}
+    assert said(compare(tmp_path, "padding", {"rt2": 140}, lost))["host-1"].startswith("NO RESULT")
+    folder, wl = tmp_path / "host-1/candidate", "ring4-idle/rep1.json"
+    head, row = (folder / "index.csv").read_text().splitlines(True)[0], f"rt2,ring4-idle,1,{COMMIT['candidate',]},{SEEDS['host-1']},{SHA['candidate',]}\n"
+    more, at = folder, {"label": "again/rt2", "folder": "second/aws/rt2", "trial": "aws/rt2-idle=never_park", "cell": "aws/tokio"}[how]
+    if how == "folder":
+        more = folder / "second"
+        more.mkdir()
+        (more / "index.csv").write_text(head + "aws," + row)
+        (more / "status-aws.txt").write_text("")
+    elif how == "label":
+        (folder / "status-again.txt").write_text("")
+        with open(folder / "index.csv", "a") as f:
+            f.write("again," + row)
+    (folder / at / "ring4-idle").mkdir(parents=True)
+    (folder / at / wl).write_text(json.dumps(record("rt2", "ring4", "idle", 140) | {"at": "again"}))
+    refused(table("--decide", "padding", tmp_path / "host-0", tmp_path / "host-1"), says)
+
+
+def test_a_line_for_a_run_that_nobody_planned_is_refused(tmp_path):
+    """Of the status file and of the index. Without a record it would be read and forgotten."""
+    compare(tmp_path, "padding", {"rt2": 140})
+    folder, hosts = tmp_path / "host-1/candidate", (tmp_path / "host-0", tmp_path / "host-1")
+    for run in ("rt2-parked/ring4-idle/rep1", "rt2/ring4-busy/rep1"):
+        (folder / "status-aws.txt").write_text(f"FAILED {run}\n")
+        refused(table("--decide", "padding", *hosts), f"{run} is not a run of remote_wake")
+    (folder / "status-aws.txt").write_text("")
+    good = (folder / "index.csv").read_text()
+    for run, says in (("rt2-parked,ring4-idle,1", "is not a run of remote_wake"), ("rt2,ring4-idle,x", "is not a run of remote_wake"), ("rt2,ring4-idle,6", "is a run above the 5 planned")):
+        (folder / "index.csv").write_text(good + f"aws,{run},{COMMIT['candidate',]},{SEEDS['host-1']},{SHA['candidate',]}\n")
+        refused(table("--decide", "padding", *hosts), says)
+
+
+@pytest.mark.parametrize("name", ["status-aws.txt", "status.txt", "status-again.txt"])
 def test_a_run_that_failed_and_was_repeated_in_its_place_is_refused(tmp_path, name):
     compare(tmp_path, "padding", {"rt2": 140})
     hosts, status = (tmp_path / "host-0", tmp_path / "host-1"), tmp_path / "host-1/candidate/status-aws.txt"
@@ -614,11 +737,25 @@ def test_a_fault_of_the_candidate_in_any_cell_prevents_kept(tmp_path, trial, lay
     assert got["host-1"].startswith("OPEN") and f"; fault of candidate: {trial} {layout}-peak, 1 run" in got["host-1"]
 
 
-def test_what_is_no_fault_of_the_candidate_does_not_block(tmp_path):
-    """A fault of the base or the control, and runs of the candidate that nobody can say anything of."""
-    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("base", "floor", "pair1", "idle", 6): {"failed": LOST}, ("candidate", "rt2", "pair1", "idle", 6): {"text": " ", "row": False},
-            ("candidate", "rt2", "pair1", "peak", 6): {"row": False}, ("candidate", "rt2", "pair1", "burst", 6): False}
-    assert "fault" not in all_say(compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: gone.get(c, {}), reps=6), "KEPT")
+def test_a_loss_of_the_base_or_the_control_elsewhere_does_not_block(tmp_path):
+    gone = {("base", "rt2", "pair1", "idle", 6): {"failed": LOST}, ("base", "floor", "pair1", "idle", 6): {"failed": LOST}, ("base", PARK, "ring4", "idle", 6): {"text": " ", "row": False},
+            ("base", "rt2", "pair1", "peak", 6): {"row": False}, ("base", "rt2", "pair1", "burst", 6): False}
+    text = all_say(compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: gone.get(c, {}), reps=6), "KEPT")
+    assert "fault" not in text and "lost" not in text
+
+
+@pytest.mark.parametrize("trial, layout", [("rt2", "pair1-busy"), ("rt2", "pair1"), (PARK, "ring4"), (PARK, "pair1")])
+@pytest.mark.parametrize("how", ["no record", "cut off", "did not end"])
+def test_a_run_of_the_candidate_that_nobody_can_say_anything_of_prevents_kept(tmp_path, trial, layout, how):
+    """A crash or a hang leaves no record, and what ended the run is not known."""
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: GONE[how][0] if c == ("candidate", trial, layout, "peak", 6) else {}, reps=6)
+    text = all_say(r, "OPEN")
+    assert text.endswith(f"; lost in candidate: {trial} {layout}-peak, 1 of 6 runs"), text
+
+
+def test_a_lost_run_of_the_candidate_leaves_not_kept_as_it_is(tmp_path):
+    r = compare(tmp_path, "padding", {}, lambda h, *c: False if c == ("candidate", "rt2", "pair1", "idle", 6) else {}, reps=6)
+    assert "; lost in candidate: rt2 pair1-idle, 1 of 6 runs" in all_say(r, "NOT KEPT")
 
 
 def test_a_fault_leaves_not_kept_as_it_is(tmp_path):

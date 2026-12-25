@@ -11,18 +11,20 @@ The figure of a run is its hop p50, or at peak its hops a second; the figure of 
 Stop 1. STOP: rt2 is within 1.1x of the floor in ring4, pairs2 and fanin at every load, and its pair 0 and 1 in pairs2 within 1.1x of the same pair in pair1-busy, each with
 its whole interval. Then no change to the wake can gain 1.1x. Otherwise GO ON.
 Two builds. Padding is decided by ring4 and pairs2, a lifetime change by fanin. KEPT: one deciding cell, the same on all hosts, is 1.1x faster or more with its whole interval
-above 1.0, no cell of the three layouts is worse, and the program found no fault in rt2 of the candidate, parked or not, in any cell that was run. NOT KEPT: the whole interval
-of every deciding cell is under 1.1x. Otherwise OPEN. A cell is worse when a hop costs 1.05x or more of the base and the whole interval of base over candidate is below 1.0.
+above 1.0, no cell of the three layouts is worse, and no run of rt2 of the candidate, parked or not, is lost in any of the 20 cells. NOT KEPT: the whole interval of every
+deciding cell is under 1.1x. Otherwise OPEN. A cell is worse when a hop costs 1.05x or more of the base and the whole interval of base over candidate is below 1.0.
 With such an interval and less than 1.05x it is printed as a cost and blocks nothing. The p99 of two builds and the cost of the clock are notes and decide nothing.
 NO RESULT, for lost data: in a cell that a ratio of the decision uses, any planned run failed, left no record or one that cannot be read, did not end well, or has under 10,000
 hops, or there are more runs than planned; or there is another number of hosts. For stop 1 those cells are rt2 and the floor in ring4, pairs2, fanin and pair1-busy. For two
-builds they are rt2 in ring4, pairs2 and fanin of both, and the floor in pairs2 and pair1-busy of the base. Lost runs of other cells stand beside their figure.
+builds they are rt2 in ring4, pairs2 and fanin of both, and the floor in pairs2 and pair1-busy of the base. Lost runs of other cells stand beside their figure, and those of
+rt2 of the candidate prevent KEPT. Every trial is taken as planned in all 20 cells, in each build, so that what is in no file at all is shown as lost too.
 NO RESULT, for the rest: a trial is missing or has under 5 runs in a cell, a run has under 10,000 hops (100 above its p99), the sender was over 10 us late (median of its p99),
 the runs of a host differ in their arguments or those of two hosts in their times, the floor's own pair 0 and 1 in pairs2 is not within 0.95 to 1.05 of pair1-busy, there is one
 host only, or the hosts disagree.
 Exit code: 0 with a decision, 1 without a result, 2 for input that is refused. Refused: a run with two of its threads on one core, or where that is not known; two hosts with one
-seed; one commit or one binary in both builds; more than one commit in a build; more than one seed or binary in a folder; a run number above N; and a run that the status file
-of knob_sweep.sh calls failed and the index calls good. A repeat has its own seed: it is scored alone, never with the first runs."""
+seed; one commit or one binary in both builds; more than one commit in a build; more than one index, label, seed or binary in a folder; a run number above N; a run that is not
+one of these trials and cells, or lies in the folder of another; and a run that the status file of knob_sweep.sh calls failed and the index calls good. A repeat has its own seed:
+it is scored alone, never with the first runs."""
 import argparse, collections, csv, json, math, os, random, re, statistics, sys
 
 from round2_verdict import LATE_NS, MIN_RUNS, NBOOT, SEED
@@ -31,6 +33,7 @@ RUNTIMES = ("floor", "tokio", "smol", "glommio", "monoio", "compio", "rt2")
 TRIALS = (*RUNTIMES, "rt2 idle=park")
 LAYOUTS, LOADS = ("ring4", "pairs2", "pair1", "pair1-busy", "fanin"), ("idle", "expected", "burst", "peak")
 CELLS = [(a, b) for a in LAYOUTS for b in LOADS]
+FOLDERS = {(t.replace(" ", "-"), f"{a}-{b}"): (t, a, b) for t in TRIALS for a, b in CELLS}      # where knob_sweep.sh puts the runs of a cell
 WIDE = ("ring4", "pairs2", "fanin")      # four runtimes with something to do
 DECIDES = {"padding": ("ring4", "pairs2"), "lifetime": ("fanin",)}
 LIMIT, WORSE, COUPLED, LEAST = 1.1, 1.05, (0.95, 1.05), 10_000
@@ -77,72 +80,71 @@ def record(text):
     return r
 
 
-def repeated(at, rows):
-    """A run that knob_sweep.sh wrote down as failed, and that ended well later under the same number, hides the loss. rows: the runs of the index.csv in this folder.
-    The numbers of all runs that failed."""
+def failed_runs(at):
+    """(trial, workload, number, file) of each run that a status file of knob_sweep.sh in this folder calls failed."""
     names = [n for n in sorted(os.listdir(at)) if re.fullmatch(r"status(-.+)?\.txt", n)] or refuse(f"error: no status file of knob_sweep.sh in {at}")
-    numbers = set()
-    for name in names:
-        path = os.path.join(at, name)
+    runs = []
+    for path in [os.path.join(at, n) for n in names]:
         try:
             with open(path) as f:
                 lines = [line for line in f.read().splitlines() if line.startswith("FAILED")]
         except (OSError, ValueError):
             lines = ["FAILED"]
         for line in lines:
-            if not (m := re.fullmatch(r"FAILED ([^/]+/[^/]+/rep([0-9]+))( \(.*\))?", line)):
-                refuse(f"error: {path} is not a status file of knob_sweep.sh")
-            if any("/".join(r[1:]) == m[1] and name in ("status.txt", f"status-{r[0]}.txt") for r in rows):
-                refuse(f"error: {path}: {m[1]} failed and is in index.csv too. A repeat is scored alone, in a folder of its own")
-            numbers.add((int(m[2]), f"{path}: rep{m[2]}"))
-    return numbers
+            m = re.fullmatch(r"FAILED ([^/]+)/([^/]+)/rep([0-9]+)( \(.*\))?", line) or refuse(f"error: {path} is not a status file of knob_sweep.sh")
+            runs.append((m[1], m[2], m[3], path))
+    return runs
 
 
 def index(folder, planned):
-    """The runs that ended well, by the path of their record, with the commits, the binary and the seed of all of them. From each index.csv that knob_sweep.sh wrote here."""
+    """The runs that ended well, by the path of their record, with the commits, the binary and the seed of all of them. From the index.csv that knob_sweep.sh wrote here."""
+    paths = sorted(os.path.join(d, "index.csv") for d, _, files in os.walk(folder) if "index.csv" in files) or refuse(f"error: no index.csv in {folder}")
+    alone = "A repeat is scored alone, in a folder of its own"
+    if len(paths) > 1:
+        refuse(f"error: {folder} has more than one index.csv: {', '.join(paths)}. {alone}")
+    path, at = paths[0], os.path.dirname(paths[0])
+    try:
+        with open(path, newline="") as f:
+            table = [[r[k] for k in ("label", "trial", "workload", "rep", "commit", "bin_sha256", "seed")] for r in csv.DictReader(f)]
+    except (OSError, ValueError, KeyError, csv.Error):
+        table = [[None]]
+    if any(None in row for row in table):
+        refuse(f"error: {path} is not an index of knob_sweep.sh")
+    if len(labels := sorted({row[0] for row in table})) > 1:
+        refuse(f"error: {folder} has more than one label: {', '.join(labels)}. {alone}")
+    failed = failed_runs(at)
+    for trial, workload, rep, where in failed + [(*row[1:4], path) for row in table]:
+        if (trial, workload) not in FOLDERS or not re.fullmatch("[1-9][0-9]*", rep):
+            refuse(f"error: {where}: {trial}/{workload}/rep{rep} is not a run of remote_wake")
+        if int(rep) > planned:
+            refuse(f"error: {where}: rep{rep} is a run above the {planned} planned")
+    good = {tuple(row[1:4]) for row in table}
+    for *run, where in failed:      # the loss would be hidden by the run that was made later
+        if tuple(run) in good:
+            refuse(f"error: {where}: {run[0]}/{run[1]}/rep{run[2]} failed and is in index.csv too. {alone}")
     rows, commits, binaries, seeds = set(), set(), set(), set()
-    paths = sorted(os.path.join(d, "index.csv") for d, _, files in os.walk(folder) if "index.csv" in files)
-    for path in paths or refuse(f"error: no index.csv in {folder}"):
-        try:
-            with open(path, newline="") as f:
-                table = [[r[k] for k in ("label", "trial", "workload", "rep", "commit", "bin_sha256", "seed")] for r in csv.DictReader(f)]
-        except (OSError, ValueError, KeyError, csv.Error):
-            table = [[None]]
-        for row in table:
-            if None in row:
-                refuse(f"error: {path} is not an index of knob_sweep.sh")
-        for n, at in sorted(repeated(os.path.dirname(path), [(*row[:3], f"rep{row[3]}") for row in table])):
-            if n > planned:
-                refuse(f"error: {at} is a run above the {planned} planned")
-        for row in table:
-            *run, rep, commit, binary, seed = row
-            run = os.path.join(os.path.dirname(path), *run, f"rep{rep}.json")
-            if run in rows:
-                refuse(f"error: {path}: {run} is there twice")
-            if not re.fullmatch("[0-9a-f]{40}", commit):
-                refuse(f"error: {path}: {commit!r} is not a commit")
-            if not re.fullmatch("[0-9a-f]{64}", binary):
-                refuse(f"error: {path}: {binary!r} is not a sha256")
-            if not re.fullmatch("[0-9]+", seed):
-                refuse(f"error: {path}: {seed!r} is not a seed")
-            rows.add(run), commits.add(commit), binaries.add(binary), seeds.add(seed)
+    for label, trial, workload, rep, commit, binary, seed in table:
+        run = os.path.join(at, label, trial, workload, f"rep{rep}.json")
+        if run in rows:
+            refuse(f"error: {path}: {run} is there twice")
+        if not re.fullmatch("[0-9a-f]{40}", commit):
+            refuse(f"error: {path}: {commit!r} is not a commit")
+        if not re.fullmatch("[0-9a-f]{64}", binary):
+            refuse(f"error: {path}: {binary!r} is not a sha256")
+        if not re.fullmatch("[0-9]+", seed):
+            refuse(f"error: {path}: {seed!r} is not a seed")
+        rows.add(run), commits.add(commit), binaries.add(binary), seeds.add(seed)
     if len(seeds) > 1:
-        refuse(f"error: {folder} has more than one seed: {', '.join(sorted(seeds))}. A repeat is scored alone, in a folder of its own")
+        refuse(f"error: {folder} has more than one seed: {', '.join(sorted(seeds))}. {alone}")
     if len(binaries) > 1:
         refuse(f"error: {folder} has runs of more than one binary: {', '.join(sorted(binaries))}")
     return rows, commits, binaries, seeds
 
 
-def lost_record(path):
-    """The cell of a record that cannot be read, by its folders, and what stands in for it."""
-    folders = tuple(os.path.abspath(path).split(os.sep)[-3:-1])
-    cell = {(t.replace(" ", "-"), f"{a}-{b}"): (t, a, b) for t in TRIALS for a, b in CELLS}.get(folders)
-    return cell or refuse(f"error: {path} is not a record of remote_wake"), {"why": UNREAD}
-
-
 def read(folder, seen, planned):
-    """{(trial, layout, load): [record]} of one folder, its commits, its binary and its seed. seen: {record: path} of all records so far that did not fail."""
-    cells = collections.defaultdict(list)
+    """{(trial, layout, load): [record]} of one folder, its commits, its binary and its seed. seen: {record: path} of all records so far that did not fail.
+    Every trial has all its cells here, also those of which nothing came back."""
+    cells = {cell: [] for cell in FOLDERS.values()}
     paths = sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json"))
     for path in paths:
         if not (m := re.fullmatch(r"rep([1-9][0-9]*)\.json", os.path.basename(path))):
@@ -151,15 +153,17 @@ def read(folder, seen, planned):
             refuse(f"error: {path} is a run above the {planned} planned")
     ended, *made = index(folder, planned) if paths else refuse(f"error: no record in {folder}")
     for path in paths:
+        cell = FOLDERS.get(tuple(os.path.abspath(path).split(os.sep)[-3:-1])) or refuse(f"error: {path} is not a record of remote_wake")
         try:
             with open(path) as f:
                 text = f.read()
             r = record(text)
             same = json.dumps(r, sort_keys=True)      # whatever the order and the white space of the file
         except NO_RECORD:
-            cell, r = lost_record(path)
-            cells[cell].append(r)
+            cells[cell].append({"why": UNREAD})
             continue
+        if (r["trial"], r["layout"], r["load"]) != cell:
+            refuse(f"error: {path} holds a run of {r['trial']} in {r['layout']}-{r['load']}")
         if r["shared_core"] is not False or not r["cpus"]:
             refuse(f"error: {path}: shared_core is {json.dumps(r['shared_core'])}: each runtime and the sender need a core of their own")
         if r["failed"] is None:
@@ -168,7 +172,7 @@ def read(folder, seen, planned):
             seen[same] = path
             if path not in ended:
                 r["why"] = NOT_ENDED
-        cells[r["trial"], r["layout"], r["load"]].append(r)
+        cells[cell].append(r)
     return cells, *made
 
 
@@ -309,10 +313,14 @@ def two_builds(host, base, candidate, what, planned):
     sure, slower = {c for c in deciding if gains[c][0] >= LIMIT and gains[c][1] > 1}, [c for c in gains if gains[c][2] < 1]
     worse = [c for c in slower if gains[c][0] * WORSE <= 1]
     cost = [c for c in slower if c not in worse]
-    fault = [f"{t} {a}-{b}, {n} run{'s' * (n > 1)}" for (t, a, b), runs in sorted(candidate.items()) if t.startswith("rt2") and (n := faults(runs))]
+    own = [(f"{t} {a}-{b}", runs) for (t, a, b), runs in sorted(candidate.items()) if t.startswith("rt2")]
+    fault = [f"{at}, {n} run{'s' * (n > 1)}" for at, runs in own if (n := faults(runs))]
+    # A crash or a hang leaves no record. Nobody knows what ended such a run, and so nobody knows that it was not the change.
+    unknown = lambda runs: sum(fate(runs, planned).values()) - faults(runs) + sum(r["count"] < LEAST for r in good(runs))
+    gone = [f"{at}, {n} of {max(planned, len(runs))} runs" for at, runs in own if (n := unknown(runs))]
     say = f"base over candidate: {show(deciding)}" + (f"; worse: {show(worse)}" if worse else "") + (f"; cost: {show(cost)}" if cost else "")
-    say += f"; fault of candidate: {', '.join(fault)}" if fault else ""
-    return ("NOT KEPT: " if not may_reach else "KEPT: " if sure and not worse and not fault else "OPEN: ") + say, sure
+    say += (f"; fault of candidate: {', '.join(fault)}" if fault else "") + (f"; lost in candidate: {', '.join(gone)}" if gone else "")
+    return ("NOT KEPT: " if not may_reach else "KEPT: " if sure and not worse and not fault and not gone else "OPEN: ") + say, sure
 
 
 def notes(host, names, builds):
@@ -328,25 +336,24 @@ def notes(host, names, builds):
 def tables(host, cells, planned):
     """All trials, side by side, each figure with the runs that it does not have. Nothing here decides."""
     def beyond(t, load, *layouts):
-        n = sum(sum(fate(cells[t, layout, load], planned).values()) for layout in layouts if (t, layout, load) in cells)
+        n = sum(sum(fate(cells[t, layout, load], planned).values()) for layout in layouts)
         return f" ({n} lost)" if n else ""
     def cell(t, layout, load, keys, form=lambda x: f"{x:.0f}"):
         runs = good(cells.get((t, layout, load), []))
         return (" / ".join(form(median(r[k] for r in runs)) for k in keys) if runs else "-") + beyond(t, load, layout)
-    trials = [t for t in TRIALS if any(c[0] == t for c in cells)]
     for layout in LAYOUTS:
         print(f"## {host}, {layout}: hop p50 / p99, ns\n\n| trial | runs that count, of those planned | {' | '.join(LOADS)} | million hops a second at peak |\n" + "|---" * 7 + "|")
-        for t in trials:
+        for t in TRIALS:
             runs = [cells.get((t, layout, load), []) for load in LOADS]
             count = f"{', '.join(str(len(good(x))) for x in runs)} of {', '.join([str(planned)] * len(LOADS))}"
             peak = cell(t, layout, "peak", ["hops_per_s"], lambda x: f"{x / 1e6:.3f}")
             print(f"| {t} | {count} | {' | '.join(cell(t, layout, load, ('p50', 'p99')) for load in LOADS)} | {peak} |")
         print(f"\n## {host}, {layout}: the wake call, mean / p50 / p99, ns\n\n| trial | {' | '.join(LOADS)} |\n" + "|---" * 5 + "|")
-        for t in trials:
+        for t in TRIALS:
             print(f"| {t} | {' | '.join(cell(t, layout, load, ('wake_mean_ns', 'wake_p50_ns', 'wake_p99_ns')) for load in LOADS)} |")
         print()
     print(f"## {host}: the pair 0 and 1, by what the other two cores do ({', '.join(LOADS)})\n\n| trial | pairs2 over pair1-busy | pair1-busy over pair1 |\n|---|---|---|")
-    for t in trials:
+    for t in TRIALS:
         both = [", ".join((f"{over(a, b):.2f}" if a and b else "-") + beyond(t, load, *x) for load in LOADS for a, b in [beside(cells, t, *x, load)])
                 for x in (("pairs2", "pair1-busy"), ("pair1-busy", "pair1"))]
         print(f"| {t} | {' | '.join(both)} |")
@@ -354,7 +361,10 @@ def tables(host, cells, planned):
 
 
 def failures(cells, planned, of=""):
-    for (t, layout, load), runs in sorted(cells.items()):
+    empty = [t for t in TRIALS if not any(cells[t, *c] for c in CELLS)]
+    for t in empty:
+        print(f"FAILED {t}{of} in every layout and load, {planned} of {planned} runs of each: no record")
+    for (t, layout, load), runs in sorted((cell, runs) for cell, runs in cells.items() if cell[0] not in empty):
         for why, n in sorted(fate(runs, planned).items(), key=lambda x: x[0] or ""):
             print(f"FAILED {t}{of} {layout}-{load}, {n} of {max(planned, len(runs))} runs: {why or 'no record'}")
 
