@@ -21,7 +21,8 @@ use feeds::feed::{self, Event, Limits, Setup, Target};
 use feeds::kraken::{utc_ns, Crc32, Error, Gap, Kraken};
 use serde_json::{json, Value};
 use servers::{
-    client_frame, client_tls, frame, frame_head, modes, with_timeout, ws_handshake, Conn, CLOSE, PONG, TEXT,
+    client_frame, client_tls, frame, frame_head, modes, small_buffers, with_timeout, ws_handshake, Conn, CLOSE, PING,
+    PONG, TEXT,
 };
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -491,7 +492,10 @@ const GOOD: [&str; 2] = ["connected", "book BTC/USD 100.5 x 1 / 101.5 x 2"];
 
 /// Takes one connection for each script, one after the other. Later ones are refused, which the log would show.
 fn server(scripts: Vec<Script>) -> (u16, JoinHandle<Vec<Session>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    server_on(TcpListener::bind("127.0.0.1:0").unwrap(), scripts)
+}
+
+fn server_on(listener: TcpListener, scripts: Vec<Script>) -> (u16, JoinHandle<Vec<Session>>) {
     let port = listener.local_addr().unwrap().port();
     let serve = move |script: Script| {
         let s = listener.accept().unwrap().0;
@@ -745,6 +749,41 @@ fn a_message_or_a_frame_over_its_limit_ends_the_connection_and_one_at_the_limit_
     }
     for at in [0, 3, 6] {
         assert_log(&log[at..at + 2], &GOOD);
+    }
+}
+
+/// The server never reads. The answers to its pings fill everything between the two and then the client's write buffer,
+/// which is no error yet: the library keeps the newest answer only. The gap after them makes the client send. With a
+/// small buffer there is no room for that, with a large one it waits until the limit for a send.
+#[test]
+fn a_server_that_does_not_read_is_left_when_the_buffer_is_full_or_the_send_takes_too_long() {
+    let small = (64 << 10, "disconnected: Write buffer is full");
+    let large = (64 << 20, "disconnected: the server did not read for 1s");
+    for (write_buffer, why) in [small, large] {
+        let deaf = script(|s| {
+            s.subscribed();
+            let pings = frame(true, PING, &[b'p'; 125]).repeat(1_000);
+            for _ in 0..60 {
+                assert!(s.send(&pings));
+            }
+            // Their answers are so short that not even a small message fits behind them.
+            assert!(s.send(&frame(true, PING, &[]).repeat(100)));
+            assert!(s.text(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)));
+            while s.text(HEARTBEAT) {
+                sleep(ms(20));
+            }
+        });
+        let limits = Limits { write_buffer, book_silence: ms(20_000), ..LIMITS };
+        let log = with_timeout(30, move || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            small_buffers(&listener);
+            let (port, thread) = server_on(listener, vec![deaf, good()]);
+            let park = Config { idle: Idle::Park, ..Config::default() };
+            let log = feed_log(port, park, limits, &Shutdown::new(), 5);
+            thread.join().expect("the server saw something wrong");
+            log
+        });
+        assert_log(&log, &["connected", "gap BTC/USD: checksum*", why, GOOD[0], GOOD[1]]);
     }
 }
 
