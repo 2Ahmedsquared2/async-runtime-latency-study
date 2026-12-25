@@ -143,6 +143,8 @@ t "main: three pairs, and the twin apart from them" eval '[ "$(pairs configs/rt2
 t "throughput main: four trials" eval 'printf "%s\n" "before-spin|$P|$D" "after-spin|$N|$D" "before-park|$P|$K" "after-park|$N|$K" | diff - <(lines configs/throughput/main.trials) >&2'
 sed 's/release-after/release-before/' configs/rt2/main.trials > "$Q/main.trials"; cp configs/rt2/main-aa.trials "$Q/"
 t "check: the old binary under the name of the new one is refused" eval '! python3 scripts/rt2_trials.py check main "$Q/main.trials" 2>/dev/null'
+t "main: the build script has the two commits that A24 registers, and no others" eval '[ "$(sed -n "/^## Amendment A24:/,/^## How/p" docs/round3-registration.md | sed -nE "s/^[|] .(before|after). [|] .([0-9a-f]+). [|].*/\1=\2/p" | sort)" = "$(grep -E "^(before|after)=" scripts/before_after_build.sh | sort)" ]'
+t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .6.25 and .3.75, .*estimates of the measuring time are .4.30 and .2.73, .7.03 together"'
 
 # ---- the host, and the state of a run ----
 for s in latency t2o main; do
@@ -230,6 +232,10 @@ t "launch throughput main: two hosts, each with the stage, its own seed and the 
   (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/141/$i/$((i+1))//" ] || exit 1; done)'
 main1 RUNS=10; t "launch main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 12)"
 main2 RUNS=10; t "launch throughput main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
+main1 MAX_RUN_MIN=240; t "launch main: a deadline before the end of the measuring starts no host" no_host "14448 s of measuring does not fit the on-box deadline of 240 min"
+main2 MAX_RUN_MIN=114; t "launch throughput main: a deadline before the end of the measuring starts no host" no_host "6880 s of measuring does not fit the on-box deadline of 114 min"
+main1 MAX_RUN_MIN=316; t "launch main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 316"
+main2 MAX_RUN_MIN=142; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 142"
 sed -i.bak 's/^## Amendment A24:/## A24:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A24"
 t "launch main: refused while the page has no A24" both_no "Amendment A24"
 cp docs/round3-registration.md "$R/docs/"; save "A24"

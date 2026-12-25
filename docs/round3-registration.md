@@ -1207,6 +1207,69 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
    A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these. (Added on 2026-12-24, before any run: with `rt2`'s share of 128 calls a poll, one `spawn` sample in 129 goes through the run queue and not through the fast path. That is under 1% of the samples, so a p99 hardly shows it and a p99.9 does.)
 
+## Amendment A24: two versions of rt2 on the same host (2026-12-25, written before any run of it)
+The author has not reviewed this amendment yet.
+
+**Why.** After the runs of A22 `rt2` got fixes for hangs and faults (pull requests 190, 191 and 193). The fixes add work, so the published figures belong to the old version only. This round times both versions on the same hosts.
+**Until it is scored, no figure of the new version is published.** It changes no result of A22.
+
+| version | commit | what it is |
+|---|---|---|
+| `before` | `8c8cde509d3de4ac7f505274a06b114e4f01c8b9` | tag `launch/rt2`, the version that A22 measured |
+| `after` | `1f58bf1f477089da2b80eb07c912f00220896111` | `main` on 2026-12-25, with the fixes |
+
+**Hypothesis:** no change beyond noise in any scored cell.
+
+**What was known before this page.** The results of A22, for the old version. For the new one only counted instructions (point 7), and no time from a benchmark host.
+
+1. **The two binaries.** Each host builds both from the commits above, with the same Rust version, features and flags, in one source path. The new version is built from its named commit too, and not from the commit that is launched, so a later change to `src/` cannot change what is measured.
+   The two commits stand in `scripts/before_after_build.sh`; no setting changes them, and the launcher refuses a commit that is not on `main`. Between them `src/` differs only in `src/rt2/` and in a doc test of `src/lib.rs`: the harness is the same.
+   Every record names the commit and the sha256 of the binary that made it. A host ends without a result when the two binaries are equal, or when a binary is not the one it built.
+2. **Trials.** All are `rt2` on core 3.
+
+| trial | settings | mode |
+|---|---|---|
+| `before-direct`, `after-direct` | `pin_core` 3 | spinning, reads its sockets directly (the default) |
+| `after-direct-aa` | the same | the new version a second time, for the noise floor |
+| `before-epoll`, `after-epoll` | and `direct_sockets` 0 | spinning, with epoll |
+| `before-park`, `after-park` | and `idle: park` | sleeps, with epoll |
+| throughput: `before-spin`, `after-spin` | `pin_core` 3 | spinning; with 64 connections the server uses epoll, so these are not called direct |
+| throughput: `before-park`, `after-park` | and `idle: park` | sleeps, with epoll |
+
+3. **Stages.** The tests, their lengths and the ladder are the registered ones.
+
+| launch | workloads | hosts | passes | trials | runs | limit |
+|---|---|---|---|---|---|---|
+| `ROUND=rt2 RT2_STAGE=main` | `spawn`, `wake`, `timer1ms`, `echo64`, `t2o-steady`, `t2o-burst` | 3 x c7i.2xlarge | ordinary and quiet | 7 | 12 | $6.25 |
+| `ROUND=tput TPUT_STAGE=main` | `echo64r` | 2 x c7i.4xlarge | one | 4 | 20 | $3.75 |
+
+   Each repeat is a block with every cell once, in an order that is shuffled per host, so both versions meet the same state of the machine. That is 1,008 runs a host in the first stage and 80 in the second.
+4. **Scored cells.** For each pair of versions, after / before.
+   - First stage, 71 cells: p50 and p99 of the six tests in both passes for the three pairs. The p99 of `t2o-steady` with parking in the ordinary pass is printed without a verdict, because in A22 its spread between runs was about as large as the figure.
+   - Second stage, 18 cells: for the two pairs the peak (`mst1ms`), and p50 and p99 at `idle` and at the fixed rates `ladder1` to `ladder3`.
+   - **Printed without a verdict:** `burst`, `c25`, `c50`, `c75` and `c90`, because their rate is a share of each run's own peak. At `burst` each version would get half of its own peak, so two versions with different peaks get different loads and their latencies cannot be compared. `ladder4` too: it is close to the peak, and its spread was over 60% on one host.
+5. **The figure and the rule.** The two runs of a repeat are paired. The figure of a cell is the median of after / before over all pairs of all hosts, with a 95% bootstrap interval, resampled within hosts, and the same interval corrected for all scored cells of its stage (Bonferroni: 71 and 18).
+   A cell is a **slowdown** when all of these hold: it is more than 2% slower (for the peak: more than 2% lower); the corrected interval excludes no change; it is larger than the difference between the two copies in the same cell, where there is a copy; and every host points the same way.
+   "Faster" is the same rule the other way round. The 2% is there because two copies of one binary differed by up to 1.7% in tick to order and 2.4% at the fixed rates and `idle` in A22.
+
+| result | what follows |
+|---|---|
+| no slowdown in any scored cell | the new version may be published with its own figures and the sentence "no slowdown larger than X was found", X for each test from this run, beside the three costs of point 7 |
+| a slowdown up to 5%, and in a p99 up to 10% | it is published as a cost of the fixes |
+| a slowdown above 5% in a p50 or in the peak, or above 10% in a p99 | nothing of the new version is published. The cause is looked for and fixed, and this round is run again |
+| faster | reported as a difference and not as a speed-up, because none was planned |
+
+   A cell has no result when the two copies differ by more than 5% in it, when the ticks were sent late by A22's rule, when a point is invalid, or when the peak is only a lower bound. "No slowdown" is not said of the whole run while a scored cell has no result.
+   The whole run has no result when a version, host, repeat or test is missing or doubled, a measurement is short, a record names another commit, binary or setting, or the versions were not mixed: on each host `before` has to come first in 20 to 80% of the pairs. The scorer is `scripts/rt2_before_after.py`.
+6. **What it can and cannot find.** Worked out from the runs of A22 (tick to order and throughput) and, for the other four tests, from the median cell of the five runtimes in cmp, so for those it is a guess about `rt2`. The smallest slowdown found four times in five in one cell, for a mean:
+   0.4 to 3.2% in `spawn`, `timer1ms`, `echo64` and in `wake` in the quiet pass, about 6% in `wake` in the ordinary pass; 2 to 4% in tick to order, but 6 to 9% in the p99 of `t2o-steady`; about 1% for the peak, 0.4 to 2.5% at the fixed rates, and at `idle` 2 to 3% in the p50 and about 11% in the p99.
+   Two things make it larger: the correction for many cells, about 1.45 times, and the median, which needs about 1.25 times the difference that a mean needs. The scorer prints the figure of this run for each cell.
+   - **A cost far below this is likely and stays unseen.** Some 30 instructions are about 10 ns, against about 3 us for an echo. The round can rule out a slowdown of a few percent; it cannot show that the cost is zero.
+   - Two builds also place their code differently in memory, which alone can move a figure. The two copies are one binary, so they do not show this.
+7. **Three costs that are counted and not timed.** No registered test reaches them, and no test is added. They were counted in instructions, new version against old: **31 more for each idle turn while an accept waits in direct mode, 125 more for each accept, and 43 more for each `block_on`**.
+   Any text about the new version gives them as counted and says that they were not timed.
+8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 

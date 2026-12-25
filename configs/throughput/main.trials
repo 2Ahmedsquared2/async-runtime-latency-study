@@ -1,0 +1,6 @@
+# Amendment A24, throughput stage main: name|binary|runtime|ENV=VAL. Two binaries, built on the host by scripts/before_after_build.sh. Written by scripts/rt2_trials.py.
+# spin, not direct: with 64 connections the spinning server uses epoll. The pairs are in scripts/rt2_before_after.py.
+before-spin|target/release-before/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+after-spin|target/release-after/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+before-park|target/release-before/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
+after-park|target/release-after/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
