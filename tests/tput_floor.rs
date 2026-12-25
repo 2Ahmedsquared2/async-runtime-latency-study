@@ -184,7 +184,8 @@ fn eight_messages_waiting_are_one_read_and_eight_writes_or_one() {
 #[test]
 fn the_counter_sees_the_calls_of_the_runtimes() {
     let _g = serial();
-    let c = ping_pong(&spec("rt2", json!({})), 100, 1);
+    // Parked. An rt2 that spins and has at most 8 sockets tries every read again at each idle turn: tens of thousands here.
+    let c = ping_pong(&spec("rt2", json!({"idle":"park"})), 100, 1);
     assert_eq!((c.reads, c.reads_empty, c.writes), (100, 0, 100), "rt2: {c:?}");
     // A read that fills its buffer does not tell tokio that the socket is empty, so it reads again and gets nothing. It
     // can happen that the next message is there by then.
