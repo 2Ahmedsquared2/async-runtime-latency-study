@@ -14,6 +14,7 @@ mod fair_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
+use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
@@ -502,6 +503,10 @@ impl Drop for EndTeardown {
 
 type Payload = Box<dyn std::any::Any + Send>;
 
+/// How often `Runtime::drop` drops what is live. Each round after the first is for tasks that a `Drop` of the round
+/// before has spawned.
+const DROP_ROUNDS: usize = 16;
+
 /// Drop the payload of a panic that nobody will see. Its `Drop` is user code and may panic too; that second payload is
 /// leaked, because its own `Drop` may do the same again.
 fn discard(p: Payload) {
@@ -529,10 +534,16 @@ impl Drop for Runtime {
         // A task whose `Drop` panics must not stop the others from being dropped or leave the
         // registry entry and the thread-local pointing at this runtime: finish, then re-raise.
         let mut first_panic: Option<Payload> = None;
-        // A `Drop` may spawn a task, so repeat until nothing is live.
-        loop {
+        // A `Drop` may spawn a task, so repeat until nothing is live, but not for ever.
+        for round in 0.. {
             let live = with_local(|l| l.slab.live_indices());
             if live.is_empty() {
+                break;
+            }
+            if round == DROP_ROUNDS {
+                let (n, s) = (live.len(), if live.len() == 1 { "" } else { "s" });
+                // Not `eprintln`, which panics when stderr is closed.
+                let _ = writeln!(std::io::stderr(), "rt2: {n} task{s} left after {DROP_ROUNDS} rounds of drops, each spawned by the Drop of another: leaked");
                 break;
             }
             for index in live {

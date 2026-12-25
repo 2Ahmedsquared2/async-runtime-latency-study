@@ -189,8 +189,13 @@ impl Slab {
 impl Drop for Slab {
     fn drop(&mut self) {
         for &cell in &self.cells {
+            // A body that `Runtime::drop` gave up on was never dropped. It may be pinned, so its memory must stay.
+            // SAFETY: the cell is live until the line below, and no reference to it is.
+            if unsafe { (*cell).slot.state } != ST_EMPTY {
+                continue;
+            }
             // SAFETY: each pointer came from `Box::into_raw` in `alloc` and is freed only here.
-            // Bodies are not dropped here: `Runtime::drop` has already dropped every live one.
+            // Bodies are not dropped here: `Runtime::drop` has already dropped them.
             drop(unsafe { Box::from_raw(cell) });
         }
     }
