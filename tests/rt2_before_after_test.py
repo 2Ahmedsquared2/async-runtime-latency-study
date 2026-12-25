@@ -401,6 +401,15 @@ def test_a_faster_cell_that_counts_one_way_has_no_reason_to_give(score):
     assert "here:" not in out and f"{'/'.join(what)}/epoll {r[7].split()[0]} {r[8]}, " in last, last
 
 
+def test_a_cell_that_never_has_a_verdict_has_no_reason_to_give(score):
+    what = ("aws-unpinned", "t2o-steady", "p99")
+    _, out, last = score(latency(effect={("after-park", what): 1.012}, noise=0.001))
+    r = row(out, *what, "park")
+    assert float(r[8].strip("[]").split(" to ")[0]) > 1.005                   # outside the noise, and under 2%
+    assert r[-1] == "no verdict: the spread between runs is about as large as the figure"
+    assert "(under 2%)" not in out and f"{'/'.join(what)}/park {r[7].split()[0]} {r[8]}" in last, last
+
+
 def test_the_reason_for_not_judging_is_given_by_figure_and_by_pair(score):
     _, out, _ = score()
     why = {(f, p): row(out, "aws-unpinned", "wake", f, p)[-1] for f in ("p50", "p99") for p in ("direct", "epoll")}
@@ -580,8 +589,19 @@ def test_a_point_short_of_its_rate_counts_and_is_named(score):
         cells = row(out, "echo64r", "ladder3", figure, "park")
         assert cells[-1].endswith(said) and cells[:-1] == row(plain[1], "echo64r", "ladder3", figure, "park")[:-1], cells
         assert cells[-1][:-len(said)] == row(plain[1], "echo64r", "ladder3", figure, "park")[-1]
-    assert out.count("short of its rate") == 2 and "short of its rate" not in plain[1]
+    quoted = [x for x in sentences(out) if "short of its rate" in x]          # the sentences that get quoted say it too
+    assert [x.split(" (")[0] for x in quoted] == ["- echo64r/ladder3 p50", "- echo64r/ladder3 p99"] and all(x.endswith("was found" + said) for x in quoted)
+    assert [x.removesuffix(said) for x in sentences(out)] == sentences(plain[1])
+    assert out.count("short of its rate") == 4 and "short of its rate" not in plain[1]
     assert (code, last) == (plain[0], plain[2])
+
+
+def test_a_slowdown_that_is_published_names_the_runs_short_of_their_rate(score):
+    r = tput(effect={("after-park", ("ladder3", "p50")): 1.03}, noise=0.001)
+    r.each(lambda x: [p.update(achieved=0.98 * p["offered"]) for p in x["points"] if p["name"] == "ladder3" and x["trial"] == "after-park"])
+    _, out, _ = score(two=r)
+    x, = (x for x in out.splitlines() if x.startswith("- echo64r/ladder3 p50: SLOWDOWN"))
+    assert x.endswith("; short of its rate and counted: 40 of 40 runs of after-park"), x
 
 
 def test_a_point_that_does_not_count_is_not_called_counted(score):

@@ -272,7 +272,7 @@ def read_stage(stage, run, rehearsal, say):
 class Cell:
     """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result.
     unscored: why it never has a verdict. one_way: why it has one only when it is a slowdown. step: see step(), 0 for a rate.
-    short: the runs that were short of their rate and count, for the table only."""
+    short: the runs that were short of their rate and count, for the words only."""
     def __init__(self, where, figure, pair, groups, twin=None, void="", unscored="", one_way="", step=0.0, short=""):
         self.where, self.figure, self.pair, self.groups, self.twin, self.void, self.unscored = where, figure, pair, groups, twin, void, unscored
         self.one_way, self.step, self.short, self.name = one_way, step, short, f"{where}/{figure}/{pair}"
@@ -426,6 +426,12 @@ def up(x):
     return f"{math.ceil(x * 1000 - 1e-6) / 10:.1f}%"
 
 
+def short_runs(cells):
+    """What follows the words on these cells when runs that were short of their rate are counted in them."""
+    said = ", ".join(c.short for c in cells if c.short)
+    return f"; short of its rate and counted: {said}" if said else ""
+
+
 def table(stage, cells):
     """Print the cells of a stage; returns [(cell, its figures)] of the scored ones, and of the noisy ones that count one way or not at all."""
     scored, noisy = [], []
@@ -443,8 +449,8 @@ def table(stage, cells):
         words = {"no result": f"NO RESULT: {j['void']}", "no change": why_not(c, j), "slowdown": f"SLOWDOWN {c.cost(j['mid']):+.1%}", "no verdict": c.unscored,
                  "not judged": c.one_way + (f"; here: {why}" if (why := unmet(c, j)) else ""),
                  "faster": f"faster by {-c.cost(j['mid']):.1%}: a difference, not a planned speed-up"}[j["verdict"]]
-        if c.short and j["verdict"] != "no result":
-            words += f"; short of its rate and counted: {c.short}"
+        if j["verdict"] != "no result":
+            words += short_runs([c])
         print("| " + " | ".join([*c.where.split("/"), c.figure, c.pair, *(f"{c.ratio(m):.3f} {span(c, interval([g], ALPHA))}" for m, g in zip(j["sides"], c.groups)),
                                  f"{c.ratio(j['mid']):.3f} {span(c, j['ci'])}", span(c, j["corrected"]), "-" if j["twin"] is None else f"{math.exp(j['twin']) - 1:.1%}",
                                  f"{c.cost(j['see']):.1%}", up(c.cost(j["open"])), words]) + " |")
@@ -479,10 +485,11 @@ def summary(scored, noisy, publish):
         return
     for (where, figure), xs in groups.items():
         beside = [(c, j) for c, j in noisy if (c.where, c.figure) == (where, figure)]
+        short = short_runs(c for c, _ in xs)
         if slow := slowdowns(xs + beside):
-            print(f"- {where} {figure}: SLOWDOWN {slow}")
+            print(f"- {where} {figure}: SLOWDOWN {slow}{short}")
         else:
-            print(f"- {where} {figure} ({', '.join(c.pair for c, _ in xs)}): no slowdown larger than {up(worst(xs, 'open'))} was found{not_judged(beside)}")
+            print(f"- {where} {figure} ({', '.join(c.pair for c, _ in xs)}): no slowdown larger than {up(worst(xs, 'open'))} was found{not_judged(beside)}{short}")
 
 
 def last_line(scored, noisy):
