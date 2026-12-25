@@ -90,8 +90,23 @@ mod linux {
         }
     }
 
-    fn wake_accept(addr: SocketAddr) {
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    /// The connection that ends the wait of a stopped server. It ends with a reset, so whichever side closes first, no
+    /// socket of the server stays behind in TIME_WAIT. It would hold the port: compio and glommio listen without
+    /// `SO_REUSEADDR`.
+    fn wake_accept(addr: SocketAddr) -> Option<TcpStream> {
+        let s = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+        let now = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: valid fd, pointer to a live `linger` of the declared size.
+        unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&s),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &now as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        Some(s)
     }
 
     fn finish_start(
@@ -103,7 +118,7 @@ mod linux {
             Ok(Ok(addr)) => {
                 let stop = Box::new(move || {
                     stop_flag.store(true, Ordering::SeqCst);
-                    wake_accept(addr);
+                    drop(wake_accept(addr));
                 });
                 Ok(ServerHandle::new(addr, stop, Some(thread)))
             }
@@ -668,6 +683,40 @@ mod linux {
 
         fn knobs(s: &str) -> Knobs {
             serde_json::from_str(s).unwrap()
+        }
+
+        /// The server's side closes first when the thread that stops it is held up after its connect.
+        #[test]
+        fn the_connection_that_stops_a_server_never_holds_its_port() {
+            for server_first in [true, false] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let off: libc::c_int = 0;
+                // As compio listens. SAFETY: valid fd, pointer to a live c_int of the declared size.
+                let r = unsafe {
+                    libc::setsockopt(
+                        std::os::fd::AsRawFd::as_raw_fd(&listener),
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        &off as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                assert_eq!(r, 0);
+                let addr = listener.local_addr().unwrap();
+                let client = wake_accept(addr).expect("a connection");
+                let server = listener.accept().unwrap().0;
+                if server_first {
+                    drop(server);
+                    drop(client);
+                } else {
+                    drop(client);
+                    drop(server);
+                }
+                drop(listener);
+                if let Err(e) = std::net::TcpListener::bind(addr) {
+                    panic!("server first: {server_first}: {e}");
+                }
+            }
         }
 
         // The values are those of configs/throughput/t1.trials and rounds.trials.
