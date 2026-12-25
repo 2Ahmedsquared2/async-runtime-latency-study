@@ -31,6 +31,8 @@ MIN_COUNT = 1000                                         # fewer samples have no
 COMMON = ("idle", "ladder1", "ladder2", "ladder3")       # points at a rate that is the same for both versions
 SHARE = "no verdict: its rate is a share of each run's own peak, so the versions get different loads"
 UNSCORED = {**dict.fromkeys(("c25", "c50", "c75", "c90", "burst"), SHARE), "ladder4": "no verdict: too close to the peak, the spread is too large"}
+NOISY = {("aws-unpinned", "t2o-steady", "p99", "park"): "no verdict: the spread between runs is about as large as the figure",
+         **{("aws-unpinned", "wake", f, p): "no verdict: two copies of one binary differ by more than the limits here" for f in ("p50", "p99") for p in ("direct", "epoll")}}
 Stage = collections.namedtuple("Stage", "name archive hosts reps trials pairs tests")
 LATENCY = Stage("latency", "phase2.tgz", 3, 12, {"before-direct": DIRECT, "after-direct": DIRECT, "after-direct-aa": DIRECT, "before-epoll": EPOLL,
                 "after-epoll": EPOLL, "before-park": PARK, "after-park": PARK}, ("direct", "epoll", "park"), tuple(MEASURE_S))
@@ -335,9 +337,8 @@ def latency_cells(hosts):
                     if test.startswith("t2o"):
                         late = [(t, w) for t in trials for h in hosts if (w := no_result([x[2] for x in h[label, t, test].values()]))]
                         void = f"{late[0][0]}: {late[0][1]} (limit {LATE_NS // 1000} us)" if late else ""
-                    noisy = (label, test, figure, pair) == ("aws-unpinned", "t2o-steady", "p99", "park")
                     out.append(Cell(f"{label}/{test}", figure, pair, diff(f"after-{pair}", f"before-{pair}"), diff(*TWIN[pair]) if pair in TWIN else None, void,
-                                    "no verdict: the spread between runs is about as large as the figure" if noisy else ""))
+                                    NOISY.get((label, test, figure, pair), "")))
     return out
 
 

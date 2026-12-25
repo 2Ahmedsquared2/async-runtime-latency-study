@@ -172,8 +172,8 @@ def row(out, *words):
 
 def test_no_change_is_said_with_the_smallest_change_it_could_see(score):
     code, out, last = score()
-    assert code == 0 and last.startswith("NO SLOWDOWN in 89 scored cells"), last
-    assert "71 scored cells" in out and "18 scored cells" in out
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    assert "67 scored cells" in out and "18 scored cells" in out
     head = [c.strip() for c in next(ln for ln in out.splitlines() if ln.startswith("| pass | test")).strip("|").split("|")]
     r = row(out, "aws-pinned", "echo64", "p50", "epoll")
     # never below the 2% floor: a change under it is not called one, so it cannot be seen
@@ -270,8 +270,8 @@ def test_a_twin_over_5_percent_leaves_the_cell_without_a_result(score):
     what = ("aws-pinned", "echo64", "p50")
     code, out, last = score(latency(effect={("after-direct-aa", what): 0.93}))
     assert row(out, *what, "direct")[-1].startswith("NO RESULT: the twin differs by")
-    assert code == 1 and last.startswith("NO RESULT for 1 of 89 scored cells: aws-pinned/echo64/p50/direct"), last
-    assert "no slowdown in the other 88" in last
+    assert code == 1 and last.startswith("NO RESULT for 1 of 85 scored cells: aws-pinned/echo64/p50/direct"), last
+    assert "no slowdown in the other 84" in last
 
 
 # --- cells without a verdict
@@ -279,7 +279,7 @@ def test_a_twin_over_5_percent_leaves_the_cell_without_a_result(score):
 @pytest.mark.parametrize("point", ["c25", "c50", "c75", "c90", "burst", "ladder4"])
 def test_a_point_without_a_verdict_is_printed_and_changes_nothing(score, point):
     code, out, last = score(two=tput(effect={("after-spin", (point, "p50")): 1.4, ("after-spin", (point, "p99")): 1.4}))
-    assert code == 0 and last.startswith("NO SLOWDOWN in 89 scored cells"), last
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
     r = row(out, "echo64r", point, "p50", "spin")
     assert r[-1].startswith("no verdict") and float(r[6].split()[0]) == pytest.approx(1.4, abs=0.02)
 
@@ -292,6 +292,28 @@ def test_parked_steady_p99_counts_in_the_quiet_pass_only(score):
     assert last.startswith("SLOWDOWN aws-pinned/t2o-steady/p99/park"), last
 
 
+@pytest.mark.parametrize("pair", ["direct", "epoll"])
+@pytest.mark.parametrize("figure", ["p50", "p99"])
+def test_spinning_wake_counts_in_the_quiet_pass_only(score, pair, figure):
+    code, out, last = score(latency(effect={(f"after-{pair}", ("aws-unpinned", "wake", figure)): 1.5}))
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    r = row(out, "aws-unpinned", "wake", figure, pair)
+    assert r[-1].startswith("no verdict") and float(r[7].split()[0]) == pytest.approx(1.5, abs=0.02)
+    # the twin is the new version too, so it is slower with it
+    _, _, last = score(latency(effect={(t, ("aws-pinned", "wake", figure)): 1.5 for t in (f"after-{pair}", f"after-{pair}-aa")}))
+    assert last.startswith(f"SLOWDOWN aws-pinned/wake/{figure}/{pair}"), last
+
+
+def test_parked_wake_counts_in_the_ordinary_pass_too(score):
+    _, _, last = score(latency(effect={("after-park", ("aws-unpinned", "wake", "p50")): 1.5}))
+    assert last.startswith("SLOWDOWN aws-unpinned/wake/p50/park"), last
+
+
+def test_a_noisy_twin_of_a_cell_without_a_verdict_does_not_take_the_result_away(score):
+    code, _, last = score(latency(effect={("after-direct-aa", ("aws-unpinned", "wake", "p99")): 0.9}))
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+
+
 def test_late_ticks_leave_the_trials_cells_without_a_result(score):
     r = latency()
     for h in r.hosts[:1]:
@@ -299,7 +321,7 @@ def test_late_ticks_leave_the_trials_cells_without_a_result(score):
             if k.startswith("aws-pinned/after-epoll/t2o-burst/"):
                 d["t2o_send_lag_p99_ns"] = 10_001
     code, out, last = score(r)
-    assert code == 1 and last.startswith("NO RESULT for 2 of 89 scored cells"), last
+    assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
     assert "ticks sent late" in row(out, "aws-pinned", "t2o-burst", "p50", "epoll")[-1]
 
 
@@ -309,7 +331,7 @@ def test_an_invalid_point_and_a_bound_leave_the_cell_without_a_result(score):
     bad = r.hosts[0]["rows"][3]
     next(p for p in bad["points"] if p["name"] == "ladder2")["valid"] = False
     code, out, last = score(two=r)
-    assert code == 1 and last.startswith("NO RESULT for 3 of 89 scored cells"), last
+    assert code == 1 and last.startswith("NO RESULT for 3 of 85 scored cells"), last
     assert "invalid" in row(out, "echo64r", "ladder2", "p50", bad["trial"].split("-")[1])[-1]
 
 
@@ -504,7 +526,7 @@ def test_a_change_of_the_size_it_could_see_is_found_about_four_times_in_five():
     for k in range(2 * n):
         shift = statistics.median(size) if k >= n else 0
         c = S.Cell("t", "p50", "x", [[rng.gauss(shift, 0.03) for _ in range(12)] for _ in range(3)])
-        got = S.judge(c, 71)
+        got = S.judge(c, 67)
         if k < n:
             size.append(got["see"])
         else:
@@ -518,5 +540,5 @@ def test_no_change_is_almost_never_called_one():
     called = 0
     for _ in range(3000):
         c = S.Cell("t", "p50", "x", [[rng.gauss(0, 0.06) for _ in range(12)] for _ in range(3)])
-        called += S.judge(c, 71)["verdict"] in ("slowdown", "faster")
-    assert called <= 9                                                       # 0.05 / 71 a cell is 2 in 3000
+        called += S.judge(c, 67)["verdict"] in ("slowdown", "faster")
+    assert called <= 9                                                       # 0.05 / 67 a cell is 2 in 3000
