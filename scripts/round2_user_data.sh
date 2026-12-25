@@ -138,7 +138,7 @@ if [ ! -f "$MARK" ]; then
   [ "$head" = "$GIT_SHA" ]
   # tput and rt2: one binary for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
   if [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
-  elif [ "$ROUND" = tput ] ||[ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
+  elif [ "$ROUND" = tput ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
     cargo build --release --locked --features mimalloc --target-dir target/mm-build

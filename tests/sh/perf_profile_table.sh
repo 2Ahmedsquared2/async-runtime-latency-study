@@ -73,7 +73,7 @@ sys.path.insert(0, "scripts")
 import perf_table
 assert perf_table.row("curl  77", [(True, "tcp_v4_rcv"), (True, "net_rx_action"), (False, "main")]) == "softirq"' || fail "a software interrupt in another program is not in softirq"
 
-copy() { mkdir -p "$t/c";cp $f/sample.* "$t/c/"; }
+copy() { mkdir -p "$t/c"; cp $f/sample.* "$t/c/"; }
 stat() { copy; sed 's/"server_cpu_ms": 16/"server_cpu_ms": '"$1"'/' $f/sample.json > "$t/c/sample.json"; }
 # The clock of the kernel's CPU counter and the samples do not agree. The time of a row is that of its own samples, the gap is printed, and the
 # share outside the kernel is given over both: 4 ms of 19 and of 16, with all unknown 7 of 16. Then the other way round, 4 of 16 and of 12, 7 of 12.
