@@ -37,7 +37,7 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`; for a host name there is `rt2::Resolver::connect`. |
 | `tokio::net::lookup_host` | `rt2::Resolver::resolve` |
-| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second task gets an error of the kind `ResourceBusy`. Two calls joined in one task are fine. |
+| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second task gets an error of the kind `ResourceBusy`. Two calls in one `rt2::join` or `select` are fine. In a `FuturesUnordered`, or after the two have moved to another task together, one of them gets the error. |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
 | `TcpStream::into_split` | `TcpStream::split()`, and `reunite` to get the stream back |
 | `tokio-rustls` | `futures-rustls` |
@@ -46,7 +46,7 @@ Three things need care when you come from tokio, and each has its own section be
 | The other `tokio::sync` channels, `event-listener` | As they are. They need a waker and nothing else, and `rt2` takes a wake from any thread. |
 | `spawn_blocking` | A thread of your own that sends its result through one of those channels. |
 
-`block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime.
+`block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime. If the `Drop` of a task spawns another task there, whose `Drop` spawns the next, the runtime follows such a chain for 16 rounds. It leaks what is left then and says so on stderr.
 
 ## One thread, and nothing is `Send`
 
@@ -188,7 +188,14 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Keepalive finds a peer that went away while nobody sends. Linux asks for the first time after two hours unless you set the time. It doubles the buffer size you ask for, up to a limit of the system (`net.core.rmem_max`, `net.core.wmem_max`). Set the options before a `split`. Leave the socket non-blocking: a blocking one stops the whole core.
+Keepalive finds a peer that went away while nobody sends. Linux asks for the first time after two hours unless you set the time. It doubles the buffer size you ask for, up to a limit of the system (`net.core.rmem_max`, `net.core.wmem_max`). Set the options before a `split`.
+
+The descriptor is for options only:
+
+- Leave the socket non-blocking: a blocking one stops the whole core.
+- Leave `SO_LINGER` alone. With a time above zero, dropping the stream blocks the core until the peer has acknowledged everything or the time is up, on a non-blocking socket too.
+- Read through the stream. It may have read up to 32 KB ahead, so a `recv` on the descriptor gets later bytes first, without an error.
+- A duplicate of the descriptor (`try_clone_to_owned`) keeps the connection open after the stream is dropped, and its events can still wake a runtime that sleeps. Drop the duplicate too.
 
 ## Time limits, the first of two, and both
 

@@ -42,7 +42,7 @@ Each slot holds the future, then the output, inline in 256 bytes aligned to 16 (
 
 This is the header layout of the `async-task` crate, without the reference count: state, generation, vtable, inline body. `async-task` boxes every task; `rt2` keeps the body in the slot.
 
-Dropping the runtime drops every unfinished future or unread output exactly once, then takes the runtime out of the registry. A `Drop` that runs there may spawn a task, which is dropped in the next round. After 16 rounds the runtime gives up: it writes to stderr how many tasks are left and leaks them. Their memory is not freed, because a future that was polled may have pointers to itself elsewhere. Tokio instead drops a task that is spawned during its shutdown on the spot. A leftover waker finds no runtime there and does nothing. Runtime ids are reused, so if a later runtime has the same id by then, each wake through such a waker can cause one poll too many in it, which a future has to allow for anyway.
+Dropping the runtime drops every unfinished future or unread output exactly once, then takes the runtime out of the registry. A `Drop` that runs there may spawn a task, which is dropped in the next round. After 16 rounds the runtime gives up: it writes to stderr how many tasks are left and leaks them, with any sockets in them. Their memory is not freed, because a future that was polled may have pointers to itself elsewhere. The limit also cuts off a chain of more than 16 that would have come to an end. Tokio instead drops a task that is spawned during its shutdown on the spot. A leftover waker finds no runtime there and does nothing. Runtime ids are reused, so if a later runtime has the same id by then, each wake through such a waker can cause one poll too many in it, which a future has to allow for anyway.
 
 ## Run queue
 
@@ -99,7 +99,11 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 Urgent data is the exception to the short read: Linux ends a read at the urgent mark also when more bytes wait behind it. So the runtime asks epoll for `EPOLLPRI` too, and after such an event it reads until a call finds nothing. The urgent byte itself is left out of the stream, as the kernel does by default.
 
-One task at a time may wait in `accept` on a listener. For a second task the call is an error of the kind `ResourceBusy`, because there is room for one waker and the first task would never be woken. Two calls in one task share its waker, so with `join` or `select` they may wait together. That goes by the waker, not by the task: a library that gives each of its futures a waker of its own, such as `FuturesUnordered`, gets the error for the second call. Tokio and `async-io` keep a list of wakers and wake them all.
+One task at a time may wait in `accept` on a listener. For a second task the call is an error of the kind `ResourceBusy`, because there is room for one waker and the first task would never be woken. Two calls in one task share its waker, so with `join` or `select` they may wait together. That goes by the waker, not by the task: a library that gives each of its futures a waker of its own, such as `FuturesUnordered`, gets the error for the second call. And if two calls that wait together move to another task, the one polled first there gets the error, because the other one still stands for the old waker. Tokio and `async-io` keep a list of wakers and wake them all.
+
+A refused call counts towards the 128 below, so a task that tries again at once does not stop the others. It does keep the core busy until the listener is free; one task that accepts and hands the streams on is the better shape.
+
+A call holds the listener until it is done or dropped, also when nobody polls it any more. That is so for a call that was leaked with `mem::forget`, for good, and for one in a task that panicked: that task keeps its future until its handle is dropped, and until then `accept` is an error for everyone else.
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
