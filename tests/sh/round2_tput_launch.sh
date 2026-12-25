@@ -104,12 +104,12 @@ run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS="echo64r echo4kr"
 t "plan rounds: both workloads in one launch are refused" refused
 run plan ROUND=tput TPUT_STAGE=rounds WORKLOADS=echo64r BUDGET_USD=10.01
 t "plan rounds: more than 10 dollars are refused" eval 'refused && grep -q "above the registered 10" "$Q/err"'
-# ---- floor (docs/floor-profile.md): 10 trials x 20 runs x 40 s + 3600 s of profiles = 11600 s; 2 hosts x 3.222 h x $0.714 = $4.60; 8*54/(0.714*2) = 302 min ----
+# ---- floor (docs/floor-profile.md): 10 trials x 20 runs x 40 s + 4500 s of counts and profiles = 12500 s; 2 hosts x 3.472 h x $0.714 = $4.96; 8*54/(0.714*2) = 302 min ----
 cp "$Q/no-ladder" "$R/configs/throughput/ladder"
 rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
-t "plan floor: 10 trials, 20 runs, an hour of profiles, 2 hosts, \$8, no deviation, no ladder, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+t "plan floor: 10 trials, 20 runs, 75 minutes of counts and profiles, 2 hosts, \$8, no deviation, no ladder, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
   grep -q "^PLAN run_id=art2-rtput-.* type=c7i.4xlarge hosts=2 .* cap=\$8 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/throughput/floor.trials trials=10 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=11600 est_cost_usd=4.60 .* max_run_min=302\$" "$Q/out"'
+  grep -q "trials_file=configs/throughput/floor.trials trials=10 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=12500 est_cost_usd=4.96 .* max_run_min=302\$" "$Q/out"'
 cp "$Q/ladder" "$R/configs/throughput/ladder"
 for wl in echo4kr "echo64r echo4kr"; do
   run plan ROUND=tput TPUT_STAGE=floor WORKLOADS="$wl"
