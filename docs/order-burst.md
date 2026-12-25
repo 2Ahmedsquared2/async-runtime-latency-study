@@ -147,7 +147,7 @@ Each runtime runs once as a plain program, and once more with each tool it ships
 
 Asking the marked feed first helps less than it sounds. Where a runtime has no share of calls (smol, monoio), one poll of the other feeds goes on until they have nothing left, and only then is the marked one asked again.
 
-`tokio-base` is tokio as it comes, with a thread per CPU, but not on the exchange's two cores. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2-aa` is `rt2-base` again and shows the noise.
+`tokio-base` is tokio as it comes, with a thread per CPU, but not on the exchange's two cores. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. The sibling of CPU 3, expected to be CPU 11 on the measured host, is not reserved: a helper thread that a runtime starts and does not pin, such as smol's own, may run there and share the core. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2-aa` is `rt2-base` again and shows the noise.
 
 `rt2` also reads all that waits on a socket with one call, the others one message per call. `rt2-noahead` is without that, and `tokio-buffered` is tokio with it: each feed is read through tokio's `BufReader` of 32 KiB, as much as `rt2` reads ahead. There is no buffered `tokio-biased`, because no further trial fits into the time of the run. So `rt2-biased` against `tokio-biased` is not an even comparison: one reads ahead and the other does not.
 
