@@ -69,8 +69,9 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
     }
 }
 
+/// From the hand-over, as in the decision: on a busy host the exchange itself is late, for both programs alike.
 fn median_p50(rt: &str, wl: &str) -> u64 {
-    let mut v: Vec<u64> = (0..5).map(|_| good(rt, wl, "1", "{}").unwrap()["p50"].as_u64().unwrap()).collect();
+    let mut v: Vec<u64> = (0..5).map(|_| good(rt, wl, "1", "{}").unwrap()["order_from_sent_p50_ns"].as_u64().unwrap()).collect();
     v.sort_unstable();
     v[2]
 }
