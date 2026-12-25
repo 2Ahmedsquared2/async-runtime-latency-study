@@ -323,11 +323,11 @@ for x in shell python; do
   if grep -qv ' --version ' "$t/calls"; then fail "piece $x runs its tests without pytest"; fi
 done
 # harness: targets without tests are right there, a suite without tests is not
-fake "0 200 180" 0 harness ||fail "piece harness fails though the suite passed: $(cat "$t/out")"
+fake "0 200 181" 0 harness ||fail "piece harness fails though the suite passed: $(cat "$t/out")"
 must_fail "0 0" 0 harness "no test ran"
-must_fail "0 379" 0 harness "a part of the suite did not run"
+must_fail "0 380" 0 harness "a part of the suite did not run"
 must_fail "0/400" 0 harness "every test was ignored"
-must_fail "0 200 180" 101 harness "cargo fails"
+must_fail "0 200 181" 101 harness "cargo fails"
 copy
 
 # ---- the build profile: quick unless the caller sets it, and printed ----
