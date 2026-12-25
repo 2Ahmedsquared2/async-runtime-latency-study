@@ -67,7 +67,13 @@ s = json.load(open(sys.argv[1]))["real"]
 assert sum(s["rows"].values()) == s["busy"] == 5 and s["idle"] == 1 and s["valid"] is True and s["rows"]["other processes"] == 2, s
 assert (s["sample_ms"], s["server_cpu_ms"], s["offered"], s["achieved"], s["p99"], s["lost"]) == (1, 16, 1000, 1000, 25000, 0), s' "$t/shares.json" || fail "--json does not hold the same counts"
 
-copy() { mkdir -p "$t/c"; cp $f/sample.* "$t/c/"; }
+# A software interrupt that hits another program is still the network's work. No recording above has one.
+python3 -B -c 'import sys
+sys.path.insert(0, "scripts")
+import perf_table
+assert perf_table.row("curl  77", [(True, "tcp_v4_rcv"), (True, "net_rx_action"), (False, "main")]) == "softirq"' || fail "a software interrupt in another program is not in softirq"
+
+copy() { mkdir -p "$t/c";cp $f/sample.* "$t/c/"; }
 stat() { copy; sed 's/"server_cpu_ms": 16/"server_cpu_ms": '"$1"'/' $f/sample.json > "$t/c/sample.json"; }
 # The clock of the kernel's CPU counter and the samples do not agree. The time of a row is that of its own samples, the gap is printed, and the
 # share outside the kernel is given over both: 4 ms of 19 and of 16, with all unknown 7 of 16. Then the other way round, 4 of 16 and of 12, 7 of 12.
@@ -103,10 +109,11 @@ has '| kernel send | 2000 |'
 grep -q '^FAILED idle: not a line of perf script' "$t/err" || fail "the trial that failed is not named: $(cat "$t/err")"
 python3 -c 'import json, sys; assert list(json.load(open(sys.argv[1]))) == ["sample"]' "$t/shares.json" || fail "--json does not hold the trial that worked"
 
+printf '#!/bin/sh\ntouch "%s"\n' "$t/ran" > "$t/perf"; chmod +x "$t/perf"
 refused() { # <word in the refusal> <setting or -> [argument]...
   local word=$1 set=$2; shift 2
   [ "$set" != - ] || set=NOTHING=1
-  if out="$(env BIN=/bin/sh COUNT_BIN=/bin/sh RATE=1000 GEN_CPUS=1,2 PERF="touch $t/ran" "$set" bash scripts/perf_profile.sh "$@" 2>&1)"; then fail "accepted: $word"; fi
+  if out="$(env BIN=/bin/sh COUNT_BIN=/bin/sh RATE=1000 GEN_CPUS=1,2 PERF="$t/perf" "$set" bash scripts/perf_profile.sh "$@" 2>&1)"; then fail "accepted: $word"; fi
   grep -qF -- "$word" <<<"$out" || fail "the refusal does not say '$word': $out"
 }
 refused 'usage' -
