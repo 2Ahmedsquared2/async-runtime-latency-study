@@ -302,7 +302,7 @@ def two_builds(host, base, candidate, what, planned):
     gone, why = gone + gone_base, same_arguments([base, candidate]) + why + why_base + coupled(base)
     if gone or why:
         return no_result(gone, why), set()
-    gains ={(layout, load): ratio(costs(base[t, layout, load], load), costs(candidate[t, layout, load], load), f"{host}|{layout}|{load}") for t, layout, load in rt2}
+    gains = {(layout, load): ratio(costs(base[t, layout, load], load), costs(candidate[t, layout, load], load), f"{host}|{layout}|{load}") for t, layout, load in rt2}
     show = lambda cells: ", ".join(f"{'-'.join(c)} {text(*gains[c])}" for c in cells)
     deciding = [c for c in gains if c[0] in DECIDES[what]]
     may_reach = any(max(gains[c]) >= LIMIT for c in deciding)

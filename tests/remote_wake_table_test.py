@@ -46,7 +46,7 @@ def write(folder, trials, hop, change, reps, spread, where):
                     if more is False:
                         failed.append(f"FAILED {t.replace(' ', '-')}/{layout}-{load}/rep{r} (stopped after 63.5s)\n")
                         continue
-                    f =folder / "aws" / t.replace(" ", "-") / f"{layout}-{load}" / f"rep{r}.json"
+                    f = folder / "aws" / t.replace(" ", "-") / f"{layout}-{load}" / f"rep{r}.json"
                     f.parent.mkdir(parents=True, exist_ok=True)
                     rec = record(t, layout, load, ns * (1 + (r - (reps + 1) / 2) * spread))
                     more = dict(more or {})
