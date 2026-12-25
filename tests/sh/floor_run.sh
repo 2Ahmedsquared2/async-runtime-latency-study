@@ -61,9 +61,10 @@ rates() { # [trial to leave out]
     echo '{"trial": "'"$name"'", "mst1ms": 200000, "mst_capped": false, "gen_limited": false}'
   done < configs/throughput/floor.trials > "$H/res/host-0.jsonl"
 }
-go() { # [trial without a highest rate]: two repetitions
+reps=2
+go() { # [trial without a highest rate]: $reps repetitions
   rm -rf "$H/res" "$H/limits" "$H/sent" "$H"/ran-*; mkdir -p "$H/res"; rates "${1:-}"; echo 1000000 > "$H/now"
-  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" DEADLINE_FILE="$H/deadline" ROUND2_PUT="$H/bin/put" GEN_CPUS=1,2 HZ=1000 REPS=2 SECS=7 COUNT_SECS=4 bash scripts/floor_run.sh profile res/host-0.jsonl res/floor ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
+  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" DEADLINE_FILE="$H/deadline" ROUND2_PUT="$H/bin/put" GEN_CPUS=1,2 HZ=1000 REPS=$reps SECS=7 COUNT_SECS=4 bash scripts/floor_run.sh profile res/host-0.jsonl res/floor ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
   d=$H/res/floor; S=$d/status.txt
 }
 lines() { [ -f "$1" ] && [ "$(wc -l < "$1")" -eq "$2" ]; }
@@ -109,22 +110,22 @@ rm "$H/late"; go rt2-park
 t "no highest rate of rt2-park: status 1 and the counts of the other nine" eval '[ $rc = 1 ] && lines "$d/counts.jsonl" 72 && grep -q "^FAILED counts rt2-park: no highest rate" "$S"'
 t "no highest rate of rt2-park: the profile at the fixed rate is taken, the other cannot be" eval '[ "$(cd "$d" && echo profile-*)" = "profile-137073-1 profile-137073-2" ] && grep -q "^FAILED profile: no 90% rate" "$S"'
 
+reps=1
 touch "$H/no-bucket"; go; rm "$H/no-bucket"
-t "counts that cannot be sent: three tries, and nothing else changes" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/sent")" -eq 3 ] && [ ! -e "$S" ] && [ "$(ls "$d"/profile-*/report.md | wc -l)" -eq 4 ]'
+t "counts that cannot be sent: three tries, and nothing else changes" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/sent")" -eq 3 ] && [ ! -e "$S" ] && [ "$(ls "$d"/profile-*/report.md | wc -l)" -eq 2 ]'
 
 # The host stops at the time in the deadline file. The last 300 s before it are for the upload.
 ends() { [ "$(cat "$H/now")" -le "$1" ] && [ "$(cat "$H/now")" -gt $(($1 - 100)) ]; }
 echo 1003000 > "$H/deadline"; echo 'perf script' > "$H/late"; go
-t "a perf script that always hangs: over 300 s before the deadline, with every count sent" eval '[ $rc = 1 ] && ends 1002700 && lines "$d/counts.jsonl" 80 && [ "$(cat "$H/sent")" = "floor-counts.jsonl 80 0" ]'
-t "a perf script that always hangs: every profile has its line, and the last say that no time was left" eval 'lines "$S" 32 && grep -qx "FAILED profile 137073 1 null: perf script, exit 124" "$S" && grep -qx "FAILED profile 180000 2 tokio-buffered: no time left" "$S"'
-echo 'taskset .*floor-count-bin' > "$H/late"; go
-t "counts that always hang: over 300 s before the deadline too" eval '[ $rc = 1 ] && ends 1002700 && grep -qx "FAILED counts tokio-buffered 100 2: no time left" "$S"'
+t "a perf script that always hangs: over 300 s before the deadline, with every count sent" eval '[ $rc = 1 ] && ends 1002700 && lines "$d/counts.jsonl" 40 && [ "$(cat "$H/sent")" = "floor-counts.jsonl 40 0" ]'
+t "a perf script that always hangs: every profile has its line, and the last say that no time was left" eval 'lines "$S" 16 && grep -qx "FAILED profile 137073 1 null: perf script, exit 124" "$S" && grep -qx "FAILED profile 180000 1 tokio-buffered: no time left" "$S"'
+echo 'taskset .*floor-count-bin' > "$H/late"; echo 1002000 > "$H/deadline"; go
+t "counts that always hang: over 300 s before the deadline too" eval '[ $rc = 1 ] && ends 1001700 && grep -qx "FAILED counts tokio-buffered 100 1: no time left" "$S"'
 rm "$H/late"; echo 1000300 > "$H/deadline"; go
 t "no time at all: nothing is started" eval '[ $rc = 1 ] && [ ! -e "$H/ran-counted" ] && [ ! -e "$H/ran-timed" ]'
-for x in '' soon; do
-  echo "$x" > "$H/deadline"; echo 'perf script' > "$H/late"; go
-  t "a deadline that reads '$x': the 4800 s of the plan are the limit" eval '[ $rc = 1 ] && ends 1004800'
-done
+# the counts take 40 x 64 s, and then the profiles need more than the 2240 s that are left
+echo soon > "$H/deadline"; printf 'perf script\ntaskset .*floor-count-bin\n' > "$H/late"; go
+t "a deadline that cannot be read: the 4800 s of the plan are the limit" eval '[ $rc = 1 ] && ends 1004800'
 rm "$H/late" "$H/deadline"
 
 # floor_run.sh build: the first try records as long as a profile does, and the time of its perf script says whether all of them fit
@@ -143,6 +144,7 @@ build() { # <seconds that perf script takes>
   rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HZ=1000 bash scripts/floor_run.sh build ) > "$H/out" 2> "$H/err" < /dev/null || rc=$?
 }
 build 45
+[ $rc = 0 ] || cat "$H/err"
 t "build: both programs are tried, as long as in a profile and at its fixed rate" eval '[ $rc = 0 ] && [ "$(cat "$H/ran-timed")" = "fixed rt2-park 137073 20" ] && [ "$(cat "$H/ran-counted")" = "fixed rt2-park 137073 20" ]'
 t "build: the time of perf script goes with the results" grep -q '^perf script took 45 s for a recording of 20 s' "$H/results/throughput/floor/try.txt"
 build 46

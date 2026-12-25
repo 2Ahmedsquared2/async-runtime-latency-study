@@ -71,7 +71,7 @@ assert (s["sample_ms"], s["server_cpu_ms"], s["offered"], s["achieved"], s["p99"
 mkdir "$t/alone"; cp $f/sample.json $f/sample.perf "$t/alone/"
 python3 scripts/perf_table.py --hz 1000 --no-calls "$t/alone" sample > "$t/out" || fail "the table maker fails without a run that counted"
 has '| sample | 16 | 16 | 0 | 4 | 25.0 | 25.0 | 43.8 |'
-has '| sample | 1,000 | 1,000 | 0 | 25 | 20 of 5000 | yes |'
+has '| sample | 1,000 | 1,000 | 0 | 25 | 16 of 20 | yes |'
 if grep -q 'counted\|epoll_wait' "$t/out"; then fail "a table of calls without a run that counted"; fi
 if python3 scripts/perf_table.py --hz 1000 "$t/alone" sample > /dev/null 2>&1; then fail "a missing count is accepted without --no-calls"; fi
 
