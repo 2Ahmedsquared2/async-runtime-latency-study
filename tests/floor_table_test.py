@@ -141,20 +141,47 @@ def test_both_clocks_over_the_limit_say_yes(tmp_path):
     assert rules(report(tmp_path, {"outside": 30, "server_cpu_ms": 115}))[1] == "yes"
 
 
-@pytest.mark.parametrize("change", [{"high": "tokio-base"}, {"profiled": (137073,)}])
-def test_the_lower_rate_never_stands_in_for_the_higher(tmp_path, change):
-    # rt2-park is over 25% at the lower rate, which the rule does not ask for
+@pytest.mark.parametrize("change", [{"high": "tokio-base"}, {"profiled": (137073,)}, {"profiled": (137073, 251999)}])
+def test_another_rate_never_stands_in_for_the_right_one(tmp_path, change):
+    # rt2-park is over 25% at the fixed rate, which the rule does not ask for. 90% of the 280,000 of tokio-base are 252,000, not 251,999.
     assert rules(report(tmp_path, change))[1:3] == ["NO RESULT", "NO RESULT"]
+
+
+@pytest.mark.parametrize("outside, said", [(20, "no"), (40, "yes")])
+def test_the_right_rate_decides_also_when_the_fixed_one_is_higher(tmp_path, outside, said):
+    # 90% of 40,001 are 36,000. At 137,073 the fixture has 90% outside the kernel.
+    change = {"rates": RATES | {"tokio-base": 40001}, "profiled": (137073, 36000), "outside": outside}
+    assert rules(report(tmp_path, change))[1] == said
+
+
+@pytest.mark.parametrize("lacks", ["rt2-park", "tokio-base"])
+def test_no_right_rate_without_both_highest_rates(tmp_path, lacks):
+    assert rules(report(tmp_path, {"rates": {t: m for t, m in RATES.items() if t != lacks}}))[1] == "NO RESULT"
 
 
 def test_a_profile_that_is_not_there_has_a_line(tmp_path):
     assert "| 0 | 252,000 | rt2-park | NO RESULT |" in report(tmp_path, {"high": "tokio-base"})
 
 
-def test_a_profile_that_did_not_hold_its_rate_is_marked_and_the_rule_stays(tmp_path):
-    text = report(tmp_path, {"outside": 26, "step": STEP | {"achieved": 900.0}})
+@pytest.mark.parametrize("outside", [20, 26])
+@pytest.mark.parametrize("miss", [{"achieved": 989.0}, {"p99": 1000001}, {"lost": 1}])
+def test_a_profile_that_did_not_hold_its_rate_decides_nothing(tmp_path, miss, outside):
+    text = report(tmp_path, {"outside": outside, "step": STEP | miss}, {"outside": outside})
     assert "| 0.0 to 0.0 | 3 of 3, 3 did not hold the rate |" in text
-    assert rules(text)[1] == "yes"
+    assert rules(text)[1:3] == ["NO RESULT", "NO RESULT"]
+
+
+def test_one_repetition_that_did_not_hold_is_enough(tmp_path):
+    d = host(tmp_path / "a", outside=26)
+    path = d / "floor" / "profile-252000-2" / "shares.json"
+    path.write_text(json.dumps({"rt2-park": json.loads(path.read_text())["rt2-park"] | {"achieved": 900.0}}))
+    text = run("report", d, host(tmp_path / "b", outside=26)).stdout
+    assert "| 3 of 3, 1 did not hold the rate |" in text
+    assert rules(text)[1:3] == ["NO RESULT", "NO RESULT"]
+
+
+def test_a_profile_that_just_held_its_rate_decides(tmp_path):
+    assert rules(report(tmp_path, {"outside": 26, "step": STEP | {"achieved": 990.0, "p99": 1000000}}))[1] == "yes"
 
 
 def test_hosts_that_disagree_leave_it_open(tmp_path):
