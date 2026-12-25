@@ -1,0 +1,1 @@
+{"kind": "tput-fixed", "runtime": "rt2", "trial": "real", "offered": 1000, "achieved": 1000.0, "echoes": 1000, "lost": 0, "p99": 25000, "lag_p99": 900, "valid": true, "server_cpu_ms": 16, "wall_ms": 6, "calls": null}

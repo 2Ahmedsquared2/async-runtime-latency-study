@@ -1,0 +1,106 @@
+tput-rt2  4242 
+	ffffffff81a2b3c4 tcp_sendmsg_locked ([kernel.kallsyms])
+	ffffffff81a2b3c4 tcp_sendmsg ([kernel.kallsyms])
+	ffffffff81a2b3c4 __sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 __x64_sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 tcp_v4_rcv ([kernel.kallsyms])
+	ffffffff81a2b3c4 net_rx_action ([kernel.kallsyms])
+	ffffffff81a2b3c4 handle_softirqs ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_softirq.part.0 ([kernel.kallsyms])
+	ffffffff81a2b3c4 __local_bh_enable_ip ([kernel.kallsyms])
+	ffffffff81a2b3c4 tcp_sendmsg ([kernel.kallsyms])
+	ffffffff81a2b3c4 __sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+swapper  4242 
+	ffffffff81a2b3c4 net_rx_action ([kernel.kallsyms])
+	ffffffff81a2b3c4 __do_softirq ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 tcp_recvmsg_locked ([kernel.kallsyms])
+	ffffffff81a2b3c4 sock_recvmsg ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_recvfrom ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 ep_send_events ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_epoll_wait ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_epoll_wait ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 syscall_return_via_sysret ([kernel.kallsyms])
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 __send (/usr/lib64/libc.so.6)
+	000055d0c0a1b2c3 <std::net::tcp::TcpStream as std::io::Write>::write (inlined)
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 update_wall_time ([kernel.kallsyms])
+	ffffffff81a2b3c4 hrtimer_interrupt ([kernel.kallsyms])
+	ffffffff81a2b3c4 asm_sysvec_apic_timer_interrupt ([kernel.kallsyms])
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 core::cell::RefCell<T>::borrow_mut (inlined)
+	000055d0c0a1b2c3 async_runtime_latency::rt2::net::Io::epoll_wait (inlined)
+	000055d0c0a1b2c3 async_runtime_latency::tput::echo_std::start_rt2::{{closure}} (/x/target/release/async-runtime-latency)
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 <&mut tokio::net::tcp::stream::TcpStream as tokio::io::async_read::AsyncRead>::poll_read (/x/target/release/async-runtime-latency)
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 core::slice::<impl [T]>::copy_from_slice (inlined)
+	000055d0c0a1b2c3 async_runtime_latency::tput::echo_std::start_rt2::{{closure}} (/x/target/release/async-runtime-latency)
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 __memmove_avx_unaligned_erms (/usr/lib64/libc.so.6)
+
+tput-rt2  4242 
+	ffffffff81a2b3c4 [unknown] ([kernel.kallsyms])
+	ffffffff81a2b3c4 tcp_sendmsg ([kernel.kallsyms])
+	ffffffff81a2b3c4 __sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_sendto ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_syscall_64 ([kernel.kallsyms])
+	ffffffff81a2b3c4 entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 [unknown] ([unknown])
+
+tput-rt2  4242 
+	000055d0c0a1b2c3 [unknown] (/x/target/release/async-runtime-latency)
+	000055d0c0a1b2c3 async_runtime_latency::rt2::task::run (/x/target/release/async-runtime-latency)
+
+swapper  4242 
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper  4242 
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper  4242 
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper  4242 
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
