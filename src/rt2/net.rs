@@ -412,7 +412,8 @@ impl Reg {
     /// Make the call if it can do something, and store the waker if it would block.
     fn poll<T>(&self, cx: &mut Context<'_>, write: bool, mut call: impl FnMut() -> io::Result<T>) -> Poll<io::Result<T>> {
         if !self.io.is_current() {
-            return outside(cx);
+            ready!(count_call(cx));
+            return Poll::Ready(Err(outside()));
         }
         if !self.io.may_go_on(cx) {
             return Poll::Pending;
@@ -484,11 +485,12 @@ impl Drop for Reg {
     }
 }
 
-/// The answer to a call on a socket of another runtime. It counts on the runtime that runs now.
+/// The error for a call on a socket of another runtime. The caller counts it first, on the runtime that runs now.
+/// It does not count by itself, because in that form every read and write was a few instructions longer.
 #[cold]
-fn outside<T>(cx: &mut Context<'_>) -> Poll<io::Result<T>> {
-    ready!(count_call(cx));
-    Poll::Ready(Err(io::Error::other("rt2: a socket was used outside the runtime that opened it")))
+#[inline(never)]
+fn outside() -> io::Error {
+    io::Error::other("rt2: a socket was used outside the runtime that opened it")
 }
 
 fn os(rc: libc::c_int) -> io::Result<()> {
@@ -623,11 +625,11 @@ pub(super) async fn failed_at_once(e: io::Error) -> io::Error {
 /// The answer to an `accept` that may not wait.
 #[cold]
 fn refuse<T>(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+    ready!(count_call(cx));
     // First: on another runtime that is the error that helps, not that another task waits.
     if !io.is_current() {
-        return outside(cx);
+        return Poll::Ready(Err(outside()));
     }
-    ready!(count_call(cx));
     Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener with another waker")))
 }
 
@@ -790,7 +792,8 @@ impl TcpStream {
             return self.poll_socket_read(cx, b);
         }
         if !self.reg.io.is_current() {
-            return outside(cx);
+            ready!(count_call(cx));
+            return Poll::Ready(Err(outside()));
         }
         if !self.reg.io.may_go_on(cx) {
             return Poll::Pending;
