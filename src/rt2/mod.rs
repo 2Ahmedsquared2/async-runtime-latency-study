@@ -1,8 +1,12 @@
 //! `rt2`: single-threaded, thread-per-core executor. See `docs/rt2.md`.
 
+mod backoff;
+mod channel;
+mod combine;
 #[cfg(feature = "rt2-hyper")]
 pub mod hyper_io;
 mod net;
+mod shutdown;
 mod task;
 mod timer;
 #[cfg(test)]
@@ -21,9 +25,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 
+pub use backoff::Backoff;
+pub use channel::{channel, Receiver, Sender, TrySendError};
+pub use combine::{join, join_all, select, timeout, timeout_at, Either, Elapsed, Join, Select, Timeout};
 pub use net::{TcpListener, TcpStream};
 #[cfg(feature = "rt2-io")]
 pub use net::std_io::{ReadHalf, ReuniteError, WriteHalf};
+pub use shutdown::{Shutdown, Wait};
 pub use task::{spawn, JoinHandle};
 pub use timer::{sleep, sleep_until, Sleep};
 

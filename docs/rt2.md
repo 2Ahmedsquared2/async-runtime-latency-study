@@ -30,7 +30,7 @@ block_on loop                         waker.wake()
 
 Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
 
-Within one poll a task may complete 128 socket calls, sleeps and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
+Within one poll a task may complete 128 socket calls, sleeps, channel receives and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
 `ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
@@ -99,14 +99,14 @@ A spinning runtime starts direct and changes to epoll for good when one socket t
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
-A task may complete 128 socket calls in one poll. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 
-- Poll the sleep first, then the socket that is seldom ready, and the busy one last. [`rt2-guide.md`](rt2-guide.md#128-calls-in-one-poll) has a `timeout` written that way.
+- Poll the sleep first, then the socket that is seldom ready, and the busy one last. [`rt2-guide.md`](rt2-guide.md#128-calls-in-one-poll) says more about it.
 - Give the busy socket a task of its own. The limit then does what it is for.
 
-`rt2` has no `timeout` or `select` of its own yet. Tokio's `timeout` handles this case: when the inner future has used up the share, it polls the delay outside it.
+`rt2::timeout`, `select`, `join` and `join_all` handle the case in which one of their futures uses up the share: see "Waiting, a channel, a stop signal" below. The two ways out are for a `select` of another library or one written by hand, and for a loop in which the busy future is ready every time.
 
 ### `read_ahead`
 
@@ -147,6 +147,16 @@ Three ordinary libraries were run on these sockets as published, with no change 
 
 The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
 
+## Waiting, a channel, a stop signal
+
+`src/rt2/combine.rs`, `channel.rs`, `backoff.rs` and `shutdown.rs`. They use the core as any program could, and the core does not know them. [`rt2-guide.md`](rt2-guide.md) shows how to use them.
+
+- **`timeout`** polls its future first, so a result that is there when the limit passes counts. If the future has used up the 128 calls, the limit is compared with the clock directly, because the sleep would answer `Pending` even when it is due. If nothing was left before the future was polled, the sleep answers as usual, so a loop of limits that are over at once still leaves its poll. This is tokio's rule. A `timeout` that is polled behind something else that uses up every share, in a `select` of another library, still waits.
+- **`select`, `join` and `join_all`** remember who was asked when no call was left, and ask that one first in the next poll. A poll in which there was no share at all, because something around them had used it, does not count as anybody's turn, also not in a new `select`. Otherwise the order is fixed: `select` asks its first future first, as tokio's `select!` does with `biased;`. In a loop of `select`s a first future that is ready every time still hides the second; only the order helps there.
+- **`channel`** is `crossbeam_queue::ArrayQueue` with a waker. Sending is `try_send` only. Neither side takes a lock while values keep coming. The receiver sets `waiting`, passes a `SeqCst` fence and looks at the queue once more; a sender pushes, passes a `SeqCst` fence and looks at `waiting`. One of the two sees the other, so no wake is lost. A receiver that goes away and a sender in the middle of `try_send` settle in the same way who drops the value. `ArrayQueue::pop` spins while another thread is between claiming a place and filling it.
+- **`Shutdown`** is a flag and a list of wakers behind a mutex. The signal handler writes one byte to a pipe and does nothing else; a thread reads the pipe. A second signal ends the process with `_exit` and 128 plus its number. In a forked child, which has the handler but not the thread, the handler puts the default action back and raises the signal again.
+- **`Backoff`** is arithmetic: it neither sleeps nor connects.
+
 ## `spawn` and `block_on`
 
 `spawn(fut)` takes a free slot (or grows the slab), writes the future, pushes the index, and returns a `JoinHandle`. Awaiting the handle returns the output, and runs the child on the spot if it is still `fresh`. Dropping the handle detaches the task: it still runs, and the output is dropped when the task finishes. That works only inside `block_on` of its runtime: a handle dropped between two `block_on` calls, for example one that the main future returned, changes nothing, and the task's output and slot stay until the runtime is dropped. Drop or await handles inside `block_on`.
@@ -171,7 +181,7 @@ There is no work stealing, no `Send` bound on spawned futures, no LIFO slot, no 
 
 ## Checks that are not in `local-checks.sh`
 
-- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_spawn --test rt2_timer --test rt2_panic_hook`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
+- The core, the timers and the panic hook under Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --features rt2 --lib rt2` and the same with `--test rt2 --test rt2_spawn --test rt2_timer --test rt2_panic_hook`. The channel, the stop signal and the waits in several thread orders: `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-many-seeds=0..8"` with `--test rt2_program`. Miri knows no timerfd, so tests that park are skipped, and it is not used for the sockets.
 - The core, the sockets, the timers and `spawn` under AddressSanitizer: `RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 cargo +nightly test --features rt2 --target <host triple> --lib --test rt2_net --test rt2_timer --test rt2_spawn`. Leak detection is off because some tests keep sockets on purpose. The fake stack is off because of the stack rule above: with it on, hardly any child runs on the spot: `spawn_then_await_does_not_leave_the_main_poll` counts about 1,000 polls where 8 are allowed, and the other tests of `rt2_spawn` that need a child to run on the spot fail for the same reason, all with no memory error.
 
 A panic in a task or in a waker of another library leaves `block_on`, and the runtime can be used again: the other wakes of the same batch are made first. A task that panicked is never polled again, and awaiting its handle panics too, so nobody waits for it without end. That holds as well for a task whose future returned its value and then panicked in its own `Drop`. The slot of a task that panicked goes back when its handle is dropped. If the handle was dropped before the panic, the slot stays taken until the runtime is dropped. If the task panicked in its poll, the same holds when the handle is dropped in any unwind: that of this panic, or the later one of whoever awaited the handle and got the panic. After a panic in the `Drop` of a future that had returned its value, the slot goes back in an unwind too, unless the future itself held the handle. So a program that keeps spawning detached tasks that panic grows the slab by one slot for each. `local-checks.sh` runs the `rt2` tests in a release build and once in a debug build, because the assertions of `rt2` are on only in the second.

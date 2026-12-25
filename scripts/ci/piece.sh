@@ -15,11 +15,11 @@ PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
 b       |test|rt2     |the timers of rt2
-b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut and panics while a runtime is dropped, under AddressSanitizer
+b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select and shutdown, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
-d       |test|rt2     |channel, select, timeout, shutdown and host names
-d-miri  |miri|rt2     |the channel under Miri
+d       |test|rt2     |channel, select, timeout and shutdown
+d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders
 e       |test|rt2-net |TLS, WebSocket, HTTPS and reconnect
 f       |test|rt2-net |the example feeds on recorded data
 g       |test|rt2     |tick to order
@@ -34,7 +34,7 @@ secrets |own |        |secret scan of the whole history, and no host address in 
 timing  |own |        |the load-sensitive tests of timing-tests.txt, alone; does not block
 '
 
-# piece, need or later, path, what a later one arrives with, test name filter
+# piece, need or later, path, what a later one arrives with
 #   need: absent fails the piece. later: absent is left out, and said. Turn a later into a need once it is on main.
 #   src/ files stand for the unit tests in them, tests/ files for a test target, docs/ files for the doc tests,
 #   feature: for a line in Cargo.toml.
@@ -58,6 +58,7 @@ b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
 b-asan  need  tests/rt2_spawn.rs
+b-asan  need  tests/rt2_program.rs
 b-asan  need  tests/rt2_drop_panic.rs
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
@@ -70,8 +71,8 @@ c-asan  need  tests/rt2_http_lib.rs
 c-asan  need  tests/rt2_soak_local.rs
 c-asan  need  tests/rt2_channels.rs
 c-asan  need  tests/rt2_deadline.rs
-d       later tests/rt2_program.rs      PR-161
-d-miri  later tests/rt2_program.rs      PR-161 channel
+d       need  tests/rt2_program.rs
+d-miri  need  tests/rt2_program.rs
 e       later src/rt2/ws.rs             PR-161
 e       later tests/rt2_ws.rs           PR-161
 f       later src/rt2/feeds/mod.rs      PR-163
@@ -222,8 +223,8 @@ results_unchanged() {
 # src/rt2/net.rs -> rt2::net, src/rt2/mod.rs -> rt2::tests (its own tests, not those of its children)
 module() { local m="${1#src/}"; m="${m%.rs}"; m="${m%/mod}$([ "${m##*/}" = mod ] && echo /tests || true)"; echo "${m//\//::}"; }
 cargo_piece() { # <cargo command that ends in its features>...
-  local path filter target feature
-  while read -r _ _ path _ filter; do
+  local path target feature
+  while read -r _ _ path _; do
     here "$path" || continue
     feature="$(with "$piece" "$path")"
     set -- "${@:1:$#-1}" "${feature:-$features}"
@@ -232,8 +233,7 @@ cargo_piece() { # <cargo command that ends in its features>...
         if grep -q '#\[test\]' "$path"; then tests 1 "$@" --lib -- "$(module "$path")"; else [ -n "$again" ] || echo "no unit tests in $path"; fi ;;
       tests/*)
         target="${path#tests/}"
-        # shellcheck disable=SC2086  # the filter is a list of words
-        tests 1 "$@" --test "${target%.rs}" ${filter:+-- $filter} ;;
+        tests 1 "$@" --test "${target%.rs}" ;;
       docs/*) tests 1 "$@" --doc ;;
     esac
   done < <(rows "$piece")
@@ -362,7 +362,13 @@ case "$how" in
       cargo_piece env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=$on CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=$on cargo test --release --locked --features "$features"
       again=1
     done ;;
-  miri) nightly; cargo_piece env MIRIFLAGS=-Zmiri-disable-isolation cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features" ;;
+  miri)
+    nightly
+    miriflags=-Zmiri-disable-isolation
+    cargo_piece env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features"
+    # A missing fence in the channel shows only in some thread orders, and Miri takes another one per seed; above it was seed 0.
+    # The seeds run side by side and write into each other's lines, so nothing is counted here: a seed that fails fails the command.
+    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program ;;
   asan)
     nightly
     host="<host>"
