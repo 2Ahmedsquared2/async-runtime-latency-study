@@ -1,6 +1,6 @@
 # Tick to order
 
-`t2o-steady` and `t2o-burst` time the path that a trading program cares about: a price arrives, the program decides, an order leaves. The code is in `src/t2o.rs`, and each runtime has one arm in `src/adapters.rs` or `src/main.rs`.
+`t2o-steady` and `t2o-burst` time the path that a trading program cares about: a price arrives, the program decides, an order leaves. The code is in `src/t2o.rs`, and each runtime has one arm in `src/adapters.rs` or `src/main.rs`. What happens to an order while 8 to 64 busy feeds compete with it is a test of its own: [order-burst.md](order-burst.md).
 
 A mock exchange inside the process sends 64-byte ticks on one TCP connection and takes 64-byte orders on another, over loopback. The program reads a tick, updates a small book, and answers about one tick in seven.
 

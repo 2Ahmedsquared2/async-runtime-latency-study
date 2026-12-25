@@ -27,7 +27,7 @@ The tables go to the screen and to `/tmp/profile/report.md`. `COUNT_BIN` adds a 
 
 One step at one rate, without `perf`: `ARL_TPUT_MODE=fixed ARL_TPUT_RATE=100000 ARL_TPUT_SECS=5`, with `ARL_TPUT_SERVER_CPU` and `ARL_TPUT_GEN_CPUS` as always.
 
-The whole thing on two hosts is `ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r` of `scripts/round2_launch.sh`. On the host, `scripts/floor_run.sh` builds both programs and tries `perf` before the paid runs. The try is a recording of 20 s at 137,073 a second, as in the profiles, and its time of `perf script` is in `floor/try.txt`. Over 45 s ends the host there, because the last profiles would not fit. After the runs it takes the counts of messages per read and then the profiles, three times each. The counts come first, and a copy of them is sent as `floor-counts.jsonl` before `perf` runs again, so nothing that goes wrong with `perf` can cost them. Then:
+The whole thing on two hosts is `ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r` of `scripts/round2_launch.sh`. On the host, `scripts/floor_run.sh` builds both programs and tries `perf` before the paid runs. The try is a recording of 20 s at 137,073 a second, as in the profiles, and its time of `perf script` is in `floor/try.txt`. Over 45 s ends the host there, because the last profiles would not fit. After the runs it takes the counts of messages per read and then the profiles, three times each, the 90% rate before 137,073. The counts come first, and a copy of them is sent as `floor-counts.jsonl` before `perf` runs again, so nothing that goes wrong with `perf` can cost them. Then:
 
 ```
 python3 scripts/floor_table.py report <host 0>/results/throughput <host 1>/results/throughput
@@ -38,6 +38,15 @@ Every run has a time limit. One that fails or hangs is a `FAILED` line in `floor
 No count and no profile runs into the last 300 s before the host's deadline, which are for the upload. What did not get a turn is a `FAILED` line with `no time left`.
 
 **After a `FAILED` line the host is not lost, and nothing has to be paid for again.** Its status is 1, so it sends `results.tgz` and not `phase1.tgz`. `collect` then prints `MISSING phase1.tgz`, puts the host under `partial-host-<i>/` and ends with 2. All runs, and every count and profile that worked, are in `partial-host-<i>/results.tgz`. Unpack it, and the report reads it like any other.
+
+If a host is lost before that last upload, what it had sent is in the same folder one file at a time. Bring it into the form that the report reads, in `partial-host-<i>/`:
+
+```
+mkdir floor && cp floor-counts.jsonl floor/counts.jsonl
+cat trials/*/echo64r/rep*.json > host-<i>.jsonl
+```
+
+and give the report that folder. The profiles of that host are gone then.
 
 ## The rows of the profile
 
@@ -80,13 +89,14 @@ The counter costs some servers more than others. After each read that fills its 
 
 They were written before the run.
 
-- The claim is **refuted** if `null-et` reaches 1.2 times `rt2-base` or more on both hosts, or if `rt2-park` spends over 25% outside the kernel at 90% of the lower highest rate, in every repetition on both hosts. The profile at 137,073 never decides this, also when it is the higher of the two.
+- The claim is **refuted** if `null-et` reaches 1.2 times `rt2-base` or more on both hosts, or if `rt2-park` spends over 25% outside the kernel at 90% of the lower highest rate, in every repetition on both hosts. The profile at 137,073 does not decide this, also when it is the higher of the two, unless the 90% rate is 137,073 itself.
 - It **stands** if both hosts say no to both. For the second rule `unknown` then counts as outside.
 - Anything between is **open**.
 - Joined writes are worth building if `null-batch` reaches 1.5 times `null-et` or more on both hosts.
 - A trial with fewer than 20 runs on a host, fewer than 3 profiles at a rate, or a profile that did not hold its rate, is **no result**. Held means the same as for the messages per read. A server that falls behind handles more messages a call, so its share is not the share at that rate. One such repetition is enough.
+- The 90% rate comes from the medians of `rt2-park` and `tokio-base`. So the 25% rule is also **no result** when one of the two has fewer than 20 runs on a host, or when any of those runs is only a lower bound, because the search was capped or the generator ran out first. The profile was then taken at a rate that may not be 90% of the maximum.
 
-The limits are as they were. Added later, also before the run: which rate decides and that it must be held, and, for the two clocks, the 25% rule says yes only if every lower figure is over 25, and no only if every figure with unknown is at most 25.
+The limits are as they were. The last point was settled in [a comment on #197](https://github.com/2Ahmedsquared2/async-runtime-latency-study/pull/197), before the run had a result, and only put into `floor_table.py` afterwards. Added later, also before the run: which rate decides and that it must be held, and, for the two clocks, the 25% rule says yes only if every lower figure is over 25, and no only if every figure with unknown is at most 25.
 
 `null-et` sleeps when it has nothing to do and `rt2-base` never does. If sleeping costs something near the highest rate, that lowers `null-et` and helps the claim. So `null-et` over `rt2-park`, which sleeps too, is printed beside the first rule. It decides nothing.
 

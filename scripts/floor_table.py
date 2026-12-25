@@ -137,7 +137,7 @@ def highest_table(hosts, trials):
     table(["trial", "host 0", "runs", "over rt2-base", "host 1", "runs", "over rt2-base"], lines)
 
 
-def profile_table(shares, trials):
+def profile_table(hosts, shares, trials):
     print("## Percent of the busy server core outside the kernel, lowest and highest repetition\n")
     print("The busy time is known from the samples and from /proc/stat. Lower divides by the longer of the two, upper by the shorter. With unknown:")
     print("upper, if every sample without a name were outside too. Gap: how much longer /proc/stat is, in percent of it. Rates in requests a second.\n")
@@ -150,7 +150,7 @@ def profile_table(shares, trials):
                 note = f"{len(v)} of {REPS}" + (f", {REPS - len(v)} missing" if len(v) < REPS else "")
                 note += (f", {late} not valid" if late else "") + (f", {slow} did not hold the rate" if slow else "")
                 lines.append([str(i), f"{rate:,}", t, *([span(v, k) for k in ("lower", "upper", "unknown", "gap")] if v else [NONE, "-", "-", "-"]), note])
-        if not set(rates) - {FIXED}:
+        if not set(rates) - {FIXED} and right_rate(hosts[i]) != FIXED:
             lines.append([str(i), "90% of the lower maximum", "every trial", NONE, "-", "-", "-", f"0 of {REPS}, {REPS} missing"])
     table(["host", "rate", "trial", "lower", "upper", "with unknown", "gap", "repetitions"], lines)
 
@@ -184,9 +184,12 @@ def count_table(found, trials):
 
 
 def right_rate(h):
-    """The rate that the 25% rule asks for, worked out as scripts/floor_run.sh does. It can be under FIXED, so the highest rate found is not it."""
-    low = min(int(h.get(t, (0,))[0]) for t in ("rt2-park", "tokio-base"))
-    return low * 9 // 10 or None
+    """The rate that the 25% rule asks for, worked out as scripts/floor_run.sh does. It can be under FIXED, so the highest rate found is not it.
+    None when one of the two medians is not known: too few runs, or one among them that is only a lower bound."""
+    two = [h.get(t, (0, 0, 0)) for t in ("rt2-park", "tokio-base")]
+    if any(n < RUNS or bound for _, n, bound in two):
+        return None
+    return min(int(m) for m, _, _ in two) * 9 // 10 or None
 
 
 def rules(hosts, shares):
@@ -230,7 +233,7 @@ def report(dirs):
     seen = {t for h in hosts for t in h} | {t for _, s in shares for _, t in s} | {t for c in found for t, _ in c}
     trials = listed + sorted(seen - set(listed))
     highest_table(hosts, trials)
-    profile_table(shares, trials)
+    profile_table(hosts, shares, trials)
     count_table(found, trials)
     if failed:
         print("## What failed on a host\n\n" + "\n".join(failed) + "\n")

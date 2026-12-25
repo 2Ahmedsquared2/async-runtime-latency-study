@@ -1207,6 +1207,87 @@ comparisons, and any text that uses one shows the other: **awake against awake**
 9. **Commit.** The code has its own pull requests: `rt2`, tick to order, and the stages with their trials files, written by `scripts/rt2_trials.py`. The launched commit is tagged `launch/rt2` and compared with `main`, as in A19. All four launches are from one commit.
    A change to `rt2` after the first launch does not enter this round. Its fast path for a child that is awaited at once skips the run queue, so no `spawn` sample of an earlier `rt2` is used or pooled with these. (Added on 2026-12-24, before any run: with `rt2`'s share of 128 calls a poll, one `spawn` sample in 129 goes through the run queue and not through the fast path. That is under 1% of the samples, so a p99 hardly shows it and a p99.9 does.)
 
+## Amendment A24: two versions of rt2 on the same host (2026-12-25, written before any run of it)
+The author has not reviewed this amendment yet.
+
+**Why.** After the runs of A22 `rt2` got fixes for hangs and faults (pull requests 190, 191 and 193). The fixes add work, so the published figures belong to the old version only. This round times both versions on the same hosts.
+**Until it is scored, no figure of the new version is published.** It changes no result of A22.
+
+| version | commit | what it is |
+|---|---|---|
+| `before` | `8c8cde509d3de4ac7f505274a06b114e4f01c8b9` | tag `launch/rt2`, the version that A22 measured |
+| `after` | `1f58bf1f477089da2b80eb07c912f00220896111` | `main` on 2026-12-25, with the fixes |
+
+**Hypothesis:** no change beyond noise in any scored cell.
+
+**What was known before this page.** The results of A22, for the old version, with its spread between runs. For the new one only counted instructions (point 7), and no time from a benchmark host.
+
+1. **The two binaries.** Each host builds both from the commits above, with the same Rust version, features and flags, in one source path. The new version is built from its named commit too, and not from the commit that is launched, so a later change to `src/` cannot change what is measured.
+   The two commits stand in `scripts/before_after_build.sh`; no setting changes them, and the launcher refuses a commit that is not on `main`. Between them `src/` differs only in `src/rt2/` and in a doc test of `src/lib.rs`: the harness is the same. `Cargo.toml` and `Cargo.lock` differ too: they add packages for tests, examples and features that this build does not turn on, and change the version of no package that was there.
+   The launcher refuses commits that are not the two in the table above. The compiler is Rust 1.88.0, as in A22; another one is a deviation.
+   Every record names the commit and the sha256 of the binary that made it. A host ends without a result when the two binaries are equal, or when a binary is not the one it built.
+2. **Trials.** All are `rt2` on core 3.
+
+| trial | settings | mode |
+|---|---|---|
+| `before-direct`, `after-direct` | `pin_core` 3 | spinning, reads its sockets directly (the default) |
+| `after-direct-aa` | the same | the new version a second time, for the noise floor |
+| `before-epoll`, `after-epoll` | and `direct_sockets` 0 | spinning, with epoll |
+| `before-park`, `after-park` | and `idle: park` | sleeps, with epoll |
+| throughput: `before-spin`, `after-spin` | `pin_core` 3 | spinning; with 64 connections the server uses epoll, so these are not called direct |
+| throughput: `before-park`, `after-park` | and `idle: park` | sleeps, with epoll |
+
+3. **Stages.** The tests, their lengths and the ladder are the registered ones.
+
+| launch | workloads | hosts | passes | trials | runs | limit |
+|---|---|---|---|---|---|---|
+| `ROUND=rt2 RT2_STAGE=main` | `spawn`, `wake`, `timer1ms`, `echo64`, `t2o-steady`, `t2o-burst` | 3 x c7i.2xlarge | ordinary and quiet | 7 | 12 | $6.25 |
+| `ROUND=tput TPUT_STAGE=main` | `echo64r` | 2 x c7i.4xlarge | one | 4 | 20 | $3.75 |
+
+   Each repeat is a block with every cell once, in an order that is shuffled per host, so both versions meet the same state of the machine. That is 1,008 runs a host in the first stage and 80 in the second.
+   The two passes of a host use the same order, so they are not two independent shuffles.
+4. **Scored cells.** For each pair of versions, after / before.
+   - First stage, 67 cells: p50 and p99 of the six tests in both passes for the three pairs. The p99 of `t2o-steady` with parking in the ordinary pass is printed without a verdict, because in A22 its spread between runs was about as large as the figure.
+   - **Four more cells count in one direction only:** spinning `wake` in the ordinary pass (p50 and p99, `direct` and `epoll`). When the rule of point 5 calls a slowdown there, it is a slowdown like any other, with the same limits. Otherwise the cell is "not judged", never "no slowdown" or "faster", and its figure is given.
+     - `direct`, p50: in A22 the runs of `rt2`'s spinning trial fell into two groups, 8 of 90 near 190 ns and the others 733 to 935 ns, a spread of 43%. `direct`, p99: a spread of 25%.
+     - What the rule finds there, with 36 pairs drawn from A22's two copies of one binary in three ways and a slowdown added:
+
+       | added | 5% | 10% | 15% | 20% | 30% |
+       |---|---|---|---|---|---|
+       | p50 | 3 to 18% | 44 to 66% | 89 to 100% | 98 to 100% | 99 to 100% |
+       | p99 | 3 to 9% | 11 to 23% | 64 to 96% | 89 to 100% | 97 to 100% |
+
+       So a slowdown of about 15 to 20% would be found, and one near the limits (5% and 10%) mostly not. With nothing added the rule called a slowdown in at most 2% of the draws.
+     - The second copy takes no result away in these cells. In A22 the two copies were 1.0% apart in the p50 and 5.0% in the p99; in the same draws they were over 5% apart in at most 2% (p50) and in 11 to 50% (p99). A slowdown still has to be larger than their difference.
+     - `epoll` has no second copy. A22 did not measure it spinning in this pass; it is taken to be as noisy as `direct`, which is an assumption.
+   - **How this list changed, before any run.** An earlier draft scored 71 cells in both directions. A later one printed these four without any verdict and scored 67, for a reason that was given for all four and is true only for the p99 of `direct`. Both rested on the data of A22, on the old version only. `wake` is scored in both directions in the quiet pass, and with parking in both passes.
+   - Second stage, 18 cells: for the two pairs the peak (`mst1ms`), and p50 and p99 at `idle` and at the fixed rates `ladder1` to `ladder3`.
+   - **Printed without a verdict:** `burst`, `c25`, `c50`, `c75` and `c90`, because their rate is a share of each run's own peak. At `burst` each version would get half of its own peak, so two versions with different peaks get different loads and their latencies cannot be compared. `ladder4` too: it is close to the peak, and its spread was over 60% on one host.
+5. **The figure and the rule.** The two runs of a repeat are paired. The figure of a cell is the median of after / before over all pairs of all hosts, with a 95% bootstrap interval, resampled within hosts, and the same interval corrected for all cells of its stage that can be called a slowdown (Bonferroni: 71 and 18). The four cells that count in one direction are in the 71 as if they counted in both, so with them the rule is no looser than the draft with 71.
+   A cell is a **slowdown** when all of these hold: it is more than 2% slower (for the peak: more than 2% lower); the corrected interval excludes no change; it is larger than the difference between the two copies in the same cell, where there is a copy; and every host points the same way.
+   "Faster" is the same rule the other way round. The 2% is there because two copies of one binary differed by up to 1.7% in tick to order and 2.4% at the fixed rates and `idle` in A22.
+
+| result | what follows |
+|---|---|
+| no slowdown in any cell, and every scored cell has a result | the new version may be published with its own figures and the sentence "no slowdown larger than X was found" for each test, beside the three costs of point 7. The same place names every cell that was not judged (spinning `wake` in the ordinary pass, and the p99 of `t2o-steady` with parking there) with its after / before and the corrected interval |
+| a slowdown up to 5%, and in a p99 up to 10%, and every scored cell has a result | it is published as a cost of the fixes, beside the same sentences for the other tests and the same figures of the cells that were not judged |
+| a slowdown above 5% in a p50 or in the peak, or above 10% in a p99 | nothing of the new version is published, also when another cell has no result. The cause is looked for and fixed, and this round is run again |
+| a scored cell without a result, and no slowdown above these limits | nothing of the new version is published, because that cell can hide more than the limits. The last line is NO RESULT and names the cell, and any slowdown that was found |
+| faster | reported as a difference and not as a speed-up, because none was planned |
+
+   **X** is the worst "left open" of the scored cells of a test: the largest slowdown that the corrected interval does not exclude, rounded up to 0.1%. A test is here one pass, one workload (in the second stage one point) and one figure. The scorer prints the sentence for each, with the pairs it speaks of. It is not "could see", the smallest slowdown that the rule finds four times in five, which can be far smaller.
+   Times are kept in whole steps, 1 ns up to 2047 ns and at most 0.1% above. In `spawn`, with 43 ns and 57 ns in A22, one step is 2.3% and 1.8%. So "left open" is one step more than the end of the interval, and "could see" is a whole number of steps above 2%: 2.3% and 3.5% there. The peak has no such step.
+   A cell has no result when the two copies differ by more than 5% in it (not in the four cells that count in one direction), when the ticks were sent late by A22's rule, when a point is invalid, when requests at a point were lost, when the server could not keep up with a point, or when the peak is only a lower bound or no rate passed. "No slowdown" is not said of the whole run while a scored cell has no result.
+   The whole run has no result when a version, host, repeat or test is missing or doubled, a measurement is short (in the second stage a point under 4 s or 1,000 echoes), a record names another commit, binary or setting, or the versions were not mixed: on each host `before` has to come first in 20 to 80% of the pairs. The scorer is `scripts/rt2_before_after.py`.
+6. **What it can and cannot find.** Worked out from the runs of `rt2` in A22. A22 has no trial that spins with epoll outside the throughput stage, so for that pair the figures are those of the spinning default. The smallest slowdown found four times in five in one cell, for a mean:
+   0.3 to 3.1% in `spawn`, `timer1ms` and `echo64`, but 7% in the p99 of `timer1ms` with parking in the quiet pass; in `wake` 1.5 to 5% in the quiet pass and, with parking, 4 to 7% in the ordinary one; 2 to 4% in tick to order, but 6 to 9% in the p99 of `t2o-steady`; about 1% for the peak, 0.4 to 2.5% at the fixed rates, and at `idle` 2 to 3% in the p50 and about 11% in the p99.
+   Two things make it larger: the correction for many cells, about 1.45 times, and the median, which needs about 1.25 times the difference that a mean needs. The scorer prints the figure of this run for each cell. With both, some scored cells cannot find a slowdown as small as the limit that stops the publication, for example the p50 of spinning `wake` in the quiet pass: about 7% against 5%. There "no slowdown" means only: none larger than X of point 5.
+   - **A cost far below this is likely and stays unseen.** Some 30 instructions are about 10 ns, against about 3 us for an echo. The round can rule out a slowdown of a few percent; it cannot show that the cost is zero.
+   - Two builds also place their code differently in memory, which alone can move a figure. The two copies are one binary, so they do not show this.
+7. **Three costs that are counted and not timed.** No registered test reaches them, and no test is added. They were counted in instructions, new version against old: **31 more for each idle turn while an accept waits in direct mode, 125 more for each accept, and 43 more for each `block_on`**.
+   Any text about the new version gives them as counted and says that they were not timed.
+8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 
