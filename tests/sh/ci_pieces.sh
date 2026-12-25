@@ -343,14 +343,14 @@ grep -qE '^profile: .*lto=fat.*codegen-units=1$' <<<"$(head -3 "$t/out")" || fai
 mkdir -p "$t/r/src/bin"; cp -R src/bin/remote_wake "$t/r/src/bin/"; cp scripts/remote_wake_locked.py "$t/r/scripts/"
 for x in gdb nm; do printf '#!/bin/sh\n' > "$t/bin/$x"; chmod +x "$t/bin/$x"; done
 : > "$t/calls.python"
-(unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fake "10 6" 0 wake) || fail "piece wake fails though all passes: $(cat "$t/out")"
+(unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fake "13 10" 0 wake) || fail "piece wake fails though all passes: $(cat "$t/out")"
 if grep -v '^off/1 ' "$t/calls"; then fail "piece wake does not build one codegen unit"; fi
 grep -qE '^profile: .*lto=off.*codegen-units=1$' <<<"$(head -3 "$t/out")" || fail "piece wake prints another profile: $(head -3 "$t/out")"
 [ "$(awk '{print $2, $NF}' "$t/calls" | tr '\n' ' ')" = "test false/false build false/false test true/true " ] || fail "piece wake does not test, build, and test with assertions: $(cat "$t/calls")"
 grep -qx 'python3 scripts/remote_wake_locked.py target/release/remote_wake' "$t/calls.python" || fail "piece wake does not count the locked instructions: $(cat "$t/calls.python")"
-(export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4; fake "10 6" 0 wake); grep -q '^off/4 ' "$t/calls" || fail "piece wake does not keep the caller's units: $(cat "$t/calls")"
-must_fail "9 6" 0 wake "a test is missing"
-if FAKE_LOCKED=1 fake "10 6" 0 wake; then fail "piece wake passes though the count is wrong"; fi
+(export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4; fake "13 10" 0 wake); grep -q '^off/4 ' "$t/calls" || fail "piece wake does not keep the caller's units: $(cat "$t/calls")"
+must_fail "12 10" 0 wake "a test is missing"
+if FAKE_LOCKED=1 fake "13 10" 0 wake; then fail "piece wake passes though the count is wrong"; fi
 names "python3 scripts/remote_wake_locked.py"
 
 # ---- secrets: an archive with another checksum stops the piece before it is unpacked ----

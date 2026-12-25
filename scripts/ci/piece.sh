@@ -272,10 +272,10 @@ nightly() {
 piece_wake() {
   local test=(cargo test --release --locked --features "$features" --bin remote_wake --test remote_wake -- --nocapture)
   need_tools gdb nm python3
-  tests 16 "${test[@]}"
+  tests 23 "${test[@]}"
   run cargo build --release --locked --features "$features" --bin remote_wake
   run python3 scripts/remote_wake_locked.py target/release/remote_wake
-  tests 16 env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true "${test[@]}"
+  tests 23 env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true "${test[@]}"
 }
 
 piece_live() {
