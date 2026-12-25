@@ -123,6 +123,16 @@ fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
     assert!(one_thread >= FLOODS.len() * 5, "{one_thread} floods were looked at");
 }
 
+/// The other side of the queue test: a feed that has not been sent its message yet does not wait. With one message each 0.5 ms the program
+/// has read the last one long before the next.
+#[test]
+fn without_a_flood_no_other_feed_is_waiting() {
+    for rt in ["plain", "tokio"] {
+        let j = good(rt, "order-calm", "1", "{}").unwrap();
+        assert_eq!(j["order_waiting_feeds_p50"], 0, "{rt}: {}", j["order_waiting_feeds"]);
+    }
+}
+
 /// Both delays can be read again after the run at any percentile.
 #[test]
 fn the_record_keeps_both_histograms() {
