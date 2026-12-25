@@ -613,6 +613,122 @@ fn two_tasks_that_retry_accept_at_once_do_not_stop_the_runtime() {
     });
 }
 
+/// Connects again and again to a multicast address and counts the errors. TCP cannot reach one, so the kernel refuses
+/// in the call that starts the connection.
+async fn retry_connect(failed: &Cell<u64>) {
+    loop {
+        assert!(TcpStream::connect("224.0.0.1:1".parse().unwrap()).await.is_err());
+        failed.set(failed.get() + 1);
+    }
+}
+
+/// `tasks` tasks that retry at once, beside one that waits for a connection and a main future that sleeps.
+fn tasks_that_retry_connect(tasks: usize) {
+    in_every_mode(10, move || async move {
+        let failed: Vec<Rc<Cell<u64>>> = (0..tasks).map(|_| Rc::default()).collect();
+        for f in failed.iter().cloned() {
+            drop(rt2::spawn(async move { retry_connect(&f).await }));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waits = rt2::spawn(async move { listener.accept().await.map(drop) });
+        rt2::sleep(Duration::from_millis(20)).await;
+        let before: Vec<u64> = failed.iter().map(|f| f.get()).collect();
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        rt2::timeout(Duration::from_secs(2), waits).await.expect("the client is not served").unwrap();
+        rt2::sleep(Duration::from_millis(5)).await;
+        for (f, before) in failed.iter().zip(before) {
+            assert!(f.get() > before, "a task that retries had no other turn after {before} errors");
+        }
+    });
+}
+
+#[test]
+fn a_task_that_retries_connect_at_once_does_not_stop_the_runtime() {
+    tasks_that_retry_connect(1);
+}
+
+#[test]
+fn two_tasks_that_retry_connect_at_once_do_not_stop_the_runtime() {
+    tasks_that_retry_connect(2);
+}
+
+#[test]
+fn a_timeout_ends_a_loop_that_retries_connect_at_once() {
+    in_every_mode(10, || async {
+        let t = Instant::now();
+        assert!(rt2::timeout(Duration::from_millis(20), retry_connect(&Cell::new(0))).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2), "ended after {:?}", t.elapsed());
+    });
+}
+
+/// Nothing gives a new share of calls there, so the error must not wait for one.
+#[test]
+fn outside_a_runtime_a_connect_that_fails_at_once_says_so_every_time() {
+    for n in 0..300 {
+        let call = std::pin::pin!(TcpStream::connect("224.0.0.1:1".parse().unwrap()));
+        let first = call.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(matches!(first, std::task::Poll::Ready(Err(_))), "call {n}");
+    }
+}
+
+/// With no descriptor left there is none for the socket. With one left the socket gets it, and there is none for the
+/// epoll that this runtime needs from its second socket on. This runs in a process of its own: the other tests need
+/// descriptors too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runtime() {
+    const NAME: &str = "a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runtime";
+    const FREE: &str = "RT2_TEST_FREE_DESCRIPTORS";
+    let Ok(free) = std::env::var(FREE) else {
+        for free in ["0", "1"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = child.args(["--exact", NAME, "--nocapture"]).env(FREE, free).output().unwrap();
+            let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "{free} free: {text}{err}");
+        }
+        return;
+    };
+    let free: usize = free.parse().unwrap();
+    let cfg = Config { idle: Idle::NeverPark, direct_sockets: 1, ..Config::default() };
+    let run = move || async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+        // SAFETY: `limit` lives through the call, which only reads it.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+        let mut files = Vec::new();
+        let full = loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => files.push(f),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
+        files.truncate(files.len() - free);
+
+        let failed = Rc::new(Cell::new(0));
+        let f = failed.clone();
+        let task = rt2::spawn(async move {
+            loop {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return stream,
+                    Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
+                }
+                f.set(f.get() + 1);
+            }
+        });
+        rt2::sleep(Duration::from_millis(20)).await;
+        let before = failed.get();
+        assert!(before > 0, "the connection did not fail");
+        rt2::sleep(Duration::from_millis(5)).await;
+        assert!(failed.get() > before, "the task had no other turn after {before} errors");
+        drop(files);
+        rt2::timeout(Duration::from_secs(2), task).await.expect("no connection, though there are descriptors again");
+    };
+    with_timeout(10, move || Runtime::with_config(cfg).block_on(run()));
+}
+
 /// Also while another task waits, the error for the wrong runtime is the one that says so.
 #[test]
 fn an_accept_on_another_runtime_is_not_reported_as_busy() {
