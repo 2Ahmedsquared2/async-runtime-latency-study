@@ -548,11 +548,21 @@ fn start_connect(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     }
 }
 
-/// Async TCP listener. One task at a time may wait in [`TcpListener::accept`]: of two, only the last is woken.
+/// Marks the listener as free again when an `accept` is done or given up.
+struct Accepting<'a>(&'a Cell<bool>);
+
+impl Drop for Accepting<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Async TCP listener. One [`TcpListener::accept`] at a time.
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
     reg: Reg,
     inner: std::net::TcpListener,
+    accepting: Cell<bool>,
 }
 
 impl TcpListener {
@@ -564,14 +574,20 @@ impl TcpListener {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;
         let inner = std::net::TcpListener::bind(addr)?;
         inner.set_nonblocking(true)?;
-        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner })
+        Ok(TcpListener { reg: Reg::new(inner.as_raw_fd())?, inner, accepting: Cell::new(false) })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
+    /// While one `accept` waits, another on the same listener is an error of the kind `ResourceBusy`: only one of them
+    /// could be woken.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        if self.accepting.replace(true) {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener"));
+        }
+        let _accepting = Accepting(&self.accepting);
         let (s, a) = poll_fn(|cx| self.reg.poll(cx, false, || self.inner.accept())).await?;
         s.set_nonblocking(true)?;
         Ok((TcpStream::from_std(s)?, a))
