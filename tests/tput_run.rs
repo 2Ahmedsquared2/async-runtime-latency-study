@@ -77,9 +77,10 @@ fn run_all_sends_whole_messages_of_the_size_it_is_given() {
 
 /// Exact run time of this process's thread with that name, ns, from the scheduler.
 ///
-/// One listing may lack a live thread: when the kernel reaches a thread that is just ending, it ends the listing there
-/// (`next_tid` in fs/proc/base.c), without the threads made after it. `join` returns a little before a thread is gone, so
-/// threads of the test before can still do this. A thread that is really missing is missing from every listing.
+/// One listing may lack a live thread. When the kernel reaches a thread that is just ending, it stops there (`next_tid` in
+/// fs/proc/base.c), and the next read goes on by position in a list that is shorter by then: threads made after the ending
+/// one are passed over. `join` returns a little before a thread is gone, so threads of the test before can still do this.
+/// A thread that is really missing is missing from every listing.
 fn thread_ns(name: &str) -> u64 {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
