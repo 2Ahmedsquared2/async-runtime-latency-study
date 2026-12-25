@@ -208,6 +208,13 @@ def test_a_failed_run_does_not_count(tmp_path):
     assert "1.05x of tokio 200.0 ns" in said and "failed runs not counted: tokio 2" in said
 
 
+def test_a_run_that_was_stopped_early_does_not_spoil_the_good_ones(tmp_path):
+    """It has no cost and no paced messages."""
+    stopped = {"failed": "the messages did not end", "rearm_ns": None, "flood_messages": 0, "count": 0, "delay_control_count": 0}
+    said = one(report(tmp_path, change=lambda h, t, n, o, r: stopped if t == "tokio" and r > 5 else {}), "NO WHEEL")
+    assert "failed runs not counted: tokio 2" in said
+
+
 @pytest.mark.parametrize("bad", [1, 15, 20])
 def test_a_failed_run_of_rt2_is_no_result(tmp_path, bad):
     """However many are left. An rt2 that loses timeouts is not one whose heap is good enough."""
