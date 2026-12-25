@@ -8,7 +8,11 @@ use std::process::{Command, Output};
 
 const FLOODS: [&str; 3] = ["order-burst-8", "order-burst-32", "order-burst-64"];
 
+/// One run at a time: each has two threads that never sleep, and cargo starts the tests of a file side by side.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> (Output, Option<serde_json::Value>) {
+    let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
     let out = std::env::temp_dir().join(format!("order-{rt}-{wl}-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_file(&out);
     let o = Command::new(env!("CARGO_BIN_EXE_order_burst"))
@@ -48,7 +52,6 @@ fn trials() -> Vec<(String, String, String)> {
     v
 }
 
-// One test, so that the runs do not take each other's cores.
 #[test]
 fn every_trial_sends_every_order_and_reads_every_feed() {
     let all = trials();
