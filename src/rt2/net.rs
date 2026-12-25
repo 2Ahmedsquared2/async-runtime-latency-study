@@ -46,7 +46,8 @@ struct Dir {
     /// A call may do something: the last one did not empty the socket, or an event (epoll) or the next idle
     /// turn (direct) came since.
     ready: bool,
-    /// Epoll only: the peer closed this direction or the socket failed. That edge comes once, so it is kept.
+    /// Epoll only: the peer closed this direction, the socket failed or it has urgent data, at which a read ends early.
+    /// That edge comes once, so it is kept until a call finds nothing: a short read does not mean "empty" here.
     closed: bool,
     waker: Option<Waker>,
 }
@@ -151,7 +152,7 @@ pub(crate) fn epoll_add(ep: RawFd, fd: RawFd, flags: i32, token: u64) -> io::Res
 #[cfg(target_os = "linux")]
 fn register(ep: RawFd, source: &Source, index: u32) -> io::Result<()> {
     // Adding a descriptor that is already ready reports it, so an edge from before this call is not lost.
-    let flags = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP;
+    let flags = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLPRI;
     epoll_add(ep, source.fd, flags, u64::from(index) | (u64::from(source.generation) << 32))?;
     Ok(())
 }
@@ -377,9 +378,9 @@ impl Io {
         let has = |f: i32| events & bits(f) != 0;
         let failed = has(libc::EPOLLERR | libc::EPOLLHUP);
         let mut out = [None, None];
-        if failed || has(libc::EPOLLIN | libc::EPOLLRDHUP) {
+        if failed || has(libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLPRI) {
             s.read.ready = true;
-            s.read.closed |= failed || has(libc::EPOLLRDHUP);
+            s.read.closed |= failed || has(libc::EPOLLRDHUP | libc::EPOLLPRI);
             out[0] = s.read.waker.take();
         }
         if failed || has(libc::EPOLLOUT) {
