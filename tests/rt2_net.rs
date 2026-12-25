@@ -615,20 +615,28 @@ fn two_tasks_that_retry_accept_at_once_do_not_stop_the_runtime() {
 
 /// Connects again and again to a multicast address and counts the errors. TCP cannot reach one, so the kernel refuses
 /// in the call that starts the connection.
-async fn retry_connect(failed: &Cell<u64>) {
+async fn retry_connect(failed: Rc<Cell<u64>>) {
     loop {
         assert!(TcpStream::connect("224.0.0.1:1".parse().unwrap()).await.is_err());
         failed.set(failed.get() + 1);
     }
 }
 
-/// `tasks` tasks that retry at once, beside one that waits for a connection and a main future that sleeps.
-fn tasks_that_retry_connect(tasks: usize) {
+/// Binds again and again to an address that no host has (RFC 5737) and counts the errors.
+async fn retry_bind(failed: Rc<Cell<u64>>) {
+    loop {
+        let e = TcpListener::bind("192.0.2.1:0").await.err().expect("an address for documentation");
+        assert_eq!(e.kind(), io::ErrorKind::AddrNotAvailable);
+        failed.set(failed.get() + 1);
+    }
+}
+
+/// `tasks` tasks that run `retry`, beside one that waits for a connection and a main future that sleeps.
+fn tasks_that_retry<Fut: Future<Output = ()> + 'static>(tasks: usize, retry: fn(Rc<Cell<u64>>) -> Fut) {
     in_every_mode(10, move || async move {
         let failed: Vec<Rc<Cell<u64>>> = (0..tasks).map(|_| Rc::default()).collect();
         for f in &failed {
-            let f = f.clone();
-            drop(rt2::spawn(async move { retry_connect(&f).await }));
+            drop(rt2::spawn(retry(f.clone())));
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -646,21 +654,40 @@ fn tasks_that_retry_connect(tasks: usize) {
 
 #[test]
 fn a_task_that_retries_connect_at_once_does_not_stop_the_runtime() {
-    tasks_that_retry_connect(1);
+    tasks_that_retry(1, retry_connect);
 }
 
 #[test]
 fn two_tasks_that_retry_connect_at_once_do_not_stop_the_runtime() {
-    tasks_that_retry_connect(2);
+    tasks_that_retry(2, retry_connect);
+}
+
+#[test]
+fn a_task_that_retries_bind_at_once_does_not_stop_the_runtime() {
+    tasks_that_retry(1, retry_bind);
+}
+
+#[test]
+fn two_tasks_that_retry_bind_at_once_do_not_stop_the_runtime() {
+    tasks_that_retry(2, retry_bind);
+}
+
+fn a_timeout_ends<Fut: Future<Output = ()> + 'static>(retry: fn(Rc<Cell<u64>>) -> Fut) {
+    in_every_mode(10, move || async move {
+        let t = Instant::now();
+        assert!(rt2::timeout(Duration::from_millis(20), retry(Rc::default())).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2), "ended after {:?}", t.elapsed());
+    });
 }
 
 #[test]
 fn a_timeout_ends_a_loop_that_retries_connect_at_once() {
-    in_every_mode(10, || async {
-        let t = Instant::now();
-        assert!(rt2::timeout(Duration::from_millis(20), retry_connect(&Cell::new(0))).await.is_err());
-        assert!(t.elapsed() < Duration::from_secs(2), "ended after {:?}", t.elapsed());
-    });
+    a_timeout_ends(retry_connect);
+}
+
+#[test]
+fn a_timeout_ends_a_loop_that_retries_bind_at_once() {
+    a_timeout_ends(retry_bind);
 }
 
 /// Nothing gives a new share of calls there, so the error must not wait for one.
@@ -668,6 +695,15 @@ fn a_timeout_ends_a_loop_that_retries_connect_at_once() {
 fn outside_a_runtime_a_connect_that_fails_at_once_says_so_every_time() {
     for n in 0..300 {
         let call = std::pin::pin!(TcpStream::connect("224.0.0.1:1".parse().unwrap()));
+        let first = call.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(matches!(first, std::task::Poll::Ready(Err(_))), "call {n}");
+    }
+}
+
+#[test]
+fn outside_a_runtime_a_bind_that_fails_at_once_says_so_every_time() {
+    for n in 0..300 {
+        let call = std::pin::pin!(TcpListener::bind("192.0.2.1:0"));
         let first = call.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(matches!(first, std::task::Poll::Ready(Err(_))), "call {n}");
     }
