@@ -53,6 +53,7 @@ a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
 a-miri  need  tests/rt2_spawn.rs
+a-miri  need  tests/rt2_drop_panic.rs
 b       need  src/rt2/timer.rs
 b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs

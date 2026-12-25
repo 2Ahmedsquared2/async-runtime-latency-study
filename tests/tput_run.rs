@@ -5,8 +5,9 @@ use async_runtime_latency::tput::search::{observe_step, run_all, Mode, StepAsk};
 use async_runtime_latency::tput::{start_server, ServerSpec};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// These tests read the busy time of a core, so they run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -74,15 +75,43 @@ fn run_all_sends_whole_messages_of_the_size_it_is_given() {
     }
 }
 
-/// Exact run time of the null server's thread, ns, from the scheduler.
-fn null_server_ns() -> u64 {
-    for t in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
-        if std::fs::read_to_string(t.path().join("comm")).unwrap_or_default().trim() == "tput-null" {
-            let s = std::fs::read_to_string(t.path().join("schedstat")).unwrap();
-            return s.split_whitespace().next().unwrap().parse().unwrap();
+/// Exact run time of this process's thread with that name, ns, from the scheduler.
+///
+/// One listing may lack a live thread. When the kernel reaches a thread that is just ending, it stops there (`next_tid` in
+/// fs/proc/base.c), and the next read goes on by position in a list that is shorter by then: threads made after the ending
+/// one are passed over. `join` returns a little before a thread is gone, so threads of the test before can still do this.
+/// A thread that is really missing is missing from every listing.
+fn thread_ns(name: &str) -> u64 {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        for t in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            if std::fs::read_to_string(t.path().join("comm")).unwrap_or_default().trim() == name {
+                let s = std::fs::read_to_string(t.path().join("schedstat")).unwrap();
+                return s.split_whitespace().next().unwrap().parse().unwrap();
+            }
         }
     }
-    panic!("no tput-null thread");
+    panic!("no {name} thread");
+}
+
+#[test]
+fn a_live_thread_is_found_while_older_threads_end() {
+    let _g = serial();
+    for round in 0..500 {
+        let end = Arc::new(AtomicBool::new(false));
+        let ending = |end: Arc<AtomicBool>| std::thread::spawn(move || while !end.load(Relaxed) { std::thread::yield_now() });
+        let older: Vec<_> = (0..8).map(|_| ending(end.clone())).collect();
+        let (up, is_up) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let name = format!("live-{round}");
+        let live = std::thread::Builder::new().name(name.clone()).spawn(move || { up.send(()).unwrap(); let _ = stopped.recv(); }).unwrap();
+        is_up.recv().unwrap();
+        end.store(true, Relaxed);
+        thread_ns(&name);
+        drop(stop);
+        live.join().unwrap();
+        older.into_iter().for_each(|t| t.join().unwrap());
+    }
 }
 
 #[test]
@@ -91,9 +120,9 @@ fn a_step_reports_server_and_generator_cpu_time() {
     let Some((server, gen)) = cores() else { return };
     let spec = ServerSpec { runtime: "null".into(), msg_bytes: 4096, core: Some(server), knobs: Knobs::new() };
     let h = start_server(&spec).unwrap();
-    let before = null_server_ns();
+    let before = thread_ns("tput-null");
     let o = observe_step(h.addr, &ask(5_000.0), 4096, &gen, server).unwrap();
-    let thread_ms = (null_server_ns() - before) / 1_000_000;
+    let thread_ms = (thread_ns("tput-null") - before) / 1_000_000;
     assert_eq!(o.ops, 6_000, "every echo of the step, warm-up included");
     assert_eq!(o.lost, 0);
     // The core was busy at least as long as the server's thread ran on it, less the 10 ms steps of both readings.
