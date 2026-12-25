@@ -201,6 +201,20 @@ fn a_length_beside_chunks_is_dropped_and_another_coding_is_not_undone() {
     });
 }
 
+/// `hyper` goes by the last `Transfer-Encoding` line, `get` gives the first. Only `get_all` shows that there are two.
+#[test]
+fn a_transfer_encoding_on_two_lines_looks_chunked_to_a_program_that_asks_for_one() {
+    in_every_mode(20, || async {
+        let server = http_answers(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, true);
+        let r = get(server.connect().await).await.unwrap();
+        // Read until the connection ended, chunk sizes included.
+        assert_eq!(r.body(), "5\r\nhello\r\n0\r\n\r\n");
+        assert_eq!(r.headers()["transfer-encoding"], "chunked");
+        assert!(r.headers().get_all("transfer-encoding").iter().eq(["chunked", "gzip"]), "{:?}", r.headers());
+        server.join();
+    });
+}
+
 #[test]
 fn http_bodies_of_every_kind_arrive_whole_also_byte_by_byte() {
     in_every_mode(20, || async {
