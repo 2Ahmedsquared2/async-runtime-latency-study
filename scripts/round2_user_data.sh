@@ -20,8 +20,8 @@ case $ROUND in
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   wake) ROUND_DIR=remote-wake TRIALS_FILE=configs/remote-wake/trials ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 # A24, two commits on one host: the runners check every binary against this list, in both boots.
