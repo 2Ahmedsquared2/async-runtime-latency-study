@@ -201,7 +201,7 @@ fn a_runtime_that_does_not_start_leaves_a_record() {
         assert_eq!(j[k], v, "{k}");
     }
     assert_eq!((&j["warmup_s"], &j["measure_s"]), (&Value::from(0.064), &Value::from(0.192)));
-    assert!(j["cpus"].is_null() && j["shared_core"].is_null() && j["knobs"].to_string() == "{}", "{j}");
+    assert!(j["cpus"].is_null() && j["shared_core"].is_null() && j["knobs"] == serde_json::json!({}), "{j}");
     assert!(j["clock_read_ns"].as_f64().unwrap() > 0.0 && j["nodes"] == serde_json::json!([]), "{j}");
 }
 
