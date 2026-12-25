@@ -215,6 +215,7 @@ def main(a):
     if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
     if "--a25" in a and len(every := set().union(*commits.values())) > 1: sys.exit(f"error: A25 has all trials and both passes from one commit, got {', '.join(sorted(every))}")
     lines = open(tf).read().splitlines(); only_in = scope(lines); act, nr = contrasts(lines); pairs = bool(explicit(lines)); name = round_name(tf, pairs)
+    if "--a25" in a: a25_registered(lines, act, only_in, host)
     if only_in and "--a22" in a: sys.exit(f"error: {tf} has trials with a scope, which are trials of A25: give --a25")
     if out_of := sorted({k[1:3] for runs, _ in by_host.values() for k in runs if only_in.get(k[1], k[2]) != k[2]}): sys.exit(f"error: {out_of[0][0]} has runs in {out_of[0][1]}, and the trials file has it in {only_in[out_of[0][0]]} only")
     by_host = {h: by_host[h][0] for h in host_order(by_host)} or {"": {}}; found = {k[0] for runs in by_host.values() for k in runs}
@@ -308,11 +309,14 @@ def not_given(a, b, workload):
 
 # --- Amendment A25: every rival at its best known setting, read over both passes. Only with --a25: all of --a22, with the lists below in place of its own. ---
 # (workloads, trial, what it was not given): as NOT_GIVEN, a lead of rt2 over it cannot be claimed. The page has the same rows as these two lists, and tests/rt2_rivals_score_test.py compares them.
-A25_NOT_GIVEN = ((("timer1ms",), "smol-awake", NOT_GIVEN[2][2]),)
+A25_NOT_GIVEN = ()   # none since the note of 2026-12-25 in A25: smol and compio have ways to stay awake that take events on every turn
 # (workloads, runtime, why no trial of it stays awake there): no bar, but there rt2-base, which never sleeps, stands over sleeping trials only.
-A25_ASLEEP = ((("spawn", "wake", "echo64"), "smol", "with the harness's task smol polls the measured code once per 200 turns, and in A22 its p99 was higher with the task than without it in these three"),
-              (("spawn", "wake", "echo64"), "monoio", "it has no setting for it, and the harness's task runs on it for a timer workload only"),
-              (("spawn", "wake", "timer1ms", "echo64"), "compio", "it has only the harness's task for it, and with that it looks at sockets and timers once per 256 turns"))
+A25_ASLEEP = ((("spawn", "wake", "echo64"), "monoio", "it has no setting for it, and the harness's task runs on it for a timer workload only"),)
+# The registered trials (A25, point 2), held here and not read from the trials file: a trial that is taken out of that file would otherwise go unmissed, and the others would read AHEAD without it.
+A25_EVERYWHERE = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "smol-spin", "smol-spin-helper",
+                  "glommio-final", "glommio-awake", "monoio-final", "compio-final", "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
+A25_TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake")   # timer1ms only
+A25_TWINS = ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")   # the A/A file, which gets no summary
 A25_HEAD = "Scored by amendment A25 (docs/round3-registration.md), which keeps the test, the floors and the read-ahead rule of A22 and has its own trials and lists. "
 RULES = {"rows": NOT_GIVEN, "head": A22_HEAD, "a25": False}
 
@@ -323,11 +327,30 @@ def use_a25():
 def a25_not_given(wls):
     """The line over the tables: what cannot be claimed, and which runtimes have no trial that stays awake."""
     here = lambda ws: [w for w in ws if w in wls]
-    bars = [f"{who} in {', '.join(here(ws))}: {what}" for ws, who, what in A25_NOT_GIVEN if here(ws)]
+    bars = [f"{who} in {', '.join(here(ws))}: {what}" for ws, who, what in RULES["rows"] if here(ws)]
     rest = [f"{who} in {', '.join(here(ws))} ({why})" for ws, who, why in A25_ASLEEP if here(ws)]
     out = [f"a lead of rt2 over this trial cannot be claimed, {'; '.join(bars)}"] if bars else []
     if rest: out.append(f"no trial that stays awake, {'; '.join(rest)}. There rt2-base, which never sleeps, stands over sleeping trials only")
     return f"Not given: {'. Also: '.join(out)} (A25, point 4)." if out else ""
+
+def a25_registered(lines, act, only, files):
+    """Exit 2, before any figure, unless the trials file and the records of every pass on every host have exactly the registered trials. The records of a pass are its rows and
+    the order file that the sweep writes beside them before its first run: so a trial that was planned and has no good run is a failure (NO RESULT), and one that was never planned is refused."""
+    def same(where, got, want):
+        wrong = [f"{what} {', '.join(ts)}" for what, ts in (("without", sorted(set(want) - set(got))), ("not registered:", sorted(set(got) - set(want))), ("twice:", sorted({t for t in got if got.count(t) > 1}))) if ts]
+        if wrong: print(f"error: {where} does not have the {len(want)} registered trials of A25 (point 2): {'; '.join(wrong)}. No decision", file=sys.stderr); sys.exit(2)
+    every = (*A25_EVERYWHERE, *A25_TIMER); aa = bool(act) and all(x.endswith("-aa") for x, _ in act)
+    same("the trials file", [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")], A25_TWINS if aa else every)
+    if not aa and (off := sorted(set(only.items()) ^ {(t, "timer1ms") for t in A25_TIMER})):
+        print(f"error: the '# only:' lines of the trials file are not those of A25 (point 2): {', '.join(sorted({t for t, _ in off}))}. No decision", file=sys.stderr); sys.exit(2)
+    for f in files:
+        had = {}
+        with open(f, newline="") as fh:
+            for r in csv.DictReader(fh): had.setdefault(r["label"], set()).add(r["trial"])
+        for p in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(f))), "order-*-seed*.txt")):
+            lb = re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))
+            with open(p) as fh: had.setdefault(lb[1], set()).update(l.split("|")[0] for l in fh if l.strip())
+        for lb, names in sorted(had.items()): same(f"{f}, {lb},", sorted(names), every)
 
 PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")

@@ -3,7 +3,7 @@
 Wanted. A trial of rt2 is AHEAD of a runtime in a test only when it is ranked BETTER on all three hosts in both passes over every trial of that runtime there.
 Ranked WORSE in one pass is BEHIND, with the pass named. A missing host, pass, cell, pair or floor, and a lead that cannot be claimed, is NO RESULT and never LEVEL.
 All the rest is LEVEL. A trial with a line "# only: <trial>|<workload>" is in no pair elsewhere: no row, and nothing added to the Holm family."""
-import json, os, re, subprocess, sys
+import os, random, re, subprocess, sys
 import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 import a7_columns_test as a7
@@ -16,12 +16,14 @@ TABLE = os.path.join(ROOT, "scripts", "rt2_table.py")
 WLS = ("spawn", "wake", "timer1ms", "echo64")
 ORD, QUIET = "aws-unpinned", "aws-pinned"
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
-# the 24 trials of the stage: who is pinned to core 3, who stays awake, and who runs timer1ms only
-AWAKE = ("tokio-awake", "tokio-awake-pin", "tokio-ct-awake", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "smol-awake", "glommio-awake", "monoio-awake", "rt2-base", "rt2-aa", "rt2-noahead")
+STAGE = os.path.join(ROOT, "configs", "rt2", "rivals.trials")
+# the 27 trials of the stage: who is pinned to core 3, who stays awake, and who runs timer1ms only. test_the_lists_here_are_those_of_the_committed_file compares them
+AWAKE = ("tokio-awake", "tokio-awake-pin", "tokio-ct-awake", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "smol-spin", "smol-spin-helper", "glommio-awake", "monoio-awake",
+         "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead")
 LOOSE = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-worker-tfd", "tokio-awake-tfd")
-TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake", "smol-awake")
-ALL = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "glommio-final", "glommio-awake",
-       "monoio-final", "compio-final", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead", *TIMER)
+TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake")
+ALL = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "smol-spin", "smol-spin-helper", "glommio-final", "glommio-awake",
+       "monoio-final", "compio-final", "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead", *TIMER)
 OTHERS = [t for t in ALL if not t.startswith("rt2-") and t != "tokio-aa"]
 SLEEPING = [t for t in OTHERS if t not in AWAKE and t != "tokio-base"]
 PAIRS = ([("rt2-base", b) for b in OTHERS] + [("rt2-park", b) for b in (*SLEEPING, "rt2-base")] + [("rt2-noahead", b) for b in OTHERS] + [("rt2-park-noahead", b) for b in SLEEPING])
@@ -40,6 +42,27 @@ def a25(monkeypatch):
     monkeypatch.setattr(v, "RULES", dict(v.RULES)); monkeypatch.setattr(v, "A7_TWIN", dict(v.A7_TWIN)); monkeypatch.setattr(v, "A22_READING", dict(v.A22_READING))
     v.use_a25()
     return v
+
+
+def committed():
+    with open(STAGE) as f: return f.read().splitlines()
+
+
+def test_the_lists_here_are_those_of_the_committed_file():
+    ls = committed(); trials = [l.split("|") for l in ls if l and not l.startswith("#")]; names = [t[0] for t in trials]
+    assert sorted(names) == sorted(ALL) == sorted([*v.A25_EVERYWHERE, *v.A25_TIMER]) and len(set(ALL)) == 27
+    assert {l[len("# awake: "):].split("|")[0] for l in ls if re.match(r"# awake: [^|]+\|always", l)} == set(AWAKE)
+    assert v.scope(ls) == {t: "timer1ms" for t in TIMER} == {t: "timer1ms" for t in v.A25_TIMER}
+    assert {t[0] for t in trials if '"pin_core":3' not in t[3] and "PIN_CORE=3" not in t[3]} == set(LOOSE)
+    assert sorted(v.explicit(ls)) == sorted(PAIRS) and len(PAIRS) == 59
+
+
+def test_fifteen_runs_can_rank_a_pair_of_the_whole_family():
+    """The smallest p that the test can give, times the 200 comparisons of a pass on a host, is still below 0.05."""
+    ls = committed(); pairs = v.explicit(ls); x, y = runs(0.5, 15), runs(1.0, 15)
+    fam = v.family({}, [ORD], pairs, WLS, v.scope(ls)); assert len(fam) == 200
+    p = v.perm_p(x, y, random.Random(1)); assert p == 1 / (v.NPERM + 1)
+    assert v.min_p(15, 15) < v.ALPHA / 200 and v.holm([p] + [1.0] * 199)[0] < v.ALPHA / 4
 
 
 # ---- the summary over both passes, from readings made by hand ----
@@ -72,15 +95,29 @@ def summary(change=(), hosts=3, n=3, ls=None): return "\n".join(v.a25_summary(sc
 
 
 def test_ahead_needs_every_trial_in_both_passes(a25):
-    bar = {(p, a, "smol-awake", "timer1ms"): v.not_given(a, "smol-awake", "timer1ms") for p in (ORD, QUIET) for a in ("rt2-base", "rt2-noahead")}
-    s = summary(bar)
+    s = summary()
     for wl in WLS:
-        for rt in FIVE:
-            want = "NO RESULT" if (wl, rt) == ("timer1ms", "smol") else "AHEAD"
-            assert cells(s, "rt2-base", wl, rt)[0] == want, (wl, rt)
-            assert cells(s, "rt2-park", wl, rt)[0] == "AHEAD", (wl, rt)
-        assert cells(s, "rt2-base", wl, "all five")[0] == ("NO RESULT" if wl == "timer1ms" else "AHEAD") and cells(s, "rt2-park", wl, "all five")[0] == "AHEAD"
-    assert "smol-awake" in cells(s, "rt2-base", "timer1ms", "smol")[1] and "200 turns" in cells(s, "rt2-base", "timer1ms", "smol")[1]
+        for rt in (*FIVE, "all five"):
+            assert cells(s, "rt2-base", wl, rt)[0] == cells(s, "rt2-park", wl, rt)[0] == "AHEAD", (wl, rt)
+
+
+@pytest.mark.parametrize("trial", [t for t in ALL if t in OTHERS])
+def test_every_trial_of_a_runtime_can_take_the_lead_away_in_either_pass(a25, trial):
+    rt = trial.split("-")[0]
+    for wl in WLS:
+        if wl != "timer1ms" and trial in TIMER: continue
+        for lb in (ORD, QUIET):
+            s = summary({(lb, "rt2-base", trial, wl): "not separated"})
+            assert [cells(s, "rt2-base", wl, r)[0] for r in (*FIVE, "all five")] == ["LEVEL" if r in (rt, "all five") else "AHEAD" for r in (*FIVE, "all five")], (wl, lb)
+
+
+def test_no_lead_is_barred_now_and_a_bar_would_still_work(a25):
+    assert v.A25_NOT_GIVEN == () and not any(v.not_given("rt2-base", b, w) for b in OTHERS for w in WLS)
+    v.RULES["rows"] = ((("timer1ms",), "smol-spin", "a made-up setting"),)
+    s = summary({(p, a, "smol-spin", "timer1ms"): v.not_given(a, "smol-spin", "timer1ms") for p in (ORD, QUIET) for a in ("rt2-base", "rt2-noahead")})
+    assert [cells(s, "rt2-base", "timer1ms", rt)[0] for rt in (*FIVE, "all five")] == ["AHEAD", "NO RESULT", "AHEAD", "AHEAD", "AHEAD", "NO RESULT"]
+    assert "smol-spin: " in cells(s, "rt2-base", "timer1ms", "smol")[1] and "a made-up setting" in cells(s, "rt2-base", "timer1ms", "smol")[1]
+    assert "cannot be claimed, smol-spin in timer1ms: a made-up setting" in v.a22_not_given(WLS)
 
 
 @pytest.mark.parametrize("says,want", [("not separated", "LEVEL"), ("tie", "LEVEL"), ("hosts disagree", "LEVEL"), ("ranked WORSE", "BEHIND"), ("no rank", "NO RESULT"),
@@ -126,43 +163,96 @@ def test_a_lead_over_sleeping_trials_only_says_so(a25):
     s = summary(); note = "no trial of it stays awake"
     for wl in WLS:
         for rt in FIVE:
-            awake = rt in ("tokio", "glommio") or (wl == "timer1ms" and rt in ("smol", "monoio"))
+            awake = rt != "monoio" or wl == "timer1ms"
             assert (note in cells(s, "rt2-base", wl, rt)[1]) is not awake, (wl, rt)
             assert note not in cells(s, "rt2-park", wl, rt)[1]
 
 
 # ---- the whole script ----
-SMALL = ("tokio-base", "tokio-aa", "tokio-ct", "tokio-worker-tfd", "smol-pin", "smol-awake", "glommio-awake", "monoio-final", "compio-final", "rt2-base", "rt2-aa", "rt2-noahead")
-FAST = {"rt2-base": 0.5, "rt2-aa": 0.5, "rt2-noahead": 0.5}
+SMALL = ("tokio-base", "tokio-aa", "tokio-ct", "tokio-worker-tfd", "smol-pin", "monoio-awake", "glommio-awake", "monoio-final", "compio-final", "rt2-base", "rt2-aa", "rt2-noahead")
+TWINS = ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")
+FAST = {t: 0.5 for t in ALL if t.startswith("rt2-")}
+# The scorer holds the 27 names itself. For speed most tests score a stage of 12: this runs the script with those as the registered ones. argv: folder, everywhere, timer1ms only, bootstraps, arguments
+AS_IF = ("import sys; sys.path.insert(0, sys.argv[1]); import round2_verdict as v; "
+         "v.A25_EVERYWHERE, v.A25_TIMER, v.NBOOT = tuple(sys.argv[2].split()), tuple(sys.argv[3].split()), int(sys.argv[4]); v.main(sys.argv[5:])")
 
 
-def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False):
-    """p99: {trial or (trial, pass): factor}. gone: {(host, pass, trial)} without a run. more: (trial, workload) that ran outside its scope."""
-    fs, p99 = [], FAST | (p99 or {})
+def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT):
+    """p99: {trial, (trial, pass) or (trial, pass, host): factor}. gone: {(host, pass, trial)} without a run. more: (trial, workload) that ran outside its scope.
+    ran and planned: the trials with rows and those in the order files of the sweep, when they are not those of the trials file. edit: changes the lines of that file. real: the registered names as they are."""
+    fs, p99, ran = [], FAST | (p99 or {}), trials if ran is None else ran
     for h in range(3):
         d = os.path.join(str(tmp), f"host-{h}"); os.makedirs(d, exist_ok=True); rows = []
         for lb in (ORD, QUIET):
-            for t in trials:
+            for t in ran:
                 for w in wls:
                     if (h, lb, t) in gone or (t in TIMER and w != "timer1ms" and (t, w) not in more): continue
-                    for i, x in enumerate(runs(p99.get((t, lb), p99.get(t, 1.0)), 8)): rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10])
+                    for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)): rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10])
+            with open(os.path.join(d, f"order-{lb}-seed1.txt"), "w") as f: f.writelines(f"{t}|b|r||{w}|1\n" for t in (ran if planned is None else planned) for w in WLS if t not in TIMER or w == "timer1ms")
         fs.append(write(d, "index.csv", rows, H + ["measure_s"]))
     tf = os.path.join(str(tmp), "rivals.trials")
-    with open(tf, "w") as f: f.write("\n".join(lines(trials, (("tokio-aa", "tokio-base"), ("rt2-aa", "rt2-base")) if aa else PAIRS, only)) + "\n")
+    with open(tf, "w") as f: f.write("\n".join(edit(lines(TWINS if aa else trials, (("tokio-aa", "tokio-base"), ("rt2-aa", "rt2-base")) if aa else PAIRS, only))) + "\n")
     args = [] if script == TABLE else ["--workloads", " ".join(wls)] + (["--labels", f"{ORD} {QUIET}"] if script == SCRIPT else [])
-    return subprocess.run([sys.executable, script, *fs, "--trials", tf, *args, *(extra if script != ANALYSIS else ())], capture_output=True, text=True)
+    first = [script] if real or script != SCRIPT else ["-c", AS_IF, os.path.dirname(SCRIPT), " ".join(t for t in trials if t not in only), " ".join(t for t in trials if t in only), str(boot)]
+    return subprocess.run([sys.executable, *first, *fs, "--trials", tf, *args, *(extra if script != ANALYSIS else ())], capture_output=True, text=True)
 
 
 def ok(r): assert r.returncode == 0, r.stderr; return r.stdout
 
 
 def test_the_report_has_the_summary_before_the_tables_and_no_word_of_a22_that_is_wrong_here(tmp_path):
-    o = ok(host_run(tmp_path, ("timer1ms",)))
-    assert o.count("\n## Both passes") == 1 and o.index("\n## Both passes") < o.index("\n## host-0")
-    assert [cells(o, "rt2-base", "timer1ms", rt)[0] for rt in (*FIVE, "all five")] == ["AHEAD", "NO RESULT", "AHEAD", "AHEAD", "AHEAD", "NO RESULT"]
-    assert "current_thread" not in o and "every trial of tokio" not in o and "busypoll" not in o
-    t = ok(host_run(tmp_path, ("timer1ms",), script=TABLE))
-    assert t.startswith("# A25: ") and "current_thread" not in t and "busypoll" not in t and t.count("\nNot given: ") == 1 and o.count("\nNot given: ") == 3
+    for wl, given in (("timer1ms", 0), ("wake", 1)):   # in timer1ms every runtime has an awake trial and no lead is barred, so nothing is "not given" there
+        o = ok(host_run(tmp_path, (wl,)))
+        assert o.count("\n## Both passes") == 1 and o.index("\n## Both passes") < o.index("\n## host-0")
+        assert [cells(o, "rt2-base", wl, rt)[0] for rt in (*FIVE, "all five")] == ["AHEAD"] * 6
+        assert "current_thread" not in o and "every trial of tokio" not in o and "busypoll" not in o
+        t = ok(host_run(tmp_path, (wl,), script=TABLE))
+        assert t.startswith("# A25: ") and "current_thread" not in t and "busypoll" not in t and t.count("\nNot given: ") == given and o.count("\nNot given: ") == 3 * given
+
+
+def test_a_trial_that_failed_as_a_whole_is_no_result_and_not_a_lead(tmp_path):
+    """All 27 trials in all four tests. The sweep planned smol-spin-helper, and it has no good run on any host in either pass."""
+    o = ok(host_run(tmp_path, WLS, trials=ALL, gone={(h, lb, "smol-spin-helper") for h in range(3) for lb in (ORD, QUIET)}, boot=100))
+    for wl in WLS:
+        assert [cells(o, "rt2-base", wl, rt)[0] for rt in (*FIVE, "all five")] == ["AHEAD", "NO RESULT", "AHEAD", "AHEAD", "AHEAD", "NO RESULT"], wl
+        why = cells(o, "rt2-base", wl, "smol")[1]
+        assert "smol-spin-helper: ordinary pass NO RESULT" in why and "quiet pass NO RESULT" in why and "smol-spin:" not in why, why
+        assert [cells(o, "rt2-park", wl, rt)[0] for rt in (*FIVE, "all five")] == ["AHEAD"] * 6, wl   # it is in no pair with a trial that stays awake
+
+
+def test_two_hosts_of_three_are_not_enough(tmp_path):
+    got, why = cells(ok(host_run(tmp_path, p99={("tokio-ct", QUIET, 2): 0.5})), "rt2-base", "wake", "tokio")
+    assert got == "LEVEL" and "quiet pass LEVEL" in why and "ordinary pass AHEAD" in why, why
+
+
+# ---- the registered names ----
+def less(*out): return tuple(t for t in ALL if t not in out)
+
+
+@pytest.mark.parametrize("name,how", [
+    ("smol-spin", {"trials": less("smol-spin"), "ran": ALL}),                                            # out of the trials file, its runs are there
+    ("smol-spin", {"trials": less("smol-spin"), "ran": less("smol-spin")}),                              # out of both, as when it is taken out before the launch
+    ("smol-spin", {"edit": lambda ls: ["# " + l if l.startswith("smol-spin|") else l for l in ls if not re.match(r"# contrast: .*\|smol-spin$", l)]}),
+    ("smol-spin", {"ran": less("smol-spin")}),                                                           # in the file, and the sweep never planned it
+    ("tokio-final", {"trials": (*ALL, "tokio-final"), "ran": ALL}),
+    ("tokio-final", {"ran": (*ALL, "tokio-final")}),
+    ("tokio-final", {"planned": (*ALL, "tokio-final")}),
+    ("tokio-ct", {"edit": lambda ls: [*ls, "tokio-ct|b|tokio|"]}),                                       # twice
+    ("tokio-ct", {"edit": lambda ls: [*ls, "# only: tokio-ct|timer1ms"]}),                               # not asked for in three tests
+    ("monoio-awake", {"edit": lambda ls: [l for l in ls if l != "# only: monoio-awake|timer1ms"]}),
+    ("tokio-ct", {"trials": TWINS, "ran": ALL}),                                                         # the four of the A/A file, with a pair that asks for a verdict
+    ("tokio-ct", {"aa": True, "ran": less("tokio-ct")}),
+])
+def test_names_that_are_not_the_registered_27_get_no_decision(tmp_path, name, how):
+    r = host_run(tmp_path, ("timer1ms",), real=True, **({"trials": ALL} | how), extra=("--a25", "--out", str(tmp_path / "report")))
+    assert r.returncode == 2 and r.stdout == "" and re.search(rf"(^|[ ,]){name}($|[ ,.])", r.stderr, re.M), (r.returncode, r.stderr)
+    assert not (tmp_path / "report").exists()
+
+
+def test_a_trial_without_a_row_needs_the_order_file_to_show_that_it_was_planned(tmp_path):
+    gone = {(1, ORD, "tokio-ct")}   # in timer1ms every other trial has rows
+    assert host_run(tmp_path, ("timer1ms",), gone=gone).returncode == 0
+    r = host_run(tmp_path, ("timer1ms",), gone=gone, planned=()); assert r.returncode == 2 and "tokio-ct" in r.stderr and "host-1" in r.stderr and r.stdout == ""
 
 
 def test_a_loss_in_one_pass_goes_through_the_whole_script(tmp_path):
@@ -186,30 +276,30 @@ def test_scope_no_row_no_place_in_the_holm_family_and_no_not_run(tmp_path):
     assert n == {"wake": 12, "timer1ms": 16}
     row = [l for l in o.splitlines() if re.match(rf"\| ({ORD}|{QUIET}) \|", l)]
     assert len(row) == 6 * sum(n.values()) and all(f"({sum(n.values())})" in l for l in row), row[0]
-    assert "NOT RUN" not in o and "| 8/0 |" not in o and not [l for l in row if "| wake |" in l and ("-tfd" in l or "smol-awake" in l)]
+    assert "NOT RUN" not in o and "| 8/0 |" not in o and not [l for l in row if "| wake |" in l and ("-tfd" in l or "monoio-awake" in l)]
     for script in (ANALYSIS, TABLE):
         t = ok(host_run(tmp_path, ("wake", "timer1ms"), script=script))
-        assert "NOT RUN" not in t and "| 0 | - |" not in t and "smol-awake" in t, script
+        assert "NOT RUN" not in t and "| 0 | - |" not in t and "monoio-awake" in t, script
     without = ok(host_run(tmp_path, ("wake", "timer1ms"), only=()))   # the same runs without the scope lines
     assert "| 8/0 |" in without
 
 
 def test_scope_lines_that_say_nothing_are_refused():
     ls = lines(SMALL)
-    assert v.scope(ls) == {"tokio-worker-tfd": "timer1ms", "smol-awake": "timer1ms"} and v.scope(lines(SMALL, only=())) == {}
-    for bad in ("# only: nobody|timer1ms", "# only: tokio-ct|timer1m", "# only: tokio-ct", "#only: tokio-ct|timer1ms", "# only: smol-awake|wake"):
+    assert v.scope(ls) == {"tokio-worker-tfd": "timer1ms", "monoio-awake": "timer1ms"} and v.scope(lines(SMALL, only=())) == {}
+    for bad in ("# only: nobody|timer1ms", "# only: tokio-ct|timer1m", "# only: tokio-ct", "#only: tokio-ct|timer1ms", "# only: monoio-awake|wake"):
         with pytest.raises(SystemExit): v.scope([*ls, bad])
 
 
 def test_a_run_outside_its_scope_a_second_commit_and_the_wrong_flag_stop_the_report(tmp_path):
-    r = host_run(tmp_path, more=(("smol-awake", "wake"),)); assert r.returncode and "smol-awake" in r.stderr and "timer1ms" in r.stderr
+    r = host_run(tmp_path, more=(("monoio-awake", "wake"),)); assert r.returncode and "monoio-awake" in r.stderr and "timer1ms" in r.stderr
     r = host_run(tmp_path, commit=lambda lb: lb); assert r.returncode and "one commit" in r.stderr
     r = host_run(tmp_path, commit=lambda lb: lb, extra=("--a25", "--allow-mixed-commits")); assert r.returncode and "one commit" in r.stderr
     r = host_run(tmp_path, extra=("--a22",)); assert r.returncode and "--a25" in r.stderr
 
 
 def test_the_aa_report_has_no_summary(tmp_path):
-    o = ok(host_run(tmp_path, trials=("tokio-base", "tokio-aa", "rt2-base", "rt2-aa"), aa=True))
+    o = ok(host_run(tmp_path, aa=True))
     assert "Both passes" not in o and o.count("A/A stable") == 24   # two pairs, two passes, three hosts, two columns
 
 
