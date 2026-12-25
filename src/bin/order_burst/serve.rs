@@ -150,9 +150,9 @@ macro_rules! connect {
     }};
 }
 
-/// The two loops for runtimes that read into a borrowed buffer. `$after` runs after each message.
+/// The two loops for runtimes that read into a borrowed buffer. `$after`, if there is one, runs after each message.
 macro_rules! borrowed {
-    ($marked:expr, $after:expr) => {{
+    ($marked:expr $(, $after:expr)?) => {{
         let (mut s, mut to, mut f) = $marked;
         async move {
             let mut b = [0u8; MSG];
@@ -160,17 +160,17 @@ macro_rules! borrowed {
                 if let Some(order) = f.take(&b) {
                     if to.write_all(&order).await.is_err() { break; }
                 }
-                $after;
+                $($after;)?
             }
         }
     }};
-    (feed $feed:expr, $after:expr) => {{
+    (feed $feed:expr $(, $after:expr)?) => {{
         let (mut s, mut f) = $feed;
         async move {
             let mut b = [0u8; MSG];
             while s.read_exact(&mut b).await.is_ok() {
                 f.take(&b);
-                $after;
+                $($after;)?
             }
         }
     }};
@@ -254,8 +254,8 @@ impl Setup {
         let urgent = self.urgent;
         b.enable_all().build().map_err(text)?.block_on(async move {
             let (marked, others) = connect!(p, tokio::net::TcpStream::connect, |s: &tokio::net::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = borrowed!(marked, ());
-            let others = others.into_iter().map(|x| borrowed!(feed x, ()));
+            let marked = borrowed!(marked);
+            let others = others.into_iter().map(|x| borrowed!(feed x));
             if urgent == Urgent::Biased {
                 let all = All::new(others);
                 return tokio::spawn(async move {
@@ -280,8 +280,8 @@ impl Setup {
         let (first, second) = (smol::LocalExecutor::new(), smol::LocalExecutor::new());
         let program = async {
             let (marked, others) = connect!(p, smol::net::TcpStream::connect, |s: &smol::net::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = borrowed!(marked, ());
-            let others = others.into_iter().map(|x| borrowed!(feed x, ()));
+            let marked = borrowed!(marked);
+            let others = others.into_iter().map(|x| borrowed!(feed x));
             if urgent == Urgent::Biased {
                 let all = All::new(others);
                 biased!(marked, all, |m, o| async { (&mut m).await; true }.or(async { (&mut o).await; false }).await);
@@ -329,8 +329,8 @@ impl Setup {
                     tasks.push(glommio::spawn_local_into(borrowed!(feed x, glommio::yield_if_needed().await), rest).map_err(text)?);
                 }
             } else {
-                tasks.push(glommio::spawn_local(borrowed!(marked, ())));
-                tasks.extend(others.into_iter().map(|x| glommio::spawn_local(borrowed!(feed x, ()))));
+                tasks.push(glommio::spawn_local(borrowed!(marked)));
+                tasks.extend(others.into_iter().map(|x| glommio::spawn_local(borrowed!(feed x))));
             }
             for t in tasks {
                 t.await;
@@ -351,7 +351,7 @@ impl Setup {
                 biased!(marked, All::new(others), |m, o| monoio::select! { biased; _ = &mut m => true, _ = &mut o => false });
                 return Ok(());
             }
-            let mut tasks: Vec<_> = others.map(|x| monoio::spawn(x)).collect();
+            let mut tasks: Vec<_> = others.map(monoio::spawn).collect();
             tasks.push(monoio::spawn(marked));
             for t in tasks {
                 t.await;
@@ -390,13 +390,13 @@ impl Setup {
         let urgent = self.urgent;
         rt2::Runtime::try_with_config(rt2::config_from_knobs(&self.knobs)?)?.block_on(async move {
             let (marked, others) = connect!(p, rt2::TcpStream::connect, |s: &rt2::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = borrowed!(marked, ());
-            let others = others.into_iter().map(|x| borrowed!(feed x, ()));
+            let marked = borrowed!(marked);
+            let others = others.into_iter().map(|x| borrowed!(feed x));
             if urgent == Urgent::Biased {
                 biased!(marked, All::new(others), |m, o| matches!(rt2::select(&mut m, &mut o).await, rt2::Either::Left(())));
                 return Ok(());
             }
-            let mut tasks: Vec<_> = others.map(|x| rt2::spawn(x)).collect();
+            let mut tasks: Vec<_> = others.map(rt2::spawn).collect();
             tasks.push(rt2::spawn(marked));
             for t in tasks {
                 t.await;

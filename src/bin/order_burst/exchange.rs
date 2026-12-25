@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use async_runtime_latency::placement::spawn_notifier;
@@ -149,6 +150,8 @@ struct Shared {
     feed_delay: Mutex<Histogram<u64>>,
     /// CPU clock of the order thread, for the feed thread to read.
     order_clock: AtomicI32,
+    /// Its CPU time when it ended.
+    order_ended_us: AtomicU64,
 }
 
 /// The program's side of one feed: checks every byte, and says when to send an order.
@@ -220,10 +223,11 @@ pub struct Exchange {
     pub feeds: SocketAddr,
     pub orders: SocketAddr,
     shared: Arc<Shared>,
-    feeder: std::thread::JoinHandle<Result<(Sent, std::thread::JoinHandle<Result<Orders, String>>), String>>,
+    feeder: JoinHandle<Result<(Result<Sent, String>, Taker), String>>,
 }
 
 type Orders = (Histogram<u64>, Histogram<u64>);
+type Taker = JoinHandle<Result<Orders, String>>;
 
 fn pin(cpu: Option<usize>) -> Result<(), String> {
     match cpu {
@@ -251,6 +255,7 @@ impl Exchange {
             handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             feed_delay: Mutex::new(hist()),
             order_clock: AtomicI32::new(0),
+            order_ended_us: AtomicU64::new(0),
             plan,
         });
         let programs = (0..n).map(|feed| Feed { shared: shared.clone(), feed, next: 0, delay: hist() }).collect();
@@ -264,13 +269,14 @@ impl Exchange {
             s.start.set(start).expect("set once");
             let s2 = s.clone();
             let taker = spawn_notifier(move || {
-                pin(cpus.map(|c| c.1))?;
-                take_orders(orders, &s2, start)
+                let taken = s2.order_thread_starts().and_then(|()| pin(cpus.map(|c| c.1))).and_then(|()| take_orders(orders, &s2, start));
+                s2.order_thread_ends();
+                taken
             });
             let sent = send_feeds(&streams, &s, start);
             // The feeds close here, also after an error, which ends the program's tasks.
             drop(streams);
-            Ok((sent?, taker))
+            Ok((sent, taker))
         });
         Ok((Exchange { feeds, orders, shared, feeder }, programs))
     }
@@ -278,7 +284,12 @@ impl Exchange {
     /// The program has ended and dropped its feeds. Err says why the run does not count.
     pub fn finish(self) -> Result<Outcome, String> {
         let (sent, taker) = self.feeder.join().map_err(|_| "the feed thread panicked")??;
-        let (delay, from_sent) = taker.join().map_err(|_| "the order thread panicked")??;
+        // A wrong order closes the order connection, and then the feeds often fail too: say both, the cause first.
+        let (sent, (delay, from_sent)) = match (sent, taker.join().map_err(|_| "the order thread panicked")?) {
+            (Ok(sent), Ok(orders)) => (sent, orders),
+            (Err(feeds), Err(orders)) => return Err(format!("{orders}; {feeds}")),
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => return Err(e),
+        };
         let plan = &self.shared.plan;
         for (feed, read) in self.shared.read.iter().enumerate() {
             let (read, want) = (read.0.load(Relaxed), plan.sent_to(feed, plan.groups));
@@ -302,22 +313,42 @@ impl Exchange {
     }
 }
 
-fn clock_us(clock: libc::clockid_t) -> u64 {
+/// None: the thread of this clock has ended.
+fn clock_us(clock: libc::clockid_t) -> Option<u64> {
     // SAFETY: a zeroed timespec is valid, and clock_gettime fills it in.
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
-    assert!(rc == 0, "clock_gettime({clock}): {}", io::Error::last_os_error());
-    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000
+    (rc == 0).then(|| u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000)
 }
 
 impl Shared {
+    fn order_thread_starts(&self) -> Result<(), String> {
+        let mut clock: libc::clockid_t = 0;
+        // SAFETY: the calling thread is alive, and `clock` is where the call puts its answer.
+        let rc = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        if rc != 0 {
+            return Err(format!("pthread_getcpuclockid: {}", io::Error::from_raw_os_error(rc)));
+        }
+        self.order_clock.store(clock, Relaxed);
+        Ok(())
+    }
+
+    fn order_thread_ends(&self) {
+        self.order_ended_us.store(clock_us(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or(0), Relaxed);
+    }
+
+    /// The order thread can end first: 50 ms after the last order, or at a wrong one. Its clock ends with it, its CPU time still counts.
+    fn order_cpu_us(&self) -> u64 {
+        clock_us(self.order_clock.load(Relaxed)).unwrap_or_else(|| self.order_ended_us.load(Relaxed))
+    }
+
     fn read_so_far(&self) -> u64 {
         self.read.iter().map(|c| c.0.load(Relaxed)).sum()
     }
 
     /// CPU time of the process without the feed thread, which calls this, and the order thread.
     fn program_cpu_us(&self) -> u64 {
-        let own = clock_us(libc::CLOCK_THREAD_CPUTIME_ID) + clock_us(self.order_clock.load(Relaxed));
+        let own = clock_us(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or(0) + self.order_cpu_us();
         async_runtime_latency::proc_cpu_us().saturating_sub(own)
     }
 }
@@ -401,13 +432,6 @@ fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent,
 }
 
 fn take_orders(mut from: TcpStream, s: &Shared, start: Instant) -> Result<Orders, String> {
-    let mut clock: libc::clockid_t = 0;
-    // SAFETY: the calling thread is alive, and `clock` is where the call puts its answer.
-    let rc = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
-    if rc != 0 {
-        return Err(format!("pthread_getcpuclockid: {}", io::Error::from_raw_os_error(rc)));
-    }
-    s.order_clock.store(clock, Relaxed);
     let plan = &s.plan;
     let limit = start + Duration::from_nanos(plan.groups as u64 * plan.shape.period_ns) + DRAIN;
     let (mut delay, mut from_sent) = (hist(), hist());
@@ -525,6 +549,20 @@ mod tests {
         fails(trade(|g, o| if g == 5 { Vec::new() } else { o.to_vec() }, &[]), "a wrong order in place of order 5");
         fails(trade(|g, o| if g == 21 { Vec::new() } else { o.to_vec() }, &[]), "before order 21");
         fails(trade(|_, o| o.to_vec(), &[1]), "after the last one");
+    }
+
+    /// Otherwise `cpu_ms` of a good run would hold the whole CPU time of a thread that never sleeps.
+    #[test]
+    fn the_cpu_time_of_an_order_thread_that_has_ended_still_counts() {
+        let (x, _feeds) = start("order-calm");
+        let s = x.shared.clone();
+        std::thread::spawn(move || {
+            s.order_thread_starts().unwrap();
+            while clock_us(libc::CLOCK_THREAD_CPUTIME_ID).unwrap() < 30_000 {}
+            s.order_thread_ends();
+        }).join().unwrap();
+        let got = x.shared.order_cpu_us();
+        assert!((30_000..1_000_000).contains(&got), "{got} us");
     }
 
     #[test]
