@@ -8,17 +8,31 @@ What was not measured is a line with NO RESULT. A file that is missing or cannot
 printed first, then the error, and the status is 1.
 The hosts are never pooled. Exploratory: the last lines say what the two questions of the page came to, and no trial is ranked.
 """
-import collections, glob, json, os, pathlib, re, statistics, sys
+import collections, glob, json, math, os, pathlib, re, statistics, sys
 
 RUNS = 20   # searches for the highest rate, a trial on a host
 REPS = 3    # profiles at a rate, and counts at a part of the highest rate
 PARTS = (50, 75, 90, 100)
 FIXED = 137073   # the lower rate of the profiles, the same on every host
 SPINS = ("rt2-base", "rt2-noahead")   # busy with nothing to do, so scripts/perf_profile.sh leaves them out
+RATE_FROM = ("rt2-park", "tokio-base")   # 90% of the lower median of these two is the higher rate of the profiles
 OUTSIDE = ("runtime", "program", "other user code")
 NONE = "NO RESULT"
 TRIALS = pathlib.Path(__file__).resolve().parent.parent / "configs/throughput/floor.trials"
 BROKEN = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError)   # what a missing or damaged file raises
+
+
+def refuse(what, *figures):
+    """json reads NaN and Infinity, and max and min can drop a NaN without a word."""
+    for x in figures:
+        if not (math.isfinite(x) and x >= 0):
+            raise ValueError(f"{what} is {x}")
+
+
+def name_of(r):
+    if not isinstance(r["trial"], str):
+        raise ValueError(f"a trial is called {r['trial']}")
+    return r["trial"]
 
 
 def highest(path):
@@ -27,8 +41,12 @@ def highest(path):
     with open(path) as f:
         for line in f:
             r = json.loads(line)
+            refuse(f"a highest rate of {name_of(r)}", r["mst1ms"])
             got[r["trial"]].append((r["mst1ms"], r["mst_capped"] or r["gen_limited"]))
-    return {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
+    out = {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
+    for t, (m, *_) in out.items():
+        refuse(f"the median highest rate of {t}", m)   # the sum of two finite rates can be too large
+    return out
 
 
 def held(r):
@@ -38,6 +56,10 @@ def held(r):
 
 def shares_of(s):
     """One trial of a shares.json. The samples and /proc/stat do not agree on the busy time, so a share has a lower and an upper figure."""
+    for k in ("busy", "sample_ms", "server_cpu_ms", "offered", "achieved", "p99", "lost"):
+        refuse(k, s[k])
+    for k, n in s["rows"].items():
+        refuse(f"the row {k}", n)
     busy, cpu = s["busy"] * s["sample_ms"], s["server_cpu_ms"]
     out = sum(s["rows"].get(r, 0) for r in OUTSIDE) * s["sample_ms"]
     unknown = s["rows"].get("unknown", 0) * s["sample_ms"]
@@ -83,7 +105,10 @@ def counts(d, errors):
         try:
             r = json.loads(line)
             run, c = r["run"], r["run"]["calls"]
-            got[run["trial"], r["part"]].append({
+            for k in ("offered", "achieved", "p99", "lost", "echoes", "ask_ns", "server_cpu_ms"):
+                refuse(k, run[k])
+            refuse("a count", r["rep"], c["reads"], c["epolls"], c["asked"], *c["waiting"])
+            got[name_of(run), r["part"]].append({
                 "rep": r["rep"], "held": held(run), "valid": bool(run["valid"]), "kept": run["achieved"] / run["offered"], "p99": run["p99"], "lost": run["lost"],
                 "found": collections.Counter({k: n for k, n in enumerate(c["waiting"], 1)}), "echoes": run["echoes"], "reads": c["reads"],
                 "epolls": c["epolls"], "asked_ms": c["asked"] * run["ask_ns"] / 1e6, "cpu_ms": run["server_cpu_ms"]})
@@ -151,7 +176,8 @@ def profile_table(hosts, shares, trials):
                 note += (f", {late} not valid" if late else "") + (f", {slow} did not hold the rate" if slow else "")
                 lines.append([str(i), f"{rate:,}", t, *([span(v, k) for k in ("lower", "upper", "unknown", "gap")] if v else [NONE, "-", "-", "-"]), note])
         if not set(rates) - {FIXED} and right_rate(hosts[i]) != FIXED:
-            lines.append([str(i), "90% of the lower maximum", "every trial", NONE, "-", "-", "-", f"0 of {REPS}, {REPS} missing"])
+            note = f"0 of {REPS}, {REPS} missing" if right_rate(hosts[i]) else "the rate is not known"
+            lines.append([str(i), "90% of the lower maximum", "every trial", NONE, "-", "-", "-", note])
     table(["host", "rate", "trial", "lower", "upper", "with unknown", "gap", "repetitions"], lines)
 
 
@@ -183,13 +209,24 @@ def count_table(found, trials):
         table(["host", "trial", "of its highest", "repetition", "achieved / offered", "p99 us", "lost", "generator on time"], apart)
 
 
+def why_no_rate(h):
+    """Why the rate of the 25% rule is not known on this host: too few runs, one among them that is only a lower bound, or a median of 0."""
+    why = []
+    for t in RATE_FROM:
+        m, n, bound = h.get(t, (0, 0, 0))
+        if n < RUNS:
+            why.append(f"{t} has {n} runs and not {RUNS}")
+        if bound:
+            why.append(f"{bound} of the {n} runs of {t} are only a lower bound")
+        if n and not int(m) * 9 // 10:
+            why.append(f"the median of {t} is no rate")
+    return why
+
+
 def right_rate(h):
     """The rate that the 25% rule asks for, worked out as scripts/floor_run.sh does. It can be under FIXED, so the highest rate found is not it.
-    None when one of the two medians is not known: too few runs, or one among them that is only a lower bound."""
-    two = [h.get(t, (0, 0, 0)) for t in ("rt2-park", "tokio-base")]
-    if any(n < RUNS or bound for _, n, bound in two):
-        return None
-    return min(int(m) for m, _, _ in two) * 9 // 10 or None
+    None when why_no_rate has a reason."""
+    return None if why_no_rate(h) else min(int(h[t][0]) for t in RATE_FROM) * 9 // 10
 
 
 def rules(hosts, shares):
@@ -208,6 +245,9 @@ def rules(hosts, shares):
     else:
         out = "open"
     print(f"- rt2-park over 25% outside the kernel at 90% of the lower maximum, in every repetition on both hosts: {out}")
+    for i, why in enumerate(map(why_no_rate, hosts)):
+        if why:
+            print(f"  the 90% rate of host {i} is not known: {', '.join(why)}")
     said = (null, out)
     end = "refuted" if "yes" in said else "stands" if said == ("no", "no") else NONE if NONE in said else "open"
     print(f"- so \"the kernel, and not rt2, limits the echo rate\": {end}")

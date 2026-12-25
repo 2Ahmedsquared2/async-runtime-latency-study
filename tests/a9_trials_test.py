@@ -124,10 +124,11 @@ def test_the_passes_file_no_longer_holds_the_a9_passes():
 
 
 def round_trials():
-    """Trials files of the rounds. The local knob-sweep pilot is not a round, and the round-4 maker does not read it."""
+    """Trials files of the rounds. The local knob-sweep pilot is not a round, and the round-4 maker does not read it.
+    remote-wake runs a program of its own (remote_wake), so its settings were not tested in a round either."""
     out = []
     for dirpath, dirnames, names in os.walk(os.path.join(ROOT, "configs")):
-        dirnames[:] = [d for d in dirnames if d != "knob-sweep"]
+        dirnames[:] = [d for d in dirnames if d not in ("knob-sweep", "remote-wake")]
         for n in names:
             if n == "trials" or n.endswith(".trials"):
                 out.append(os.path.join(dirpath, n))
