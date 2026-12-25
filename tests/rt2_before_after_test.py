@@ -26,9 +26,10 @@ HEADER = "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_n
 
 class Run:
     """One stage as plain lists, so that a test can break one thing before it is written."""
-    def __init__(self, stage, effect=None, noise=0.004, seed=7):
-        """effect: {(trial, what): factor}; what is (pass, test, figure) or (point, figure), "mst1ms" for the peak. A key may end in a host number."""
-        self.stage, self.rng = stage, random.Random(seed)
+    def __init__(self, stage, effect=None, noise=0.004, seed=7, commit=COMMIT, more=None):
+        """effect: {(trial, what): factor}; what is (pass, test, figure) or (point, figure), "mst1ms" for the peak. A key may end in a host number.
+        more: {test: repeats} for a test with other repeats than the rest."""
+        self.stage, self.rng, self.commit, self.more = stage, random.Random(seed), commit, more or {}
         self.trials, self.reps, hosts = (LATENCY, 12, 3) if stage == "latency" else (TPUT, 20, 2)
         self.effect, self.noise = effect or {}, noise
         self.hosts = [self.host(i) for i in range(hosts)]
@@ -40,8 +41,8 @@ class Run:
 
     def order(self, tests):
         out = []
-        for rep in range(1, self.reps + 1):
-            block = [(t, w, rep) for t in self.trials for w in tests]
+        for rep in range(1, max(self.reps, *self.more.values(), 0) + 1):
+            block = [(t, w, rep) for t in self.trials for w in tests if rep <= self.more.get(w, self.reps)]
             self.rng.shuffle(block)
             out += block
         return out
@@ -54,7 +55,7 @@ class Run:
 
     def host(self, i):
         h = {"done": "exit=0\nexit=0 phase=phase2\n", "status": "", "index": i, "sha": "c" * 40, "seed": i + 1,
-             "binaries": [[PATH[v], COMMIT[v], SHA[v]] for v in ("before", "after")], "orders": {}, "rows": [], "raw": {}}
+             "binaries": [[PATH[v], self.commit[v], SHA[v]] for v in ("before", "after")], "orders": {}, "rows": [], "raw": {}}
         if self.stage == "tput":
             o = self.order(["echo64r"])
             h["orders"]["tput"] = [self.line(*x) for x in o]
@@ -67,7 +68,7 @@ class Run:
                 v = t.split("-")[0]
                 p50, p99 = (round(self.value(b, t, (label, w, k), i)) for b, k in ((9_000_000, "p50"), (20_000_000, "p99")))
                 file = f"{label}/{t}/{w}/rep{rep}.json"
-                h["rows"].append(dict(zip(HEADER, ["rt2-main", label, t, "rt2", w, rep, self.settings(t), p50, p99, p99 + 9, 120_000, "cpu", COMMIT[v],
+                h["rows"].append(dict(zip(HEADER, ["rt2-main", label, t, "rt2", w, rep, self.settings(t), p50, p99, p99 + 9, 120_000, "cpu", self.commit[v],
                                                    "results/rt2-main/" + file, 30 if w == "timer1ms" else 10, SHA[v], 1, rep, i + 1])))
                 h["raw"][file] = {"runtime": "rt2", "workload": w, "knobs": json.loads(self.trials[t]), "p50": p50, "p99": p99, "count": 120_000,
                                   **({"t2o_send_lag_p99_ns": 250} if w.startswith("t2o") else {})}
@@ -80,7 +81,7 @@ class Run:
                    "p99": round(self.value(20_000_000, t, (n, "p99"), i)), "lost": 0, "valid": True, "wall_ms": 4520,
                    "echoes": round(4.5 * (x if x >= 1 else x * mst)), **cpu} for n, x in POINTS.items()]
         return {"kind": "tput", "runtime": "rt2", "workload": w, "trial": t, "knobs": json.loads(self.trials[t]), "mst1ms": mst, "mst_capped": False,
-                "gen_limited": False, "gen_invalid": False, "dropped": 0, "points": points, "rep": rep, "commit": COMMIT[v], "bin_sha256": SHA[v],
+                "gen_limited": False, "gen_invalid": False, "dropped": 0, "points": points, "rep": rep, "commit": self.commit[v], "bin_sha256": SHA[v],
                 "steps": [{"offered_rate": mst, "achieved_rate": mst, "passed": True, "blocked_ms": 0, "recv_busy": 0.4, **cpu}]}
 
     def each(self, change, hosts=None):
@@ -864,3 +865,100 @@ def test_no_change_is_almost_never_called_one():
         c = S.Cell("t", "p50", "x", [[rng.gauss(0, 0.06) for _ in range(12)] for _ in range(3)])
         called += S.judge(c, 67)["verdict"] in ("slowdown", "faster")
     assert called <= 9                                                       # 0.05 / 67 a cell is 2 in 3000
+
+
+# --- A27: the same round for a newer commit, with 24 repeats of wake. The rules are those of A24
+
+NEWER = {"before": COMMIT["before"], "after": "d" * 40}
+
+
+@pytest.fixture
+def a27(score, monkeypatch):
+    """Score as A27, with a made-up commit in the place of the one it registers."""
+    import rt2_before_after as S
+    monkeypatch.setitem(S.AMENDMENTS, "A27", (NEWER, S.AMENDMENTS["A27"][1]))
+    return lambda one=None, two=None, *options: score(one or newer("latency"), two or newer("tput"), "--amendment", "A27", *options)
+
+
+def newer(stage, **k):
+    return Run(stage, **{"commit": NEWER, "more": {"wake": 24} if stage == "latency" else None, **k})
+
+
+def test_a27_scores_24_repeats_of_wake_and_12_of_the_others(a27):
+    code, out, last = a27()
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    assert "67 scored cells and 4 judged for a slowdown only, intervals corrected for 71" in out and "18 scored cells, intervals corrected for 18" in out
+    assert out.startswith(f"# rt2 before ({NEWER['before'][:8]}) and after ({NEWER['after'][:8]}) its fixes, on the same hosts\n")
+
+
+def test_a27_uses_every_repeat_of_wake(a27):
+    r = newer("latency")
+    for h in r.hosts:                                                        # slower in the repeats after the twelfth only: 12 of 24 pairs
+        for x in h["rows"]:
+            if (x["label"], x["trial"], x["workload"]) == ("aws-pinned", "after-park", "wake") and x["rep"] > 12:
+                x["p50_ns"] = round(x["p50_ns"] * 1.2)
+                h["raw"][x["file"].split("/", 2)[2]]["p50"] = x["p50_ns"]
+    _, out, _ = a27(r)
+    assert float(row(out, "aws-pinned", "wake", "p50", "park")[7].split()[0]) == pytest.approx(1.1, abs=0.03)
+
+
+@pytest.mark.parametrize("more, words", [
+    ({"wake": 12}, "84 of 588 runs missing"), ({"wake": 23}, "7 of 588 runs missing"),
+    ({"wake": 25}, "7 runs that are not registered"), ({"wake": 24, "spawn": 24}, "84 runs that are not registered")])
+def test_a27_takes_no_other_number_of_repeats(a27, more, words):
+    code, out, last = a27(newer("latency", more=more))
+    assert code == 1 and last.startswith("NO RESULT: ") and words in out and "| spawn |" not in out, out
+
+
+def test_a_run_of_the_other_amendment_is_not_scored(score, a27):
+    for one, two in ((latency(), None), (None, tput())):                     # a stage of A24 scored as A27
+        code, out, last = a27(one, two)
+        assert code == 1 and "binaries.txt does not name the two registered commits" in out and last.startswith("NO RESULT: "), last
+    code, out, last = score(newer("latency"), newer("tput"))                 # and the other way round, with no --amendment
+    assert code == 1 and "binaries.txt does not name the two registered commits" in out and last.startswith("NO RESULT: "), last
+
+
+@pytest.mark.parametrize("effect, words", [(1.045, "published as a cost"), (1.055, "nothing is published")])
+def test_a27_keeps_the_limits_of_a24(a27, effect, words):
+    _, _, last = a27(newer("latency", effect={("after-park", ("aws-pinned", "wake", "p50")): effect}))
+    assert last.startswith("SLOWDOWN aws-pinned/wake/p50/park +") and words in last, last
+
+
+@pytest.mark.parametrize("copy, void", [(1.045, False), (1.055, True)])
+def test_a27_keeps_the_limit_of_the_second_copy_in_quiet_wake(a27, copy, void):
+    code, _, last = a27(newer("latency", effect={("after-direct-aa", ("aws-pinned", "wake", "p50")): copy}, noise=0.001))
+    assert last.startswith("NO RESULT for 1 of 85 scored cells: aws-pinned/wake/p50/direct") == void and code == void, last
+
+
+def test_a_placeholder_for_the_commit_is_never_scored(score, monkeypatch):
+    import rt2_before_after as S
+    empty = {**NEWER, "after": "0" * 40}
+    monkeypatch.setitem(S.AMENDMENTS, "A27", (empty, S.AMENDMENTS["A27"][1]))
+    code, out, last = score(newer("latency", commit=empty), newer("tput", commit=empty), "--amendment", "A27")
+    assert code == 1 and last == "NO RESULT: A27 does not name the commit of after yet", last
+    assert "| spawn |" not in out
+
+
+def test_a_rehearsal_of_a27_may_have_other_repeats_but_not_a_missing_one(a27):
+    r = newer("latency", more={"wake": 4})
+    r.drop(lambda t, w, rep: rep > (4 if w == "wake" else 2))
+    two = newer("tput").drop(lambda t, w, rep: rep > 3)
+    _, _, last = a27(r, two, "--rehearsal")
+    assert last.startswith("NO RESULT: rehearsal; with registered data the last line would be: "), last
+    r.drop(lambda t, w, rep: (t, w, rep) == ("after-park", "wake", 4))
+    code, out, _ = a27(r, two, "--rehearsal")
+    assert code == 1 and "1 of 98 runs missing" in out                       # 7 trials: 5 tests twice and wake four times
+
+
+def test_the_registered_rounds_are_the_ones_of_the_build_script_and_the_page():
+    import rt2_before_after as S
+    assert S.AMENDMENTS["A24"] == (COMMIT, {})
+    commits, more = S.AMENDMENTS["A27"]
+    assert more == {"wake": 24} and commits["before"] == COMMIT["before"]
+    with open(os.path.join(ROOT, "scripts", "before_after_build.sh")) as f:
+        built = dict(ln.strip().split("=", 1) for ln in f if ln.startswith(("before=", "after=")))
+    assert commits == built
+    with open(os.path.join(ROOT, "docs", "round3-registration.md")) as f:
+        part = f.read().split("\n## Amendment A27:")[1].split("\n## ")[0]
+    for v, c in commits.items():
+        assert f"\n| `{v}` | `{c}` |" in part

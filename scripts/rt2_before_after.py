@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Two versions of rt2, before and after its fixes, timed on the same hosts: is the new one slower?
 
-Usage: rt2_before_after.py [--rehearsal] LATENCY_RUN TPUT_RUN
+Usage: rt2_before_after.py [--rehearsal] [--amendment A27] LATENCY_RUN TPUT_RUN
+A24 (the default) and A27 are two runs of the same round: other commits, and in A27 24 repeats of wake. The rules are the same.
 Each is the folder of a collected run (round2_launch.sh collect), with host-<i>/DONE and host-<i>/phase2.tgz (latency) or phase1.tgz
 (throughput). The archives are read as they are; nothing is unpacked to disk.
 
@@ -26,7 +27,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from round2_verdict import LATE_NS, no_result, number
 from tput_verdict import NEVER, check_record, reread
 
-COMMITS = {"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "1f58bf1f477089da2b80eb07c912f00220896111"}
+# What the registration page names: the two commits, and the tests of the latency stage with other repeats than its 12.
+AMENDMENTS = {
+    "A24": ({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "1f58bf1f477089da2b80eb07c912f00220896111"}, {}),
+    # PLACEHOLDER: 40 zeros until the commit is on main. The same line is in scripts/before_after_build.sh and in the table of A27.
+    "A27": ({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "0000000000000000000000000000000000000000"}, {"wake": 24})}
 DIRECT, EPOLL, PARK = {"pin_core": 3}, {"pin_core": 3, "direct_sockets": 0}, {"idle": "park", "pin_core": 3}
 TWIN = {"direct": ("after-direct-aa", "after-direct")}   # one binary twice: what two equal versions differ by in this run
 PASSES = ("aws-unpinned", "aws-pinned")                  # the ordinary pass, and the quiet one after the reboot
@@ -48,7 +53,7 @@ LATENCY = Stage("latency", "phase2.tgz", 3, 12, {"before-direct": DIRECT, "after
                 "after-epoll": EPOLL, "before-park": PARK, "after-park": PARK}, ("direct", "epoll", "park"), tuple(MEASURE_S))
 TPUT = Stage("throughput", "phase1.tgz", 2, 20, {"before-spin": DIRECT, "after-spin": DIRECT, "before-park": PARK, "after-park": PARK}, ("spin", "park"), ("echo64r",))
 MIXED = (0.2, 0.8)         # before has to be the first of its pair in this share of the pairs of a host
-MIXED_PAIRS = 20           # with fewer, a good shuffle misses that share too often; only a rehearsal has so few, the stages have 216 and 40
+MIXED_PAIRS = 20           # with fewer, a good shuffle misses that share too often; only a rehearsal has so few, the stages have 216 (A27: 252) and 40
 FLOOR = 0.02               # two copies of one binary differed by about this much in earlier runs
 TWIN_LIMIT = 1.05
 STOP = {"p50": 0.05, "mst1ms": 0.05, "p99": 0.10}   # above it the new version is not published
@@ -96,12 +101,12 @@ def settings(line):
     return {k: same(json.loads(v)) if k == "ARL_KNOBS" else v for k, v in out.items()}
 
 
-def binaries(files):
+def binaries(files, commits):
     """{version: (path, sha256)} from the lines path|commit|sha256 that the build wrote."""
     lines = [ln.split("|") for ln in text(files, "binaries.txt").splitlines() if ln]
-    if len(lines) != 2 or any(len(x) != 3 for x in lines) or {x[1] for x in lines} != set(COMMITS.values()):
+    if len(lines) != 2 or any(len(x) != 3 for x in lines) or {x[1] for x in lines} != set(commits.values()):
         raise Unreadable("binaries.txt does not name the two registered commits, once each")
-    got = {v: next((p, sha) for p, commit, sha in lines if commit == c) for v, c in COMMITS.items()}
+    got = {v: next((p, sha) for p, commit, sha in lines if commit == c) for v, c in commits.items()}
     if not all(re.fullmatch("[0-9a-f]{64}", sha) for _, sha in got.values()):
         raise Unreadable("binaries.txt has a line without a sha256")
     if got["before"][1] == got["after"][1] or got["before"][0] == got["after"][0]:
@@ -109,16 +114,17 @@ def binaries(files):
     return got
 
 
-def check_origin(at, trial, commit, sha, built, say):
+def check_origin(at, trial, commit, sha, commits, built, say):
     version = trial.split("-")[0]
-    if commit != COMMITS[version]:
-        say(f"{at}: {trial}: a record of commit {commit or 'unknown'}, not of {COMMITS[version]}")
+    if commit != commits[version]:
+        say(f"{at}: {trial}: a record of commit {commit or 'unknown'}, not of {commits[version]}")
     if sha != built[version][1]:
         say(f"{at}: {trial}: a record of another binary than the one built for {version}")
 
 
 def check_order(at, stage, reps, lines, ran, built, say):
-    """ran: (trial, test, repeat) of each row, in the order of the file. Every run once, in the shuffled order, repeat after repeat, versions mixed."""
+    """ran: (trial, test, repeat) of each row, in the order of the file. Every run once, in the shuffled order, repeat after repeat, versions mixed.
+    reps: how many repeats each test has."""
     extra = {"ARL_T2O_CPU": "2"} if stage is LATENCY else {}
     order = []
     for ln in lines:
@@ -128,7 +134,7 @@ def check_order(at, stage, reps, lines, ran, built, say):
             say(f"{at}: {trial}: the order file has other settings than registered")
         if trial in stage.trials and path != built[trial.split("-")[0]][0]:
             say(f"{at}: {trial}: the order file names another binary, {path}")
-    want = {(t, w, r) for t in stage.trials for w in stage.tests for r in range(1, reps + 1)}
+    want = {(t, w, r) for t in stage.trials for w in stage.tests for r in range(1, reps[w] + 1)}
     for t in stage.trials:
         if not any(x[0] == t for x in ran):
             say(f"{at}: no run of {t}")
@@ -143,7 +149,7 @@ def check_order(at, stage, reps, lines, ran, built, say):
     if [r for *_, r in ran] != sorted(r for *_, r in ran):
         say(f"{at}: the repeats were not run as blocks")
     place = {x: n for n, x in enumerate(ran)}
-    pairs = [(place[f"before-{p}", w, r], place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps + 1)
+    pairs = [(place[f"before-{p}", w, r], place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps[w] + 1)
              if (f"before-{p}", w, r) in place and (f"after-{p}", w, r) in place]
     share = sum(b < a for b, a in pairs) / len(pairs) if pairs else 0
     if len(pairs) >= MIXED_PAIRS and not MIXED[0] <= share <= MIXED[1]:
@@ -157,7 +163,7 @@ def positive(x):
     return x
 
 
-def latency_host(at, i, files, reps, built, rehearsal, say):
+def latency_host(at, i, files, reps, commits, built, rehearsal, say):
     """{(pass, trial, test): {repeat: (p50, p99, how late the ticks were sent)}}"""
     rows = list(csv.DictReader(io.StringIO(text(files, "index.csv"))))
     out = collections.defaultdict(dict)
@@ -170,7 +176,7 @@ def latency_host(at, i, files, reps, built, rehearsal, say):
             trial, test, rep = r["trial"], r["workload"], int(r["rep"])
             if trial not in LATENCY.trials or test not in MEASURE_S:
                 continue   # named by check_order
-            check_origin(here, trial, r["commit"], r["bin_sha256"], built, say)
+            check_origin(here, trial, r["commit"], r["bin_sha256"], commits, built, say)
             if r["seed"] != str(i + 1):
                 say(f"{here}: rows of seed {r['seed']}, not {i + 1}")
             if r["runtime"] != "rt2" or settings(r["settings"]) != {"ARL_KNOBS": same(LATENCY.trials[trial]), "ARL_T2O_CPU": "2"}:
@@ -188,7 +194,7 @@ def latency_host(at, i, files, reps, built, rehearsal, say):
     return out
 
 
-def tput_host(at, i, files, reps, built, rehearsal, say):
+def tput_host(at, i, files, reps, commits, built, rehearsal, say):
     """{trial: {repeat: record}}, with the points as {name: point}"""
     rows = [json.loads(ln) for ln in text(files, f"host-{i}.jsonl").splitlines() if ln.strip()]
     out = collections.defaultdict(dict)
@@ -201,7 +207,7 @@ def tput_host(at, i, files, reps, built, rehearsal, say):
         trial = r["trial"]
         if trial not in TPUT.trials:
             continue   # named by check_order
-        check_origin(at, trial, r.get("commit"), r.get("bin_sha256"), built, say)
+        check_origin(at, trial, r.get("commit"), r.get("bin_sha256"), commits, built, say)
         if r["runtime"] != "rt2" or same(r.get("knobs")) != same(TPUT.trials[trial]):
             say(f"{at}: {trial}: other settings than registered")
         reread(r)   # rule A18: which late sends were the server's doing
@@ -220,8 +226,18 @@ def tput_host(at, i, files, reps, built, rehearsal, say):
     return out
 
 
-def read_stage(stage, run, rehearsal, say):
+def repeats(stage, more, order):
+    """{test: how many repeats it has}: the registered numbers, or in a rehearsal (order: the lines of its order file) what was planned there."""
+    most = {False: stage.reps, True: 0}
+    if order is not None:
+        planned = [ln.split("|")[4:6] for ln in order]
+        most = {own: max((int(rep) for test, rep in planned if (test in more) == own), default=0) for own in (False, True)}
+    return {w: (more[w] if order is None else most[True]) if w in more else most[False] for w in stage.tests}
+
+
+def read_stage(stage, run, rehearsal, amendment, say):
     """The data of every host of a run, each checked. What is wrong goes to say()."""
+    commits, more = AMENDMENTS[amendment]
     try:
         found = sorted((d for d in os.listdir(run) if re.fullmatch("host-[0-9]+", d)), key=lambda d: int(d[5:]))
     except OSError as e:
@@ -250,8 +266,8 @@ def read_stage(stage, run, rehearsal, say):
             tag = "tput" if stage is TPUT else PASSES[0]
             if f"order-{tag}-seed{i + 1}.txt" not in files:
                 raise Unreadable(f"no order file of seed {i + 1}")
-            reps = max(int(ln.split("|")[5]) for ln in text(files, f"order-{tag}-seed{i + 1}.txt").splitlines()) if rehearsal else stage.reps
-            hosts.append((latency_host if stage is LATENCY else tput_host)(at, i, files, reps, binaries(files), rehearsal, say))
+            reps = repeats(stage, more, text(files, f"order-{tag}-seed{i + 1}.txt").splitlines() if rehearsal else None)
+            hosts.append((latency_host if stage is LATENCY else tput_host)(at, i, files, reps, commits, binaries(files, commits), rehearsal, say))
         except Unreadable as e:
             say(f"{at}: {e}")
         except OSError as e:
@@ -511,14 +527,19 @@ def main(argv=None):
     ap.add_argument("latency", metavar="LATENCY_RUN")
     ap.add_argument("tput", metavar="TPUT_RUN")
     ap.add_argument("--rehearsal", action="store_true", help="a trial run with other numbers; never a result")
+    ap.add_argument("--amendment", choices=AMENDMENTS, default="A24", help="the registration that the two runs belong to; data of another one is refused")
     a = ap.parse_args(argv)
+    commits = AMENDMENTS[a.amendment][0]
+    if empty := [v for v, c in commits.items() if not c.strip("0")]:
+        print(f"NO RESULT: {a.amendment} does not name the commit of {empty[0]} yet")
+        return 1
     stages = [(s, run) for s, run in ((LATENCY, a.latency), (TPUT, a.tput)) if not (a.rehearsal and run == "-")]
     if not stages:
         ap.error("no run given")
     wrong = collections.Counter()
     say = lambda message: wrong.update([message])
-    data = [(s, read_stage(s, run, a.rehearsal, say)) for s, run in stages]
-    print(f"# rt2 before ({COMMITS['before'][:8]}) and after ({COMMITS['after'][:8]}) its fixes, on the same hosts")
+    data = [(s, read_stage(s, run, a.rehearsal, a.amendment, say)) for s, run in stages]
+    print(f"# rt2 before ({commits['before'][:8]}) and after ({commits['after'][:8]}) its fixes, on the same hosts")
     if wrong:
         print("\nThe data does not pass its checks, so nothing is scored:\n")
         for message, n in wrong.items():

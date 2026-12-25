@@ -5,6 +5,7 @@
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
 # A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
 # samples); each row records the measure_s used and the sha256 of the binary that ran.
+# A27: REPS_<workload> overrides REPS in the same way. A workload with more repeats than the others has the last blocks to itself.
 # A24: with BINARIES set (the list that scripts/before_after_build.sh writes) each row's commit is the one its binary was built from, and a
 # binary that is not on the list ends the sweep with exit 5 before the run.
 set -euo pipefail
@@ -43,7 +44,8 @@ while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
   for wl in $WORKLOADS; do
     # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
     if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
-    for r in $(seq 1 "$REPS"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
+    rv="REPS_${wl//-/_}"
+    for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"
 # Randomised complete blocks: block r runs every trial x workload once (rep r), each block
 # shuffled from one seeded stream; the seed is in the order file name and every index row.
