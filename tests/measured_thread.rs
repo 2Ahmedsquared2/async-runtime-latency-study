@@ -160,14 +160,15 @@ fn pin_core_is_refused_where_the_measured_thread_would_not_be_pinned() {
     }
 }
 
-/// smol and compio with `awake: "turn"`: the measured thread does not sleep, and it is the pinned one.
+/// smol and compio with `awake`: the measured thread does not sleep, and it is the pinned one.
 #[test]
 fn awake_on_every_turn_does_not_sleep() {
     let core = core();
     let sleeps = |v: &Value| (v["measured_thread_vcsw"].as_u64().unwrap(), v["count"].as_u64().unwrap());
-    for (rt, asleep, awake) in [
-        ("smol", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"turn"}"#.to_string()),
-        ("compio-knob", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"turn"}}"#)),
+    for (rt, way, asleep, awake) in [
+        ("smol", "turn", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"turn"}"#.to_string()),
+        ("compio-knob", "turn", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"turn"}}"#)),
+        ("compio-knob", "op", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"op"}}"#)),
     ] {
         let (s, n) = sleeps(&record(rt, "timer1ms", &asleep));
         assert!(s >= n / 2, "{rt}: without the setting it sleeps for each timer: {s} of {n}");
@@ -176,12 +177,12 @@ fn awake_on_every_turn_does_not_sleep() {
         for (wl, one_in) in [("spawn", 10), ("wake", 2), ("timer1ms", 10), ("timer100us", 10), ("echo64", 10), ("echo4k", 10)] {
             let (t, v) = watch(rt, wl, &[("ARL_SMOL_PIN_CORE", &core.to_string()), ("ARL_KNOBS", &awake)]);
             assert!(t.iter().all(|t| !t.main || t.cpus == [core]), "{rt}/{wl}: {t:?}");
-            assert_eq!(v["knobs"]["awake"], "turn", "{v}");
+            assert_eq!(v["knobs"]["awake"], way, "{v}");
             let (s, n) = sleeps(&v);
-            println!("{rt}/{wl}: slept {s} times in {n} samples, p50 {} ns, p99 {} ns", v["p50"], v["p99"]);
+            println!("{rt}/{wl} {way}: slept {s} times in {n} samples, p50 {} ns, p99 {} ns", v["p50"], v["p99"]);
             if n <= 100 || s >= n / one_in { slept.push(format!("{wl}: {s} times in {n} samples")); }
         }
-        assert!(slept.is_empty(), "{rt} slept: {slept:?}");
+        assert!(slept.is_empty(), "{rt} {way} slept: {slept:?}");
     }
 }
 
@@ -194,9 +195,12 @@ fn awake_is_refused_where_it_does_not_work() {
     refused("smol", "wake", r#"{"awake":"turn"}"#, &["awake", "needs local_executor"]);
     refused("smol", "wake", r#"{"awake":"turn","local_executor":false}"#, &["awake", "needs local_executor"]);
     refused("smol", "wake", r#"{"awake":"turn","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
-    refused("compio-knob", "wake", r#"{"awake":"turn","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
-    refused("compio-knob", "wake", r#"{"awake":"turn","sqpoll_idle_ms":1}"#, &["awake beside sqpoll_idle_ms"]);
-    refused("compio-knob", "t2o-steady", r#"{"awake":"turn"}"#, &["awake", "t2o-steady"]);
+    refused("smol", "wake", r#"{"local_executor":true,"awake":"op"}"#, &["awake=op", "compio-knob"]);
+    for way in ["turn", "op"] {
+        refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","spinner_us":"forever"}}"#), &["awake beside spinner_us"]);
+        refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","sqpoll_idle_ms":1}}"#), &["awake beside sqpoll_idle_ms"]);
+        refused("compio-knob", "t2o-steady", &format!(r#"{{"awake":"{way}"}}"#), &["awake", "t2o-steady"]);
+    }
     for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["unsupported setting awake"]); }
     refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"turn"}}"#), &["unsupported", "awake"]);
     for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["awake", rt]); }

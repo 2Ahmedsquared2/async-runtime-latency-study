@@ -1,4 +1,4 @@
-//! `awake: "turn"` on smol and compio: how many turns of the loop pass between an event being ready and the task having it.
+//! `awake` on smol (`"turn"`) and compio (`"turn"` and `"op"`): how many turns pass between an event being ready and the task having it.
 //! Expected: a few, whatever the turn the event falls on. With an always-ready task beside the body (`spinner_us`) smol looks at
 //! events once in 200 turns and compio once in `event_interval`, so the same counts reach 200 there.
 #![cfg(target_os = "linux")]
@@ -60,10 +60,16 @@ fn on_smol<'a, T: 'a>(turns: &Turns, body: impl std::future::Future<Output = T> 
     let task = ex.spawn(body);
     alone(|| awake::smol(&ex, task, move || t.turn()))
 }
-fn on_compio<T: 'static>(turns: &Turns, body: impl std::future::Future<Output = T> + 'static) -> T {
+/// The two ways that keep compio awake: `"turn"`, a loop that never waits, and `"op"`, an operation that is always done.
+#[derive(Clone, Copy)]
+enum Way { Turn, Op }
+fn on_compio<T: 'static>(way: Way, turns: &Turns, body: impl std::future::Future<Output = T> + 'static) -> T {
     // The interval of the measured trials.
     let (rt, t) = (compio::runtime::RuntimeBuilder::new().event_interval(256).build().unwrap(), turns.clone());
-    awake::compio(&rt, body, move || t.turn())
+    match way {
+        Way::Turn => awake::compio(&rt, body, move || t.turn()),
+        Way::Op => awake::compio_op(&rt, body, move || t.turn()),
+    }
 }
 
 /// A write to `peer` on a turn that differs from sample to sample, once the reader waits.
@@ -92,10 +98,13 @@ fn smol_takes_a_ready_socket_within_a_few_turns() {
 }
 
 #[test]
-fn compio_takes_a_ready_socket_within_a_few_turns() {
+fn compio_takes_a_ready_socket_within_a_few_turns() { compio_socket(Way::Turn, "compio socket"); }
+#[test]
+fn compio_op_takes_a_ready_socket_within_a_few_turns() { compio_socket(Way::Op, "compio op socket"); }
+fn compio_socket(way: Way, what: &str) {
     let t = Turns::default();
     let u = t.clone();
-    on_compio(&t, async move {
+    on_compio(way, &t, async move {
         use compio::io::AsyncReadExt;
         let l = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -107,7 +116,7 @@ fn compio_takes_a_ready_socket_within_a_few_turns() {
             u.taken();
         }
     });
-    t.check("compio socket");
+    t.check(what);
 }
 
 #[test]
@@ -125,10 +134,13 @@ fn smol_fires_a_due_timer_within_a_few_turns() {
 }
 
 #[test]
-fn compio_fires_a_due_timer_within_a_few_turns() {
+fn compio_fires_a_due_timer_within_a_few_turns() { compio_timer(Way::Turn, "compio timer"); }
+#[test]
+fn compio_op_fires_a_due_timer_within_a_few_turns() { compio_timer(Way::Op, "compio op timer"); }
+fn compio_timer(way: Way, what: &str) {
     let t = Turns::default();
     let u = t.clone();
-    on_compio(&t, async move {
+    on_compio(way, &t, async move {
         for i in 0..SAMPLES {
             let due = Instant::now() + wait_of(i);
             u.expect(move || Instant::now() >= due);
@@ -136,7 +148,7 @@ fn compio_fires_a_due_timer_within_a_few_turns() {
             u.taken();
         }
     });
-    t.check("compio timer");
+    t.check(what);
 }
 
 /// A thread that wakes `event` a while after each request, and counts the wakes that are done.
@@ -166,11 +178,14 @@ fn smol_takes_a_wake_from_another_thread_within_a_few_turns() {
 
 /// compio's own loop takes such a wake between any two tasks, so this one is good with the always-ready task too.
 #[test]
-fn compio_takes_a_wake_from_another_thread_within_a_few_turns() {
+fn compio_takes_a_wake_from_another_thread_within_a_few_turns() { compio_wake(Way::Turn, "compio wake"); }
+#[test]
+fn compio_op_takes_a_wake_from_another_thread_within_a_few_turns() { compio_wake(Way::Op, "compio op wake"); }
+fn compio_wake(way: Way, what: &str) {
     let (t, w) = (Turns::default(), Waker::new());
     let u = t.clone();
-    on_compio(&t, async move { for i in 0..SAMPLES { w.sample(&u, i).await; } });
-    t.check("compio wake");
+    on_compio(way, &t, async move { for i in 0..SAMPLES { w.sample(&u, i).await; } });
+    t.check(what);
 }
 
 /// Sets its flag when it is dropped.
@@ -203,10 +218,14 @@ fn smol_runs_spawned_tasks_and_ends_cleanly() {
 }
 
 #[test]
-fn compio_runs_spawned_tasks_and_ends_cleanly() {
+fn compio_runs_spawned_tasks_and_ends_cleanly() { compio_ends(Way::Turn); }
+#[test]
+fn compio_op_runs_spawned_tasks_and_ends_cleanly() { compio_ends(Way::Op); }
+fn compio_ends(way: Way) {
     let flags = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
     let [busy, idle] = flags.clone().map(Dropped);
-    let sum = on_compio(&Turns::default(), async move {
+    let turns = Turns::default();
+    let sum = on_compio(way, &turns, async move {
         compio::runtime::spawn(async move { let _held = busy; loop { futures_lite::future::yield_now().await } }).detach();
         compio::runtime::spawn(async move { let _held = idle; std::future::pending::<()>().await }).detach();
         let tasks: Vec<_> = (0..1000u64).map(|i| compio::runtime::spawn(async move {
@@ -220,14 +239,20 @@ fn compio_runs_spawned_tasks_and_ends_cleanly() {
     });
     assert_eq!(sum, 499_500);
     assert!(flags.iter().all(|f| f.load(SeqCst)), "a task outlived its runtime");
+    // Whoever counts the turns holds a second one: with `"op"` that is the task that keeps the thread awake.
+    assert_eq!(Rc::strong_count(&turns.0), 1, "what kept the thread awake outlived its runtime");
 }
 
 /// A panic of the body reaches the caller, as it does with the runtime's own `block_on`.
 #[test]
 fn a_panic_in_the_body_reaches_the_caller() {
     let said = |r: std::thread::Result<()>| r.unwrap_err().downcast_ref::<&str>().map(|s| s.to_string());
-    let both: [fn(); 2] = [|| on_smol(&Turns::default(), async { panic!("from the body") }), || on_compio(&Turns::default(), async { panic!("from the body") })];
-    for run in both {
+    let all: [fn(); 3] = [
+        || on_smol(&Turns::default(), async { panic!("from the body") }),
+        || on_compio(Way::Turn, &Turns::default(), async { panic!("from the body") }),
+        || on_compio(Way::Op, &Turns::default(), async { panic!("from the body") }),
+    ];
+    for run in all {
         assert_eq!(said(std::panic::catch_unwind(run)).as_deref(), Some("from the body"));
     }
 }
