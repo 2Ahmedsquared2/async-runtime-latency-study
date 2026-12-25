@@ -36,10 +36,18 @@ fn cpus(list: &str) -> Vec<usize> {
     ends.flat_map(|(a, b)| a.parse::<usize>().unwrap()..=b.parse().unwrap()).collect()
 }
 
+/// The runs below pin their loop to core 1, so they take turns. A loop that awaits its core for 10 ms has not looked at events for that
+/// long, and the "async-io" thread then waits for them itself. In `spawn` and `wake` none comes, so it stays there to the end of the run.
+#[cfg(target_os = "linux")]
+static CORE_1: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "linux")]
+fn core_1() -> std::sync::MutexGuard<'static, ()> { CORE_1.lock().unwrap_or_else(|e| e.into_inner()) } // a failed test poisons it
+
 /// The real binary, seen from outside: the main thread on core 1, smol's threads on the others.
 #[cfg(target_os = "linux")]
 #[test]
 fn smol_pin_core_leaves_the_pool_unpinned() {
+    let _turn = core_1();
     let f = std::env::temp_dir().join(format!("smolpin-{}.json", std::process::id()));
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
         .args(["smol", "spawn", "0", "1.5", f.to_str().unwrap()]).env("ARL_SMOL_PIN_CORE", "1").spawn().unwrap();
@@ -77,6 +85,7 @@ fn helper_sleeps(pid: u32) -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_awake_loop_has_the_reactor_to_itself() {
+    let _turn = core_1();
     for workload in ["spawn", "wake"] {
         let f = std::env::temp_dir().join(format!("smolreactor-{workload}-{}.json", std::process::id()));
         let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"))
@@ -98,6 +107,7 @@ fn an_awake_loop_has_the_reactor_to_itself() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_helper_thread_holds_the_reactor_for_the_whole_run() {
+    let _turn = core_1();
     let mut bad = Vec::new();
     for run in 0..25 {
         let workload = ["spawn", "wake"][run % 2];
