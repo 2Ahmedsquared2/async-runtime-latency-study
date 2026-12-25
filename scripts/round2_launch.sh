@@ -27,7 +27,7 @@
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials, c7i.4xlarge, HOSTS 2, RUNS 20, BUDGET_USD 18, one phase, no reboot. No other number is taken.
-#      Run ids art2-rorder-.
+#      Two stages (scripts/order_run.sh): each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
 #      HOSTS defaults to 2, MEASURE_S_timer1ms to 30, and there is one phase and no reboot: PHASES=2 is refused. plan prints one PASS line
 #      per pass and the estimate, and is refused when the estimate does not fit MAX_RUN_MIN. launch: CONFIRM_LAUNCH=yes ROUND=next, after plan
@@ -318,8 +318,22 @@ order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REF
   [ "${MAX_RUN_MIN:-680}" = 680 ] || { echo "REFUSED: ROUND=order: MAX_RUN_MIN is fixed" >&2; exit 1; }
   [ "$RUST_VERSION" = 1.88.0 ] || { echo "REFUSED: ROUND=order: RUST_VERSION is fixed" >&2; exit 1; }
   [ -f "$TRIALS" ] || { echo "REFUSED: $TRIALS is not there" >&2; exit 1; }; }
+# What a run costs that stops after the first stage: measured the same way as the whole.
+order_stages() { local n s; read -r n s < <(estimate "$WLS" <(scripts/order_run.sh first "$TRIALS"))
+  echo "STAGES first: trials=$n est_s_per_host=$s est_cost_usd=$(awk -v s="$s" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}'); the other $((N-n)) trials run only if plain is within 1.5 times its control"; }
+# One host whose plain is not within its limit decides the run, so the other one is not paid for any longer. Only when the first has sent everything (DONE)
+# and the other has its own answer (STAGE1), or has ended.
+order_stopped() { local i s d stop=0 wait=0
+  for ((i=0; i<HOSTS; i++)); do
+    s=$(aws s3 cp "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/STAGE1" - 2>/dev/null) || s=""
+    d=0; ! aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 || d=1
+    echo "host-$i first stage: ${s:-no answer yet}"
+    case $s in "stop: "*) stop=1; [ $d = 1 ] || wait=1 ;; "go on: "*) ;; *) [ $d = 1 ] || wait=1 ;; esac
+  done
+  [ $stop = 1 ] && [ $wait = 0 ] || return 0
+  echo "stopped after the first stage: tearing down"; teardown; exit 4; }
 order_committed() { local f
-  for f in "$TRIALS" scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
+  for f in "$TRIALS" scripts/order_run.sh scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done; }
 rt2_registered() { local f line page=docs/round3-registration.md
@@ -386,6 +400,7 @@ case "$VERB" in
     [ "$ROUND" != next ] || { printf '%s\n' "${PASSLINES[@]}"
       [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || echo "WARNING: the estimate is longer than the on-box deadline; the run will be cut off" >&2
+    [ "$ROUND" != order ] || order_stages
     echo "TAGS {$TAGS}"
     if [ "$VERB" = plan ] || [ "${CONFIRM_LAUNCH:-no}" != yes ]; then echo "DRY RUN: nothing launched (verb launch + CONFIRM_LAUNCH=yes after Ahmed approves)"; exit 0; fi
     : "${AWS_REGION:?}"; : "${INSTANCE_PROFILE:?}"; : "${RESULTS_BUCKET:?}"
@@ -427,6 +442,7 @@ case "$VERB" in
     done_n=0; for ((i=0; i<HOSTS; i++)); do aws s3 ls "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/DONE" >/dev/null 2>&1 && done_n=$((done_n+1)); done
     echo "done_hosts=$done_n/$HOSTS"
     [ $unreadable = 0 ] || { echo "state: START or HOSTS is not usable: counted as over budget"; echo "budget hit: tearing down"; teardown; exit 3; }
+    [[ $RUN_ID != art2-rorder-* ]] || order_stopped
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$now_s" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
     load_state; check HOSTS '[1-9][0-9]{0,5}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0

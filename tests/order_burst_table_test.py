@@ -20,8 +20,9 @@ def feeds(wl):
     return int(wl.rsplit("-", 1)[1].split("x")[0]) if wl in FLOODS else 8
 
 
-def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop=(), only=FEW, cwd=None):
+def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop=(), only=FEW, cwd=None, failed={}):
     """p99: {(trial, workload): us} over 100 us everywhere. extra: {(trial, workload): fields of the raw record}.
+    failed: {(host, trial, workload, run): (what status.txt adds to the line, what the program said)}, in place of the run's record.
     only: the trials, of those in the real file; a few by default, because each one costs a bootstrap per workload and host.
     The files are where a host's archive has them: beside the index, which names them from the folder that the sweep ran in."""
     lines = [l for l in trial_lines() if only is None or l.split("|")[0] in only]
@@ -33,11 +34,16 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
     for h in hosts:
         d = tmp_path / h / "results/order-burst"
         d.mkdir(parents=True)
-        rows = [HEAD]
+        rows, status = [HEAD], []
         for t in names:
             for wl in ("order-calm", *CONTROLS, *FLOODS):
                 (d / "aws" / t / wl).mkdir(parents=True)
                 for r in range(1, reps + 1):
+                    if (h, t, wl, r) in failed:
+                        why, said = failed[h, t, wl, r]
+                        status.append(f"FAILED {t}/{wl}/rep{r}{why}\n")
+                        (d / "aws" / t / wl / f"rep{r}.err").write_text(said)
+                        continue
                     if (h, t) in drop or (h, t, wl) in drop or (h, t, wl, r) in drop:
                         continue
                     us = p99.get((h, t, wl), p99.get((t, wl), 900 if t == "plain-held" and wl in FLOODS else 100)) * (1 + r / 1000)
@@ -50,6 +56,7 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
                     (d / f).write_text(json.dumps(raw))
                     rows.append(f'v,aws,{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},1')
         (d / "index.csv").write_text("\n".join(rows) + "\n")
+        (d / "status.txt").write_text("".join(status))
         indexes.append(str(d / "index.csv"))
     return table(indexes, trials, cwd)
 
@@ -144,17 +151,18 @@ def test_a_trial_that_does_not_decide_is_marked_too_and_the_result_stays_valid(t
     assert result(r) == "RESULT: valid" and "NO QUEUE" in ratio(r, "compio-one", "order-burst-8x10")
 
 
-def test_smol_biased_reads_the_queue_first_and_has_a_note_of_its_own(tmp_path):
-    # It finds few feeds waiting because it has read them, and the order paid for it: over twice the p50 with one feed.
-    few, only = {"order_waiting_feeds_p50": 1}, (*FEW, "smol-biased")
-    r = report(tmp_path, {("smol-biased", "order-burst-32x10"): 210, ("smol-biased", "order-burst-32x200"): 199, ("compio-one", "order-burst-32x10"): 210},
-               {("smol-biased", w): few for w in FLOODS} | {("compio-one", "order-burst-32x10"): few}, only=only)
+def test_two_named_trials_read_the_queue_first_and_have_a_note_of_their_own(tmp_path):
+    # They find few feeds waiting because they have read them, and the order paid for it: over twice the p50 with one feed.
+    few, two = {"order_waiting_feeds_p50": 1}, ("smol-biased", "glommio-latency")
+    r = report(tmp_path, {(t, "order-burst-32x10"): 210 for t in (*two, "compio-one")} | {(t, "order-burst-32x200"): 199 for t in two},
+               {(t, w): few for w in FLOODS for t in two} | {("compio-one", "order-burst-32x10"): few}, only=(*FEW, *two))
     assert result(r) == "RESULT: valid"
-    line = ratio(r, "smol-biased", "order-burst-32x10")
-    assert "FEEDS READ FIRST" in line and "NO QUEUE" not in line
-    # just under twice is not enough, and an order that did not wait had no queue
-    for wl in ("order-burst-32x200", "order-burst-64x10"):
-        assert "NO QUEUE" in ratio(r, "smol-biased", wl) and "FEEDS READ FIRST" not in ratio(r, "smol-biased", wl)
+    for t in two:
+        line = ratio(r, t, "order-burst-32x10")
+        assert "FEEDS READ FIRST" in line and "NO QUEUE" not in line
+        # just under twice is not enough, and an order that did not wait had no queue
+        for wl in ("order-burst-32x200", "order-burst-64x10"):
+            assert "NO QUEUE" in ratio(r, t, wl) and "FEEDS READ FIRST" not in ratio(r, t, wl)
     # no other trial gets the note, however long its order waited
     line = ratio(r, "compio-one", "order-burst-32x10")
     assert "NO QUEUE" in line and "FEEDS READ FIRST" not in line
@@ -237,7 +245,7 @@ def test_the_headline_counts_from_the_due_time_and_the_ratio_from_the_hand_over(
     # Due time: 400 us over 100 us. From the hand-over: 110 over 99 us, which is no delay of the runtime.
     r = report(tmp_path, {("rt2-base", "order-burst-32x10"): 400}, {("rt2-base", "order-burst-32x10"): {"order_from_sent_p99_ns": 110000}})
     assert result(r) == "RESULT: valid"
-    assert row(r, "rt2-base", "order-burst-32x10")[4:6] == ["404.2", "110.0"]
+    assert row(r, "rt2-base", "order-burst-32x10")[6:8] == ["404.2", "110.0"]
     assert "| rt2-base | order-burst-32x10 | 1.10 |" in r.stdout
 
 
@@ -246,8 +254,8 @@ def test_a_late_run_is_left_out_and_counted_and_more_than_a_tenth_leave_no_resul
         return lambda r: {"order_send_lag_p99_ns": 60000, "order_from_sent_p99_ns": 590000} if r <= n else {}
     (tmp_path / "two").mkdir()
     r = report(tmp_path, extra={("rt2-base", "order-burst-8x10"): late_until(2)}, reps=20)
-    assert result(r) == "RESULT: valid" and row(r, "rt2-base", "order-burst-8x10")[1:3] == ["20", "2"]
-    assert row(r, "rt2-base", "order-burst-8x10")[5] == "100.1"
+    assert result(r) == "RESULT: valid" and row(r, "rt2-base", "order-burst-8x10")[1:5] == ["20", "0", "0", "2"]
+    assert row(r, "rt2-base", "order-burst-8x10")[7] == "100.1"
     r = report(tmp_path / "two", extra={("rt2-base", "order-burst-8x10"): late_until(3)}, reps=20)
     assert result(r).startswith("NO RESULT") and "| rt2-base | order-burst-8x10 | no result: SENT LATE |" in r.stdout
 
@@ -265,7 +273,7 @@ def test_the_limit_for_late_sending_is_one_number_whatever_the_delay_was(tmp_pat
     r = report(tmp_path, extra={
         ("rt2-base", "order-calm"): lag(50000, 20000), ("rt2-park", "order-calm"): lag(50001, 20000),
         ("plain", "order-calm"): lag(50000, 9000000), ("plain-held", "order-calm"): lag(50001, 9000000)})
-    assert [row(r, t, "order-calm")[2] for t in ("rt2-base", "rt2-park", "plain", "plain-held")] == ["0", "20", "0", "20"]
+    assert [row(r, t, "order-calm")[4] for t in ("rt2-base", "rt2-park", "plain", "plain-held")] == ["0", "20", "0", "20"]
 
 
 def test_an_interval_across_the_limit_is_open(tmp_path):
@@ -307,3 +315,113 @@ def test_a_run_file_that_does_not_belong_to_its_row_is_an_error(tmp_path):
 
 def test_p999_is_said_to_be_undecided(tmp_path):
     assert "p99.9 is not decided" in report(tmp_path, hosts=("host-0",), only=("plain",)).stdout
+
+
+# ---- runs that failed or hung: counted and named, never dropped or run again without a word ----
+
+HUNG = ("", "order-burst: glommio order-burst-8x10: 7 orders did not arrive\n")
+
+
+def test_a_run_that_hangs_is_counted_in_the_table_and_named_with_its_reason(tmp_path):
+    wl = "order-burst-8x10"
+    r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={
+        ("host-1", "glommio-latency", wl, 3): HUNG,
+        ("host-1", "glommio-latency", wl, 9): (" (stopped after 66s)", ""),
+        ("host-0", "glommio-latency", "order-alone-10", 4): ("", "order-burst: glommio order-alone-10: the program did not read its feeds to the end\n"),
+        ("host-0", "compio-one", "order-calm", 5): ("", "order-burst: feed 3: message 7 is not the one that was sent\n")})
+    assert result(r) == "RESULT: valid"
+    assert r.stdout.splitlines()[2] == "Failed runs: 4, of these hung: 3. Each one is named at the end of this page."
+    assert row(r, "glommio-latency", wl, "host-1")[1:4] == ["18", "2", "2"] and row(r, "glommio-latency", wl)[1:4] == ["20", "0", "0"]
+    assert row(r, "compio-one", "order-calm")[1:4] == ["19", "1", "0"], "a failed run that did not hang"
+    end = r.stdout.split("## Failed runs")[1]
+    assert "| host-1 | glommio-latency | order-burst-8x10 | 3 | hung | 7 orders did not arrive |" in end
+    assert "| host-1 | glommio-latency | order-burst-8x10 | 9 | hung | stopped after 66s |" in end
+    assert "| host-0 | glommio-latency | order-alone-10 | 4 | hung | the program did not read its feeds to the end |" in end
+    assert "| host-0 | compio-one | order-calm | 5 | failed | feed 3: message 7 is not the one that was sent |" in end
+
+
+def test_without_a_failed_run_the_page_says_that_too(tmp_path):
+    assert "Failed runs: 0, of these hung: 0." in report(tmp_path).stdout
+
+
+def test_more_than_two_hung_runs_leave_the_trial_without_a_figure_and_say_so(tmp_path):
+    r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={("host-0", "glommio-latency", "order-burst-64x10", n): HUNG for n in (1, 2, 3)})
+    assert result(r) == "RESULT: valid"
+    assert "| glommio-latency | order-burst-64x10 | no result: 17 of 20 RUNS |" in r.stdout
+
+
+def test_a_trial_of_which_every_run_hung_still_has_its_count(tmp_path):
+    r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={("host-0", "glommio-latency", "order-calm", n): HUNG for n in range(1, 21)})
+    assert row(r, "glommio-latency", "order-calm")[1:4] == ["0", "20", "20"]
+
+
+def test_a_run_that_is_neither_there_nor_failed_is_named_as_missing(tmp_path):
+    r = report(tmp_path, drop={("host-1", "rt2-park", "order-calm", 6)})
+    assert "| host-1 | rt2-park | order-calm | 6 | missing | no record and no line in status.txt |" in r.stdout
+    assert "Failed runs: 0, of these hung: 0. Missing without a word: 1." in r.stdout
+
+
+def test_a_failed_run_that_was_run_again_is_an_error(tmp_path):
+    report(tmp_path)
+    (tmp_path / "host-1/results/order-burst/status.txt").write_text("FAILED plain/order-calm/rep4\n")
+    r = table([str(tmp_path / h / "results/order-burst/index.csv") for h in ("host-0", "host-1")], tmp_path / "trials")
+    assert r.returncode != 0 and "failed and is there too" in r.stderr and not r.stdout
+
+
+# ---- the first stage: plain and plain-held alone; the rest runs only if plain is within its limit ----
+
+FIRST = ("plain", "plain-held")
+
+
+def stage(tmp_path, *a, **k):
+    """What a host prints after its first stage. It has one index, in a folder without a host's name."""
+    report(tmp_path, *a, hosts=("b",), only=FIRST, **k)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts/order_burst_table.py"), str(tmp_path / "b/results/order-burst/index.csv"), "--first-stage"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.count("\n") == 1, r.stderr
+    return r.stdout.strip()
+
+
+def test_the_rest_runs_when_plain_is_within_its_limit_in_every_flood(tmp_path):
+    assert stage(tmp_path).startswith("go on: plain ")
+
+
+def test_the_run_stops_when_plain_is_above_its_limit_in_any_flood_or_may_be(tmp_path):
+    for wl in FLOODS:
+        (tmp_path / wl).mkdir()
+        assert stage(tmp_path / wl, {("plain", wl): 160}).startswith("stop: NONE: plain should be 'none' and is 'delay'")
+    (tmp_path / "open").mkdir()
+    got = stage(tmp_path / "open", extra={("plain", "order-burst-64x10"): lambda r: {"order_from_sent_p99_ns": 100000 if r % 2 else 200000}})
+    assert got.startswith("stop: NONE: plain should be 'none' and is 'open'") and got.count("order-burst-64x10") == 1
+
+
+def test_just_under_the_limit_goes_on(tmp_path):
+    assert stage(tmp_path, {("plain", "order-burst-64x10"): 145}).startswith("go on: ")
+
+
+def test_a_plain_without_a_figure_has_not_kept_its_limit(tmp_path):
+    for name, k, why in (("late", {"extra": {("plain", "order-burst-64x10"): {"order_send_lag_p99_ns": 60000}}}, "order-burst-64x10: SENT LATE"),
+                         ("few", {"drop": {("b", "plain", "order-alone-200", r) for r in (1, 2, 3)}}, "order-alone-200: 17 of 20 RUNS"),
+                         ("none", {"drop": {("b", "plain")}}, "order-alone-10: 0 of 20 RUNS")):
+        (tmp_path / name).mkdir()
+        got = stage(tmp_path / name, **k)
+        assert got.startswith("stop: NO RESULT: plain ") and got.endswith(why), got
+
+
+def test_only_plain_can_stop_the_run(tmp_path):
+    assert stage(tmp_path, {("plain-held", wl): 100 for wl in FLOODS}).startswith("go on: ")
+
+
+def test_a_run_that_stopped_after_the_first_stage_is_none_with_both_hosts_or_one(tmp_path):
+    slow = {("host-0", "plain", "order-burst-64x10"): 160}
+    for hosts in (("host-0", "host-1"), ("host-0",)):
+        (tmp_path / str(len(hosts))).mkdir()
+        got = result(report(tmp_path / str(len(hosts)), slow, hosts=hosts, only=FIRST))
+        assert got.startswith("NONE: plain should be 'none' and is 'delay' on host-0, order-burst-64x10")
+
+
+def test_the_first_stage_and_the_page_judge_plain_with_the_same_numbers(tmp_path):
+    # An interval near the limit: another seed for the page could turn "go on" into NONE.
+    r = report(tmp_path, extra={("plain", "order-burst-64x10"): lambda r: {"order_from_sent_p99_ns": 130000 + 1500 * r}})
+    at = [ratio(r, "plain", "order-burst-64x10", h).split(" | ")[3] for h in ("host-0", "host-1")]
+    (tmp_path / "s").mkdir()
+    assert at[0] == at[1] and at[0] in stage(tmp_path / "s", extra={("plain", "order-burst-64x10"): lambda r: {"order_from_sent_p99_ns": 130000 + 1500 * r}})

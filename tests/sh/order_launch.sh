@@ -36,12 +36,13 @@ chmod +x "$Q/bin/aws" "$Q/bin/git"; export PATH="$Q/bin:$PATH" CHANGED=nothing
 run() { local verb=$1; shift; rc=0; : > "$Q/aws.log"; env STATE_DIR="$Q/state" ROUND=order "$@" bash scripts/round2_launch.sh "$verb" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 
-# 19 trials x 20 runs x (11 calm + 6 and 11 alone + 6, 11, 16 and 21 floods) s = 31160 s, on 2 hosts at $0.714 an hour = $12.36
+# 20 trials x 20 runs x (11 calm + 6 and 11 alone + 6, 11, 16 and 21 floods) s = 32800 s, on 2 hosts at $0.714 an hour = $13.01; 2 of the trials: 3280 s, $1.30
 run plan
 t "plan: 2 hosts, 20 runs, one phase, \$18, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/err" ] &&
   grep -Eq "^PLAN run_id=art2-rorder-[0-9]+-[0-9]+ type=c7i.4xlarge hosts=2 rate=.0.714/.* cap=.18 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials=19 workloads=\"order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200\" reps=20 phases=1 est_s_per_host=31160 est_cost_usd=12.36 .* max_run_min=680\$" "$Q/out"'
-t "plan: with 2.1 s more for each of the 2,660 runs, half an hour is left for the build" eval '[ $((31160 + 2660 * 21 / 10 + 1800)) -lt $((680 * 60)) ]'
+  grep -qx "STAGES first: trials=2 est_s_per_host=3280 est_cost_usd=1.30; the other 18 trials run only if plain is within 1.5 times its control" "$Q/out" &&
+  grep -q "trials=20 workloads=\"order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200\" reps=20 phases=1 est_s_per_host=32800 est_cost_usd=13.01 .* max_run_min=680\$" "$Q/out"'
+t "plan: with 2.1 s more for each of the 2,800 runs, half an hour is left for the build" eval '[ $((32800 + 2800 * 21 / 10 + 1800)) -lt $((680 * 60)) ]'
 t "both hosts for the whole limit cost under 18 dollars" awk 'BEGIN { exit !(680 / 60 * 2 * 0.714 < 18) }'
 for v in RUNS=10 HOSTS=3 BUDGET_USD=19 PHASES=2 MEASURE_S=5 WARMUP_S=2 SEED=2 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8; do
   run plan "$v"; t "plan: $v is refused" refused "takes no other numbers"
@@ -65,11 +66,59 @@ t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -
 # ---- the host ----
 t "host table: the same folder and trials file" eval '[ "$(ROUND=order bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "order-burst configs/order-burst/trials" ]'
 t "host: order_burst is built with rt2" eval 'grep "ROUND. = order \]" scripts/round2_user_data.sh | grep -q "then cargo build --release --locked --features mini-knob,rt2"'
-mkdir -p "$Q/h/scripts"
-printf '#!/bin/sh\necho "$TRIALS $LABEL $VERSION $REPS $MEASURE_S $MEASURE_S_order_alone_10 $MEASURE_S_order_burst_8x10 $MEASURE_S_order_burst_64x10 $MEASURE_S_order_burst_32x200 $WORKLOADS"; exit "${SWEEP_RC:-0}"\n' > "$Q/h/scripts/knob_sweep.sh"; chmod +x "$Q/h/scripts/knob_sweep.sh"
-host() { (cd "$Q/h"; ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SWEEP_RC=$1 bash -c "trap 'echo \$? \$PHASE_KEY' EXIT; $HOSTPART"); }
+mkdir -p "$Q/h/scripts" "$Q/h/configs/order-burst"
+cp scripts/order_run.sh "$Q/h/scripts/"; cp configs/order-burst/trials "$Q/h/configs/order-burst/"
+# The sweep and the table are stubs: which trials they get, and with what. PLAIN is the answer of the first stage, TABLE_RC the status of the table.
+printf '#!/bin/sh\necho "$(cut -d"|" -f1 "$TRIALS" | tr "\\n" " ")$LABEL $VERSION $REPS $MEASURE_S $MEASURE_S_order_alone_10 $MEASURE_S_order_burst_8x10 $MEASURE_S_order_burst_64x10 $MEASURE_S_order_burst_32x200 $WORKLOADS"\n: > "results/$VERSION/order-aws-seed${SEED:-1}.txt"\nexit "${SWEEP_RC:-0}"\n' > "$Q/h/scripts/knob_sweep.sh"
+printf 'import os, sys\nassert sys.argv[1:] == ["results/order-burst/index.csv", "--first-stage"], sys.argv\nprint(os.environ["PLAIN"])\nsys.exit(int(os.environ.get("TABLE_RC", "0")))\n' > "$Q/h/scripts/order_burst_table.py"
+printf '#!/bin/sh\necho "sent $2: $(cat "$1")"\nexit "${PUT_RC:-0}"\n' > "$Q/h/put"; chmod +x "$Q/h/scripts/knob_sweep.sh" "$Q/h/put"
+host() { rm -rf "$Q/h/results"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
 HOSTPART=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' "$PWD/scripts/round2_user_data.sh")
-t "host: one sweep with the lengths of the plan, then phase1 and the end" eval '[ "$(host 0)" = "configs/order-burst/trials aws order-burst 20 10 5 5 15 20 w
+with="aws order-burst 20 10 5 5 15 20 w"
+first="plain plain-held $with"
+rest="$(grep -vE '^(#|$|plain)' configs/order-burst/trials | cut -d'|' -f1 | tr '\n' ' ')$with"
+t "stages: together they are the whole trials file, each trial once" eval '[ "$( (scripts/order_run.sh first configs/order-burst/trials; scripts/order_run.sh rest configs/order-burst/trials) | sort)" = "$(grep -vE "^(#|\$)" configs/order-burst/trials | sort)" ]'
+t "host: plain and plain-held, and then the rest when plain is within its limit" eval '[ "$(host PLAIN="go on: x")" = "$first
+go on: x
+sent STAGE1: go on: x
+$rest
 0 phase1" ]'
-t "host: a sweep that fails is no finished phase" eval '[ "$(host 7 2>/dev/null | tail -1 | tr -d " ")" = 7 ]'
+t "host: the order of each stage is kept" eval '[ "$(ls "$Q/h/results/order-burst" | grep ^order- | tr "\n" " ")" = "order-aws-seed2-first.txt order-aws-seed2-rest.txt " ]'
+t "host: a plain that is above its limit ends the host as a finished one, and nothing more is run" eval '[ "$(host PLAIN="stop: NONE: x")" = "$first
+stop: NONE: x
+sent STAGE1: stop: NONE: x
+0 phase1" ]'
+t "host: a plain without a figure ends it too" eval '[ "$(host PLAIN="stop: NO RESULT: x" | tail -1)" = "0 phase1" ] && [ ! -e "$Q/h/results/order-burst/rest.trials" ]'
+t "host: an answer that is neither is a failure, and nothing more is run" eval '[ "$(host PLAIN=what | tail -1 | tr -d " ")" = 1 ] && [ ! -e "$Q/h/results/order-burst/rest.trials" ]'
+t "host: a first stage that cannot be judged is a failure, and nothing more is run" eval '[ "$(host PLAIN="go on: x" TABLE_RC=1 | tail -1 | tr -d " ")" = 1 ] && [ ! -e "$Q/h/results/order-burst/rest.trials" ]'
+t "host: an answer that cannot be sent does not end a good run" eval '[ "$(host PLAIN="go on: x" PUT_RC=1 | tail -2)" = "$rest
+0 phase1" ]'
+t "host: a sweep that fails is no finished phase" eval '[ "$(host PLAIN="go on: x" SWEEP_RC=7 | tail -1 | tr -d " ")" = 7 ]'
+
+# ---- status: one stopped host ends the run ----
+# $1: what host 0 has, $2: what host 1 has: a letter for the answer of the first stage (s stop, g go on, - none) and d when it is done
+cat > "$Q/bin/aws" <<'A'
+#!/usr/bin/env bash
+echo "$@" >> "$Q/aws.log"
+h=$H0; [[ "$*" != */host-1/* ]] || h=$H1
+case "$1 $2" in
+  "s3 cp") case $h in s*) echo "stop: NONE: x" ;; g*) echo "go on: x" ;; *) exit 1 ;; esac ;;
+  "s3 ls") [[ $h = *d ]] ;;
+  "ec2 describe-instances") echo i-0 ;;
+  "ec2 terminate-instances") ;;
+  *) exit 99 ;;
+esac
+A
+mkdir -p "$Q/state"
+printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=18\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
+status() { run status RUN_ID=art2-rorder-1-1 H0="$1" H1="$2"; ended=$(grep -c terminate-instances "$Q/aws.log" || true); }
+for x in "sd g" "sd s" "g sd" "sd d" "sd sd"; do
+  want=4; [ "$x" != "sd s" ] || want=0   # the second one still sends its results
+  # shellcheck disable=SC2086
+  status $x; t "status: $x gives $want" eval '[ $rc = $want ] && { [ $want = 0 ] && [ "$ended" = 0 ] || [ $want = 4 ] && [ "$ended" -gt 0 ]; }'
+done
+for x in "- -" "g g" "sd -" "s g" "gd g" "d g"; do
+  # shellcheck disable=SC2086
+  status $x; t "status: $x leaves the run up" eval '[ $rc = 0 ] && [ "$ended" = 0 ]'
+done
 [ $bad = 0 ] && echo "ok: order launch" || exit 1

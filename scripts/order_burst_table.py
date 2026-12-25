@@ -2,6 +2,7 @@
 """Order burst (docs/order-burst.md): whether the run counts, then every trial per host and workload, and each flood against its own control.
 
 Usage: order_burst_table.py INDEX_CSV... --trials configs/order-burst/trials
+       order_burst_table.py INDEX_CSV --first-stage   (on a host, after plain and plain-held: one line, "go on: ..." or "stop: ...")
 
 EXPLORATORY: nothing here is registered, and this page decides nothing: it is the measurement before a change. Medians over the valid runs of the
 runs' own figures; hosts are never pooled. The headline is the delay from the time the marked message was due. The ratio and the saving use the
@@ -13,11 +14,14 @@ Saving: p99 from the hand-over of rt2-base minus that of rt2-biased. It can be b
 A run is left out when the p99 of the exchange's own lateness is over 50 us. A trial is without a figure in a workload when more than 2 of its 20
 runs are late (SENT LATE) or missing (n of 20 RUNS), counted together, or when it read under 99% of the feed messages in time in any run (FEEDS BEHIND).
 A flood has a queue when in every valid run, at half of the orders or more, at least a quarter of the other feeds had unread messages as the
-marked one came. Without that the row says NO QUEUE. smol-biased reads the other feeds before the marked one, so few are left waiting: its row
-says FEEDS READ FIRST when its median p50 from the hand-over is over twice the one of its control.
+marked one came. Without that the row says NO QUEUE. smol-biased and glommio-latency can read the other feeds before the marked one, so few are
+left waiting: their rows say FEEDS READ FIRST when their median p50 from the hand-over is over twice the one of their control.
+A run hung when orders or feed messages were still missing 10 s after its end, or when it had to be stopped. Hung runs are among the failed ones.
+No failed run is repeated. Each is counted in its row and named at the end.
 First line: NO RESULT (a host or a needed trial is incomplete), NONE (a needed trial had no queue, plain is slow, or plain-held is not), or valid.
-The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls."""
-import csv, json, os, random, re, statistics, sys
+The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls. plain and plain-held run first. A host on which
+plain is not "none" in every flood stops there, and the first line is NONE, or NO RESULT when plain has no figure."""
+import csv, functools, glob, json, os, random, re, statistics, sys
 
 from round2_verdict import SEED, _eff, boot_ci
 
@@ -27,7 +31,9 @@ FLOODS = ("order-burst-8x10", "order-burst-32x10", "order-burst-64x10", "order-b
 NEEDED = ("plain", "plain-held", "rt2-base", "rt2-biased")
 FIELDS = {"sent99": "order_from_sent_p99_ns", "sent50": "order_from_sent_p50_ns", "late": "order_send_lag_p99_ns", "kept": "order_feed_kept_up_pct",
           "rate": "order_feed_read_per_s", "feed99": "order_feed_delay_p99_ns", "cpu": "cpu_ms", "feeds": "order_feeds", "waiting": "order_waiting_feeds_p50"}
-COLUMNS = ("trial", "runs", "sent late", "p50, us", "p99, us", "p99 from the hand-over, us", "sent late p99, us", "feed messages/s", "read in time, lowest %",
+READ_THE_OTHERS_FIRST = ("smol-biased", "glommio-latency")   # the same two as in tests/order_burst.rs
+HUNG = re.compile(r"orders did not arrive|did not read its feeds to the end|^stopped after |^killed: over ")
+COLUMNS = ("trial", "runs", "failed", "of these hung", "sent late", "p50, us", "p99, us", "p99 from the hand-over, us", "sent late p99, us", "feed messages/s", "read in time, lowest %",
            "feed delay p99, us", "cores", "other feeds waiting, p50", "rt2-base minus rt2-biased, p99 from the hand-over, us", "")
 
 
@@ -36,9 +42,25 @@ def control(flood):
     return "order-alone-" + flood.rsplit("x", 1)[1]
 
 
+def failures(folder):
+    """{(trial, workload, run): (whether it hung, why it failed)}, from the FAILED lines of knob_sweep.sh and what the program itself said."""
+    lost = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), "status*.txt")):
+        with open(path) as f:
+            for m in filter(None, (re.fullmatch(r"FAILED ([^/\s]+)/([^/\s]+)/rep(\d+)(?: \((.*)\))?", l.rstrip("\n")) for l in f)):
+                said = []
+                for err in glob.glob(os.path.join(glob.escape(folder), "*", m[1], m[2], f"rep{m[3]}.err")):
+                    with open(err, errors="replace") as g:
+                        said += [re.sub(r"^order-burst: (\S+ order-\S+: )?", "", l.strip()) for l in g if l.strip()]
+                why = m[4] or (said[-1] if said else "no reason given")
+                lost[m[1], m[2], m[3]] = bool(HUNG.search(why)), why.replace("|", "/")
+    return lost
+
+
 def read(paths):
-    """{(host, workload): {trial: [run]}}. A run's file is the one beside its own index, never one found from the current folder: every host has the same names."""
-    cells, seen = {}, set()
+    """{(host, workload): {trial: [run]}}, {(host, workload, trial, run): (hung, why)} of the failed runs, and the runs that are there.
+    A run's file is the one beside its own index, never one found from the current folder: every host has the same names."""
+    cells, seen, lost = {}, set(), {}
     for path in paths:
         path = os.path.abspath(path)
         host = re.search(r"/(host-\d+)/", path)
@@ -61,7 +83,11 @@ def read(paths):
                     sys.exit(f"error: {raw} is not the run in {path}: another runtime, workload or p99")
                 run = {n: float(d[x]) for n, x in FIELDS.items()} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
                 cells.setdefault((host, r["workload"]), {}).setdefault(r["trial"], []).append(run)
-    return cells
+        for (trial, wl, rep), why in failures(os.path.dirname(path)).items():
+            if (host, wl, trial, rep) in seen:
+                sys.exit(f"error: {path}: run {rep} of {trial}, {wl} failed and is there too: no run may be repeated")
+            lost[host, wl, trial, rep] = why
+    return cells, lost, seen
 
 
 def med(runs, name):
@@ -88,6 +114,12 @@ def queued(runs):
     return all(r["waiting"] * 4 >= r["feeds"] - 1 for r in on_time(runs))
 
 
+@functools.cache
+def interval(flood, alone, trial, wl):
+    """The host is not in the seed: a host does not know its name in the archive, and must judge its first stage as this page does."""
+    return boot_ci(flood, alone, random.Random(f"{SEED}|{trial}|{wl}"))
+
+
 def against_control(cells, host, trial, wl):
     """(verdict, ratio, low, high, why there is none, note on the queue)"""
     flood, alone = (cells.get((host, w), {}).get(trial, []) for w in (wl, control(wl)))
@@ -95,8 +127,8 @@ def against_control(cells, host, trial, wl):
         return "no result", None, None, None, why, ""
     flood, alone = on_time(flood), on_time(alone)
     a, b = ([r["sent99"] for r in x] for x in (flood, alone))
-    lo, hi = boot_ci(a, b, random.Random(f"{SEED}|{host}|{trial}|{wl}"))
-    note = "" if queued(flood) else "FEEDS READ FIRST" if trial == "smol-biased" and med(flood, "sent50") > 2 * med(alone, "sent50") else "NO QUEUE"
+    lo, hi = interval(tuple(a), tuple(b), trial, wl)
+    note = "" if queued(flood) else "FEEDS READ FIRST" if trial in READ_THE_OTHERS_FIRST and med(flood, "sent50") > 2 * med(alone, "sent50") else "NO QUEUE"
     return "delay" if lo > LIMIT else "none" if hi <= LIMIT else "open", _eff(a, b), lo, hi, "", note
 
 
@@ -108,8 +140,35 @@ def saving(cell):
     return f"{(med(on_time(base), 'sent99') - med(on_time(biased), 'sent99')) / 1e3:.1f}"
 
 
+def not_as_wanted(seen, host, wl, trial, want):
+    if (got := seen[host, trial, wl][0]) == want:
+        return ""
+    return f"NONE: {trial} should be '{want}' and is '{got}' on {host}, {wl}: this run cannot tell a delay from no delay"
+
+
+def slow_plain(seen, hosts):
+    """Why plain is above its limit, or may be, on one of these hosts. Then no other trial can make the run valid."""
+    return next((not_as_wanted(seen, h, wl, "plain", "none") for h in hosts for wl in FLOODS if seen[h, "plain", wl][0] in ("delay", "open")), "")
+
+
+def first_stage(paths):
+    """Whether the other trials are worth their cost. Only plain decides: they run when it is shown to be within its limit in every flood."""
+    cells, _, _ = read(paths)
+    host = next((h for h, _ in cells), "one host")
+    seen = {(host, "plain", wl): against_control(cells, host, "plain", wl) for wl in FLOODS}
+    if why := slow_plain(seen, [host]):
+        return f"stop: {why}"
+    for wl in CONTROLS + FLOODS:
+        if why := why_not(cells.get((host, wl), {}).get("plain", [])):
+            return f"stop: NO RESULT: plain on {host}, {wl}: {why}"
+    return f"go on: plain is at or below {LIMIT} times its control: " + ", ".join(f"{wl} {x[1]:.2f} ({x[2]:.2f} to {x[3]:.2f})" for (_, _, wl), x in seen.items())
+
+
 def verdict(cells, seen, hosts):
     """The first line of the page."""
+    # Before anything that is missing: a run that stopped after its first stage has no other trial.
+    if why := slow_plain(seen, hosts):
+        return why
     if len(hosts) != HOSTS:
         return f"NO RESULT: {len(hosts)} of {HOSTS} hosts"
     for host in hosts:
@@ -125,36 +184,44 @@ def verdict(cells, seen, hosts):
     for host in hosts:
         for wl in FLOODS:
             for trial, want in (("plain", "none"), ("plain-held", "delay")):
-                if (got := seen[host, trial, wl][0]) != want:
-                    return f"NONE: {trial} should be '{want}' and is '{got}' on {host}, {wl}: this run cannot tell a delay from no delay"
+                if why := not_as_wanted(seen, host, wl, trial, want):
+                    return why
     return "RESULT: valid"
 
 
 def main(a):
+    if a[1:] == ["--first-stage"]:
+        return print(first_stage(a[:1]))
     if "--trials" not in a or a[-1] == "--trials" or len(a) < 3:
         sys.exit(__doc__)
     i = a.index("--trials")
     with open(a[i + 1]) as f:
         names = [l.split("|")[0] for l in f if l.strip() and not l.startswith("#")]
-    cells = read(a[:i] + a[i + 2:])
+    cells, lost, there = read(a[:i] + a[i + 2:])
     hosts = sorted({h for h, _ in cells})
     # The needed trials are judged even if the trials file does not name them.
     seen = {(h, t, wl): against_control(cells, h, t, wl) for h in hosts for t in dict.fromkeys((*names, *NEEDED)) for wl in FLOODS}
     first = verdict(cells, seen, hosts)
-    print(f"{first}\n\n# Order burst\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
-    for host, wl in sorted(cells):
+    # A cell without any run or failure has NOT RUN in its row, and is not listed run by run.
+    begun = {k[:3] for k in there | set(lost)}
+    gone = [(*c, str(r)) for c in sorted(begun) for r in range(1, RUNS + 1) if (*c, str(r)) not in there and (*c, str(r)) not in lost]
+    print(f"{first}\n\nFailed runs: {len(lost)}, of these hung: {sum(h for h, _ in lost.values())}. " + (f"Missing without a word: {len(gone)}. " if gone else "")
+          + "Each one is named at the end of this page.\n\n# Order burst\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
+    for host, wl in sorted({k[:2] for k in begun}):
         print(f"## {host}, {wl}\n\n| {' | '.join(COLUMNS)} |\n" + "|---" * len(COLUMNS) + "|")
         for t in names:
-            if runs := cells[host, wl].get(t):
+            hung = [h for k, (h, _) in lost.items() if k[:3] == (host, wl, t)]
+            failed = f"{len(hung)} | {sum(hung)}"
+            if runs := cells.get((host, wl), {}).get(t):
                 # Invalid runs are counted, and are in no other figure unless every run is invalid.
                 valid = on_time(runs) or runs
                 us = " | ".join(f"{med(valid, n) / 1e3:.1f}" for n in ("p50", "p99", "sent99", "late"))
                 cores = statistics.median(r["cpu"] / 1e3 / r["s"] for r in valid)
                 waiting = f"{med(valid, 'waiting'):g} of {med(valid, 'feeds') - 1:g}"
                 saved = saving(cells[host, wl]) if t == "rt2-base" else "-"
-                print(f"| {t} | {len(runs)} | {len(runs) - len(on_time(runs))} | {us} | {med(valid, 'rate'):.0f} | {min(r['kept'] for r in runs):.1f} | {med(valid, 'feed99') / 1e3:.1f} | {cores:.2f} | {waiting} | {saved} | {why_not(runs)} |")
+                print(f"| {t} | {len(runs)} | {failed} | {len(runs) - len(on_time(runs))} | {us} | {med(valid, 'rate'):.0f} | {min(r['kept'] for r in runs):.1f} | {med(valid, 'feed99') / 1e3:.1f} | {cores:.2f} | {waiting} | {saved} | {why_not(runs)} |")
             else:
-                print(f"| {t} | 0 |" + " - |" * (len(COLUMNS) - 3) + " NOT RUN |")
+                print(f"| {t} | 0 | {failed} |" + " - |" * (len(COLUMNS) - 5) + (" EVERY RUN FAILED |" if hung else " NOT RUN |"))
         print()
     for host in hosts:
         print(f"## {host}: each flood against its control, p99 from the hand-over\n\n| trial | workload | ratio | 95% interval | |\n|---|---|---|---|---|")
@@ -163,6 +230,11 @@ def main(a):
                 v, x, lo, hi, why, note = seen[host, t, wl]
                 print(f"| {t} | {wl} | no result: {why} | - | - |" if why else f"| {t} | {wl} | {x:.2f} | {lo:.2f} to {hi:.2f} | {v}{note and ', ' + note} |")
         print()
+    print("## Failed runs\n\n| host | trial | workload | run | | why |\n|---|---|---|---|---|---|")
+    for (host, wl, t, r), (h, why) in sorted(lost.items()):
+        print(f"| {host} | {t} | {wl} | {r} | {'hung' if h else 'failed'} | {why} |")
+    for host, wl, t, r in gone:
+        print(f"| {host} | {t} | {wl} | {r} | missing | no record and no line in status.txt |")
     sys.exit(first.startswith("NO RESULT"))
 
 
