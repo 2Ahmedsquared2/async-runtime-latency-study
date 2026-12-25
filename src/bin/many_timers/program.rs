@@ -495,7 +495,8 @@ impl Driver {
             }
             let now = Instant::now();
             if s.stop && now >= s.stop_at + end {
-                eprintln!("many-timers: the run hangs and could not be stopped: no record");
+                // Not eprintln: that panics when nobody reads stderr any more, and then nothing would end the process.
+                let _ = writeln!(std::io::stderr(), "many-timers: the run hangs and could not be stopped: no record");
                 std::process::exit(HUNG);
             }
             if !s.stop && now >= s.stop_at {
