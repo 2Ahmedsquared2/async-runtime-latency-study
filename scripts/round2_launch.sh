@@ -23,7 +23,7 @@
 #      ROUND=tput: TPUT_STAGE=t0|t1 and WORKLOADS one of echo64r, echo4kr. Trials configs/throughput/t0.trials or t1.trials. Registered: c7i.4xlarge,
 #      HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1). Run ids art2-rtput-. plan: 40 s per mst run (t0, cal), 86 s per full run (t1). t1 needs a line for
 #      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=rounds (A23): rounds.trials, RUNS 20, BUDGET_USD 10, else as t0. TPUT_STAGE=rt2 (A22): rt2.trials, RUNS 20, BUDGET_USD 12.50, else as t1.
-#      TPUT_STAGE=floor (docs/floor-profile.md): exploratory, on no registration page; floor.trials, echo64r only, RUNS 20, BUDGET_USD 8, as t0 and then 75 minutes for counts and profiles. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
+#      TPUT_STAGE=floor (docs/floor-profile.md): exploratory, on no registration page; floor.trials, echo64r only, RUNS 20, BUDGET_USD 8, as t0 and then 80 minutes for counts and profiles. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      ROUND=next: the passes of configs/screening-next/passes (label|trials file|WORKLOADS|settings; docs/screening-next-registration.md).
@@ -354,7 +354,7 @@ case "$VERB" in
     if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
     elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2) sec=86 ;; nagle) sec=92 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
-      [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4500))   # counts and profiles after the runs, scripts/floor_run.sh: 3120 s of measuring, about 3720 s with the rest on a CI machine
+      [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 3120 s of measuring, at worst about 3900 s with the rest
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     RUN_ID="art2-$RID-$(date +%s)-$$"
