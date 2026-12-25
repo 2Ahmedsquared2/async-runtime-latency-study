@@ -198,6 +198,109 @@ def test_the_fixed_rate_can_be_the_right_one(tmp_path, low, missing):
     assert rules(text)[1] == ("NO RESULT" if missing else "yes")
 
 
+@pytest.mark.parametrize("lacks", [0, 1])
+def test_each_host_has_a_90_percent_rate_of_its_own(tmp_path, lacks):
+    # as above: the profile at 137,073 is the right one for one host and not for the other
+    hosts = [{"rates": RATES | {"tokio-base": 152306 if i == lacks else 152304}, "profiled": (137073,)} for i in (0, 1)]
+    text = report(tmp_path, *hosts)
+    assert [l for l in text.splitlines() if "90% of the lower maximum | every trial" in l] == [
+        f"| {lacks} | 90% of the lower maximum | every trial | NO RESULT | - | - | - | 0 of 3, 3 missing |"]
+    assert rules(text)[1] == "NO RESULT"
+    assert "is not known" not in text
+
+
+def reasons(text):
+    """The lines under the 25% rule that say why a host has no 90% rate."""
+    return [l for l in text.splitlines() if l.startswith("  the 90% rate of host ")]
+
+
+def test_the_25_percent_rule_says_why_a_rate_is_not_known(tmp_path):
+    a = with_runs(host(tmp_path / "a"), "tokio-base", lambda i, r: r | {"mst_capped": i < 3})
+    b = with_runs(host(tmp_path / "b"), "rt2-park", lambda i, r: r if i else None)
+    text = run("report", a, b).stdout
+    assert reasons(text) == ["  the 90% rate of host 0 is not known: 3 of the 20 runs of tokio-base are only a lower bound",
+                             "  the 90% rate of host 1 is not known: rt2-park has 19 runs and not 20"]
+    lines = text.splitlines()
+    assert lines[lines.index(reasons(text)[0]) - 1].startswith("- rt2-park over 25% outside the kernel")
+
+
+def test_every_reason_of_a_host_is_named(tmp_path):
+    a = with_runs(host(tmp_path / "a", rates=RATES | {"tokio-base": 0}), "rt2-park", lambda i, r: r | {"gen_limited": True} if i > 1 else None)
+    text = run("report", a, host(tmp_path / "b")).stdout
+    assert reasons(text) == ["  the 90% rate of host 0 is not known: rt2-park has 18 runs and not 20, 18 of the 18 runs of rt2-park are only a lower bound, "
+                             "the median of tokio-base is no rate"]
+
+
+def test_two_known_rates_need_no_reason(tmp_path):
+    assert reasons(report(tmp_path)) == []
+
+
+def test_a_rate_that_is_not_known_is_not_called_missing(tmp_path):
+    # 90% of 152,304 are 137,073, and that profile is there. But the 152,304 are only a lower bound.
+    text = report(tmp_path, {"rates": RATES | {"tokio-base": 152304}, "profiled": (137073,), "limited": ("tokio-base",)})
+    assert "missing" not in "".join(l for l in text.splitlines() if "90% of the lower maximum" in l)
+    for i in (0, 1):
+        assert f"| {i} | 90% of the lower maximum | every trial | NO RESULT | - | - | - | the rate is not known |" in text
+
+
+@pytest.mark.parametrize("unknown", [0, 1])
+def test_not_known_and_missing_stand_at_the_right_host(tmp_path, unknown):
+    hosts = [{"rates": RATES | {"tokio-base": 152306}, "profiled": (137073,), "limited": ("tokio-base",) if i == unknown else ()} for i in (0, 1)]
+    said = ["the rate is not known" if i == unknown else "0 of 3, 3 missing" for i in (0, 1)]
+    assert [l for l in report(tmp_path, *hosts).splitlines() if "90% of the lower maximum | every trial" in l] == [
+        f"| {i} | 90% of the lower maximum | every trial | NO RESULT | - | - | - | {said[i]} |" for i in (0, 1)]
+
+
+def damage_profile(d, change):
+    path = d / "floor" / "profile-252000-2" / "shares.json"
+    path.write_text(json.dumps({"rt2-park": change(json.loads(path.read_text())["rt2-park"])}))
+    return d
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1])
+@pytest.mark.parametrize("key", ["busy", "sample_ms", "server_cpu_ms", "offered", "achieved", "p99", "lost", "runtime", "unknown"])
+def test_a_profile_with_a_figure_that_is_no_number_is_refused(tmp_path, key, bad):
+    d = damage_profile(host(tmp_path / "a"), lambda s: s | ({key: bad} if key in s else {"rows": s["rows"] | {key: bad}}))
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode != 0 and "profile-252000-2" in r.stderr and "Traceback" not in r.stderr
+    assert "| 0 | 252,000 | rt2-park | 20.0 to 20.0 | 20.0 to 20.0 | 22.0 to 22.0 | 0.0 to 0.0 | 2 of 3, 1 missing |" in r.stdout
+    assert rules(r.stdout) == ["no", "NO RESULT", "NO RESULT", "no"]
+
+
+def test_rates_whose_median_is_no_number_cost_only_the_searches_of_their_host(tmp_path):
+    d = with_runs(host(tmp_path / "a"), "null-et", lambda i, r: r | {"mst1ms": 1e308})
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode != 0 and "host-0.jsonl" in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout
+    m = run("medians", d / "host-0.jsonl")
+    assert m.returncode != 0 and not m.stdout and "Traceback" not in m.stderr
+
+
+def test_a_trial_name_that_is_no_text_costs_only_the_searches_of_its_host(tmp_path):
+    r = run("report", with_runs(host(tmp_path / "a"), "null-et", lambda i, r: r | {"trial": 7}), host(tmp_path / "b"))
+    assert r.returncode != 0 and "host-0.jsonl" in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout
+
+
+@pytest.mark.parametrize("change", [{"echoes": "100"}, {"echoes": float("nan")}, {"server_cpu_ms": "100"}, {"trial": 7}])
+def test_a_damaged_count_costs_only_its_line(tmp_path, change):
+    r = run("report", host(tmp_path / "a", second=change), host(tmp_path / "b"))
+    assert r.returncode != 0 and "counts.jsonl, line 2" in r.stderr and "Traceback" not in r.stderr
+    assert "| 0 | rt2-park | 90% | 60.0 | 20.0 | 10.0 | 10.0 | 1.80 | 0.60 | 0.40 | 3.0 | **1 of 3** |" in r.stdout
+    assert rules(r.stdout) == ["no", "no", "stands", "no"]
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("which", [range(20), [7]])
+def test_a_highest_rate_that_is_no_number_costs_only_the_searches_of_its_host(tmp_path, bad, which):
+    d = with_runs(host(tmp_path / "a", profiled=(137073,)), "rt2-park", lambda i, r: r | {"mst1ms": bad} if i in which else r)
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode != 0 and "host-0.jsonl" in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout
+    assert "| 1 | rt2-park | 90% | 60.0 |" in r.stdout
+    assert rules(r.stdout) == ["NO RESULT"] * 4
+
+
 def test_a_profile_that_is_not_there_has_a_line(tmp_path):
     assert "| 0 | 252,000 | rt2-park | NO RESULT |" in report(tmp_path, {"high": "tokio-base"})
 

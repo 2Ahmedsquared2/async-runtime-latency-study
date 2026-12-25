@@ -303,6 +303,23 @@ def test_a_twin_over_5_percent_leaves_the_cell_without_a_result(score):
     assert "no slowdown in the other 84" in last and "larger than" not in out
 
 
+@pytest.mark.parametrize("copy, void", [(1.045, False), (1.055, True), (1 / 1.045, False), (1 / 1.055, True)])
+def test_the_limit_of_the_second_copy_is_5_percent(score, copy, void):
+    what = ("aws-pinned", "echo64", "p50")
+    code, out, _ = score(latency(effect={("after-direct-aa", what): copy}, noise=0.001))
+    assert row(out, *what, "direct")[-1].startswith("NO RESULT: the twin differs by") == void and code == void
+
+
+def test_x_is_the_end_of_the_corrected_interval_and_not_of_the_95_percent_one(score):
+    _, out, _ = score(None, tput(noise=0.04))
+    for pair in ("spin", "park"):
+        r = row(out, "echo64r", "peak", "mst1ms", pair)                       # a rate has no step, so X is the end of the interval itself
+        low = lambda cell: float(cell.split("[")[1].split(" to ")[0])
+        plain, corrected, x = 100 * (1 - low(r[6])), 100 * (1 - low(r[7])), float(r[10].rstrip("%"))
+        assert corrected > plain + 0.3, r                                     # else the two cannot be told apart
+        assert corrected - 0.051 <= x <= corrected + 0.151, r                 # printed to 0.1%, and rounded up
+
+
 # --- latencies are kept in whole nanoseconds, so a cell of a few ns cannot say 0.0%
 
 @pytest.mark.parametrize("figure, before, after, could_see, left_open, words", [
@@ -360,6 +377,37 @@ def test_spinning_wake_in_the_ordinary_pass_counts_as_a_slowdown_and_as_nothing_
     r = row(out, "aws-unpinned", "wake", figure, pair)
     assert r[-1].startswith("not judged: ") and float(r[7].split()[0]) == pytest.approx(0.7, abs=0.01)
     assert f"aws-unpinned/wake/{figure}/{pair} {r[7].split()[0]} {r[8]}" in last
+
+
+@pytest.mark.parametrize("pair", ["direct", "epoll"])
+@pytest.mark.parametrize("figure", ["p50", "p99"])
+def test_a_cell_that_counts_one_way_needs_the_hosts_to_agree_and_says_so(score, pair, figure):
+    what = ("aws-unpinned", "wake", figure)
+    e = {(t, what, i): f for t in (f"after-{pair}", f"after-{pair}-aa") for i, f in enumerate((1.4, 1.4, 0.98))}   # the twin is the new version too
+    code, out, last = score(latency(effect=e))
+    r = row(out, *what, pair)
+    assert float(r[8].strip("[]").split(" to ")[0]) > 1.02                    # its interval is narrow, and far from 1
+    assert r[-1].startswith("not judged: ") and r[-1].endswith("; here: hosts disagree"), r
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    assert f"{'/'.join(what)}/{pair} {r[7].split()[0]} {r[8]} (hosts disagree)" in last
+    assert last.count("hosts disagree") == 1
+    assert sum("(hosts disagree)" in x for x in sentences(out)) == 1
+
+
+def test_a_faster_cell_that_counts_one_way_has_no_reason_to_give(score):
+    what = ("aws-unpinned", "wake", "p50")
+    _, out, last = score(latency(effect={("after-epoll", what): 0.7}))
+    r = row(out, *what, "epoll")
+    assert "here:" not in out and f"{'/'.join(what)}/epoll {r[7].split()[0]} {r[8]}, " in last, last
+
+
+def test_a_cell_that_never_has_a_verdict_has_no_reason_to_give(score):
+    what = ("aws-unpinned", "t2o-steady", "p99")
+    _, out, last = score(latency(effect={("after-park", what): 1.012}, noise=0.001))
+    r = row(out, *what, "park")
+    assert float(r[8].strip("[]").split(" to ")[0]) > 1.005                   # outside the noise, and under 2%
+    assert r[-1] == "no verdict: the spread between runs is about as large as the figure"
+    assert "(under 2%)" not in out and f"{'/'.join(what)}/park {r[7].split()[0]} {r[8]}" in last, last
 
 
 def test_the_reason_for_not_judging_is_given_by_figure_and_by_pair(score):
@@ -522,6 +570,45 @@ def test_a_late_send_that_was_the_servers_doing_is_a_valid_point(score):
     p.update(valid=False, recv_busy=0.9)                                     # here the generator was busy
     code, _, last = score(two=r)
     assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
+
+
+def test_a_point_short_of_its_rate_counts_and_is_named(score):
+    late = {"valid": False, "lag_p99": 60_000, "blocked_ms": 100, "recv_busy": 0.4, "server_cpu_ms": 4500}
+    r = tput()
+    for rec in (x for h in r.hosts for x in h["rows"]):
+        p = next(p for p in rec["points"] if p["name"] == "ladder3")
+        if rec["trial"] == "after-park":
+            p.update(late, achieved=0.6 * p["offered"])                      # by rule A18 the server's doing
+        elif rec["trial"] == "before-park" and rec["rep"] == 1:
+            p.update(achieved=0.98 * p["offered"])                           # the generator was on time
+        elif rec["trial"] == "before-spin":
+            p.update(achieved=0.99 * p["offered"])                           # the limit itself is not short
+    plain, (code, out, last) = score(), score(two=r)
+    said = "; short of its rate and counted: 2 of 40 runs of before-park, 40 of 40 runs of after-park"
+    for figure in ("p50", "p99"):
+        cells = row(out, "echo64r", "ladder3", figure, "park")
+        assert cells[-1].endswith(said) and cells[:-1] == row(plain[1], "echo64r", "ladder3", figure, "park")[:-1], cells
+        assert cells[-1][:-len(said)] == row(plain[1], "echo64r", "ladder3", figure, "park")[-1]
+    quoted = [x for x in sentences(out) if "short of its rate" in x]          # the sentences that get quoted say it too
+    assert [x.split(" (")[0] for x in quoted] == ["- echo64r/ladder3 p50", "- echo64r/ladder3 p99"] and all(x.endswith("was found" + said) for x in quoted)
+    assert [x.removesuffix(said) for x in sentences(out)] == sentences(plain[1])
+    assert out.count("short of its rate") == 4 and "short of its rate" not in plain[1]
+    assert (code, last) == (plain[0], plain[2])
+
+
+def test_a_slowdown_that_is_published_names_the_runs_short_of_their_rate(score):
+    r = tput(effect={("after-park", ("ladder3", "p50")): 1.03}, noise=0.001)
+    r.each(lambda x: [p.update(achieved=0.98 * p["offered"]) for p in x["points"] if p["name"] == "ladder3" and x["trial"] == "after-park"])
+    _, out, _ = score(two=r)
+    x, = (x for x in out.splitlines() if x.startswith("- echo64r/ladder3 p50: SLOWDOWN"))
+    assert x.endswith("; short of its rate and counted: 40 of 40 runs of after-park"), x
+
+
+def test_a_point_that_does_not_count_is_not_called_counted(score):
+    r = tput().each(lambda x: [p.update(achieved=0.5 * p["offered"]) for p in x["points"] if p["name"] in ("c90", "burst", "ladder4")])
+    point_of(r, 0, "after-spin", "ladder1")[1].update(achieved=100.0, lost=1)
+    _, out, _ = score(two=r)
+    assert "1 requests were lost" in row(out, "echo64r", "ladder1", "p50", "spin")[-1] and "short of its rate" not in out
 
 
 def test_a_slowdown_beside_a_cell_without_a_result(score):
