@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Map;
 
-use crate::program::{shape, All, Counts, Fault, Link, Msg, Node, Tally};
+use crate::program::{shape, All, Counts, Fault, Link, Msg, Node, Sent, Tally};
 use crate::serve::Setup;
 
 /// One run at a time: each has five threads.
@@ -54,6 +54,15 @@ fn a_doubled_message_is_found() {
         let (why, c, _) = run("tokio", wl, Some((from, to, nth, Fault::Twice)));
         assert_eq!(c.wrong, 1, "{wl}: {why}: {c:?}");
         assert!(why.contains("lost, doubled or out of order"), "{wl}: {why}");
+    }
+}
+
+/// Otherwise the sender takes the links for full and stops early.
+#[test]
+fn a_message_that_ends_twice_does_not_stop_the_sender() {
+    for (issued, ended, on_the_way) in [(130, 2, 128), (5, 5, 0), (5, 6, 0)] {
+        let s = Sent { issued, ended, finished: false, late: async_runtime_latency::workloads::hist() };
+        assert_eq!(s.on_the_way(), on_the_way, "{issued} sent, {ended} ended");
     }
 }
 

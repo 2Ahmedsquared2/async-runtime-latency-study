@@ -467,6 +467,13 @@ pub struct Sent {
     pub late: Histogram<u64>,
 }
 
+impl Sent {
+    /// None when more ended than were sent: a doubled message ends twice.
+    pub fn on_the_way(&self) -> u64 {
+        self.issued.saturating_sub(self.ended)
+    }
+}
+
 /// Send the messages from outside, on this thread, and wait until all have ended.
 pub fn drive(all: &All, warm: Duration, measure: Duration) -> Sent {
     let shape = all.shape;
@@ -486,7 +493,7 @@ pub fn drive(all: &All, warm: Duration, measure: Duration) -> Sent {
         for _ in 0..shape.at_once() {
             for &entry in shape.entries() {
                 let full_since = all.now();
-                while s.issued - s.ended >= MAX_OUT {
+                while s.on_the_way() >= MAX_OUT {
                     s.ended = all.ended();
                     if all.now() - full_since > TOO_LONG {
                         break 'send;
