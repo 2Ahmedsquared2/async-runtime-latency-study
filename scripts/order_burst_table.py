@@ -141,9 +141,10 @@ def saving(cell):
 
 
 def not_as_wanted(seen, host, wl, trial, want):
-    if (got := seen[host, trial, wl][0]) == want:
+    got, ratio, lo, hi, _, _ = seen[host, trial, wl]
+    if got == want:
         return ""
-    return f"NONE: {trial} should be '{want}' and is '{got}' on {host}, {wl}: this run cannot tell a delay from no delay"
+    return f"NONE: {trial} should be '{want}' and is '{got}' on {host}, {wl} ({ratio:.2f}, {lo:.2f} to {hi:.2f}): this run cannot tell a delay from no delay"
 
 
 def slow_plain(seen, hosts):
