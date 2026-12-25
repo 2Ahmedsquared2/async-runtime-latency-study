@@ -11,6 +11,11 @@ use std::process::{Command, Output};
 /// (workload, feeds, messages per feed in a burst): both numbers are in the name.
 const FLOODS: [(&str, u64, u64); 4] = [("order-burst-8x10", 8, 10), ("order-burst-32x10", 32, 10), ("order-burst-64x10", 64, 10), ("order-burst-32x200", 32, 200)];
 
+/// Trials that can read the other feeds to their end before they take the marked message. By name, so that no other trial gets the exception.
+/// smol-biased asks the marked feed again only when the others have nothing left. In glommio-latency a feed makes way once 100 us are over
+/// (`Latency::Matters`), and a small flood is read in less than that.
+const READ_THE_OTHERS_FIRST: [&str; 2] = ["smol-biased", "glommio-latency"];
+
 /// The marked feed gets the same bursts, and the other feeds are silent.
 fn alone(burst: u64) -> String {
     format!("order-alone-{burst}")
@@ -109,10 +114,9 @@ fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
             if knobs.contains("multi_thread") {
                 continue;
             }
-            // The limit of the table: a quarter of the other feeds. Only smol-biased cannot be asked that. It reads the other feeds to their
-            // end before it asks the marked one again, so the queue was there and is gone when the marked message is taken. What such a queue
-            // leaves behind is the wait of the order, which one feed alone does not have.
-            let queued = if name == "smol-biased" { delay > 2 * one_feed } else { half * 4 >= feeds - 1 };
+            // The limit of the table: a quarter of the other feeds. The two of READ_THE_OTHERS_FIRST may miss it, because the queue was there and
+            // is gone when the marked message is taken. What such a queue leaves behind is the wait of the order, which one feed alone does not have.
+            let queued = half * 4 >= feeds - 1 || READ_THE_OTHERS_FIRST.contains(&name.as_str()) && delay > 2 * one_feed;
             if !queued {
                 wrong.push(format!("NO QUEUE {name} {wl}: {half} of {} feeds, {delay} ns against {one_feed} ns with one feed", feeds - 1));
             }
@@ -130,6 +134,22 @@ fn without_a_flood_no_other_feed_is_waiting() {
     for rt in ["plain", "tokio"] {
         let j = good(rt, "order-calm", "1", "{}").unwrap();
         assert_eq!(j["order_waiting_feeds_p50"], 0, "{rt}: {}", j["order_waiting_feeds"]);
+    }
+}
+
+/// rt2 takes all that waits on a socket with one call. `buffered` gives tokio the same. In a burst of 200 messages that is one call in place of
+/// 200, so the program needs far less CPU time. If the setting did nothing, the two would need the same.
+#[test]
+fn a_buffered_tokio_needs_far_less_cpu_time_for_a_burst() {
+    let cpu_ms = |knobs: &str| {
+        let mut v: Vec<u64> = (0..3).map(|_| good("tokio", "order-burst-32x200", "2", knobs).unwrap()["cpu_ms"].as_u64().unwrap()).collect();
+        v.sort_unstable();
+        v[1]
+    };
+    for (without, with) in [("{}", r#"{"buffered":true}"#), (r#"{"urgent":"biased"}"#, r#"{"buffered":true,"urgent":"biased"}"#)] {
+        let (one_each, buffered) = (cpu_ms(without), cpu_ms(with));
+        eprintln!("CPU {without}: {one_each} ms, {with}: {buffered} ms");
+        assert!(buffered * 2 < one_each, "{with}: {buffered} ms of CPU time, against {one_each} ms with a call for each message");
     }
 }
 
@@ -206,6 +226,9 @@ fn what_a_runtime_does_not_have_is_refused() {
         ("tokio", r#"{"urgent":"latency"}"#, "tokio has no"),
         ("tokio", r#"{"urgnt":"biased"}"#, "unsupported setting urgnt"),
         ("tokio", r#"{"pin_core":0}"#, "ARL_ORDER_CPUS"),
+        ("tokio", r#"{"buffered":1}"#, "unsupported value buffered"),
+        ("tokio", r#"{"buffered":true,"multi_thread":true}"#, "goes with no other setting"),
+        ("smol", r#"{"buffered":true}"#, "unsupported setting buffered"),
         ("nothing", "{}", "no runtime nothing"),
     ] {
         let (o, j) = run(rt, "order-calm", "0.1", knobs);

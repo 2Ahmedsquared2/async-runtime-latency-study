@@ -2,9 +2,11 @@
 # One binary, built with --features rt2. The feed thread of the mock exchange has CPU 2, its order thread CPU 4, the runtime CPU 3.
 # tokio-base is tokio as it comes, with a thread per CPU, so it has more CPUs than the others. rt2-aa is rt2-base again.
 # "urgent" is the tool that the runtime ships for work that must not wait. compio ships none.
+# tokio-buffered reads through tokio's BufReader of 32 KiB, as much as rt2 reads ahead. rt2-noahead is rt2 without reading ahead.
 # plain has no runtime and asks the marked feed first. plain-held is the planted fault: it must come out slow, or the run shows nothing.
 tokio-base|target/release/order_burst|tokio|ARL_KNOBS={"multi_thread":true};ARL_ORDER_CPUS=2,4
 tokio-one|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+tokio-buffered|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
 tokio-unconstrained|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"urgent":"unconstrained"};ARL_ORDER_CPUS=2,4
 tokio-biased|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=2,4
 smol-one|target/release/order_burst|smol|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
