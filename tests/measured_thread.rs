@@ -99,10 +99,12 @@ fn current_thread_kept_awake_does_not_sleep() {
     let sleeps = |v: &Value| (v["measured_thread_vcsw"].as_u64().unwrap(), v["count"].as_u64().unwrap());
     let (s, n) = sleeps(&record("tokio-knob", "timer1ms", &format!("{{{CURRENT}}}")));
     assert!(s >= n / 2, "without the spinner it sleeps for each timer: {s} of {n}");
-    for (wl, timer) in [("timer1ms", ""), ("timer1ms", r#","timer":"timerfd""#), ("wake", ""), ("echo64", "")] {
+    // In `wake` the notifier can hold a lock that this thread wants. In 48 runs on GitHub's machines an awake thread slept in 0 to 13%
+    // of the samples, and in 24 runs one without the spinner in 99.8% or more.
+    for (wl, timer, one_in) in [("timer1ms", "", 10), ("timer1ms", r#","timer":"timerfd""#, 10), ("wake", "", 2), ("echo64", "", 10)] {
         let v = record("tokio-knob", wl, &format!(r#"{{{CURRENT},"spinner_us":"forever"{timer}}}"#));
         let (s, n) = sleeps(&v);
-        assert!(n > 100 && s < n / 10, "{wl}{timer}: slept {s} times in {n} samples");
+        assert!(n > 100 && s < n / one_in, "{wl}{timer}: slept {s} times in {n} samples");
         if !timer.is_empty() { assert_eq!(v["timerfd_reads"], v["count"], "{v}"); }
     }
 }
