@@ -11,7 +11,7 @@ A program with one runtime on each core passes messages between them, and each m
 Four runtimes, each on a core of its own, with one task each. A message goes over a link from one task to the next and wakes it. A link has one writer and one reader, 256 slots of 128 bytes, and no locked instruction, so those that a run shows belong to the runtime.
 
 - **Hop:** from just before a message is put in its link to the start of the poll that takes it. A poll takes only messages that were sent before it began.
-- **Wake:** the time around the wake call. It holds two or three plain stores and the clock as well. The control's wake shows what those cost.
+- **Wake:** the time around the wake call. It holds the three plain stores that hand over the message, and the clock, as well. The control's wake shows what those cost.
 
 | Layout | Who wakes whom | Hops of a message in a paced load |
 |---|---|---|
@@ -40,6 +40,7 @@ On Linux with io_uring, and six CPUs on different cores: one for each runtime, o
 
 ```
 cargo build --release --locked --features rt2 --bin remote_wake
+mkdir -p /tmp/host-0
 ARL_WAKE_CPUS=1,2,3,4,5 ARL_KNOBS='{}' target/release/remote_wake tokio ring4-idle 0.5 3 /tmp/host-0/tokio-ring4-idle-1.json
 ```
 
@@ -51,12 +52,12 @@ Then, with one folder of records for each host:
 
 ```
 python3 scripts/remote_wake_table.py /tmp/host-0 /tmp/host-1
-python3 scripts/remote_wake_table.py --decide padding /tmp/host-0 /tmp/host-1
+python3 scripts/remote_wake_table.py --decide padding /tmp/two-builds/host-0 /tmp/two-builds/host-1
 ```
 
-The first compares all trials on one build. The second compares two builds of `rt2`, for `padding` or `lifetime`, and there each host folder holds `base/` and `candidate/`. Both exit with 0 when there is a decision, 1 with NO RESULT and 2 when they refuse the input.
+The first compares all trials on one build. The second compares two builds of `rt2`, for `padding` or `lifetime`. There each host folder holds `base/` and `candidate/`, with the records of one build in each. Both exit with 0 when there is a decision, 1 with NO RESULT and 2 when they refuse the input.
 
-`scripts/remote_wake_locked.py` counts the locked instructions of a wake in the program itself.
+`python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
 
 ## Registration
 

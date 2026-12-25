@@ -12,7 +12,7 @@
 //! process stay off them.
 //!
 //! A hop is timed from just before a message is put in its link to the start of the poll that takes it, and a wake around the wake call,
-//! with the two plain stores that hand over the message. Every message is numbered. A run in which one is lost, doubled, out of order or
+//! with the three plain stores that hand over the message. Every message is numbered. A run in which one is lost, doubled, out of order or
 //! over a second on its way ends with exit code 1, and its record says why in `failed`.
 //!
 //! A binary of its own, so that the study's program does not change by it.
