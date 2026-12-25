@@ -31,7 +31,7 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
     trials = tmp_path / "trials"
     trials.write_text("".join(lines))
     indexes = []
-    for h in hosts:
+    for seed, h in enumerate(hosts, 1):   # as the launcher gives them
         d = tmp_path / h / "results/order-burst"
         d.mkdir(parents=True)
         rows, status = [HEAD], []
@@ -54,7 +54,7 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
                            "order_waiting_feeds_p50": feeds(wl) // 2 if wl in FLOODS else 0, **(more(r) if callable(more) else more)}
                     f = f"aws/{t}/{wl}/rep{r}.json"
                     (d / f).write_text(json.dumps(raw))
-                    rows.append(f'v,aws,{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},1')
+                    rows.append(f'v,aws,{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},{seed}')
         (d / "index.csv").write_text("\n".join(rows) + "\n")
         (d / "status.txt").write_text("".join(status))
         indexes.append(str(d / "index.csv"))
@@ -313,6 +313,48 @@ def test_a_run_file_that_does_not_belong_to_its_row_is_an_error(tmp_path):
     assert r.returncode != 0 and "is not the run" in r.stderr and not r.stdout
 
 
+# ---- which files make one run of two hosts ----
+
+def refused(r, *says):
+    assert r.returncode == 1 and not r.stdout and all(s in r.stderr for s in says), r.stdout[:200] + r.stderr
+
+
+def after(tmp_path, change, host="host-1", hosts=("host-0", "host-1")):
+    """The page of a good run after `change` (text of the index -> text) on one host's index."""
+    report(tmp_path, hosts=hosts)
+    i = tmp_path / host / "results/order-burst/index.csv"
+    was = i.read_text()
+    i.write_text(change(was))
+    assert i.read_text() != was
+    return table([str(tmp_path / h / "results/order-burst/index.csv") for h in hosts], tmp_path / "trials")
+
+
+def test_two_indexes_count_only_from_folders_named_after_their_host(tmp_path):
+    # The first is what `collect` calls the folder of a host whose files are not all there.
+    for name in ("partial-host-0", "host-0-copy", "b"):
+        (tmp_path / name).mkdir()
+        refused(report(tmp_path / name, hosts=("host-0", name)), f"/{name}/results/order-burst/index.csv", "host-<n>")
+
+
+def test_runs_of_more_than_one_commit_are_refused(tmp_path):
+    for name, change in (("host", lambda s: s.replace(",m,c,", ",m,d,")), ("run", lambda s: s.replace(",m,c,", ",m,c-dirty,", 1))):
+        (tmp_path / name).mkdir()
+        refused(after(tmp_path / name, change), "host-1", "more than one commit")
+
+
+def test_two_hosts_with_one_seed_are_refused(tmp_path):
+    # The launcher gives each host its own, so these are the files of one host under two names.
+    refused(after(tmp_path, lambda s: s.replace(",2\n", ",1\n")), "host-0 and host-1", "the same seed")
+
+
+def test_more_than_one_binary_within_a_host_is_refused_and_another_one_on_the_other_host_is_not(tmp_path):
+    for name in ("run", "host"):
+        (tmp_path / name).mkdir()
+    refused(after(tmp_path / "run", lambda s: s.replace(",10,b,0,", ",10,x,0,", 1)), "host-1", "more than one binary")
+    # Nobody has shown that two hosts build the same bytes from one commit.
+    assert result(after(tmp_path / "host", lambda s: s.replace(",10,b,0,", ",10,x,0,"))) == "RESULT: valid"
+
+
 def test_p999_is_said_to_be_undecided(tmp_path):
     assert "p99.9 is not decided" in report(tmp_path, hosts=("host-0",), only=("plain",)).stdout
 
@@ -360,6 +402,23 @@ def test_more_than_two_hung_runs_leave_the_trial_without_a_figure_and_say_so(tmp
 def test_a_trial_of_which_every_run_hung_still_has_its_count(tmp_path):
     r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={("host-0", "glommio-latency", "order-calm", n): HUNG for n in range(1, 21)})
     assert row(r, "glommio-latency", "order-calm")[1:4] == ["0", "20", "20"]
+
+
+def test_the_ratio_says_which_runs_it_does_not_have(tmp_path):
+    wl, wrong = "order-burst-32x10", ("", "order-burst: feed 3: message 7 is not the one that was sent\n")
+    r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={
+        **{("host-0", "glommio-latency", wl, n): HUNG for n in (1, 2)}, ("host-0", "glommio-latency", "order-alone-200", 3): wrong,
+        ("host-0", "compio-one", wl, 4): wrong, ("host-0", "compio-one", "order-alone-10", 5): HUNG,
+        **{("host-0", "rt2-park", wl, n): HUNG for n in (6, 7, 8)}}, drop={("host-0", "compio-one", wl, 9), ("host-0", "rt2-aa", "order-alone-10", 1)})
+    assert result(r) == "RESULT: valid"
+    last = lambda t, w, h="host-0": ratio(r, t, w, h).split(" | ")[-1]
+    assert last("glommio-latency", wl) == "none, 2 hung |"
+    assert last("glommio-latency", "order-burst-32x200") == "none, 1 failed in the control |"
+    assert last("compio-one", wl) == "none, 1 failed, 1 missing, 1 hung in the control |"
+    assert last("rt2-aa", "order-burst-8x10") == "none, 1 missing in the control |"
+    assert last("rt2-park", wl) == "3 hung |", "a trial without a figure too"
+    # nothing lost there: another workload, and the other host
+    assert last("glommio-latency", "order-burst-64x10") == last("glommio-latency", wl, "host-1") == "none |"
 
 
 def test_a_run_that_is_neither_there_nor_failed_is_named_as_missing(tmp_path):
