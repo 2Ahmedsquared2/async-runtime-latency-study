@@ -5,17 +5,21 @@
 
 gdb stops the program at each call of rt2's wake and steps through it, one instruction at a time, until it returns. A locked instruction is
 one with a `lock` prefix, or an `xchg` with memory, which locks without one. Counted for a runtime that never sleeps and for one that does.
-One line for each: the setting, then every count that was seen with how often. Exit 0, or 2 when there is nothing to count.
+One line for each: the setting, then every count that was seen with how often, those in functions of rt2 apart from all others. The others are
+the C library's, when a wake writes to the kernel to end a sleep. Exit 0 when rt2 ran as many of its own as OWN says in every wake, 1 when
+not, 2 when there is nothing to count.
 x86-64 and Linux only. Needs gdb and nm.
 """
 import collections
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 
-SETTINGS = ["never_park", "park"]
+# What a wake of rt2 runs itself, by the setting of `idle`. A change to the wake changes these numbers with it.
+OWN = {"never_park": 4, "park": 4}
 WAKE = re.compile(r"rt2.*waker_wake(_by_ref)?(17h[0-9a-f]{16}E)?(\.llvm\.\d+)?$")
 
 
@@ -37,6 +41,11 @@ def function(asm):
     locked instructions of its own."""
     m = re.search(r"<(.*?)(\+\d+)?>:\t", asm)
     return m[1] if m else "?"
+
+
+def is_own(found):
+    """Is `<instruction> in <function>` in a function of rt2, or in one made for a type of rt2? The name may be mangled."""
+    return re.search(r"async_runtime_latency(3|::|\.\.)rt2(\d|::|\.\.)", found.rsplit(" in ", 1)[1]) is not None
 
 
 def wake_symbols(nm):
@@ -75,7 +84,7 @@ def inside_gdb():
         gdb.execute("set scheduler-locking off")
         seen.append(found)
     for found in seen:
-        print("WAKE " + str(len(found)) + " " + "; ".join(found))
+        print("WAKE " + json.dumps(found))
     gdb.execute("kill", to_string=True)
 
 
@@ -83,13 +92,21 @@ def count(binary, symbols, setting, wakes):
     env = dict(os.environ, ARL_KNOBS='{"idle":"%s"}' % setting, REMOTE_WAKE_SYMBOLS=" ".join(symbols), REMOTE_WAKE_WAKES=str(wakes))
     command = ["gdb", "-nx", "-q", "-batch", "-x", os.path.abspath(__file__), "--args", binary, "rt2", "pair1-expected", "0", "600", os.devnull]
     p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
-    found = [line.split(" ", 2)[1:] for line in p.stdout.splitlines() if line.startswith("WAKE ")]
+    found = [json.loads(line[len("WAKE "):]) for line in p.stdout.splitlines() if line.startswith("WAKE ")]
     if len(found) != wakes:
         sys.exit(refused(f"{len(found)} of {wakes} wakes were counted with idle={setting}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}"))
-    counts = collections.Counter(int(n) for n, *_ in found)
-    print(f"idle={setting}: " + ", ".join(f"{n} locked in {times} wakes" for n, times in sorted(counts.items())))
-    for (n, *which), times in sorted(collections.Counter(map(tuple, found)).items()):
-        print(f"  {times} x {n}: {' '.join(which)}")
+    own = [[x for x in wake if is_own(x)] for wake in found]
+    others = [[x for x in wake if not is_own(x)] for wake in found]
+    times = lambda seen: ", ".join(f"{n} locked in {t} wakes" for n, t in sorted(collections.Counter(map(len, seen)).items()))
+    print(f"idle={setting}: rt2's own: {times(own)}; others: {times(others)}")
+    for name, seen in [("rt2's own", own), ("others", others)]:
+        for which, t in sorted(collections.Counter(map(tuple, seen)).items()):
+            if which:
+                print(f"  {name}, {t} x: {'; '.join(which)}")
+    wrong = {n: t for n, t in sorted(collections.Counter(map(len, own)).items()) if n != OWN[setting]}
+    for n, t in wrong.items():
+        print(f"idle={setting}: rt2 ran {n} locked instructions of its own in {t} wakes, not {OWN[setting]}", file=sys.stderr)
+    return not wrong
 
 
 def refused(why):
@@ -109,9 +126,7 @@ def main(args):
     symbols = wake_symbols(subprocess.run(["nm", binary], capture_output=True, text=True).stdout)
     if not symbols:
         return refused(f"no wake function of rt2 in {binary}: build it with --features rt2, and do not strip it")
-    for setting in SETTINGS:
-        count(binary, symbols, setting, wakes)
-    return 0
+    return 0 if all([count(binary, symbols, setting, wakes) for setting in OWN]) else 1
 
 
 if __name__ == "__main__":
