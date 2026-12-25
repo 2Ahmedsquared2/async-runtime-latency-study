@@ -163,7 +163,7 @@ fn main() {
 
 **The first future of a `select` has priority every time.** Put stop signals and timers first and busy work second. In a loop, a first future that is ready each time hides the second one for good. Code moved from tokio can behave differently here: tokio's `select!` starts with a random branch each time, unless you write `biased;`.
 
-A short sleep counts as busy work too: where a round takes longer than the sleep, it is over before it is first asked. There is one exception to the priority, for a first future that uses up the task's share of calls. It is described under "128 calls in one poll", with three loops to avoid.
+A short sleep can count as busy work too: if more time than its length passes between making it and its first poll, it is ready at once. There is one exception to the priority, for a first future that uses up the task's share of calls. It is described under "128 calls in one poll", with three loops to avoid.
 
 ## Values from another thread
 
@@ -175,7 +175,7 @@ Let the sending thread run on another core than the runtime. If the kernel stops
 
 ## Stopping a program
 
-`rt2::Shutdown` is one stop signal for the whole program. Clone it into every task, and wait for it next to the work. `Shutdown::on_signals()` gives the signal on Ctrl-C and on SIGTERM; `trigger()` gives it from code, on any thread. A second Ctrl-C ends the process at once, so nothing that does not stop can hold you up. It runs no `atexit` functions, and output that is still in a buffer is lost. Make the `wait()` once, before the loop, and lend it: a new one in each round would enter the list of waiters each time. Call `on_signals` before you make a runtime with `pin_core`: it starts a small thread, which would otherwise be bound to the same core. A program that forks and wants the signal in the child calls it after the fork: a child of a process that has called it before gets an error.
+`rt2::Shutdown` is one stop signal for the whole program. Clone it into every task, and wait for it next to the work. `Shutdown::on_signals()` gives the signal on Ctrl-C and on SIGTERM; `trigger()` gives it from code, on any thread. A second Ctrl-C ends the process at once, so a task that does not stop cannot hold you up. It runs no `atexit` functions, and output that is still in a buffer is lost. Make the `wait()` once, before the loop, and lend it: a new one in each round would enter the list of waiters each time. Call `on_signals` before you make a runtime with `pin_core`: it starts a small thread, which would otherwise be bound to the same core. A program that forks and wants the signal in the child calls it after the fork: a child of a process that has called it before gets an error.
 
 ```rust
 use async_runtime_latency::rt2::{self, Either, Shutdown};
@@ -232,10 +232,10 @@ One thing follows that is easy to miss. The share belongs to the whole task. The
 
 `rt2::timeout` is not caught by this: when the future inside has used up the share, it reads the clock itself. `rt2::select`, `join` and `join_all` are not either: when one future has used up the share and is still not ready, the one that was asked after it goes first in the next poll. That is the one time when `select` asks its second future first. If the share was gone before the `select` was polled at all, its first future stays first.
 
-A wait remembers whose turn it is only as long as it lives. In a loop that makes a new one each round, three cases remain in which a future that is ready is not seen:
+A wait remembers whose turn it is only as long as it lives. In a loop that makes a new one each round, a future that is ready can still go unseen, for example in these cases:
 
-- **A `select` inside another one.** In `loop { select(select(&mut pump, &mut tick), rx.recv()).await }`, a `pump` that uses up every share hides the tick while the channel has values. Put the tick before the pump, or make the inner `select` once, before the loop, and lend it: `select(&mut inner, rx.recv())`.
-- **128 calls between two `select`s.** If the rest of the loop uses exactly the whole share each round, or a multiple of it, and the second future is ready without a call, a sleep or a receive in first place is only ever asked with nothing left. Put `rt2::yield_now().await` right before the `select`: it then starts with a whole share.
+- **A wait inside another one**, be it a `select`, a `join` or a `timeout` around one of them. In `loop { select(select(&mut pump, &mut tick), rx.recv()).await }`, a `pump` that uses up every share hides the tick while the channel has values. Put the tick before the pump, or make the inner `select` once, before the loop, and lend it: `select(&mut inner, rx.recv())`.
+- **128 calls between two `select`s.** If the rest of the loop uses exactly the whole share each round, or a multiple of it, and the second future is ready without a call, a sleep or a receive in first place is only ever asked with nothing left. Put `rt2::yield_now().await` right before the `select`: it then starts with a whole share. This costs one more poll of the task per round.
 - **A first future that needs several calls.** If it is made anew each round and the share runs out in the middle of it, the second future goes first; when that one is ready, the calls already made are lost. Make the first future once, before the loop, and lend it.
 
 A `select` of another library knows nothing of this. With `futures_util::future::select`, or `poll` calls written by hand, put the sleep first and the busy stream last.

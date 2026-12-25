@@ -388,6 +388,12 @@ fn a_signal_triggers_the_shutdown() {
                 assert!(std::pin::Pin::new(wait).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
             }
             Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(stop.wait());
+            // The panic of the first waker ends in the signal thread, which has to drop its payload.
+            let t = Instant::now();
+            while BAD_PAYLOADS_DROPPED.load(Ordering::SeqCst) == 0 {
+                assert!(t.elapsed() < LONG / 4, "the signal thread leaked the payload of a panic");
+                std::thread::sleep(MS);
+            }
             println!("stopping");
             std::thread::sleep(LONG);
             std::process::exit(0);
@@ -933,9 +939,11 @@ impl std::task::Wake for BadWake {
     }
 }
 
+static BAD_PAYLOADS_DROPPED: AtomicUsize = AtomicUsize::new(0);
 struct BadPayload;
 impl Drop for BadPayload {
     fn drop(&mut self) {
+        BAD_PAYLOADS_DROPPED.fetch_add(1, Ordering::SeqCst);
         panic!("a payload that panics");
     }
 }
