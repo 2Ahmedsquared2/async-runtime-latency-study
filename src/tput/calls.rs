@@ -7,7 +7,10 @@
 use libc::{c_int, c_void, epoll_event, iovec, size_t, ssize_t};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 /// Reads that found more messages than this are counted as if they had found this many.
 const MOST: usize = 512;
@@ -23,6 +26,9 @@ pub struct Calls {
     pub writes: u64,
     pub bytes_written: u64,
     pub epolls: u64,
+    /// Reads that filled their buffer. After each the counter makes one more kernel call, so it slows a server that takes one
+    /// message a read more than one with a large buffer. `ask_ns` says by how much.
+    pub asked: u64,
     /// How many reads found 1 message waiting, 2 messages, and so on. A part of a message counts as one. A server that takes
     /// one message a read meets the same message again: three at once are 3, then 2, then 1 for it, and one 3 for a server
     /// that takes them all.
@@ -37,6 +43,7 @@ struct Counters {
     writes: AtomicU64,
     bytes_written: AtomicU64,
     epolls: AtomicU64,
+    asked: AtomicU64,
     waiting: [AtomicU64; MOST],
 }
 
@@ -48,13 +55,14 @@ static C: Counters = Counters {
     writes: AtomicU64::new(0),
     bytes_written: AtomicU64::new(0),
     epolls: AtomicU64::new(0),
+    asked: AtomicU64::new(0),
     waiting: [const { AtomicU64::new(0) }; MOST],
 };
 
 /// Start again at 0, for messages of `msg_bytes`.
 pub fn reset(msg_bytes: usize) {
     C.msg_bytes.store(msg_bytes.max(1) as u64, Relaxed);
-    for c in [&C.reads, &C.reads_empty, &C.bytes_read, &C.writes, &C.bytes_written, &C.epolls].into_iter().chain(&C.waiting) {
+    for c in [&C.reads, &C.reads_empty, &C.bytes_read, &C.writes, &C.bytes_written, &C.epolls, &C.asked].into_iter().chain(&C.waiting) {
         c.store(0, Relaxed);
     }
 }
@@ -69,8 +77,26 @@ pub fn snapshot() -> Calls {
         writes: C.writes.load(Relaxed),
         bytes_written: C.bytes_written.load(Relaxed),
         epolls: C.epolls.load(Relaxed),
+        asked: C.asked.load(Relaxed),
         waiting,
     }
+}
+
+/// Nanoseconds of one FIONREAD on this thread's core: the mean over a socket that nobody else uses. Under load it can take
+/// longer, because the sender's half may hold the socket.
+pub fn ask_ns() -> std::io::Result<f64> {
+    const N: u32 = 100_000;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let s = TcpStream::connect(l.local_addr()?)?;
+    let mut left: c_int = 0;
+    let t = Instant::now();
+    for _ in 0..N {
+        // SAFETY: FIONREAD writes one int, and `s` is open.
+        if unsafe { libc::ioctl(s.as_raw_fd(), libc::FIONREAD, &mut left) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(t.elapsed().as_nanos() as f64 / f64::from(N))
 }
 
 /// The servers' own threads are called `tput-<runtime>`, tokio's workers `tokio-...`. Asked once a thread.
@@ -100,6 +126,7 @@ fn count_read(fd: c_int, got: ssize_t, room: usize) {
     let mut left: c_int = 0;
     if got == room {
         // The read was full, so there may be more. A byte that came since the read counts too.
+        C.asked.fetch_add(1, Relaxed);
         // SAFETY: FIONREAD writes one int.
         unsafe { libc::ioctl(fd, libc::FIONREAD, &mut left) };
     }
@@ -125,6 +152,8 @@ fn keep_errno(count: impl FnOnce()) {
 }
 
 // Each hands its arguments to the kernel as they came and returns what the kernel said, as libc's function does.
+// SAFETY of all four: the caller keeps the rules of libc's function of that name, and the kernel checks every pointer it is given.
+// They look at memory of the caller themselves in one place only, in `readv`.
 
 #[no_mangle]
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
@@ -139,7 +168,11 @@ unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int
 #[no_mangle]
 unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, parts: c_int) -> ssize_t {
     let n = libc::syscall(libc::SYS_readv, fd, iov, parts) as ssize_t;
-    let room = std::slice::from_raw_parts(iov, usize::try_from(parts).unwrap_or(0)).iter().map(|v| v.iov_len).sum();
+    let mut room = 0;
+    if n > 0 {
+        // SAFETY: the kernel has read these `parts` entries and filled buffers of theirs, so `iov` points to them.
+        room = std::slice::from_raw_parts(iov, usize::try_from(parts).unwrap_or(0)).iter().map(|v| v.iov_len).sum();
+    }
     keep_errno(|| count_read(fd, n, room));
     n
 }
