@@ -626,7 +626,8 @@ async fn retry_connect(failed: &Cell<u64>) {
 fn tasks_that_retry_connect(tasks: usize) {
     in_every_mode(10, move || async move {
         let failed: Vec<Rc<Cell<u64>>> = (0..tasks).map(|_| Rc::default()).collect();
-        for f in failed.iter().cloned() {
+        for f in &failed {
+            let f = f.clone();
             drop(rt2::spawn(async move { retry_connect(&f).await }));
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
