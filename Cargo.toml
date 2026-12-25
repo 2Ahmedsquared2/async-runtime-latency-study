@@ -63,6 +63,11 @@ required-features = ["rt2-hyper"]
 name = "rt2_soak"
 required-features = ["rt2-hyper"]
 
+[[example]]
+name = "rt2_feeds"
+path = "examples/rt2_feeds/main.rs"
+required-features = ["rt2-io", "rt2-dns"]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
