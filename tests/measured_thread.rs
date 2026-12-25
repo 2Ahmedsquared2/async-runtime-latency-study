@@ -198,7 +198,7 @@ fn awake_is_refused_where_it_does_not_work() {
     refused("smol", "wake", r#"{"awake":"turn","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
     refused("smol", "wake", r#"{"local_executor":true,"awake":"op"}"#, &["awake=op", "compio-knob"]);
     refused("smol", "wake", r#"{"awake":"helper"}"#, &["awake", "needs local_executor"]);
-    refused("smol", "wake", r#"{"local_executor":true,"awake":"helper","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
+    refused("smol", "wake", r#"{"awake":"helper","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
     refused("smol", "fanout64", r#"{"local_executor":true,"awake":"helper"}"#, &["fanout64"]);
     refused("compio-knob", "wake", r#"{"awake":"helper"}"#, &["awake=helper", "smol"]);
     for way in ["turn", "op"] {
