@@ -49,8 +49,13 @@ done < "$TRIALS"
 # shuffled from one seeded stream; the seed is in the order file name and every index row.
 mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3-)
 printf '%s\n' "${order[@]}" > "$RESULTS/$VERSION/order-$LABEL-seed$SEED.txt"
+# STOP_WITHOUT (optional, names of trials): a whole round without a good run of one of them ends the sweep with exit 6, so that a host that broke is not paid for any longer.
+whole_round() { local t; for t in ${STOP_WITHOUT:-}; do
+  grep -q "^$VERSION,$LABEL,$t,[^,]*,[^,]*,$1," "$idx" || { echo "STOPPED after round $1: no good run of $t in it" | tee -a "$STATUS_FILE" >&2; exit 6; }; done; }
+last=1
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
+  [ "$r" = "$last" ] || { whole_round "$last"; last=$r; }
   d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
   mv="MEASURE_S_${wl//-/_}"; ms="${!mv:-$MEASURE_S}"
   if [ -n "${BINARIES:-}" ]; then
@@ -72,5 +77,6 @@ for c in "${order[@]}"; do
   echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f,$ms,$bsha,$(( n >= 100000 ? 1 : 0 )),$r,$SEED" >> "$idx"
   hook "$d" "$r"
 done
+whole_round "$last"
 echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx; $(grep -c ^FAILED "$STATUS_FILE" || true) failed (see $STATUS_FILE)"
 exit 0

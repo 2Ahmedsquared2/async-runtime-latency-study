@@ -21,6 +21,7 @@ case $ROUND in
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
   tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  wake) ROUND_DIR=remote-wake TRIALS_FILE=configs/remote-wake/trials ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 # A24, two commits on one host: the runners check every binary against this list, in both boots.
@@ -144,7 +145,7 @@ if [ ! -f "$MARK" ]; then
   if [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
   elif [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
   elif [ "$ROUND:${TPUT_STAGE:-}" = tput:options ]; then cargo build --release --locked --features mini-knob,rt2,floor
-  elif [ "$ROUND" = timers ]; then scripts/timers_run.sh build
+  elif [ "$ROUND" = timers ] || [ "$ROUND" = wake ]; then scripts/${ROUND}_run.sh build
   elif [ "$ROUND" = tput ] || [ "$ROUND" = order ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else
     cargo build --release --locked
@@ -194,7 +195,7 @@ if [ ! -f "$MARK" ]; then
     done < "$TRIALS_FILE"
   }
   if [ "$ROUND" = next ]; then run_passes; PHASE_KEY=phase1; exit 0; fi
-  if [ "$ROUND" = timers ]; then HOST_INDEX=$HOST_INDEX RUNS=$RUNS SEED=${SEED:-1} scripts/timers_run.sh run || exit $?; PHASE_KEY=phase1; exit 0; fi
+  if [ "$ROUND" = timers ] || [ "$ROUND" = wake ]; then HOST_INDEX=$HOST_INDEX RUNS=$RUNS SEED=${SEED:-1} scripts/${ROUND}_run.sh run || exit $?; PHASE_KEY=phase1; exit 0; fi
   if [ "$ROUND" = tput ]; then ROUND_DIR=$ROUND_DIR TRIALS_FILE=$TRIALS_FILE HOST_INDEX=$HOST_INDEX TPUT_STAGE=${TPUT_STAGE:-} WORKLOADS=${WORKLOADS:-} \
     RUNS=${RUNS:-} SEED=${SEED:-1} scripts/round2_tput_run.sh || exit $?; PHASE_KEY=phase1; exit 0; fi
   # The trials name their own CPUs. Two stages: the host ends after plain and plain-held when plain is not within its limit.

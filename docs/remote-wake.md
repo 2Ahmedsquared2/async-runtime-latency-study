@@ -61,9 +61,39 @@ The first compares all trials on one build. The second compares two builds of `r
 
 The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, a status file with a line for each that did not, and beside them the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. The trials have the names of the runtimes there, and `rt2` that parks is `rt2-idle=park`. One folder holds one sweep, with one label. The scorer takes the commit, the hash of the binary and the seed from the index. For two builds, set `BINARIES` for the sweep. Without it the index holds the commit of the checkout that the sweep runs in, which is the same for both, and the scorer refuses that.
 
+### On two hosts
+
+`ROUND=wake` of `scripts/round2_launch.sh` runs all trials of one build, which answers the first question. It takes only the numbers of this page.
+
+```
+ROUND=wake scripts/round2_launch.sh plan
+CONFIRM_LAUNCH=yes ROUND=wake scripts/round2_launch.sh launch
+RUN_ID=<run id> scripts/round2_launch.sh status
+RUN_ID=<run id> scripts/round2_launch.sh collect
+RUN_ID=<run id> scripts/round2_launch.sh teardown
+```
+
+- 2 x c7i.4xlarge, 20 rounds, at most $12 together. That gives each host 453 minutes, after which it shuts itself down.
+- `scripts/wake_run.sh` on the host builds the program and tries each trial once. A host that cannot run one of them ends there.
+- `scripts/knob_sweep.sh` makes the runs. The four runtimes and the sender are on the first thread of five cores, the rest of the program on that of the other three, and no thread of it on the second one of any core.
+- A round in which `floor` or `rt2` has no good run at all is the last one: the answer is lost by then.
+- What a host has goes to the bucket once a round. In earlier rounds an upload after each run took about 2 s, which would be nearly two hours here, and a host that is lost leaves no result anyway.
+
+`collect` puts each host in `results/remote-wake/<run id>/host-<i>/`. Unpack them side by side and score them:
+
+```
+R=results/remote-wake/<run id>
+mkdir -p $R/records/host-0 $R/records/host-1
+tar xzf $R/host-0/phase1.tgz -C $R/records/host-0
+tar xzf $R/host-1/phase1.tgz -C $R/records/host-1
+python3 scripts/remote_wake_table.py --runs 20 --hosts 2 $R/records/host-0 $R/records/host-1
+```
+
+A repeat is a whole new launch with `SEED=3`: host 0 then has seed 3 and host 1 seed 4, where the first launch had 1 and 2.
+
 **Still open**, both needed before two builds are compared:
 
-- How two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. That comes with the launcher.
+- How two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. `ROUND=wake` does one build.
 - `rt2` against itself. The scorer refuses one commit or one binary on both sides, so there is no way yet to see how far two sets of runs of the same build lie apart. The 1.1x and the 5% below stand against that distance.
 
 `python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
@@ -82,9 +112,14 @@ Hosts that measured for different times also give no result now.
 
 A second review found that a crash or a hang of the candidate could still pass. This rule was changed before any run was scored as well. A lost run of `rt2` in the candidate prevents KEPT in every cell, whatever ended it. Before, only a fault that the program itself had found did so elsewhere than in the deciding layouts. A crash leaves no record, and a waker that outlives its runtime is most likely to go wrong in just that way.
 
+2026-12-25, 19:20 UTC, before any run was scored: two changes to what is printed, and none to a rule or an answer. A run with fewer than 10,000 hops, which was a lost one before too, now also stands beside its figure and in a `FAILED` line. And the last sentence on the runs that count, on trials that a comparison does not use, is new.
+
+2026-12-25, 19:31 UTC, before any run was scored: the size of the run with two builds is fixed, under "Size of two builds". It was open until then.
+
 - **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. That is 160 x 20 x 3.5 s, at least 3 h 7 min on each host, and the start of each run comes on top. Two builds of `rt2` take turns on the same host.
+- **Size of two builds.** Two hosts and 20 rounds here too, with 60 runs in a round. The candidate has 40: `rt2` that never parks and `rt2` with `idle=park`, in all 20 cells. The base has 20: `rt2` that never parks in the 12 cells of `ring4`, `pairs2` and `fanin`, and the control in the 8 of `pairs2` and `pair1-busy`. The answer uses these and no others. They take at least 1 h 10 min on each host, where all trials of both builds would take over 6 hours. The scorer still prints the other 8 cells of the base's `rt2` and the other 12 of its control as `FAILED`, with no record. Those 20 lines a host are expected and block nothing.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
-- **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost. Every trial counts as planned in all 20 cells, in each build. So a cell or a trial of which nothing came back is printed as lost too, also when no file names it.
+- **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost. Every trial counts as planned in all 20 cells, in each build. So a cell or a trial of which nothing came back is printed as lost too, also when no file names it. When two builds are compared, the trials that the comparison does not use and that left no record stand together in one line, as "not run, or all lost".
 - **A repeat is scored alone.** It has a seed and a folder of its own and is never pooled with the first runs.
 
 ### Is there anything to gain?

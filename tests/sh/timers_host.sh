@@ -19,7 +19,7 @@ cat > "$q/bin/stub" <<'S'
 #!/bin/bash
 me=${0##*/}; H=$Q/host
 case $me in date|rustc|logger|timeout|taskset) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
-[[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || exit 9
+[[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || exit "${FAIL_RC:-9}"
 case $me in
   aws) k=${4#s3://b/r/host-*/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k" ;;
   curl) echo : ;;
@@ -122,6 +122,10 @@ mkdir -p "$q/clone/results/many-timers/host-0"; host 1 0; rm -rf "$q/clone/resul
 t "a folder that holds records already ends the host before the paid runs" eval 'ends 64 && [ "$(wc -l < "$q/host/runs")" -eq 1 ]'
 
 # whatever goes wrong, the host ends
+host 1 0 FAIL='^taskset' FAIL_RC=1
+t "a taskset that cannot set the CPUs ends the host before the paid runs" eval 'ends 1 && [ ! -s "$q/host/runs" ] && ! grep -q ^FAILED "$q/host/s3/DONE"'
+rm "$q/sys/cpu1/cpuidle/state1/disable"; mkdir "$q/sys/cpu1/cpuidle/state1/disable"; host 1 0
+t "an idle state that cannot be read stops nothing" eval 'ends 0 && grep -qx "cpu1 governor=powersave idle_off=POLL:0,C1:unknown" "$O/env.txt"'
 host 1 0 FAIL='^cargo'
 t "a failed build ends the host before any run" eval 'ends 9 && [ ! -s "$q/host/runs" ] && [ ! -e "$q/host/s3/phase1.tgz" ]'
 host 1 0 GOOD_RUNS=0
