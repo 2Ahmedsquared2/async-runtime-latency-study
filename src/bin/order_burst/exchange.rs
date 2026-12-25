@@ -571,21 +571,40 @@ mod tests {
 
     #[test]
     fn all_groups_of_a_burst_are_due_at_once_and_the_marked_ones_place_in_it_moves() {
-        let p = Plan::new(shape("order-burst-64").unwrap(), 64 * MS, 6_400 * MS);
-        assert_eq!((p.skip, p.groups), (2, 202));
+        let p = Plan::new(shape("order-burst-64x10").unwrap(), 64 * MS, 6_400 * MS);
+        assert_eq!((p.skip, p.groups), (4, 404));
         let mut places = std::collections::HashSet::new();
         for g in 0..p.groups {
-            assert!((0..64).all(|f| p.due(g, f) == g as u64 * 32_000_000), "group {g}");
+            assert!((0..64).all(|f| p.due(g, f) == g as u64 * 16_000_000), "group {g}");
             let mut feeds = p.order[g * 64..(g + 1) * 64].to_vec();
             places.insert(feeds.iter().position(|&f| usize::from(f) == p.marked()));
             feeds.sort_unstable();
             assert!((0..64).eq(feeds), "group {g}: every feed is written once");
         }
-        assert!(places.len() > 50, "{} places in 202 groups", places.len());
+        assert!(places.len() > 50, "{} places in 404 groups", places.len());
         let calm = Plan::new(shape("order-calm").unwrap(), MS, 40 * MS);
         let mut due: Vec<u64> = (0..8).map(|f| calm.due(3, f)).collect();
         due.sort_unstable();
         assert!(due.iter().enumerate().all(|(i, d)| *d == 12_000_000 + i as u64 * 500_000), "one message each 0.5 ms: {due:?}");
+    }
+
+    /// Between floods of one burst size only the number of feeds differs, and the control has the bursts of its floods.
+    #[test]
+    fn the_name_of_a_flood_holds_its_feeds_and_its_messages_per_feed() {
+        for (wl, feeds, burst, per_s) in [
+            ("order-burst-8x10", 8, 10, 40_000),
+            ("order-burst-32x10", 32, 10, 40_000),
+            ("order-burst-64x10", 64, 10, 40_000),
+            ("order-burst-32x200", 32, 200, 400_000),
+        ] {
+            let s = shape(wl).unwrap();
+            assert_eq!((s.feeds, s.group, s.all), (feeds, burst, true), "{wl}");
+            assert_eq!((feeds * burst) as u64 * 1_000_000_000 / s.period_ns, per_s, "{wl}: messages a second");
+            assert!(s.lead_ns * 10 <= s.period_ns, "{wl}: held back for {} of {} ns", s.lead_ns, s.period_ns);
+            let alone = shape(&format!("order-alone-{burst}")).unwrap();
+            assert_eq!((alone.feeds, alone.group, alone.all), (8, burst, false), "{wl}");
+            assert_eq!(alone.period_ns / 8, s.period_ns / feeds as u64, "{wl}");
+        }
     }
 
     /// The program's side alone, with nothing sent: `out` groups are free to read.
@@ -599,7 +618,7 @@ mod tests {
 
     #[test]
     fn no_message_of_a_burst_is_taken_before_all_of_it_is_out() {
-        let (s, mut feeds) = program("order-burst-8", 0);
+        let (s, mut feeds) = program("order-burst-8x10", 0);
         let mut feed = feeds.remove(3);
         let first = s.plan.message(3, 0);
         let taken = std::thread::spawn(move || feed.check(&first));
@@ -611,16 +630,16 @@ mod tests {
 
     #[test]
     fn a_marked_message_counts_the_other_feeds_that_have_unread_messages() {
-        let (s, mut feeds) = program("order-burst-8", 1);
+        let (s, mut feeds) = program("order-burst-8x10", 1);
         let read = |f: &mut Feed, n: usize| (0..n).for_each(|seq| { f.check(&s.plan.message(f.feed, seq)).unwrap(); });
         // Of the 7 others, two are read to the end, one all but the last message, and four not at all.
-        read(&mut feeds[0], 200);
-        read(&mut feeds[7], 200);
-        read(&mut feeds[1], 199);
-        read(&mut feeds[4], 200);
+        read(&mut feeds[0], 10);
+        read(&mut feeds[7], 10);
+        read(&mut feeds[1], 9);
+        read(&mut feeds[4], 10);
         assert_eq!(feeds[4].seen.waiting, [0, 0, 0, 0, 0, 1, 0, 0]);
-        let (s, mut feeds) = program("order-alone", 1);
-        (0..200).for_each(|seq| { feeds[4].check(&s.plan.message(4, seq)).unwrap(); });
+        let (s, mut feeds) = program("order-alone-10", 1);
+        (0..10).for_each(|seq| { feeds[4].check(&s.plan.message(4, seq)).unwrap(); });
         assert_eq!(feeds[4].seen.waiting[0], 1, "silent feeds do not wait");
         drop(feeds);
         assert_eq!(s.seen.lock().unwrap().waiting, [1, 0, 0, 0, 0, 0, 0, 0]);
@@ -629,16 +648,16 @@ mod tests {
     /// The marks of three groups, with one other feed a group behind, the rest up to date, and the marked feed's own end not counted.
     #[test]
     fn a_feed_that_is_a_group_behind_waits_in_every_group_it_has_not_ended() {
-        let (s, mut feeds) = program("order-burst-8", 3);
+        let (s, mut feeds) = program("order-burst-8x10", 3);
         let read = |f: &mut Feed, seqs: std::ops::Range<usize>| seqs.for_each(|seq| { f.check(&s.plan.message(f.feed, seq)).unwrap(); });
         for g in 0..3 {
             for f in [0, 1, 2, 3, 5, 6] {
-                read(&mut feeds[f], g * 200..(g + 1) * 200);
+                read(&mut feeds[f], g * 10..(g + 1) * 10);
             }
             if g > 0 {
-                read(&mut feeds[7], (g - 1) * 200..g * 200);
+                read(&mut feeds[7], (g - 1) * 10..g * 10);
             }
-            read(&mut feeds[4], g * 200..(g + 1) * 200);
+            read(&mut feeds[4], g * 10..(g + 1) * 10);
         }
         assert_eq!(feeds[4].seen.waiting, [0, 3, 0, 0, 0, 0, 0, 0]);
         assert_eq!(s.done.iter().take(3).map(|d| d.load(Relaxed)).collect::<Vec<_>>(), [7, 7, 6]);
@@ -647,7 +666,7 @@ mod tests {
     /// The first feed is closed by the program, so the exchange fails in the middle of a burst that the other feeds wait for.
     #[test]
     fn a_program_that_waits_for_a_burst_is_let_go_when_the_exchange_fails() {
-        let (x, feeds) = start("order-burst-8");
+        let (x, feeds) = start("order-burst-8x10");
         let streams: Vec<_> = feeds.iter().map(|_| TcpStream::connect(x.feeds).unwrap()).collect();
         let _orders = TcpStream::connect(x.orders).unwrap();
         let (done, ended) = std::sync::mpsc::channel::<()>();
@@ -669,7 +688,7 @@ mod tests {
     /// Where the mark stands decides whether a share of calls is used up before it, so it must be anywhere in the group.
     #[test]
     fn one_message_in_each_group_is_marked_and_before_and_after_the_128th_alike() {
-        let p = Plan::new(shape("order-burst-8").unwrap(), MS, 4_000 * MS);
+        let p = Plan::new(shape("order-burst-32x200").unwrap(), MS, 16_000 * MS);
         let at: Vec<usize> = (0..p.groups * 200).filter(|&s| p.is_marked(p.marked(), s)).collect();
         assert!(at.len() == p.groups && at.iter().enumerate().all(|(g, s)| s / 200 == g));
         let late = at.iter().filter(|&s| s % 200 >= 128).count() as f64 / at.len() as f64;
@@ -684,7 +703,7 @@ mod tests {
 
     /// A plain program that sends `answer(group, order)`, and `end` after the last message.
     fn trade(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + Copy + 'static, end: &[u8]) -> Result<Outcome, String> {
-        let (x, feeds) = start("order-burst-8");
+        let (x, feeds) = start("order-burst-8x10");
         let marked = x.shared.plan.marked();
         let streams: Vec<_> = feeds.iter().map(|_| TcpStream::connect(x.feeds).unwrap()).collect();
         let orders = Arc::new(TcpStream::connect(x.orders).unwrap());
@@ -712,7 +731,7 @@ mod tests {
     #[test]
     fn right_orders_count_and_wrong_missing_or_extra_ones_fail_the_run() {
         let r = trade(|_, o| o.to_vec(), &[]).unwrap();
-        assert_eq!((r.delay.len(), r.from_sent.len(), r.feed_delay.len(), r.messages), (20, 20, 160, 32_000));
+        assert_eq!((r.delay.len(), r.from_sent.len(), r.feed_delay.len(), r.messages), (40, 40, 320, 3_200));
         assert!(r.delay.min() > 1_000);
         let fails = |r: Result<Outcome, String>, says: &str| {
             let e = r.err().unwrap_or_else(|| panic!("accepted, should say: {says}"));
@@ -720,7 +739,7 @@ mod tests {
         };
         fails(trade(|g, mut o| { o[63] ^= u8::from(g == 5); o.to_vec() }, &[]), "a wrong order in place of order 5");
         fails(trade(|g, o| if g == 5 { Vec::new() } else { o.to_vec() }, &[]), "a wrong order in place of order 5");
-        fails(trade(|g, o| if g == 21 { Vec::new() } else { o.to_vec() }, &[]), "before order 21");
+        fails(trade(|g, o| if g == 43 { Vec::new() } else { o.to_vec() }, &[]), "before order 43");
         fails(trade(|_, o| o.to_vec(), &[1]), "after the last one");
     }
 

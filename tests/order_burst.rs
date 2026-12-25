@@ -8,7 +8,13 @@
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a CPU with.
 use std::process::{Command, Output};
 
-const FLOODS: [&str; 3] = ["order-burst-8", "order-burst-32", "order-burst-64"];
+/// (workload, feeds, messages per feed in a burst): both numbers are in the name.
+const FLOODS: [(&str, u64, u64); 4] = [("order-burst-8x10", 8, 10), ("order-burst-32x10", 32, 10), ("order-burst-64x10", 64, 10), ("order-burst-32x200", 32, 200)];
+
+/// The marked feed gets the same bursts, and the other feeds are silent.
+fn alone(burst: u64) -> String {
+    format!("order-alone-{burst}")
+}
 
 /// One run at a time: each has two threads that never sleep, and cargo starts the tests of a file side by side.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -59,9 +65,15 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
     let all = trials();
     assert!(all.len() >= 14, "{} trials", all.len());
     for (name, rt, knobs) in all {
-        for (wl, feeds, orders, messages) in
-            [("order-calm", 8, 100, 800), ("order-alone", 8, 100, 20_000), ("order-burst-8", 8, 100, 160_000), ("order-burst-64", 64, 12, 153_600)]
-        {
+        for (wl, feeds, orders, messages) in [
+            ("order-calm", 8, 100, 800),
+            ("order-alone-10", 8, 200, 2_000),
+            ("order-alone-200", 8, 100, 20_000),
+            ("order-burst-8x10", 8, 200, 16_000),
+            ("order-burst-32x10", 32, 50, 16_000),
+            ("order-burst-64x10", 64, 25, 16_000),
+            ("order-burst-32x200", 32, 25, 160_000),
+        ] {
             let Some(j) = good(&rt, wl, "0.4", &knobs) else { continue };
             assert_eq!(j["count"], orders, "{name} {wl}");
             assert_eq!(j["order_feeds"], feeds, "{name} {wl}");
@@ -75,33 +87,46 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
 }
 
 /// How many other feeds had unread messages when a marked message was taken. Without such a queue nothing can hold an order back, and a
-/// flood in which no delay shows would say nothing.
+/// flood in which no delay shows would say nothing. Every trial is looked at before the test fails, so that its message names all of them.
 #[test]
 fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
-    let mut one_thread = 0;
+    let (mut one_thread, mut wrong) = (0, Vec::new());
     for (name, rt, knobs) in trials() {
-        for (wl, feeds, measure_s) in [("order-alone", 8, "0.4"), ("order-burst-8", 8, "0.4"), ("order-burst-32", 32, "0.8"), ("order-burst-64", 64, "1.6")] {
-            let Some(j) = good(&rt, wl, measure_s, &knobs) else { continue };
+        // (feeds that wait at half of the marks, p50 from the hand-over)
+        let queue = |wl: &str, feeds: u64, measure_s: &str| {
+            let j = good(&rt, wl, measure_s, &knobs)?;
             let orders: Vec<u64> = serde_json::from_value(j["order_waiting_feeds"].clone()).unwrap_or_else(|e| panic!("{name} {wl}: no record of the queue: {e}"));
-            assert_eq!((orders.len(), orders.iter().sum::<u64>()), (feeds, j["count"].as_u64().unwrap()), "{name} {wl}: one entry per order");
-            let half = j["order_waiting_feeds_p50"].as_u64().unwrap();
-            eprintln!("QUEUE {name} {wl}: half of the marks found {half} or more of {} other feeds waiting, {} found none", feeds - 1, orders[0]);
-            if wl == "order-alone" {
-                assert_eq!(orders[0], j["count"], "{name}: the other feeds are silent");
-            } else if !knobs.contains("multi_thread") {
-                // The limit of the decision. With several threads the other feeds can be read at the same time.
-                assert!(half * 4 >= feeds as u64 - 1, "{name} {wl}: {orders:?}");
-                one_thread += 1;
+            assert_eq!((orders.len() as u64, orders.iter().sum::<u64>()), (feeds, j["count"].as_u64().unwrap()), "{name} {wl}: one entry per order");
+            let (half, delay) = (j["order_waiting_feeds_p50"].as_u64().unwrap(), j["order_from_sent_p50_ns"].as_u64().unwrap());
+            eprintln!("QUEUE {name} {wl}: half of the marks found {half} or more of {} other feeds waiting, {} found none, p50 {delay} ns", feeds - 1, orders[0]);
+            assert!(!wl.starts_with("order-alone") || orders[0] == orders.iter().sum::<u64>(), "{name} {wl}: the other feeds are silent");
+            Some((half, delay))
+        };
+        for (wl, feeds, burst) in FLOODS {
+            let measure_s = (feeds as f64 / 40.0).max(0.4).to_string();
+            let (Some((_, one_feed)), Some((half, delay))) = (queue(&alone(burst), 8, "0.4"), queue(wl, feeds, &measure_s)) else { continue };
+            // With several threads the other feeds can be read at the same time.
+            if knobs.contains("multi_thread") {
+                continue;
             }
+            // The limit of the table: a quarter of the other feeds. Only smol-biased cannot be asked that. It reads the other feeds to their
+            // end before it asks the marked one again, so the queue was there and is gone when the marked message is taken. What such a queue
+            // leaves behind is the wait of the order, which one feed alone does not have.
+            let queued = if name == "smol-biased" { delay > 2 * one_feed } else { half * 4 >= feeds - 1 };
+            if !queued {
+                wrong.push(format!("NO QUEUE {name} {wl}: {half} of {} feeds, {delay} ns against {one_feed} ns with one feed", feeds - 1));
+            }
+            one_thread += 1;
         }
     }
-    assert!(one_thread >= 3 * 5, "{one_thread} floods were looked at");
+    assert!(wrong.is_empty(), "{} of {one_thread} floods:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(one_thread >= FLOODS.len() * 5, "{one_thread} floods were looked at");
 }
 
 /// Both delays can be read again after the run at any percentile.
 #[test]
 fn the_record_keeps_both_histograms() {
-    let j = good("plain", "order-alone", "0.4", "{}").unwrap();
+    let j = good("plain", "order-alone-10", "0.4", "{}").unwrap();
     for k in ["hist_base64_v2", "order_from_sent_hist_base64_v2"] {
         assert!(j[k].as_str().is_some_and(|h| h.starts_with("HISTE")), "{k}: {}", j[k]);
     }
@@ -151,13 +176,15 @@ fn median_p50(rt: &str, wl: &str) -> u64 {
 /// The planted case. Medians, and far apart, so that a busy host does not decide it.
 #[test]
 fn an_order_held_behind_the_feeds_is_slower_and_one_sent_at_once_is_not() {
-    let (now_alone, held_alone) = (median_p50("plain", "order-alone"), median_p50("plain-held", "order-alone"));
-    assert!(held_alone < 3 * now_alone, "no flood, so nothing holds the order: {held_alone} against {now_alone} ns");
-    for wl in FLOODS {
-        let (now, held) = (median_p50("plain", wl), median_p50("plain-held", wl));
-        eprintln!("{wl}: at once {now} ns, held {held} ns; one feed: {now_alone} and {held_alone} ns");
-        assert!(held > 2 * now, "{wl}: held {held} ns, at once {now} ns");
-        assert!(now < 3 * now_alone, "{wl}: sent at once, {now} ns, against {now_alone} ns with one feed");
+    for burst in [10, 200] {
+        let (now_alone, held_alone) = (median_p50("plain", &alone(burst)), median_p50("plain-held", &alone(burst)));
+        assert!(held_alone < 3 * now_alone, "{burst} messages, no flood, so nothing holds the order: {held_alone} against {now_alone} ns");
+        for (wl, ..) in FLOODS.iter().filter(|f| f.2 == burst) {
+            let (now, held) = (median_p50("plain", wl), median_p50("plain-held", wl));
+            eprintln!("{wl}: at once {now} ns, held {held} ns; one feed: {now_alone} and {held_alone} ns");
+            assert!(held > 2 * now, "{wl}: held {held} ns, at once {now} ns");
+            assert!(now < 3 * now_alone, "{wl}: sent at once, {now} ns, against {now_alone} ns with one feed");
+        }
     }
 }
 
@@ -176,5 +203,7 @@ fn what_a_runtime_does_not_have_is_refused() {
         assert_eq!(o.status.code(), Some(2), "{rt} {knobs}: {err}");
         assert!(j.is_none() && err.contains(says), "{rt} {knobs}: {err}");
     }
-    assert_eq!(run("plain", "order-burst-9", "0.1", "{}").0.status.code(), Some(2));
+    for wl in ["order-burst-9x10", "order-burst-32", "order-burst-8x200", "order-alone"] {
+        assert_eq!(run("plain", wl, "0.1", "{}").0.status.code(), Some(2), "{wl}");
+    }
 }
