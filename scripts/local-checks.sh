@@ -62,10 +62,15 @@ step cargo clippy --release --all-targets --locked --features rt2-hyper --target
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --lib
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_soak_heap
 # The doc tests are the Rust blocks of docs/rt2-guide.md. tests/rt2_live.rs needs the network and is linted only.
-step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --doc
+step cargo test --release --locked --features rt2-full --target-dir target/rt2 --doc
 # And without --release, as for rt2 above: the debug assertions of the stream are on only there, and each library
 # calls the stream in its own way.
 step cargo test --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_soak_heap --test rt2_deadline --test rt2_channels
+# The host lookup is behind rt2-dns, and rt2-full turns on every part of rt2.
+step cargo clippy --release --all-targets --locked --features rt2-dns --target-dir target/rt2 -- -D warnings
+step cargo clippy --release --all-targets --locked --features rt2-full --target-dir target/rt2 -- -D warnings
+step cargo test --release --locked --features rt2-dns --target-dir target/rt2 --test rt2_dns
+step cargo test --locked --features rt2-dns --target-dir target/rt2 --test rt2_dns
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 step ./target/release/async-runtime-latency tokio-ct spawn 0.1 0.2 "$tmp"
@@ -74,7 +79,7 @@ step run_shell_tests
 step results_unchanged
 step gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
 
-EXPECTED=22
+EXPECTED=26
 if [ "$RAN" -ne "$EXPECTED" ]; then
   echo "ERROR: ran $RAN checks, expected $EXPECTED" >&2
   exit 1
