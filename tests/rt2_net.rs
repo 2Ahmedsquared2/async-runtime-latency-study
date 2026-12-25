@@ -708,11 +708,11 @@ fn a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runti
         assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
         files.truncate(files.len() - free);
 
-        let failed = Rc::new(Cell::new(0));
-        let f = failed.clone();
+        let (failed, to) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(addr)));
+        let (f, t) = (failed.clone(), to.clone());
         let task = rt2::spawn(async move {
             loop {
-                match TcpStream::connect(addr).await {
+                match TcpStream::connect(t.get()).await {
                     Ok(stream) => return stream,
                     Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
                 }
@@ -725,6 +725,9 @@ fn a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runti
         rt2::sleep(Duration::from_millis(5)).await;
         assert!(failed.get() > before, "the task had no other turn after {before} errors");
         drop(files);
+        // A new listener: with one descriptor free each try got as far as the old one, and its queue is full of them.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        to.set(listener.local_addr().unwrap());
         rt2::timeout(Duration::from_secs(2), task).await.expect("no connection, though there are descriptors again");
     };
     with_timeout(10, move || Runtime::with_config(cfg).block_on(run()));
