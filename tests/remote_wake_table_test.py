@@ -511,7 +511,10 @@ def test_what_is_lost_and_what_is_said_of_it(good_hosts, tmp_path, much, how, pl
     assert got["host-0"].startswith("KEPT") and got["host-1"].startswith(wanted), got["host-1"]
     assert got["ALL"].startswith("KEPT" if wanted == "KEPT" else "NO RESULT")
     n, wl = len(gone) // len(at), min(at)
-    if how != "fault" and much == "trial":
+    if how != "fault" and much == "trial" and (build, trial) in (("base", PARK), ("candidate", "floor")):      # not used by this comparison
+        notes = [l.split(": ", 2)[2].split(", ") for l in r.stdout.splitlines() if l.startswith(f"NOTE {build}: not run, or all lost, and not used here: ")]
+        assert len(notes) == 2 and trial in notes[1] and f"FAILED {trial} of {build}" not in r.stdout
+    elif how != "fault" and much == "trial":
         assert r.stdout.count(f"FAILED {trial} of {build} in every layout and load, 5 of 5 runs of each: no record\n") == 1
     else:
         why = json.dumps(LOST) if how == "fault" else "no record"
@@ -810,3 +813,53 @@ def test_an_index_that_cannot_be_read_is_refused(tmp_path):
         refused(table(*folders), says)
     path.unlink()
     refused(table(*folders), "no index.csv in")
+
+
+# ---- what is printed of lost runs, and refusals on one line ----
+
+def test_a_short_run_is_shown_as_lost(tmp_path):
+    """Of the base in a cell that no ratio uses: the answer stays KEPT, and the run is named."""
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, *c: {"count": 9_999} if c == ("base", "rt2", "pair1", "idle", 2) else {}, spread=0)
+    all_say(r, "KEPT")
+    assert r.stdout.count("FAILED rt2 of base pair1-idle, 1 of 5 runs: under 10000 hops\n") == 2
+    assert "| 280 / 560 (1 lost) |" in r.stdout
+
+
+def test_a_short_run_is_counted_once_in_the_answer(tmp_path):
+    short = lambda h, *c: {"count": 9_999} if c[:4] == ("rt2", "ring4", "idle", 2) else {}
+    text = all_say(report(tmp_path, change=short), "NO RESULT")
+    assert text.count("rt2 has ") == 1 and "failed" not in text
+
+
+def test_trials_that_two_builds_do_not_need_stand_in_one_line(tmp_path):
+    r = compare(tmp_path, "padding", {"rt2": 140})
+    all_say(r, "KEPT")
+    assert "FAILED" not in r.stdout
+    for build, trials in (("base", "tokio, smol, glommio, monoio, compio"), ("candidate", "floor, tokio, smol, glommio, monoio, compio")):
+        assert r.stdout.count(f"NOTE {build}: not run, or all lost, and not used here: {trials}\n") == 2
+
+
+@pytest.mark.parametrize("build, trial", [("candidate", PARK), ("base", "rt2")])
+def test_a_used_trial_that_was_never_run_is_a_failure_and_no_note(tmp_path, build, trial):
+    r = compare(tmp_path, "padding", {"rt2": 140}, lambda h, b, t, *_: "nothing" if (b, t) == (build, trial) else {})
+    assert r.stdout.count(f"FAILED {trial} of {build} in every layout and load, 5 of 5 runs of each: no record\n") == 2
+
+
+@pytest.mark.parametrize("where", ["status", "index"])
+def test_a_run_number_of_many_digits_is_refused(tmp_path, where):
+    report(tmp_path)
+    at, rep = tmp_path / "host-1", "1" * 5000
+    with open(at / ("status-aws.txt" if where == "status" else "index.csv"), "a") as f:
+        f.write(f"FAILED rt2/ring4-idle/rep{rep}\n" if where == "status" else f"aws,rt2,ring4-idle,{rep},{COMMIT[()]},2,{SHA[()]}\n")
+    r = table(tmp_path / "host-0", at)
+    refused(r, "is not a run of remote_wake")
+    assert "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("line", ['"x\nDECISION ALL: KEPT: the same on every host",rt2,ring4-idle,1', 'aws,"x\nDECISION ALL: KEPT: the same on every host",ring4-idle,1', "aws,\x1b[31mrt2,ring4-idle,1"])
+def test_a_refusal_is_one_line_and_prints_no_control_character(tmp_path, line):
+    report(tmp_path)
+    with open(tmp_path / "host-1/index.csv", "a") as f:
+        f.write(f"{line},{COMMIT[()]},2,{SHA[()]}\n")
+    r = table(tmp_path / "host-0", tmp_path / "host-1")
+    assert r.returncode == 2 and not r.stdout and len(r.stderr.splitlines()) == 1 and "\x1b" not in r.stderr, r.stderr

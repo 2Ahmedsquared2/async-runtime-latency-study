@@ -38,10 +38,11 @@ t "plan: 2 c7i.2xlarge at 0.357, 20 rounds of 7 trials, 4 dollars, no deviation 
 run plan RUNS=40
 t "plan: the repeat has 40 rounds and 6 dollars" eval '[ $rc = 0 ] && [ ! -s "$q/err" ] && grep -q "^PLAN .* cap=.6 total .* runs/cell=40\$" "$q/out" &&
   grep -q " reps=40 phases=1 est_s_per_host=12000 est_cost_usd=2.38 .* max_run_min=453\$" "$q/out"'
-run plan BUDGET_USD=4.01;            t "plan: more than 4 dollars for 20 rounds are refused" refused "BUDGET_USD=4.01 is above the limit of 4"
-run plan RUNS=40 BUDGET_USD=6.01;    t "plan: more than 6 dollars for 40 rounds are refused" refused "BUDGET_USD=6.01 is above the limit of 6"
+# A lower one moves the deadline: 1.40 gives 105 minutes, for 100 minutes of runs and the build
+for v in 4.01 1.40 2; do run plan BUDGET_USD=$v; t "plan: $v dollars for 20 rounds are refused" refused "BUDGET_USD=$v is not 4"; done
+for v in 6.01 4; do run plan RUNS=40 BUDGET_USD=$v; t "plan: $v dollars for 40 rounds are refused" refused "BUDGET_USD=$v is not 6"; done
 run launch CONFIRM_LAUNCH=yes AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b BUDGET_USD=5
-t "launch: a raised limit is refused too" refused "BUDGET_USD=5 is above the limit of 4"
+t "launch: a raised limit is refused too" refused "BUDGET_USD=5 is not 4"
 run plan RUNS=30;                    t "plan: another number of rounds is refused" refused "RUNS=30 is not 20, or 40 for the repeat"
 run plan HOSTS=3;                    t "plan: a third host is refused" refused "HOSTS=3 is not 2"
 run plan PHASES=2;                   t "plan: a second phase is refused" refused "PHASES=2 is not 1"
@@ -61,7 +62,7 @@ git init -q --bare "$q/origin.git"; g init -q; g remote add origin "$URL"; g con
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
 launch() { run launch CONFIRM_LAUNCH=yes AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA="$(g rev-parse HEAD)" "$@"; }
 header() { bash -c "$(sed -n 2p "$q/ud-$1"); echo \"\$ROUND \$RUNS \$PHASES \$HOST_INDEX \$SEED \$MAX_RUN_MIN\""; }
-for f in scripts/timers_run.sh scripts/many_timers_table.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
+for f in scripts/timers_run.sh scripts/cpu_state.sh scripts/many_timers_table.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
   echo "# changed" >> "$R/$f"; launch
   t "launch: refused when $f is not the committed one" stopped "$f is not the one in"
   g checkout -q -- "$f"
