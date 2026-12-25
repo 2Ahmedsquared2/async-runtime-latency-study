@@ -10,15 +10,23 @@ Any other `timer` value, or `timer` on another workload or runtime, is refused. 
 
 Reference: tokio-hrtime (timerfd instead of the runtime timer wheel). monoio-knob already had the same timerfd sleep.
 
+## `pin_core` on tokio
+
+On `tokio-knob`, `pin_core=<cpu>` pins the measured thread to that CPU: the worker with `flavor=multi_thread`, which then needs `driven=true` and `worker_threads=1`, or the thread that calls `block_on` with `flavor=current_thread`. The older `pinned=true` takes the first CPU that the process may use, whichever that is, so the two are refused together, and so is `pinned_cores`. A pin that fails ends the run.
+
+## `local_executor` = `true`
+
+On smol, the tasks that `spawn`, `echo64` and `echo4k` start run on a `LocalExecutor` on the measured thread, with the same loop and socket options as before. Without it they run on smol's own executor thread. It is refused together with `timer` or `spinner_us`, and in workloads other than these, `wake` and the two timers.
+
 ## `spinner_us`
 
 On tokio, smol, monoio, compio and glommio knob adapters, one extra task loops `yield_now` until `spinner_us` microseconds have passed since the last real wake of the measured task, so the runtime thread does not park in that window. `0` means no spinner. `"forever"` means the spinner never stops (`u64::MAX`). A finite value is at most 1 000 000 (1 s); a larger one is refused, because a spin longer than the trial acts as `"forever"` and would get past the refusals below. `cpu_ms` already records the extra CPU cost. The record also carries `measured_thread_vcsw`, the measuring thread's voluntary context switches during the measured section.
 
 The spinner runs on the measured thread: smol drives it on a `LocalExecutor` inside `block_on`; glommio, monoio and compio spawn it on their thread-per-core runtime; tokio runs it on the worker that holds the driven future.
 
-On tokio, `spinner_us` is accepted only together with `driven=true`. Without that, the measuring thread's `block_on` still parks, so the knob is refused.
+On tokio's multi-thread flavor, `spinner_us` is accepted only together with `driven=true`. Without that, the measuring thread's `block_on` still parks, so the knob is refused. With `flavor=current_thread` it needs neither `driven` nor `worker_threads`: the spinner, the spawned tasks and the measured body share the `block_on` thread.
 
-On tokio, `spinner_us` also needs `worker_threads=1`. With more than one worker, another idle worker may hold the I/O driver in `epoll_wait`, so the spinning worker's park cannot poll the driver and the spin buys nothing.
+On tokio's multi-thread flavor, `spinner_us` also needs `worker_threads=1`. With more than one worker, another idle worker may hold the I/O driver in `epoll_wait`, so the spinning worker's park cannot poll the driver and the spin buys nothing.
 
 On monoio-knob, `spinner_us` on `timer1ms` or `timer100us` is refused unless `timer=timerfd`. The builtin timer wheel is processed only after a park, so a yielding spinner starves it. `spinner_us` on monoio `wake` is refused for the same reason: monoio 0.2 takes a wake sent from another thread only inside park, so a spinner holds the wake until the spin window ends (with `"forever"`, the trial hangs). For monoio the never-park lever is therefore not available on wake; that is a result about monoio's design, not a missing trial.
 

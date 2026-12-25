@@ -15,12 +15,12 @@ pub fn load_frozen(lock: &Path, dir: &Path, runtime: &str, use_case: &str) -> Re
 }
 
 /// `worker_driven` is applied only by the `tokio-knob` runtime. A frozen tuned config that sets it would be
-/// accepted by `tokio_runtime` and then ignored, so it is refused here instead.
+/// accepted by `tokio_runtime` and then ignored, so it is refused here instead. `pin_core` too: `pin_mode` would record "none".
 pub fn refuse_worker_driven(c: &TunedConfig) -> Result<(), String> {
-    if c.settings.contains_key("worker_driven") {
-        return Err("worker_driven is applied only by tokio-knob, not by a frozen tuned config".into());
+    match ["worker_driven", "pin_core"].into_iter().find(|k| c.settings.contains_key(*k)) {
+        Some(k) => Err(format!("{k} is applied only by tokio-knob, not by a frozen tuned config")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn num(v: &Value, n: usize, k: &str) -> Result<usize, String> {
@@ -47,6 +47,7 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
             // Applied by the caller or below; a wrong type falls to the error, it would be read as "not set".
             "pinned" if v.is_boolean() => {}
             "pinned_cores" if v.is_u64() => {}
+            "pin_core" if v.is_u64() => {}
             "cfg" if v.is_string() => {}
             // Applied by the caller through `block_on_driven`; read by `worker_driven`. Multi-thread only.
             "worker_driven" if v.is_boolean() && s.get("flavor").and_then(Value::as_str) == Some("multi_thread") => {}
@@ -90,6 +91,20 @@ pub fn tokio_runtime(c: &TunedConfig, n: usize) -> Result<tokio::runtime::Runtim
                 std::process::exit(2);
             }
         });
+    }
+    if let Some(core) = s.get("pin_core").and_then(Value::as_u64) {
+        let current = s.get("flavor").and_then(Value::as_str) == Some("current_thread");
+        let force_fail = forced_pin_fail(if current { "block_on" } else { "worker" });
+        let pin = move || !force_fail && core < libc::CPU_SETSIZE as u64 && core_affinity::set_for_current(core_affinity::CoreId { id: core as usize });
+        if current {
+            // The caller's thread: it calls `block_on`, and there everything runs.
+            if !pin() { return Err(format!("could not pin the block_on thread to core {core}")); }
+        } else {
+            b.on_thread_start(move || if !pin() {
+                eprintln!("knob refused: could not pin the worker to core {core}");
+                std::process::exit(2);
+            });
+        }
     }
     b.enable_all().build().map_err(|e| e.to_string())
 }

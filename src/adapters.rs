@@ -69,6 +69,38 @@ impl Notifier {
 }
 impl Drop for Notifier { fn drop(&mut self) { self.tx.take(); if let Some(t) = self.th.take() { let _ = t.join(); } } }
 
+/// smol's `spawn` with the child task on `ex`, which the caller runs on the measured thread.
+pub async fn smol_local_spawn(ex: &smol::LocalExecutor<'_>, w: Duration, m: Duration) -> Histogram<u64> {
+    lp!(w, m, { let t = Instant::now(); ex.spawn(async {}).await; t.elapsed().as_nanos() as u64 })
+}
+
+/// `workloads::echo_smol` with the server on `ex`: the same loop and the same socket options.
+pub async fn smol_local_echo(ex: &smol::LocalExecutor<'_>, wl: &str, w: Duration, m: Duration) -> Histogram<u64> {
+    use crate::workloads::{smol_quickack, smol_sockopts, NODELAY, SMOL_QUICKACK};
+    use futures_lite::{AsyncReadExt, AsyncWriteExt};
+    let (size, nd) = (echo_size(wl), NODELAY.load(Relaxed));
+    let l = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    ex.spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.set_nodelay(nd);
+        let mut b = vec![0u8; size];
+        while s.read_exact(&mut b).await.is_ok() { if s.write_all(&b).await.is_err() { break; } }
+    }).detach();
+    let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
+    let _ = c.set_nodelay(nd);
+    smol_sockopts(&c);
+    let quickack = SMOL_QUICKACK.load(Relaxed);
+    let mut b = vec![1u8; size];
+    lp!(w, m, {
+        let t = Instant::now();
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        if quickack { smol_quickack(&c); }
+        t.elapsed().as_nanos() as u64
+    })
+}
+
 pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
     check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us", "spinner_us"])?;
     refuse_timer_here(k, "glommio-knob")?;

@@ -54,19 +54,39 @@ pub fn parse_spinner_us(k: &Map<String, Value>) -> Result<u64, String> {
 /// "forever", which monoio and glommio refuse, so it must not slip past that refusal.
 pub const SPINNER_MAX_US: u64 = 1_000_000;
 
-/// Tokio accepts `spinner_us` only with the worker-driven position: on the
+/// `current_thread` runs the spawned tasks, the spinner included, and the measured body on the thread that calls `block_on`.
+fn current_thread(settings: &Map<String, Value>) -> bool {
+    settings.get("flavor").and_then(Value::as_str) == Some("current_thread")
+}
+
+/// Tokio's multi-thread flavor accepts `spinner_us` only with the worker-driven position: on the
 /// measuring thread, `block_on` still parks.
-pub fn refuse_tokio_spinner_without_driven(spinner_us: u64, driven: bool) -> Result<(), String> {
-    if spinner_us > 0 && !driven {
+pub fn refuse_tokio_spinner_without_driven(spinner_us: u64, driven: bool, settings: &Map<String, Value>) -> Result<(), String> {
+    if spinner_us > 0 && !driven && !current_thread(settings) {
         Err("spinner_us needs driven=true: on the measuring thread block_on still parks".into())
     } else {
         Ok(())
     }
 }
 
+/// `pin_core` must pin the measured thread and nothing beside it, or the run is refused.
+/// `tuned_rt::tokio_runtime` applies it.
+pub fn refuse_tokio_pin_core(settings: &Map<String, Value>, driven: bool) -> Result<(), String> {
+    if !settings.contains_key("pin_core") { return Ok(()); }
+    if let Some(k) = ["pinned", "pinned_cores"].into_iter().find(|k| settings.contains_key(*k)) {
+        return Err(format!("pin_core beside {k}: both place the runtime, give one"));
+    }
+    if current_thread(settings) { return Ok(()); }
+    if !driven { return Err("pin_core needs driven=true: it pins the worker, and block_on measures on another thread".into()); }
+    if settings.get("worker_threads").and_then(Value::as_u64) != Some(1) {
+        return Err("pin_core needs worker_threads=1: more workers would share the core".into());
+    }
+    Ok(())
+}
+
 /// With more than one worker, an idle worker may hold the I/O driver in `epoll_wait`.
 pub fn refuse_tokio_spinner_workers(spinner_us: u64, settings: &Map<String, Value>) -> Result<(), String> {
-    if spinner_us == 0 { return Ok(()); }
+    if spinner_us == 0 || current_thread(settings) { return Ok(()); }
     match settings.get("worker_threads").and_then(Value::as_u64) {
         Some(1) => Ok(()),
         Some(n) => Err(format!("spinner_us needs worker_threads=1: another idle worker may hold the I/O driver in epoll_wait (got worker_threads={n})")),
@@ -133,6 +153,22 @@ pub fn refuse_tokio_missing_flavor(k: &Map<String, Value>) -> Result<(), String>
     } else {
         Ok(())
     }
+}
+
+/// smol's `local_executor`: the spawned tasks run on a `LocalExecutor` on the `block_on` thread, not on smol's own one.
+pub fn parse_local_executor(k: &Map<String, Value>, wl: &str) -> Result<bool, String> {
+    match k.get("local_executor") {
+        None | Some(Value::Bool(false)) => return Ok(false),
+        Some(Value::Bool(true)) => {}
+        Some(v) => return Err(format!("unsupported value local_executor={v}")),
+    }
+    if let Some(other) = ["timer", "spinner_us"].into_iter().find(|o| k.contains_key(*o)) {
+        return Err(format!("local_executor beside {other} is not wired"));
+    }
+    if !matches!(wl, "spawn" | "wake" | "timer1ms" | "timer100us" | "echo64" | "echo4k") {
+        return Err(format!("local_executor is not wired for {wl}"));
+    }
+    Ok(true)
 }
 
 pub fn parse_driven(k: &Map<String, Value>) -> Result<Option<bool>, String> {
