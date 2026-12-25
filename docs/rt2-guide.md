@@ -403,20 +403,30 @@ Bound the body and the time, as the block does with `Limited` and `rt2::timeout`
 
 ## What a server can make the libraries hold
 
-A server that is broken or hostile can send without end. These are the limits with which `tests/rt2_lib_limits.rs` and `tests/rt2_soak_local.rs` run the three libraries, and where each limit is set:
+A server that is broken or hostile can send without end. These are the libraries' own limits, read in `hyper` 1.13, `tungstenite` 0.30 and `rustls` 0.23; another version may have others. `tests/rt2_lib_limits.rs` tests the ones that are built in. Where the table says "Set" or "Use", `tests/rt2_soak_local.rs` tests a limit of 1 MiB that the program sets, not the default.
 
 | What grows | Limit |
 |---|---|
 | Head of an HTTP answer | Built into `hyper`: 100 headers, and about 400 KB. `http1::Builder` has `max_headers` and `max_buf_size`. |
 | Body of an HTTP answer | **None.** Use `http_body_util::Limited`. |
-| Extensions and trailers of a chunked body | Built into `hyper`: 16 KiB each. |
-| Head of the answer to a WebSocket handshake | Built into `tungstenite`: 124 headers, 64 KiB. It cannot be changed. |
+| Extensions and trailers of a chunked body | Built into `hyper`: 16 KiB each, and 100 trailers. |
+| Head of the answer to a WebSocket handshake | Built into `tungstenite`: 124 headers, 64 KiB, and 512 reads. After 64 reads it also gives up if they brought less than 128 bytes each on average, so a server that sends its head in very small pieces is refused with `AttackAttempt`. None of this can be changed. |
 | WebSocket message and frame | 64 MiB and 16 MiB. Set `max_message_size` and `max_frame_size`. |
 | Answers to pings, while the server does not read | **None.** Set `max_write_buffer_size`. |
 | Handshake message of TLS | Built into `rustls`: 64 KiB. |
-| Time | **None, in any of them.** Put the connection, the handshakes and each read into an `rt2::timeout`, as the two programs above do. |
+| Time | **None, in any of them.** Put the connection, the handshakes, each read and each write into an `rt2::timeout`, as the two programs above do. A write waits too, when the server does not read and the buffers between the two are full. |
 
-A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again.
+A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also one `timerfd_settime` call each time the runtime goes to sleep, because the deadline is a new one.
+
+Some answers that a strict client would refuse are accepted. The same tests hold what happens then:
+
+- **A WebSocket extension that you did not ask for.** The connection opens. The first frame that uses the extension has a reserved bit set, and that is an error.
+- **A close code that may not be sent, such as 1006.** You get a `Close` message with code 1002 in its place, not an error.
+- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks.
+- **`Transfer-Encoding: gzip, chunked`.** The body you get is still packed. Look at the header if your server may do this.
+- **A body with no length, which ends with the connection.** Over plain TCP a cut looks like its end. Over TLS a cut is an error.
+
+After an error in a frame `tungstenite` sends no close frame, so the server is not told why the connection ends.
 
 ## What does not run on it
 

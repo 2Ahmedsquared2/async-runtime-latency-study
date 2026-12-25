@@ -1,6 +1,6 @@
-//! Local servers for the tests that run ordinary libraries on `rt2` (`rt2_ws_lib.rs`, `rt2_http_lib.rs`), and what
-//! those files, `rt2_deadline.rs` and `rt2_soak_local.rs` share. Each server is one `std` thread that takes one connection with blocking calls, plain or
-//! behind TLS. There is no async runtime on this side.
+//! Local servers for the tests that run ordinary libraries on `rt2` (`rt2_ws_lib.rs`, `rt2_http_lib.rs`,
+//! `rt2_lib_limits.rs`), and what those files, `rt2_deadline.rs` and `rt2_soak_local.rs` share. Each server is one `std`
+//! thread that takes one connection with blocking calls, plain or behind TLS. There is no async runtime on this side.
 #![allow(dead_code)]
 
 use async_runtime_latency::rt2::{Config, Idle, Runtime, TcpStream};
@@ -53,12 +53,14 @@ struct Tls {
     client: TlsConnector,
     unknown_issuer: Arc<ServerConfig>,
     wrong_name: Arc<ServerConfig>,
+    expired: Arc<ServerConfig>,
 }
 
-/// A certificate that `issuer` signed for itself, and a server that shows it.
-fn certificate(issuer: &str, host: &str) -> (CertificateDer<'static>, Arc<ServerConfig>) {
+/// A certificate that `issuer` signed for itself, good until the start of the year `until`, and a server that shows it.
+fn certificate(issuer: &str, host: &str, until: i32) -> (CertificateDer<'static>, Arc<ServerConfig>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new([host.to_string()]).unwrap();
+    params.not_after = rcgen::date_time_ymd(until, 1, 1);
     params.distinguished_name.push(rcgen::DnType::CommonName, issuer);
     let cert = params.self_signed(&key).unwrap().der().clone();
     let key = PrivatePkcs8KeyDer::from(key.serialize_der());
@@ -67,19 +69,21 @@ fn certificate(issuer: &str, host: &str) -> (CertificateDer<'static>, Arc<Server
 }
 
 /// The certificates, made when the test process first needs one. The client trusts the one for `localhost` that all
-/// servers show, and one for another host, which it must refuse for its name. It does not know the third, which is for
-/// `localhost` too. No certificate and no key is ever written anywhere.
+/// servers show, one for another host, which it must refuse for its name, and one that has expired. It does not know the
+/// fourth, which is for `localhost` too. No certificate and no key is ever written anywhere.
 fn tls() -> &'static Tls {
     static TLS: OnceLock<Tls> = OnceLock::new();
     TLS.get_or_init(|| {
-        let (good, server) = certificate("the tests", "localhost");
-        let (misnamed, wrong_name) = certificate("the tests, another host", "other.localhost");
-        let (_, unknown_issuer) = certificate("a stranger", "localhost");
+        let (good, server) = certificate("the tests", "localhost", 4096);
+        let (misnamed, wrong_name) = certificate("the tests, another host", "other.localhost", 4096);
+        let (old, expired) = certificate("the tests, long ago", "localhost", 2001);
+        let (_, unknown_issuer) = certificate("a stranger", "localhost", 4096);
         let mut roots = RootCertStore::empty();
-        roots.add(good).unwrap();
-        roots.add(misnamed).unwrap();
+        for trusted in [good, misnamed, old] {
+            roots.add(trusted).unwrap();
+        }
         let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-        Tls { server, client: TlsConnector::from(Arc::new(client)), unknown_issuer, wrong_name }
+        Tls { server, client: TlsConnector::from(Arc::new(client)), unknown_issuer, wrong_name, expired }
     })
 }
 
@@ -93,6 +97,7 @@ pub fn client_tls() -> TlsConnector {
 pub enum Bad {
     Issuer,
     Name,
+    Expired,
 }
 
 /// The server's end of the one connection.
@@ -145,6 +150,7 @@ impl Conn {
         let (config, wanted) = match bad {
             Bad::Issuer => (&tls().unknown_issuer, AlertDescription::UnknownCA),
             Bad::Name => (&tls().wrong_name, AlertDescription::BadCertificate),
+            Bad::Expired => (&tls().expired, AlertDescription::CertificateExpired),
         };
         let Conn::Tls(s) = self else { panic!("a certificate needs TLS") };
         s.conn = ServerConnection::new(config.clone()).unwrap();
@@ -291,9 +297,8 @@ pub fn request_head(c: &mut Conn) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8(head).expect("a request head in ASCII")))
 }
 
-/// The server's part of the WebSocket handshake. Returns the head of the request.
-pub fn ws_handshake(c: &mut Conn) -> String {
-    let head = request_head(c).unwrap().expect("a handshake");
+/// The right answer to a WebSocket handshake with this head.
+pub fn ws_answer(head: &str) -> String {
     let key = head
         .lines()
         .filter_map(|l| l.split_once(':'))
@@ -301,7 +306,13 @@ pub fn ws_handshake(c: &mut Conn) -> String {
         .map(|(_, v)| v.trim().to_string())
         .expect("a key");
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    write!(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+    format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+}
+
+/// The server's part of the WebSocket handshake. Returns the head of the request.
+pub fn ws_handshake(c: &mut Conn) -> String {
+    let head = request_head(c).unwrap().expect("a handshake");
+    c.write_all(ws_answer(&head).as_bytes()).unwrap();
     head
 }
 
