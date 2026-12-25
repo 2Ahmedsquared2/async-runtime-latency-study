@@ -1288,6 +1288,72 @@ The author has not reviewed this amendment yet.
    Any text about the new version gives them as counted and says that they were not timed.
 8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
 
+## Amendment A25: `rt2` beside every rival at its best known setting (2026-12-25, 19:40Z, written before any run of it)
+No run of this stage has happened when this is written. Ahmed asked whether `rt2` is faster than all five runtimes, tuned ones included, and has not reviewed this text.
+
+**Why.** A22 cannot answer that. In `timer1ms` every trial of tokio had a timer that rounds to a whole millisecond, smol had no LocalExecutor in `spawn` and `echo64`, and no trial had tokio's `current_thread` flavor. `rt2` was pinned to core 3 and `tokio-awake` was not. A22 gives no reading over both passes either.
+This stage gives the rivals these settings and fixes that reading.
+
+**What was known before this page.** These figures did shape the choice of trials.
+- A10 (two hosts, exploratory): tokio with a timerfd, on its worker and kept awake for 1 ms had a p99 of 4.9 us in `timer1ms` on both hosts. `current_thread` had 4.53 and 4.61 us in `echo64` against 5.17 and 5.39 for the setting of `tokio-worker`. The harness's task made smol better in `timer1ms` only.
+- A22 (three hosts, `rt2` at `8c8cde50`), p99 on host 0 in the quiet pass: `rt2-base` had 0.06 us in `spawn`, 0.90 in `wake`, 0.34 in `timer1ms` and 3.96 in `echo64`. Over `tokio-awake` in `wake` its ratio was 0.684 to 0.747 in the quiet pass, ranked, and 0.777 to 0.869 in the ordinary one, not separated.
+  `rt2-park` was ranked WORSE than `smol-pin` in `wake` in the quiet pass (1.179 to 1.240). So `rt2-park` may well be BEHIND again, and `rt2-base` LEVEL in `wake`.
+- Never run beside `rt2`: the trials marked "new" below, tokio with a timerfd, and monoio kept awake.
+
+1. **Stage.** `ROUND=rt2 RT2_STAGE=rivals`: 3 x c7i.2xlarge, 15 runs, the ordinary and the quiet pass, and `spawn`, `wake`, `timer1ms` and `echo64` with the times of A22. The limit is $16.90, as for A22's latency stage; the estimate by hand is $11.94 before builds and pauses.
+   **All trials, those of the rivals too, come from one binary of one commit, in both passes**, and the scorer refuses anything else. No figure is put beside one of A10 or A22.
+   **Old and new figures of smol do not mix.** smol's helper threads could run on the measured core before; from this commit on they are kept off it. So `smol-pin` here is not the `smol-pin` of A22.
+2. **Trials.** TCP_NODELAY is on in all of them. "Pinned" is core 3. The six at the end run `timer1ms` only (`# only:` lines in the trials file), and there they are in no pair, table or test of another workload.
+
+| trial | what it is | pinned | stays awake |
+|---|---|---|---|
+| `tokio-base`, `tokio-aa` | tokio's default, and its copy for the noise floor | no | no |
+| `tokio-worker` | as in A22: one worker, the measured code on it | no | no |
+| `tokio-awake` | the same with the harness's task, as in A22 | no | yes |
+| `tokio-awake-pin` | new: `tokio-awake`, pinned | yes | yes |
+| `tokio-ct` | new: `current_thread` | yes | no |
+| `tokio-ct-awake` | new: the same with the harness's task | yes | yes |
+| `smol-pin` | as in A22, with the helper threads off the core | yes | no |
+| `smol-local` | new: the same with a LocalExecutor for the tasks it spawns | yes | no |
+| `glommio-final`, `glommio-awake` | as in A22 | yes | at times (7 us); yes |
+| `monoio-final`, `compio-final` | as in A22 | yes | no |
+| `rt2-base`, `rt2-aa`, `rt2-noahead` | as in A22 | yes | yes |
+| `rt2-park`, `rt2-park-noahead` | as in A22 | yes | no |
+| `tokio-worker-tfd` | `tokio-worker` with the harness's timerfd | no | no |
+| `tokio-awake-tfd` | `tokio-awake` with it | no | yes |
+| `tokio-awake-pin-tfd`, `tokio-ct-awake-tfd` | `tokio-awake-pin` and `tokio-ct-awake` with it | yes | yes |
+| `monoio-awake` | `monoio-final` with the harness's task for 1 ms after each wake | yes | yes |
+| `smol-awake` | as in A22, with the helper threads off the core | yes | yes |
+
+   - **`tokio-ct` and `tokio-ct-awake` (and its `-tfd` twin) are pinned**, because a rival gets every setting that `rt2` gets.
+   - `tokio-ct-awake` is not awake all the time in `wake`: in trial runs on shared machines (48 runs) its thread slept in 0 to 13% of the samples, against 99.8% or more without the task. The cause is not known.
+   - **Pairs.** `rt2-base` over every trial of another runtime except `tokio-aa`. `rt2-park` over the tuned trials that may sleep, and over `rt2-base`; not over `tokio-base`, as in A22. `rt2-noahead` and `rt2-park-noahead` over the same trials of other runtimes as their twins.
+   - **Cut, for cost.** The defaults of smol, glommio, monoio and compio, and `tokio-final`: A22 has them beside `rt2`, and this stage is about the tuned ones. `busypoll`: it is a plain loop and no rival. `compio-awake`: point 4. So this stage alone does not speak of those four defaults.
+3. **The rule, over both passes.** The test, the 10% margin, Holm over all pairs of a pass on a host, the noise floor (the larger of the two A/A pairs) and the read-ahead rule for `echo64` are those of A22, point 5. The scorer (`scripts/round2_verdict.py --a25`) then gives one outcome for each runtime and test:
+
+| outcome | when |
+|---|---|
+| BEHIND | `rt2` is ranked WORSE on all three hosts over a trial of the runtime, in one pass or both. The pass is named |
+| NO RESULT | not BEHIND, and for one of its trials a host, a pass, a cell, a pair or the floor is missing, or the lead cannot be claimed (point 4). It is never called level |
+| LEVEL | neither of these, and over one of its trials `rt2` is not ranked in at least one pass. So is a lead in `echo64` that `rt2` does not have without `read_ahead` |
+| AHEAD | ranked BETTER on all three hosts, in both passes, over **every** trial of that runtime in that test |
+
+   "Ahead of all five" in a test needs AHEAD of each. `rt2-base` and `rt2-park` have their own outcomes, and one is not used for the other. A loss is printed in the same table and the same place as a lead.
+   An AHEAD of `rt2-base` over a runtime without an awake trial there says that the lead costs a core; points 6 and 7 of A22 hold for the CPU figures and the wording.
+4. **What still cannot be given.** The scorer has the same rows, and a test compares them.
+
+| workloads | runtime or trial | what is missing | a lead of `rt2-base` |
+|---|---|---|---|
+| `timer1ms` | `smol-awake` | a way to stay awake that takes an event on every turn (with the harness's task smol polls the measured code once per 200 turns, so a socket, a timer or a wake that is ready waits up to 200 turns) | cannot be claimed |
+| `spawn`, `wake`, `echo64` | `smol` | with the harness's task smol polls the measured code once per 200 turns, and in A22 its p99 was higher with the task than without it in these three | over sleeping trials only |
+| `spawn`, `wake`, `echo64` | `monoio` | it has no setting for it, and the harness's task runs on it for a timer workload only | over sleeping trials only |
+| `spawn`, `wake`, `timer1ms`, `echo64` | `compio` | it has only the harness's task for it, and with that it looks at sockets and timers once per 256 turns | over sleeping trials only |
+
+   - The first row keeps a bar of A22. **So `rt2-base` cannot be AHEAD of smol, nor of all five, in `timer1ms`**, whatever the figures are; a loss there still counts. The leads over smol's other trials are named one by one.
+   - compio in `timer1ms`, ordinary pass: in A22 `compio-awake` had a p99 of about 30 us there and `compio-final` 137 to 157. So `compio-final` is not compio's lowest known p99 in that one cell, and the text says so beside a lead there.
+   - The rivals still read one message per call and allocate every task they spawn, as in A22.
+5. **A change after this.** Another commit, trial, pair or rule needs a dated note here before the run. A launch that fails is started again from the same commit with all its trials; runs of two launches are not pooled.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 

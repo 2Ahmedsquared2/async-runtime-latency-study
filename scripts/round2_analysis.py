@@ -6,7 +6,7 @@ Several hosts (files under host-<i>/ folders) each get their own table and chart
 Cells group by (label,trial,workload): labels are never pooled. CI = seeded bootstrap of whole-run medians, n/a below 5 runs; n<10 is low-power. Only pre-named contrasts are confirmatory; the rest is exploratory.
 p99.9 is n/a when any run has <100000 samples (timer1ms at 10s is usually n/a); Header host/vCPU is derived from the host column."""
 import csv, hashlib, html, os, random, re, statistics, sys
-from round2_verdict import ADDED, host_order, hosts, round_name
+from round2_verdict import ADDED, host_order, hosts, round_name, scope
 def opt(a, k, d): return a[a.index(k)+1] if k in a else d
 def plan(path):
     act, nr = [], []
@@ -20,7 +20,7 @@ def ci(v, rng, nb=10000):
     m = sorted(statistics.median(rng.choices(v, k=len(v))) for _ in range(nb))
     return m[int(.025*nb)], m[max(int(.975*nb)-1, 0)]
 def us(x): return "n/a" if x is None else f"{x/1000:.1f}"
-def build(rows, act, nr, wls, reps, seed=20261211):
+def build(rows, act, nr, wls, reps, seed=20261211, only={}):
     cells = {}
     for r in rows: cells.setdefault((r["label"], r["trial"], r["workload"]), []).append(r)
     labels = sorted({k[0] for k in cells}) or ["(none)"]
@@ -29,6 +29,7 @@ def build(rows, act, nr, wls, reps, seed=20261211):
         for t in act + nr:
             for w in wls:
                 rs = cells.get((lb, t, w), [])
+                if not rs and only.get(t, w) != w: continue   # its trials file has it in another workload only
                 o = {"label": lb, "trial": t, "wl": w, "n": len(rs), "reps": reps}
                 if t in nr or not rs: o["status"] = "NOT RUN"
                 else:
@@ -87,9 +88,10 @@ def main(a):
                 if k not in seen: seen[k] = (r, at); rows.append(r)
                 elif seen[k][0] != r: sys.exit(f"error: duplicate run {k} with different data: {seen[k][1]} and {at} (two hosts or two runs? analyse them separately)")
     act, nr = plan(tf)
+    with open(tf) as fh: only = scope(fh.read().splitlines())
     h = hashlib.sha256(b"".join(open(f, "rb").read() for f in idx)).hexdigest()[:12]
     by_host = {k: by_host[k][0] for k in host_order(by_host)} or {"": []}; many = len(by_host) > 1
-    cells = {k: build(rows, act, nr, wls, reps) for k, rows in by_host.items()}
+    cells = {k: build(rows, act, nr, wls, reps, only=only) for k, rows in by_host.items()}
     t = f"# {round_name(tf)} percentiles per host: {len(by_host)} hosts\n\n{ADDED}\n\n" if many else ""
     t += "\n".join(report(rows, cells[k], f"## {k}:" if many else f"# {round_name(tf)} percentiles", h, reps, base) for k, rows in by_host.items())
     print(t)
