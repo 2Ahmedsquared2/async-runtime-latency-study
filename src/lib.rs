@@ -25,8 +25,8 @@ pub mod w2;
 pub mod workloads;
 
 /// Compiles the Rust blocks of the guide, and runs those that are not `no_run`:
-/// `cargo test --doc --features rt2-hyper`.
-#[cfg(all(doctest, feature = "rt2-hyper"))]
+/// `cargo test --doc --features rt2-full`.
+#[cfg(all(doctest, feature = "rt2-full"))]
 #[doc = include_str!("../docs/rt2-guide.md")]
 mod rt2_guide {}
 
