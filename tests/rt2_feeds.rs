@@ -322,9 +322,9 @@ fn a_bad_message_empties_every_book() {
     // Its first level is good, and is in the book when the second one turns out to be bad.
     let bad = book("update", "BTC/USD", &[("99.5", "3.00"), ("99.0", "null")], &[], 0);
     assert!(matches!(read(&mut k, &bad), Err(Error::Malformed(_))));
-    for symbol in 0..2 {
-        assert!(!k.book(symbol).in_sync(), "{}", SYMBOLS[symbol]);
-        assert_eq!((k.book(symbol).best_bid(), k.book(symbol).best_ask()), (None, None), "{}", SYMBOLS[symbol]);
+    for (i, symbol) in SYMBOLS.iter().enumerate() {
+        assert!(!k.book(i).in_sync(), "{symbol}");
+        assert_eq!((k.book(i).best_bid(), k.book(i).best_ask()), (None, None), "{symbol}");
     }
 }
 
