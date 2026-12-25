@@ -286,6 +286,7 @@ cat > "$t/bin/python3" <<'C'
 echo "python3 $*" >> "$FAKE_CALLS.python"
 has_pytest=""      # as on the GitHub runner: only the virtual environment gets it
 case "$1 $2" in
+  scripts/remote_wake_locked.py*) exit "${FAKE_LOCKED:-0}" ;;
   "-m venv") mkdir -p "$3/bin"; for x in python python3; do sed "s/^has_pytest=.*/has_pytest=$FAKE_PYTEST/" "$0" > "$3/bin/$x"; chmod +x "$3/bin/$x"; done ;;
   "-m pytest")
     [ -n "$has_pytest" ] || { echo "No module named pytest" >&2; exit 1; }
@@ -334,6 +335,20 @@ grep -qE '^profile: .*lto=off.*codegen-units=16$' <<<"$(head -3 "$t/out")" || fa
 (export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1; fake 3 0 b)
 grep -q '^fat/1 ' "$t/calls" || fail "the caller's profile is not kept: $(cat "$t/calls")"
 grep -qE '^profile: .*lto=fat.*codegen-units=1$' <<<"$(head -3 "$t/out")" || fail "the caller's profile is not printed: $(head -3 "$t/out")"
+
+# ---- wake: one codegen unit, as in the release profile, or monoio does not run there; and the count of locked instructions ----
+mkdir -p "$t/r/src/bin"; cp -R src/bin/remote_wake "$t/r/src/bin/"; cp scripts/remote_wake_locked.py "$t/r/scripts/"
+for x in gdb nm; do printf '#!/bin/sh\n' > "$t/bin/$x"; chmod +x "$t/bin/$x"; done
+: > "$t/calls.python"
+(unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fake "9 6" 0 wake) || fail "piece wake fails though all passes: $(cat "$t/out")"
+if grep -v '^off/1 ' "$t/calls"; then fail "piece wake does not build one codegen unit"; fi
+grep -qE '^profile: .*lto=off.*codegen-units=1$' <<<"$(head -3 "$t/out")" || fail "piece wake prints another profile: $(head -3 "$t/out")"
+[ "$(awk '{print $2, $NF}' "$t/calls" | tr '\n' ' ')" = "test false/false build false/false test true/true " ] || fail "piece wake does not test, build, and test with assertions: $(cat "$t/calls")"
+grep -qx 'python3 scripts/remote_wake_locked.py target/release/remote_wake' "$t/calls.python" || fail "piece wake does not count the locked instructions: $(cat "$t/calls.python")"
+(export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4; fake "9 6" 0 wake); grep -q '^off/4 ' "$t/calls" || fail "piece wake does not keep the caller's units: $(cat "$t/calls")"
+must_fail "8 6" 0 wake "a test is missing"
+if FAKE_LOCKED=1 fake "9 6" 0 wake; then fail "piece wake passes though the count is wrong"; fi
+names "python3 scripts/remote_wake_locked.py"
 
 # ---- secrets: an archive with another checksum stops the piece before it is unpacked ----
 printf '#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n' > "$t/bin/uname"

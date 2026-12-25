@@ -25,6 +25,7 @@ f       |test|rt2-net |the example feeds on recorded data
 g       |test|rt2     |tick to order
 h       |test|rt2     |rt2 in the throughput harness
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
+wake    |own |rt2     |a wake from one core to another: its test program, and the locked instructions that rt2 runs for one
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
 lint    |own |        |clippy with every set of features
 harness |own |        |the Rust suite without rt2: the five runtimes, needs io_uring
@@ -99,6 +100,9 @@ i       need  tests/rt2_soak_heap.rs
 i       need  tests/rt2_channels.rs
 i       need  tests/rt2_deadline.rs
 i       need  docs/rt2-guide.md
+wake    need  src/bin/remote_wake/tests.rs
+wake    need  tests/remote_wake.rs
+wake    need  scripts/remote_wake_locked.py
 live    need  tests/rt2_live.rs
 live    later tests/rt2_feeds_live.rs   PR-163
 lint    need  feature:rt2
@@ -174,6 +178,8 @@ how="$(field "$piece" 2)" features="$(field "$piece" 3)"
 echo "piece $piece: $(field "$piece" 4)"
 
 # The release profile of Cargo.toml (fat LTO, one codegen unit) takes too long for a job per piece.
+# In several units a waker of monoio and its clone do not compare as the same, and remote_wake refuses to run it.
+[ "$piece" != wake ] || CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 case "$how" in
   asan | miri) echo "profile: dev, debug assertions on" ;;
@@ -263,6 +269,15 @@ nightly() {
 }
 
 # ---- the other pieces ----
+piece_wake() {
+  local test=(cargo test --release --locked --features "$features" --bin remote_wake --test remote_wake -- --nocapture)
+  need_tools gdb nm python3
+  tests 15 "${test[@]}"
+  run cargo build --release --locked --features "$features" --bin remote_wake
+  run python3 scripts/remote_wake_locked.py target/release/remote_wake
+  tests 15 env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true "${test[@]}"
+}
+
 piece_live() {
   local target feature
   while read -r target feature; do
