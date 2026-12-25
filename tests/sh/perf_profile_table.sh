@@ -34,6 +34,22 @@ has '| sample, counted | 1,000 | 1,000 | 0 | 25 | 20 of 5000 | yes |'
 grep -qF 'placed by no rule: ' "$t/out" && grep -qF 'update_wall_time (other kernel) 1' "$t/out" || fail "what no rule places is not named"
 [ "$(grep -cE '^\| (kernel send|kernel receive|softirq|epoll|call entry|other kernel|runtime|program|other user code|unknown) \| [0-9.]+ \|$' "$t/out")" = 20 ] || fail "a row is missing in one of the two tables"
 
+# real.perf: samples that perf 7.0 took on a GitHub runner. Paths are shortened and some frames of std left out, and the second provjobd is the
+# first without its kernel frames. 1 idle and 5 busy: a read, a receive interrupt, a return thunk, and 2 of a program that is not the server,
+# which has no symbols. Those 2 are neither `unknown` nor user code of the server.
+python3 scripts/perf_table.py --json "$t/shares.json" $f real > "$t/out" || fail "the table maker fails on the real recording"
+has '| kernel receive | 20.0 |'
+has '| softirq | 20.0 |'
+has '| other kernel | 20.0 |'
+has '| other processes | 40.0 |'
+has '| unknown | 0.0 |'
+has '| **outside the kernel** | **0.0** |'
+has '| busy samples | 5 |'
+has '| idle samples | 1 |'
+python3 -c 'import json, sys
+s = json.load(open(sys.argv[1]))["real"]
+assert sum(s["rows"].values()) == s["busy"] == 5 and s["idle"] == 1 and s["valid"] is True and s["rows"]["other processes"] == 2, s' "$t/shares.json" || fail "--json does not hold the same counts"
+
 wrong() { # <what the error must say>: run on the changed copy
   if out="$(python3 scripts/perf_table.py "$t/c" sample 2>&1)"; then fail "accepted: $1"; fi
   grep -qF -- "$1" <<<"$out" || fail "the error does not say '$1': $out"

@@ -36,4 +36,4 @@ for t in "$@"; do
   "$perf" script -i "$out/$t.data" -F comm,tid,ip,sym,dso > "$out/$t.perf" 2> "$out/$t.script.err"
   one "$COUNT_BIN" "$t" env > "$out/$t.calls.json"
 done
-{ echo "Offered rate $RATE a second for $secs s, server core $server, event cpu-clock at $hz Hz"; echo; python3 scripts/perf_table.py "$out" "$@"; } | tee "$out/report.md"
+{ echo "Offered rate $RATE a second for $secs s, server core $server, event cpu-clock at $hz Hz"; echo; python3 scripts/perf_table.py --json "$out/shares.json" "$out" "$@"; } | tee "$out/report.md"

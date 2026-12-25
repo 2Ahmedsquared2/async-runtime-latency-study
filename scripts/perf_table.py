@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Where the time of the server core goes: the tables of scripts/perf_profile.sh.
 
-Usage: perf_table.py DIR TRIAL...
+Usage: perf_table.py [--json FILE] DIR TRIAL...
+FILE gets the samples of each row, for scripts/floor_table.py.
 
 DIR holds for each trial
   TRIAL.perf        `perf script -F comm,tid,ip,sym,dso` of the server's core, with call chains
@@ -10,6 +11,7 @@ DIR holds for each trial
 
 A sample goes to one row, by its call chain:
   - a symbol that perf could not name is `unknown`, whatever called it. It is never added to another row;
+  - what another program did on this core is `other processes`, with or without a name. Only its software interrupts are not;
   - software interrupts come before the call they run in. On loopback a send runs the receive path of the peer inside itself, so
     this row holds the peer's half of the TCP work, and `kernel send` only the server's;
   - user code belongs to the innermost function that is the runtime's or the program's; what std and core do counts for their caller;
@@ -18,7 +20,9 @@ Shares are of the samples in which the core was not idle.
 """
 import collections, json, os, re, sys
 
-ROWS = ("kernel send", "kernel receive", "softirq", "epoll", "call entry", "other kernel", "runtime", "program", "other user code", "unknown")
+ROWS = ("kernel send", "kernel receive", "softirq", "epoll", "call entry", "other kernel", "runtime", "program", "other user code", "other processes", "unknown")
+# The server's thread, as src/tput/calls.rs knows it, and the kernel's own: the idle task and the one for software interrupts.
+OURS = re.compile(r"^(tput-|tokio-|swapper|ksoftirqd/)")
 USER = ("runtime", "program", "other user code")
 FRAME = re.compile(r"^\s+([0-9a-f]+)\s+(.*?)\s+\((.*)\)$")
 SOFTIRQ = re.compile(r"^(__do_softirq|do_softirq|handle_softirqs|__softirqentry_text_start|net_rx_action|run_ksoftirqd)")
@@ -33,22 +37,22 @@ PROGRAM = re.compile(r"^async_runtime_latency::")
 
 
 def samples(text):
-    """The call chain of each sample, innermost first: [(in the kernel, symbol)]."""
-    chain = None
+    """The thread of each sample and its call chain, innermost first: [(in the kernel, symbol)]."""
+    chain = thread = None
     for line in text.splitlines():
         if not line.strip():
             if chain:
-                yield chain
+                yield thread, chain
             chain = None
         elif not line[0].isspace():
-            chain = []
+            chain, thread = [], line
         elif chain is not None:
             m = FRAME.match(line)
             if not m:
                 raise ValueError(f"not a line of perf script: {line!r}")
             chain.append((int(m[1], 16) >> 63 == 1, re.sub(r"\+0x[0-9a-f]+$", "", m[2])))
     if chain:
-        yield chain
+        yield thread, chain
 
 
 def owner(symbol):
@@ -56,8 +60,10 @@ def owner(symbol):
     return re.sub(r"^(<|&|\*|mut |const |dyn )+", "", symbol)
 
 
-def row(chain):
+def row(thread, chain):
     kernel, leaf = chain[0]
+    if not OURS.match(thread):
+        return "softirq" if leaf != "[unknown]" and any(k and SOFTIRQ.match(s) for k, s in chain) else "other processes"
     if leaf == "[unknown]":
         return "unknown"
     if kernel:
@@ -82,10 +88,10 @@ def row(chain):
 def read(d, trial):
     with open(os.path.join(d, trial + ".perf")) as f:
         rows, left = collections.Counter(), collections.Counter()
-        for chain in samples(f.read()):
-            r = row(chain)
+        for thread, chain in samples(f.read()):
+            r = row(thread, chain)
             rows[r] += 1
-            if r.startswith("other"):
+            if r in ("other kernel", "other user code"):
                 left[f"{chain[0][1]} ({r})"] += 1
     with open(os.path.join(d, trial + ".json")) as f:
         run = json.load(f)
@@ -106,6 +112,9 @@ def table(head, lines):
 
 
 def main(a):
+    to = None
+    if a[:1] == ["--json"]:
+        to, a = a[1:2], a[2:]
     if len(a) < 2:
         sys.exit(__doc__)
     try:
@@ -113,6 +122,9 @@ def main(a):
     except (OSError, ValueError) as e:
         sys.exit(f"error: {e}")
     busy = {t: sum(g[0].values()) - g[0]["idle"] for t, g in got.items()}
+    if to:
+        with open(to[0], "w") as f:
+            json.dump({t: {"rows": {r: g[0][r] for r in ROWS}, "busy": busy[t], "idle": g[0]["idle"], "valid": g[2]["valid"]} for t, g in got.items()}, f)
     part = lambda t, names: 100 * sum(got[t][0][n] for n in names) / busy[t]
     ns = {t: g[2]["server_cpu_ms"] * 1e6 / g[2]["echoes"] if g[2]["echoes"] else 0 for t, g in got.items()}
     print("Share of the busy samples of the server core, in percent\n")
