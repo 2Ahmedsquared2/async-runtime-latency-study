@@ -115,10 +115,12 @@ async fn prices(venue: &Venue, tls: TlsConnector, out: &mpsc::UnboundedSender<Re
         let tcp = TcpStream::connect(lookup(venue.host, 443).await?).await?;
         tcp.set_nodelay(true)?;
         let stream = tls.connect(ServerName::try_from(venue.host)?, tcp).await?;
-        Ok::<_, BoxError>(open(format!("wss://{}{}", venue.host, venue.path), stream).await?)
+        let mut ws = open(format!("wss://{}{}", venue.host, venue.path), stream).await?;
+        // A write waits for as long as the server does not read, so it is inside the time limit too.
+        ws.send(Message::text(venue.subscribe)).await?;
+        Ok::<_, BoxError>(ws)
     };
     let mut ws = timeout(Duration::from_secs(10), connect).await.ok_or("no connection after 10 s")??;
-    ws.send(Message::text(venue.subscribe)).await?;
     loop {
         // The library answers pings by itself while the stream is read.
         let message = timeout(Duration::from_secs(30), ws.next()).await.ok_or("nothing for 30 s")?.ok_or("closed by the server")??;

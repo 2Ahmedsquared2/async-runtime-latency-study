@@ -153,7 +153,7 @@ What to know about the threads:
 
 - **The pinned core.** A new thread may run where the thread that started it may run, so a pinned runtime would start its lookups on its own core. A `Resolver` keeps off the cores you name. Name the core of every pinned runtime, not only of this one. Made too late, on a thread that is pinned already, `new` gives an error, but only if you named the core. If a core has two hardware threads, the other one has a number of its own: name it too. A program that changes the CPU sets of your threads from outside can undo this.
 - **At most 32 lookups at a time.** One more gets an error of kind `ResourceBusy` at once. Nothing waits in a queue. If the system cannot start a thread, that lookup gets the system's error.
-- **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. So one name whose lookup hangs, tried again and again, can take all 32 places, and then no other name is looked up. A wait between tries helps only if it is long enough: if the system gives up after 30 s, one try per second holds 30 places. So the time limit of a try and the wait after it (`rt2::Backoff` makes one) must together be well over a second, and more if several names may hang. Or give a name that may hang a `Resolver` of its own: each has its own 32 places. The thread holds neither your task nor the runtime, and the process ends without waiting for it.
+- **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. So one name whose lookup hangs, tried again and again, can take all 32 places, and then no other name is looked up. A wait between tries helps only if it is long enough. The time limit of a try plus the wait after it must be well over (the time after which the system gives up) × (the names that may hang) / 32. For one name and a system that gives up after 30 s, that is well over a second. With `rt2::Backoff` count half of its maximum, because the other half of each wait is random; its first waits are shorter still. Or give a name that may hang a `Resolver` of its own. That is safe however long the system tries, because each has its own 32 places. The thread holds neither your task nor the runtime, and the process ends without waiting for it.
 
 ## Time limits, the first of two, and both
 
@@ -324,6 +324,11 @@ use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// For each step until the feed runs. No library here has a time limit of its own.
+const STEP: Duration = Duration::from_secs(10);
+/// A feed that says nothing for so long is lost.
+const SILENCE: Duration = Duration::from_secs(30);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = "stream.example.com";
     let resolver = Resolver::new(&[])?; // no core is pinned here
@@ -333,14 +338,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
     rt.block_on(async {
-        let tcp = resolver.connect(host, 443, Duration::from_secs(5), Duration::from_secs(20)).await?;
+        let tcp = resolver.connect(host, 443, STEP / 2, STEP).await?;
         tcp.set_nodelay(true)?;
-        let stream = tls.connect(ServerName::try_from(host)?, tcp).await?;
+        let stream = rt2::timeout(STEP, tls.connect(ServerName::try_from(host)?, tcp)).await??;
         // The library's own limits are far too wide for a price feed: see below.
         let limits = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20)).max_write_buffer_size(1 << 20);
-        let (mut ws, _response) = async_tungstenite::client_async_with_config(format!("wss://{host}/feed"), stream, Some(limits)).await?;
-        ws.send(Message::text(r#"{"op":"subscribe","channel":"ticker"}"#)).await?;
-        while let Some(message) = ws.next().await {
+        let open = async_tungstenite::client_async_with_config(format!("wss://{host}/feed"), stream, Some(limits));
+        let (mut ws, _response) = rt2::timeout(STEP, open).await??;
+        rt2::timeout(STEP, ws.send(Message::text(r#"{"op":"subscribe","channel":"ticker"}"#))).await??;
+        while let Some(message) = rt2::timeout(SILENCE, ws.next()).await? {
             if let Message::Text(text) = message? {
                 println!("{text}");
             }
@@ -364,20 +370,27 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use std::time::Duration;
 
+/// For the connection, and once more for the request with its whole answer. `hyper` has no time limit of its own.
+const WHOLE: Duration = Duration::from_secs(10);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = "api.example.com";
     let resolver = Resolver::new(&[])?; // no core is pinned here
     let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
     rt.block_on(async {
-        let stream = resolver.connect(host, 80, Duration::from_secs(5), Duration::from_secs(20)).await?;
+        let stream = resolver.connect(host, 80, WHOLE / 2, WHOLE).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(stream)).await?;
+        // The same limit here, so that this task cannot outlive its request for long.
         drop(rt2::spawn(async move {
-            let _ = connection.await;
+            let _ = rt2::timeout(WHOLE, connection).await;
         }));
         let request = hyper::Request::get("/price").header(hyper::header::HOST, host).body(Empty::<Bytes>::new())?;
-        let response = sender.send_request(request).await?;
-        // At most one mebibyte of body, whatever the server sends.
-        let body = Limited::new(response.into_body(), 1 << 20).collect().await.map_err(|e| e.to_string())?.to_bytes();
+        let answer = async {
+            let response = sender.send_request(request).await?;
+            // At most one mebibyte of body, whatever the server sends.
+            Limited::new(response.into_body(), 1 << 20).collect().await
+        };
+        let body = rt2::timeout(WHOLE, answer).await?.map_err(|e| e.to_string())?.to_bytes();
         println!("{}", String::from_utf8_lossy(&body));
         Ok(())
     })
@@ -386,7 +399,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For HTTPS, put the `futures-rustls` stream of the section above inside `HyperIo::new`. `hyper` uses the tokio crate for its channels and nothing of tokio's reactor, so no tokio runtime is started. The adapter needs `hyper` 1.5 or later.
 
-Bound the body, as the block does with `Limited`: `collect` alone takes whatever the server sends.
+Bound the body and the time, as the block does with `Limited` and `rt2::timeout`: `collect` alone takes whatever the server sends, for as long as it sends.
+
+## What a server can make the libraries hold
+
+A server that is broken or hostile can send without end. These are the libraries' own limits, read in `hyper` 1.13, `tungstenite` 0.30 and `rustls` 0.23; another version may have others. `tests/rt2_lib_limits.rs` tests the ones that are built in. Where the table says "Set" or "Use", `tests/rt2_soak_local.rs` tests a limit of 1 MiB that the program sets, not the default.
+
+| What grows | Limit |
+|---|---|
+| Head of an HTTP answer | Built into `hyper`: 100 headers, and about 400 KB. `http1::Builder` has `max_headers` and `max_buf_size`. |
+| Body of an HTTP answer | **None.** Use `http_body_util::Limited`. |
+| Extensions and trailers of a chunked body | Built into `hyper`: 16 KiB each, and 100 trailers. |
+| Head of the answer to a WebSocket handshake | Built into `tungstenite`: 124 headers, 64 KiB, and 512 reads. After 64 reads it also gives up if they brought less than 128 bytes each on average, so a server that sends its head in very small pieces is refused with `AttackAttempt`. None of this can be changed. |
+| WebSocket message and frame | 64 MiB and 16 MiB. Set `max_message_size` and `max_frame_size`. |
+| Answers to pings, while the server does not read | **None.** Set `max_write_buffer_size`. |
+| Handshake message of TLS | Built into `rustls`: 64 KiB. |
+| Time | **None, in any of them.** Put the connection, the handshakes, each read and each write into an `rt2::timeout`, as the two programs above do. A write waits too, when the server does not read and the buffers between the two are full. |
+
+A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also one `timerfd_settime` call each time the runtime goes to sleep, because the deadline is a new one.
+
+Some answers that a strict client would refuse are accepted. The same tests hold what happens then:
+
+- **A WebSocket extension that you did not ask for.** The connection opens. The first frame that uses the extension has a reserved bit set, and that is an error.
+- **A close code that may not be sent, such as 1006.** You get a `Close` message with code 1002 in its place, not an error.
+- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks.
+- **`Transfer-Encoding: gzip, chunked`.** The body you get is still packed. Look at the header if your server may do this.
+- **A body with no length, which ends with the connection.** Over plain TCP a cut looks like its end. Over TLS a cut is an error.
+
+After an error in a frame `tungstenite` sends no close frame, so the server is not told why the connection ends.
 
 ## What does not run on it
 
