@@ -4,14 +4,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
-  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us MEASURE_S_order_burst_64 TPUT_STAGE RT2_STAGE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
-export AWS_ENV_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
+  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us MEASURE_S_order_burst_64 TPUT_STAGE RT2_STAGE RUST_VERSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
 Q=$(mktemp -d "${TMPDIR:-/tmp}/order-launch.XXXXXX"); trap 'rm -rf "${Q:?}"' EXIT
 mkdir -p "$Q/bin"; bad=0; export Q; REAL_GIT=$(command -v git); export REAL_GIT
 t() { local name=$1; shift; if "$@"; then echo "ok   $name"; else echo "FAIL $name"; bad=1; fi; }
 cat > "$Q/bin/aws" <<'A'
 #!/usr/bin/env bash
 echo "$@" >> "$Q/aws.log"
+# What a real aws in its place would have had: only an address that answers nothing, and no login.
+[ "${AWS_ENDPOINT_URL:-}" = http://127.0.0.1:1 ] && [ "${AWS_CONFIG_FILE:-}" = /dev/null ] && [ "${AWS_SHARED_CREDENTIALS_FILE:-}" = /dev/null ] &&
+  [ -z "${AWS_PROFILE:-}${AWS_DEFAULT_PROFILE:-}${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}${AWS_IGNORE_CONFIGURED_ENDPOINT_URLS:-}" ] || echo open >> "$Q/login"
 case "$1 $2" in
   "ssm get-parameter") echo ami-0 ;;
   "ec2 run-instances") n=$(ls "$Q" | grep -c '^ud-' || true); for a; do case "$a" in file://*) cp "${a#file://}" "$Q/ud-$n" ;; esac; done; echo "i-$n" ;;
@@ -41,6 +43,9 @@ t "both hosts for the whole limit cost under 18 dollars" awk 'BEGIN { exit !(680
 for v in RUNS=10 HOSTS=3 BUDGET_USD=19 PHASES=2 MEASURE_S=5 WARMUP_S=2 SEED=2 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8; do
   run plan "$v"; t "plan: $v is refused" refused "takes no other numbers"
 done
+# 540 minutes pass the check of the time and leave 100 s for the build; the toolchain is the one that the page and the tests know
+for v in MAX_RUN_MIN=540 MAX_RUN_MIN=679 MAX_RUN_MIN=681 RUST_VERSION=1.89.0; do run plan "$v"; t "plan: $v is refused" refused "${v%%=*} is fixed"; done
+for v in MAX_RUN_MIN=680 RUST_VERSION=1.88.0; do run plan "$v"; t "plan: $v, the number itself, is taken" [ "$rc" = 0 ]; done
 run plan MEASURE_S_order_burst_64=5; t "plan: another length for one workload is refused" refused "is fixed"
 
 L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
@@ -49,6 +54,7 @@ t "launch: a trials file that is not the one of the commit is refused" refused "
 run launch "${L[@]}"
 t "launch: two hosts that end when they shut down, each with its own seed" eval '[ $rc = 0 ] && [ "$(grep -c "run-instances .*--instance-type c7i.4xlarge .*shutdown-behavior terminate" "$Q/aws.log")" = 2 ] &&
   sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=680 .*ROUND=order PHASES=1.*SEED=.1." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.2."'
+t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
 t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
 # ---- the host ----

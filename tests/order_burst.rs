@@ -3,6 +3,8 @@
 //! - every runtime, with and without its own tool, sends every order once and reads every feed byte;
 //! - `plain`, which looks at the marked feed first, is not held up by the other feeds;
 //! - `plain-held`, the same loop with the order kept until no feed has anything left, comes out slower, and only in a flood;
+//! - in a flood, other feeds have unread messages when the marked message is taken, and the record says how many;
+//! - no thread of the program runs on a core of the exchange;
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a CPU with.
 use std::process::{Command, Output};
 
@@ -70,6 +72,73 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
             assert!(from_sent > 0 && j["p50"].as_u64().unwrap() >= from_sent, "{name} {wl}: a message is never sent before its time");
         }
     }
+}
+
+/// How many other feeds had unread messages when a marked message was taken. Without such a queue nothing can hold an order back, and a
+/// flood in which no delay shows would say nothing.
+#[test]
+fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
+    let mut one_thread = 0;
+    for (name, rt, knobs) in trials() {
+        for (wl, feeds, measure_s) in [("order-alone", 8, "0.4"), ("order-burst-8", 8, "0.4"), ("order-burst-32", 32, "0.8"), ("order-burst-64", 64, "1.6")] {
+            let Some(j) = good(&rt, wl, measure_s, &knobs) else { continue };
+            let orders: Vec<u64> = serde_json::from_value(j["order_waiting_feeds"].clone()).unwrap_or_else(|e| panic!("{name} {wl}: no record of the queue: {e}"));
+            assert_eq!((orders.len(), orders.iter().sum::<u64>()), (feeds, j["count"].as_u64().unwrap()), "{name} {wl}: one entry per order");
+            let half = j["order_waiting_feeds_p50"].as_u64().unwrap();
+            eprintln!("QUEUE {name} {wl}: half of the marks found {half} or more of {} other feeds waiting, {} found none", feeds - 1, orders[0]);
+            if wl == "order-alone" {
+                assert_eq!(orders[0], j["count"], "{name}: the other feeds are silent");
+            } else if !knobs.contains("multi_thread") {
+                // The limit of the decision. With several threads the other feeds can be read at the same time.
+                assert!(half * 4 >= feeds as u64 - 1, "{name} {wl}: {orders:?}");
+                one_thread += 1;
+            }
+        }
+    }
+    assert!(one_thread >= 3 * 5, "{one_thread} floods were looked at");
+}
+
+/// Both delays can be read again after the run at any percentile.
+#[test]
+fn the_record_keeps_both_histograms() {
+    let j = good("plain", "order-alone", "0.4", "{}").unwrap();
+    for k in ["hist_base64_v2", "order_from_sent_hist_base64_v2"] {
+        assert!(j[k].as_str().is_some_and(|h| h.starts_with("HISTE")), "{k}: {}", j[k]);
+    }
+}
+
+/// The CPUs next to the exchange's, on the same cores, are nobody's: `tokio-base` would otherwise be the only one to run there.
+#[test]
+fn no_thread_of_the_program_shares_a_core_with_the_exchange() {
+    let core = |cpu: usize| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).unwrap();
+    let n = std::thread::available_parallelism().unwrap().get();
+    // The first CPU of the first two cores. On a host with two cores that leaves nothing for the program, which is refused.
+    let first: Vec<usize> = (0..n).filter(|&c| (0..c).all(|d| core(c) != core(d))).collect();
+    if first.len() < 2 {
+        return eprintln!("NOT RUN here: {} core", first.len());
+    }
+    let (cpus, err) = placed(&format!("{},{}", first[0], first[1]));
+    if first.len() == 2 {
+        assert!(cpus.is_none() && err.contains("ARL_ORDER_CPUS"), "{cpus:?} {err}");
+        return;
+    }
+    let cpus = cpus.unwrap_or_else(|| panic!("{err}"));
+    assert!(!cpus.is_empty() && cpus.iter().all(|&c| first[..2].iter().all(|&x| core(c) != core(x))), "exchange on {:?}, program on {cpus:?}", &first[..2]);
+}
+
+/// The CPUs that the program may use, as the record has them.
+fn placed(exchange: &str) -> (Option<Vec<usize>>, String) {
+    let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
+    let out = std::env::temp_dir().join(format!("order-cpus-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let o = Command::new(env!("CARGO_BIN_EXE_order_burst"))
+        .args(["tokio", "order-calm", "0.1", "0.1", out.to_str().unwrap()])
+        .envs([("ARL_KNOBS", r#"{"multi_thread":true}"#), ("ARL_ORDER_CPUS", exchange)])
+        .output()
+        .unwrap();
+    let j = std::fs::read_to_string(&out).ok().map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap());
+    let _ = std::fs::remove_file(&out);
+    (j.map(|j| serde_json::from_value(j["order_program_cpus"].clone()).expect("the record names the CPUs")), String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
 /// From the hand-over, as in the decision: on a busy host the exchange itself is late, for both programs alike.
