@@ -749,9 +749,11 @@ const FLOOR_BUF: usize = 32 * 1024;
 
 /// `null-et` and `null-batch`: the least an echo server on epoll can do, to compare the runtimes with.
 ///
-/// What makes `null` above slower than a runtime is left out: it takes one message an event, so every message costs a turn
-/// of the epoll loop, and level-triggered epoll looks at each socket once more after that. Here an event is answered in full.
-/// A read that is not full says that the socket is empty and no failing read follows. nginx (`ngx_unix_recv`) and tokio
+/// `null` above reached 0.83 and 0.81 of tokio's highest rate in the same run, one figure a host, and nobody knows why. It
+/// takes one message an event, with level-triggered epoll and a map of connections. None of these is shown to be the cause: one
+/// repetition on a shared CI machine did not show the gap at all. So `null` stays in the trials file beside these two.
+///
+/// Here an event is answered in full. A read that is not full says that the socket is empty and no failing read follows. nginx (`ngx_unix_recv`) and tokio
 /// (`PollEvented::poll_read`) rely on the same rule, and like them this reads on after a hang-up, which has no later event.
 #[cfg(feature = "floor")]
 fn start_floor(spec: &ServerSpec, batch: bool) -> Result<ServerHandle, StartError> {
