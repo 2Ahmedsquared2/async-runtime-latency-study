@@ -678,6 +678,7 @@ impl<T> Drop for JoinHandle<T> {
         enum Action {
             DropOutput,
             DropWaker(Option<Waker>),
+            DropLater(u8),
             Elsewhere,
         }
         let action = crate::rt2::with_local_if_present(|local| {
@@ -700,16 +701,15 @@ impl<T> Drop for JoinHandle<T> {
             // panic would end the process. Then `poll_slot` drops it.
             if slot.state == ST_OUTPUT || (slot.failed && !std::thread::panicking()) {
                 Some(Action::DropOutput)
+            } else if slot.failed {
+                slot.detached = true;
+                Some(Action::DropLater(local.runtime_id))
             } else if slot.state == ST_FUTURE || (slot.state == ST_EMPTY && slot.vtable.is_some()) {
                 // The second case: the future has returned Ready and is being dropped inside its poll (`poll_f`), and
                 // its output is not in the slot yet. Without the mark nobody would drop that output, and the waker of
                 // this handle would be woken although the handle is gone.
                 slot.detached = true;
-                let waker = slot.join_waker.take();
-                if slot.failed {
-                    local.queue.push(&mut local.slab, self.index);
-                }
-                Some(Action::DropWaker(waker))
+                Some(Action::DropWaker(slot.join_waker.take()))
             } else {
                 None
             }
@@ -719,6 +719,7 @@ impl<T> Drop for JoinHandle<T> {
         match action {
             Some(Action::DropOutput) => drop_slot(self.index),
             Some(Action::DropWaker(w)) => drop(w),
+            Some(Action::DropLater(runtime_id)) => crate::rt2::schedule_wake(runtime_id, self.generation, self.index),
             Some(Action::Elsewhere) => leave_handle(self.runtime_uid, self.index, self.generation),
             None => {}
         }
