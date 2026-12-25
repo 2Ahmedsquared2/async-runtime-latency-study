@@ -1,0 +1,1 @@
+{"kind": "tput-fixed", "runtime": "rt2", "trial": "idle", "offered": 1000, "achieved": 1000.0, "echoes": 1000, "lost": 0, "p99": 25000, "lag_p99": 900, "valid": true, "server_cpu_ms": 20, "wall_ms": 5000, "calls": {"reads": 800, "reads_empty": 100, "bytes_read": 64000, "writes": 1000, "bytes_written": 64000, "epolls": 650, "asked": 0, "waiting": [700]}}
