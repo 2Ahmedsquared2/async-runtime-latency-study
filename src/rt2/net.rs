@@ -478,7 +478,8 @@ impl Drop for Reg {
             wakers
         };
         self.io.waiting.set(self.io.waiting.get() - wakers.iter().flatten().count());
-        // Closing the descriptor, which the owner of this `Reg` does next, takes it out of epoll.
+        // The owner of this `Reg` closes the descriptor next, which takes it out of epoll unless there is a duplicate.
+        // With one, events still come and may end a park, but `on_ready` drops them: the generation is an old one.
         drop(wakers);
     }
 }
@@ -596,6 +597,21 @@ impl Drop for Accept<'_> {
     }
 }
 
+/// The answer to an `accept` that may not wait. It counts like a call into the kernel: a task that tries again at once
+/// has to leave its poll at some point, or the one that waits never gets its turn.
+#[cold]
+fn refuse<T>(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+    // First, because only the runtime of this socket gives a new share.
+    if !io.is_current() {
+        return Poll::Ready(Err(outside()));
+    }
+    if !io.may_go_on(cx) {
+        return Poll::Pending;
+    }
+    io.count();
+    Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener with another waker")))
+}
+
 /// Async TCP listener. One task at a time may wait in [`TcpListener::accept`].
 pub struct TcpListener {
     // Before `inner`, so that the socket leaves the runtime before its descriptor is closed.
@@ -622,11 +638,12 @@ impl TcpListener {
 
     /// While one task waits here, a call from another task is an error of the kind `ResourceBusy`: only one of them
     /// could be woken. Calls that one task polls with one waker, as `join` and `select` do, may wait together.
+    /// A call keeps its place until it is done or dropped, also if nobody polls it any more.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let mut call = Accept { on: &self.accepting, counted: false };
         let (s, a) = poll_fn(|cx| {
             if !call.may_wait(cx.waker()) {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another task waits in accept on this listener")));
+                return refuse(&self.reg.io, cx);
             }
             self.reg.poll(cx, false, || self.inner.accept())
         })
