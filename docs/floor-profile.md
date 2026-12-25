@@ -54,7 +54,7 @@ and give the report that folder. The profiles of that host are gone then. Before
 |---|---|
 | kernel send, kernel receive, epoll | the kernel's work inside those calls |
 | softirq | software interrupts, wherever they hit |
-| call entry | the way into the kernel and back, with libc's function around it |
+| call entry | the way into the kernel and back, with libc's `send`, `recv` and `epoll_wait` but not its other functions around a call |
 | idle loop and wake-up | what the kernel's idle loop does besides the halt, mostly the switch to the thread that was woken |
 | other kernel | the rest of the kernel |
 | runtime | `rt2`, tokio or mio, with what std does for them |
@@ -63,7 +63,9 @@ and give the report that folder. The profiles of that host are gone then. Before
 | other processes | another program that ran on this core |
 | unknown | the server's samples that `perf` could not name |
 
-"Outside the kernel" is runtime, program and other user code. libc's functions around the calls are user code as well, but they are in `call entry` and so not in this sum. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding. Samples in the halt itself are idle and in no row.
+"Outside the kernel" is runtime, program and other user code. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding. Samples in the halt itself are idle and in no row.
+
+libc's functions around the calls are user code as well, and they are split. `send`, `recv` and `epoll_wait` are in `call entry` and so not in this sum. `readv`, and the two functions that switch thread cancellation on and off around a call, are in `other user code` and so in it, under the names that `perf` gave them in the first paid run (`__GI___readv` and so on). There they were 43 to 64% of the sum for `rt2-park` at the 90% rates. With all of user mode counted, its share was 3.3 to 3.9% and not 2.6 to 3.1%. Mind this when servers are compared: `rt2` reads with `readv`, which counts as outside, and tokio with `recv`, which does not.
 
 ### Two clocks
 
@@ -75,7 +77,7 @@ Between 49 and 68% of the gap was a mistake of the table: it counted all work in
 - the share outside the kernel has a **lower** figure, over the longer busy time, and an **upper** one, over the shorter;
 - `with unknown` is the upper figure with all of `unknown` added, and `gap` is the difference of the clocks in percent of `/proc/stat`.
 
-On the two hosts of the first paid run the gap had the other sign: the samples showed more busy time than `/proc/stat`, by up to 2.2 s of 20 s at 137,073 a second. That excess is the time of the samples in `cpuidle_enter_state`, to within 10 ms at the 90% rates and 101 ms at 137,073. This function is around the halt and counts as `idle loop and wake-up`, so as busy. It fits a halt whose time shows where interrupts go on again, which is suspected and not proven. If it is so, the core slept in that time, `/proc/stat` is the better clock there, and the upper figure is nearer than the lower one.
+On the two hosts of the first paid run the gap had the other sign: the samples showed more busy time than `/proc/stat`, by up to 2.2 s of 20 s at 137,073 a second. That excess is the time of the samples in `cpuidle_enter_state`, to within 10 ms at the 90% rates and 101 ms at 137,073. This function is around the halt and counts as `idle loop and wake-up`, so as busy. It fits a halt whose time shows where interrupts go on again, which is suspected and not proven. If it is so, the core slept in that time, `/proc/stat` is the better clock there, and the upper figure is nearer than the lower one. The row `idle loop and wake-up` at 137,073 is then too large as well, and the shares of all other rows are too small. For `rt2-park` on host 0, first repetition, `cpuidle_enter_state` has 2,975 of the 38,590 busy samples: 7.7 points of a row of 18.4%.
 
 A recording with fewer than 98% of the samples that its time should give is refused.
 
@@ -111,6 +113,6 @@ The limits are as they were. The last point was settled in [a comment on #197](h
 - **Speed, from the counting build.** It adds work to every call. Its rates are never quoted.
 - **The same queue for every server.** `null` and the runtimes without read-ahead take one message a read, so three waiting messages show as a 3, a 2 and a 1. A server that takes them all shows one 3. Compare such a server only with one that reads the same way.
 - **The runtime apart from the program, with every `perf`.** That needs a `perf` that names inlined functions. With one that does not, the two are in one function, and all of it counts for whichever of them that function is named after. In the first paid run that was `runtime` for `rt2-park`, with 0 samples in `program`, the echo task's own code included. The split says nothing then. The share outside the kernel stays the same.
-- **A median that is only a lower bound.** The first table prints how many of a trial's runs are lower bounds. If one of them is at or below the median, the median can be too low as well: read it, and a ratio with it on top, as "at least".
+- **A median that is only a lower bound.** The first table prints how many of a trial's runs are lower bounds. With 20 runs the median is the mean of the 10th and the 11th. If a lower bound is at or below the higher of these two, the median can be too low as well: read it, and a ratio with it on top, as "at least". The table does not say where the lower bounds stand; the host's `host-<i>.jsonl` does.
 - **Causes below the call.** A large `kernel send` does not say which part of the TCP stack is slow.
 - **The burst.** Its groups come every 10 ms and the CPU counter moves in steps of 10 ms, so no CPU figure is taken there.
