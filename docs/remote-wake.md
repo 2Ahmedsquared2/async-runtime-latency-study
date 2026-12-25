@@ -80,9 +80,7 @@ A review then found three places where the rules said more than the runs would s
 
 Hosts that measured for different times also give no result now.
 
-A second review found that a crash or a hang of the candidate could still pass. This rule was changed before any run was scored as well:
-
-- A lost run of `rt2` in the candidate prevents KEPT in every cell, whatever ended it. Before, only a fault that the program itself had found did so elsewhere than in the deciding layouts. A crash leaves no record, and a waker that outlives its runtime is most likely to go wrong in just that way.
+A second review found that a crash or a hang of the candidate could still pass. This rule was changed before any run was scored as well. A lost run of `rt2` in the candidate prevents KEPT in every cell, whatever ended it. Before, only a fault that the program itself had found did so elsewhere than in the deciding layouts. A crash leaves no record, and a waker that outlives its runtime is most likely to go wrong in just that way.
 
 - **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. That is 160 x 20 x 3.5 s, at least 3 h 7 min on each host, and the start of each run comes on top. Two builds of `rt2` take turns on the same host.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
