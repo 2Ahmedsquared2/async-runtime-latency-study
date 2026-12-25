@@ -112,12 +112,12 @@ A
 mkdir -p "$Q/state"
 printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=18\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
 status() { run status RUN_ID=art2-rorder-1-1 H0="$1" H1="$2"; ended=$(grep -c terminate-instances "$Q/aws.log" || true); }
-for x in "sd g" "sd s" "g sd" "sd d" "sd sd"; do
-  want=4; [ "$x" != "sd s" ] || want=0   # the second one still sends its results
+for x in "sd g" "g sd" "sd d" "sd sd"; do
   # shellcheck disable=SC2086
-  status $x; t "status: $x gives $want" eval '[ $rc = $want ] && { [ $want = 0 ] && [ "$ended" = 0 ] || [ $want = 4 ] && [ "$ended" -gt 0 ]; }'
+  status $x; t "status: $x ends the run" eval '[ $rc = 4 ] && [ "$ended" -gt 0 ]'
 done
-for x in "- -" "g g" "sd -" "s g" "gd g" "d g"; do
+# in "s g" and "sd s" a host that stopped still sends its results
+for x in "- -" "g g" "sd -" "s g" "sd s" "gd g" "d g"; do
   # shellcheck disable=SC2086
   status $x; t "status: $x leaves the run up" eval '[ $rc = 0 ] && [ "$ended" = 0 ]'
 done
