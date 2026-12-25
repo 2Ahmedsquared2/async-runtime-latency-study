@@ -24,13 +24,13 @@ case ${0##*/} in
 esac
 S
 # remote_wake: logs its arguments and writes a record as the real one does. BAD is a list of <runtime>:<exit code>:<first round it is bad in>, where the
-# tries after the build are round 0. Exit 1 leaves a record with the reason in it.
+# tries after the build are round 0 and rt2 that parks is rt2-park. Exit 1 leaves a record with the reason in it.
 cat > "$q/fakebin" <<'B'
 #!/bin/bash
 knobs=${ARL_KNOBS:-} park=; [ -z "$knobs" ] || park=-park
 echo "$1$park $2 $3 $4 $ARL_WAKE_CPUS $ONLY $LIMIT" >> "$Q/runs"
 r=0; [[ ! $5 =~ /rep([0-9]+)\.json$ ]] || r=${BASH_REMATCH[1]}
-rc=0; for b in ${BAD:-}; do IFS=: read -r name code first <<< "$b"; if [ "$name" = "$1" ] && [ "$r" -ge "$first" ]; then rc=$code; fi; done
+rc=0; for b in ${BAD:-}; do IFS=: read -r name code first <<< "$b"; if [ "$name" = "$1$park" ] &&[ "$r" -ge "$first" ]; then rc=$code; fi; done
 [ "$rc" -le 1 ] || exit "$rc"
 failed=null; [ "$rc" = 0 ] || failed='"told to"'
 case $1 in floor) ns=100 ;; rt2) ns=280 ;; *) ns=9000 ;; esac
