@@ -173,7 +173,6 @@ fn awake_on_every_turn_does_not_sleep() {
     ] {
         let (s, n) = sleeps(&record(rt, "timer1ms", &asleep));
         assert!(s >= n / 2, "{rt}: without the setting it sleeps for each timer: {s} of {n}");
-        let mut slept = Vec::new();
         // `wake`: the notifier can hold the event's lock when this thread wants it, as in `current_thread_kept_awake_does_not_sleep`.
         for (wl, one_in) in [("spawn", 10), ("wake", 2), ("timer1ms", 10), ("timer100us", 10), ("echo64", 10), ("echo4k", 10)] {
             let (t, v) = watch(rt, wl, &[("ARL_SMOL_PIN_CORE", &core.to_string()), ("ARL_KNOBS", &awake)]);
@@ -181,9 +180,9 @@ fn awake_on_every_turn_does_not_sleep() {
             assert_eq!(v["knobs"]["awake"], way, "{v}");
             let (s, n) = sleeps(&v);
             println!("{rt}/{wl} {way}: slept {s} times in {n} samples, p50 {} ns, p99 {} ns", v["p50"], v["p99"]);
-            if n <= 100 || s >= n / one_in { slept.push(format!("{wl}: {s} times in {n} samples")); }
+            // Asked after each workload: a loop that sleeps can miss the wake of a spawned task, and then echo64 never ends.
+            assert!(n > 100 && s < n / one_in, "{rt}/{wl} {way}: slept {s} times in {n} samples");
         }
-        assert!(slept.is_empty(), "{rt} {way} slept: {slept:?}");
     }
 }
 
