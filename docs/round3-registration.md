@@ -1288,6 +1288,43 @@ The author has not reviewed this amendment yet.
    Any text about the new version gives them as counted and says that they were not timed.
 8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
 
+## Amendment A26: two throughput options of rt2, beside the same two of every runtime (2026-12-25 19:32Z, written before any run of it)
+The author has not reviewed this amendment yet. No run of this round has happened.
+
+**Why.** With TCP_NODELAY on in every trial, `rt2` measured 1.04 to 1.28 times the highest rate of the tuned runtimes on `echo64r` (A22, which did not count all of these as leads). `smol-final`, which turns it off, reached about 2.5 times `smol-base` (T1, A20). This round asks what `rt2` reaches with the same setting, and with joined writes. Both are options; neither becomes a default of `rt2`.
+
+**What was known before this page**, so the round is exploratory and changes no earlier verdict: T1, A20, A22, A23, the throughput stage of A24, and the floor run (`floor-profile.md`). In A20 TCP_NODELAY off gave smol, tokio and glommio 2.0 to 2.5 times their rate on `echo64r`,
+and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `tokio-buffered` reached about 3 times `rt2-base`, and 6 of its 20 searches on one host were ended by the load generator. Nothing was known about `rt2` with either option.
+
+1. **Trials**, 16, stage `options`, one binary with the features `mini-knob,rt2,floor`:
+
+| runtime | TCP_NODELAY off | joined writes | settings of both |
+|---|---|---|---|
+| rt2 | `rt2-nagle`, `rt2-nagle-noahead` | `rt2-buffered` | `pin_core` 3; `-noahead` also `read_ahead` false |
+| smol | `smol-final`, `smol-final-twin` | `smol-buffered` | `pin_core` 3 |
+| tokio | `tokio-nagle` | `tokio-joined` | `multi_thread`, `event_interval` 255 |
+| glommio | `glommio-nagle` | `glommio-buffered` | none |
+| monoio | `monoio-nagle` | `monoio-buffered` | `driver` legacy (epoll) |
+| compio | `compio-nagle` | `compio-buffered` | `event_interval` 256, `pin_core` 3 |
+
+   With `rt2-base` and `rt2-twin` (`pin_core` 3, TCP_NODELAY on) that is 16. Joined writes: the server answers all whole messages that one read found with one write, with TCP_NODELAY on. All six such servers have the same hand-written loop. `tokio-joined` stands in place of the floor run's `tokio-buffered`, which copies each message twice.
+   Each rival has the settings of its highest rate so far (T1, A20, A23).
+2. **What is left out.** The rivals' trials with neither option, for cost. A20 measured what TCP_NODELAY off gives and costs smol, tokio and glommio; **for monoio and compio its cost is not measured**, here or there. Both options together are not tried.
+3. **Runs.** `echo64r`, 2 x c7i.4xlarge, 20 runs a trial. Search, curve, ladder and generator as in T1, and `burst-common` as in A20.
+4. **Pairs**, 30: `rt2-nagle`, `rt2-nagle-noahead` and `rt2-buffered` over each of the ten rival trials. Holm over 30 on each host; a pair that is missing still counts.
+   **Ahead** is the rule of T1: 20 usable runs a side, Holm p under 0.05, and the low end above 1.05 and above the twin floor, on both hosts. The floor is the larger one of `rt2-twin` over `rt2-base` and `smol-final-twin` over `smol-final`.
+   `rt2` takes several messages in one read and the rivals' `-nagle` servers do not, so a lead of `rt2-nagle` over any trial counts only where `rt2-nagle-noahead` has it too. A rival's lead needs no such control.
+   **A lead over smol is printed and not claimed**, by point 5 of A22: smol's connections run on its own executor thread, without a LocalExecutor. "Competitive" is no lead and may be said.
+5. **Like against like:** `rt2-nagle` over each rival's trial with TCP_NODELAY off, and `rt2-buffered` over each rival's joined writes. Ahead, behind (the same bar the other way) or level.
+6. **Best against best.** `rt2` is ahead of a rival only when one named option of `rt2` is ahead of both options of that rival on both hosts. It is behind when one option of the rival is ahead of both options of `rt2` on both hosts. Otherwise level. No "better option" is picked from the data.
+   - **Competitive with smol:** the median ratio of `rt2-nagle` over `smol-final`, or of `rt2-buffered` over `smol-buffered`, is 0.95 or more on both hosts. Each is said for its option alone, with the interval beside it.
+   - **NO RESULT, never level:** a host, a trial or the floor is missing, a trial has under 20 usable runs, or a search was capped or ended by the generator. The floor run shows that the last can happen with joined writes.
+   - Level means that neither side cleared the bar. It does not mean equal.
+7. **What an option costs.** p50 and p99 of `rt2-nagle` and `rt2-buffered` beside `rt2-base` at `ladder1` to `ladder3` and at `burst-common`. `ladder4` is close to the peak and is left out, as in A24. An option **trades latency for rate** when a p99 is worse than that of `rt2-base` by more than the latency floor, at any of these points on either host.
+   That floor is how far `rt2-twin` and `rt2-base` are apart in the p99 at the same point on the same host, with the interval, built like the floor of the rate. A point with under 20 valid runs has no result. With requests lost the p99 is a lower bound: it can be worse, and never "no worse". The sentence stands beside every rate of that option.
+8. **What it cannot say.** Tick to order always has TCP_NODELAY on, so this round cannot say what the option costs an order. It says nothing about more than one core or other message sizes.
+9. **Money.** The estimate is $11.40 to $11.70, the limit $14. The scorer is `scripts/tput_verdict.py --options`.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 
