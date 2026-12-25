@@ -361,8 +361,11 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
-    if awake { return crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}); }
-    rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await })
+    match awake {
+        Some(crate::w2::Awake::Turn) => crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}),
+        Some(crate::w2::Awake::Op) => crate::awake::compio_op(&rt, compio_body(&wl, w, m, nd), || {}),
+        None => rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await }),
+    }
 }
 async fn with_spinner_compio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
     let spin = crate::w2::activate_spinner(us);

@@ -300,10 +300,11 @@ fn main() {
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&k).unwrap_or_else(|e| knob_exit(&e));
             let local = async_runtime_latency::w2::parse_local_executor(&k, wl).unwrap_or_else(|e| knob_exit(&e));
             let awake = async_runtime_latency::w2::parse_awake(&k, wl).unwrap_or_else(|e| knob_exit(&e));
-            if awake && !local { knob_exit("awake on smol needs local_executor=true: smol's own executor threads sleep"); }
+            if awake == Some(async_runtime_latency::w2::Awake::Op) { knob_exit("awake=op is a compio-knob setting"); }
+            if awake.is_some() && !local { knob_exit("awake on smol needs local_executor=true: smol's own executor threads sleep"); }
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             smol_env();
-            if awake {
+            if awake.is_some() {
                 let ex = smol::LocalExecutor::new();
                 async_runtime_latency::awake::smol(&ex, smol_local_body(&ex, wl, w, m), || {})
             } else if local {

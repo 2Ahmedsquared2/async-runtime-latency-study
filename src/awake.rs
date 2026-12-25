@@ -1,4 +1,5 @@
-//! `awake: "turn"`: smol and compio kept awake by the loop that drives them, so that every turn looks at events once.
+//! `awake`: smol and compio kept awake so that every turn looks at events once. With `"turn"` the loop that drives them never waits.
+//! With `"op"`, on compio only, its own loop runs and always has a finished operation to take.
 //! A task that is always ready (`spinner_us`) also keeps the thread awake, but both runtimes then run that task many times
 //! between two looks: smol 200 times, compio `event_interval` times. Only public functions of the two libraries are used.
 use std::future::Future;
@@ -35,4 +36,38 @@ pub fn compio<T: 'static>(rt: &compio::runtime::Runtime, body: impl Future<Outpu
         }
         futures_lite::future::block_on(body).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+/// `Runtime::block_on` as it is, beside a task that waits again and again for an operation that is done at once: whether an empty
+/// eventfd can be written to. The loop's wait for events then always ends at once. `turn` is called before each of these operations.
+pub fn compio_op<T>(rt: &compio::runtime::Runtime, body: impl Future<Output = T>, mut turn: impl FnMut() + 'static) -> T {
+    use compio::driver::{op::{Interest, PollOnce}, SharedFd};
+    rt.block_on(async move {
+        let fd = SharedFd::new(empty_eventfd());
+        let awake = compio::runtime::spawn(async move {
+            loop {
+                turn();
+                // Without the operation the thread would sleep, and be measured as if it did not.
+                if let Err(e) = compio::runtime::submit(PollOnce::new(fd.clone(), Interest::Writable)).await.0 { refuse("poll", e); }
+            }
+        });
+        let v = body.await;
+        drop(awake); // cancels the task
+        v
+    })
+}
+
+fn empty_eventfd() -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    // SAFETY: no pointers; the descriptor is new, and nothing else owns it.
+    unsafe {
+        let fd = libc::eventfd(0, libc::EFD_CLOEXEC);
+        if fd < 0 { refuse("eventfd", std::io::Error::last_os_error()); }
+        std::os::fd::OwnedFd::from_raw_fd(fd)
+    }
+}
+
+fn refuse(call: &str, e: std::io::Error) -> ! {
+    eprintln!("awake=op: {call}: {e}");
+    std::process::exit(2)
 }
