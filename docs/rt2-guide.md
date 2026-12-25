@@ -37,7 +37,7 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`; for a host name there is `rt2::Resolver::connect`. |
 | `tokio::net::lookup_host` | `rt2::Resolver::resolve` |
-| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |
+| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second task gets an error of the kind `ResourceBusy`. Two calls in one `rt2::join` or `select` are fine. In a `FuturesUnordered`, or after the two have moved to another task together, one of them gets the error. |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
 | `TcpStream::into_split` | `TcpStream::split()`, and `reunite` to get the stream back |
 | `tokio-rustls` | `futures-rustls` |
@@ -46,7 +46,7 @@ Three things need care when you come from tokio, and each has its own section be
 | The other `tokio::sync` channels, `event-listener` | As they are. They need a waker and nothing else, and `rt2` takes a wake from any thread. |
 | `spawn_blocking` | A thread of your own that sends its result through one of those channels. |
 
-`block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime.
+`block_on` returns when its own future is done. Tasks that are still running are left as they are, and they are dropped with the runtime. If the `Drop` of a task spawns another task there, whose `Drop` spawns the next, the runtime follows such a chain for 16 rounds. It leaks what is left then and says so on stderr.
 
 ## One thread, and nothing is `Send`
 
@@ -84,6 +84,14 @@ fn main() {
 ```
 
 `Config::pin_core` pins the thread to a core and refuses to run if it cannot.
+
+## Threads started from a pinned runtime
+
+On Linux a new thread takes over the set of cores of the thread that starts it. `pin_core` leaves one core in that set. So a thread that is started after the runtime was made, from inside a task or beside it, sits on the runtime's own core, and with `Idle::NeverPark` the two take turns there. Nothing reports it; the runtime is just late now and then. The same goes for threads that a library starts for you.
+
+- `rt2::Resolver` sees to this for its lookups, as said below.
+- Start your helper threads before `Runtime::with_config`. They keep the set that the program was started with.
+- A thread that has to start later moves itself first, for example with `core_affinity::set_for_current` on another core. Read the list of cores (`core_affinity::get_core_ids`) before you make the runtime: a pinned thread sees only its own.
 
 ## Sockets with the standard traits
 
@@ -154,6 +162,40 @@ What to know about the threads:
 - **The pinned core.** A new thread may run where the thread that started it may run, so a pinned runtime would start its lookups on its own core. A `Resolver` keeps off the cores you name. Name the core of every pinned runtime, not only of this one. Made too late, on a thread that is pinned already, `new` gives an error, but only if you named the core. If a core has two hardware threads, the other one has a number of its own: name it too. A program that changes the CPU sets of your threads from outside can undo this.
 - **At most 32 lookups at a time.** One more gets an error of kind `ResourceBusy` at once. Nothing waits in a queue. If the system cannot start a thread, that lookup gets the system's error.
 - **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. So one name whose lookup hangs, tried again and again, can take all 32 places, and then no other name is looked up. A wait between tries helps only if it is long enough. The time limit of a try plus the wait after it must be well over (the time after which the system gives up) × (the names that may hang) / 32. For one name and a system that gives up after 30 s, that is well over a second. With `rt2::Backoff` count half of its maximum, because the other half of each wait is random; its first waits are shorter still. Or give a name that may hang a `Resolver` of its own. That is safe however long the system tries, because each has its own 32 places. The thread holds neither your task nor the runtime, and the process ends without waiting for it.
+
+## Socket options
+
+`TcpStream` has `set_nodelay`. Every other option is set through the descriptor: a stream and a listener have `AsFd`, and the crate `socket2` (`socket2 = { version = "0.6", features = ["all"] }`) takes that. Tokio's streams work the same way.
+
+```rust
+use async_runtime_latency::rt2::{self, TcpListener, TcpStream};
+use socket2::{SockRef, TcpKeepalive};
+use std::time::Duration;
+
+fn main() -> std::io::Result<()> {
+    rt2::Runtime::new().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        SockRef::from(&listener).set_recv_buffer_size(1 << 16)?; // the streams it accepts inherit this
+
+        let stream = TcpStream::connect(listener.local_addr()?).await?;
+        let socket = SockRef::from(&stream);
+        // The first question after 10 s of silence, then one every 5 s.
+        socket.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(10)).with_interval(Duration::from_secs(5)))?;
+        socket.set_send_buffer_size(1 << 16)?;
+        assert!(socket.keepalive()?);
+        Ok(())
+    })
+}
+```
+
+Keepalive finds a peer that went away while nobody sends. Linux asks for the first time after two hours unless you set the time. It doubles the buffer size you ask for, up to a limit of the system (`net.core.rmem_max`, `net.core.wmem_max`). Set the options before a `split`.
+
+The descriptor is for options only:
+
+- Leave the socket non-blocking: a blocking one stops the whole core.
+- Leave `SO_LINGER` alone. With a time above zero, dropping the stream blocks the core until the peer has acknowledged everything or the time is up, on a non-blocking socket too.
+- Read through the stream. It may have read up to 32 KB ahead, so a `recv` on the descriptor gets later bytes first, without an error.
+- A duplicate of the descriptor (`try_clone_to_owned`) keeps the connection open after the stream is dropped, and its events can still wake a runtime that sleeps. Drop the duplicate too.
 
 ## Time limits, the first of two, and both
 
