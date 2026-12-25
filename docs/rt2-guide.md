@@ -6,8 +6,9 @@ Libraries reach the sockets through the standard `futures-io` traits (`AsyncRead
 
 ```toml
 [dependencies]
-# this repository; `rt2-hyper` turns on `rt2`, `rt2-io` and the hyper adapter
-async-runtime-latency = { git = "https://github.com/2Ahmedsquared2/async-runtime-latency-study", features = ["rt2-hyper"] }
+# this repository; `rt2-full` turns on all of `rt2`: the standard traits (`rt2-io`), the hyper adapter (`rt2-hyper`),
+# and the host lookup (`rt2-dns`)
+async-runtime-latency = { git = "https://github.com/2Ahmedsquared2/async-runtime-latency-study", features = ["rt2-full"] }
 futures-util = { version = "0.3", features = ["io"] }
 async-tungstenite = "0.35"                                               # default features: no runtime
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -34,7 +35,8 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::join!` | `rt2::join(a, b)`, a function for two futures, and `rt2::join_all` for a handful of the same type |
 | `tokio::signal::ctrl_c`, `CancellationToken` of `tokio-util` | `rt2::Shutdown`, for Ctrl-C and SIGTERM. It has no child tokens. After a first Ctrl-C tokio leaves a second one without effect unless you wait for it; here the second ends the process. |
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
-| `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`, not a host name. |
+| `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`; for a host name there is `rt2::Resolver::connect`. |
+| `tokio::net::lookup_host` | `rt2::Resolver::resolve` |
 | `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
 | `TcpStream::into_split` | `TcpStream::split()`, and `reunite` to get the stream back |
@@ -118,7 +120,40 @@ fn main() -> std::io::Result<()> {
 
 The two halves of a split can live in two tasks, one that reads and one that writes. Dropping the write half ends the write side; the socket closes when both halves are gone.
 
-`connect` takes an address. `rt2` does not look up host names, because the system's lookup blocks the thread. Do it before `block_on` with `std::net::ToSocketAddrs`, as the two sketches further down do, or on a thread of your own that sends the answer through a channel, as `examples/rt2_ws_prices.rs` does.
+`TcpStream::connect` takes an address. For a host name there is `rt2::Resolver`, the next section.
+
+## Host names
+
+The system's lookup blocks its thread, for many seconds if a name server is slow. `rt2::Resolver`, behind the feature `rt2-dns`, runs each lookup on a thread of its own, and the loop goes on. Make one for the whole program, and clone it into every task that connects.
+
+```rust
+use async_runtime_latency::rt2::{self, Config, Resolver};
+use std::time::Duration;
+
+fn main() -> std::io::Result<()> {
+    let config = Config::default(); // or with `pin_core: Some(3)`
+    // Before the runtime, because that pins this thread. The lookups keep off the cores in this list.
+    let resolver = Resolver::new(config.pin_core.as_slice())?;
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    rt2::Runtime::with_config(config).block_on(async {
+        // At most 2 s for each address of the name, and 10 s for everything.
+        let stream = resolver.connect("localhost", port, Duration::from_secs(2), Duration::from_secs(10)).await?;
+        assert_eq!(stream.peer_addr()?.port(), port);
+        Ok(())
+    })
+}
+```
+
+`connect` tries the addresses one after the other, in the order in which the system gives them, and goes on to the next one after a refusal or when the time for one has passed. `resolve` gives the addresses and connects to none. It has no time limit of its own: put it into an `rt2::timeout`. `Resolver::with` takes a function of yours in place of the system's lookup.
+
+Nothing is cached: every call is a lookup. The addresses are not checked either. Whoever answers for a name can send your program to any address, `127.0.0.1` and those of your own network included. If the name comes from outside, call `resolve`, look at the addresses, and connect to those you allow.
+
+What to know about the threads:
+
+- **The pinned core.** A new thread may run where the thread that started it may run, so a pinned runtime would start its lookups on its own core. A `Resolver` keeps off the cores you name. Name the core of every pinned runtime, not only of this one. Made too late, on a thread that is pinned already, `new` gives an error, but only if you named the core. If a core has two hardware threads, the other one has a number of its own: name it too. A program that changes the CPU sets of your threads from outside can undo this.
+- **At most 32 lookups at a time.** One more gets an error of kind `ResourceBusy` at once. Nothing waits in a queue. If the system cannot start a thread, that lookup gets the system's error.
+- **Nobody can stop a lookup.** When you give up on one, its thread stays until the system answers or gives up too, and it counts towards the 32 until then. So one name whose lookup hangs, tried again and again, can take all 32 places, and then no other name is looked up. A wait between tries helps only if it is long enough: if the system gives up after 30 s, one try per second holds 30 places. So the time limit of a try and the wait after it (`rt2::Backoff` makes one) must together be well over a second, and more if several names may hang. Or give a name that may hang a `Resolver` of its own: each has its own 32 places. The thread holds neither your task nor the runtime, and the process ends without waiting for it.
 
 ## Time limits, the first of two, and both
 
@@ -279,26 +314,26 @@ The share comes back only when the poll of the task ends. So do not run another 
 `futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams.
 
 ```rust,no_run
-use async_runtime_latency::rt2::{self, Config, Idle, TcpStream};
+use async_runtime_latency::rt2::{self, Config, Idle, Resolver};
 use async_tungstenite::tungstenite::protocol::WebSocketConfig;
 use async_tungstenite::tungstenite::Message;
 use futures_rustls::pki_types::ServerName;
 use futures_rustls::rustls::{ClientConfig, RootCertStore};
 use futures_rustls::TlsConnector;
 use futures_util::StreamExt;
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = "stream.example.com";
-    let addr = (host, 443).to_socket_addrs()?.next().ok_or("no address")?;
+    let resolver = Resolver::new(&[])?; // no core is pinned here
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()));
 
     let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
     rt.block_on(async {
-        let tcp = TcpStream::connect(addr).await?;
+        let tcp = resolver.connect(host, 443, Duration::from_secs(5), Duration::from_secs(20)).await?;
         tcp.set_nodelay(true)?;
         let stream = tls.connect(ServerName::try_from(host)?, tcp).await?;
         // The library's own limits are far too wide for a price feed: see below.
@@ -324,17 +359,17 @@ Set the limits, as the block does. They decide how much memory a server can make
 `hyper` has read and write traits of its own. `HyperIo` gives them to any stream with the standard ones, a TCP stream or a TLS stream on top of it. The connection is a future that does the reading and writing, so it needs a task. `examples/rt2_http_price.rs` is the complete program.
 
 ```rust,no_run
-use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, TcpStream};
+use async_runtime_latency::rt2::{self, hyper_io::HyperIo, Config, Idle, Resolver};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
-use std::net::ToSocketAddrs;
+use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = "api.example.com";
-    let addr = (host, 80).to_socket_addrs()?.next().ok_or("no address")?;
+    let resolver = Resolver::new(&[])?; // no core is pinned here
     let rt = rt2::Runtime::with_config(Config { idle: Idle::Park, ..Config::default() });
     rt.block_on(async {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = resolver.connect(host, 80, Duration::from_secs(5), Duration::from_secs(20)).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(stream)).await?;
         drop(rt2::spawn(async move {
             let _ = connection.await;
@@ -358,7 +393,7 @@ Bound the body, as the block does with `Limited`: `collect` alone takes whatever
 - `reqwest`, and every library that opens its own sockets through tokio or spawns with `tokio::spawn`. They need tokio's reactor on the thread. `connect_async` of `tokio-tungstenite` is one of them.
 - Libraries written against tokio's own read and write traits (`tokio::io::AsyncRead` and `AsyncWrite`), for example `tokio-rustls`, and `client_async` of `tokio-tungstenite`. The `rt2` stream has the `futures-io` traits and not tokio's, so these libraries do not take it. An adapter between the two families of traits would be needed; this repository has none and none was tested. Use the libraries of the table, which are the same protocols written against `futures-io`.
 - Libraries that demand a `Send` stream or a `Send` future for a multi-threaded executor.
-- A host-name lookup inside the runtime, as said above.
+- The system's host lookup on the thread of the runtime: it blocks. Use `rt2::Resolver`.
 - UDP, files and child processes: of the operating system `rt2` has TCP sockets, timers and the two stop signals of `Shutdown`. Blocking calls go on a thread of your own.
 
 HTTP/2 through `hyper` was not tried. It needs an executor type that is handed to `hyper`, and none was written or tested here.

@@ -3,6 +3,8 @@
 mod backoff;
 mod channel;
 mod combine;
+#[cfg(feature = "rt2-dns")]
+mod dns;
 #[cfg(feature = "rt2-hyper")]
 pub mod hyper_io;
 mod net;
@@ -28,6 +30,8 @@ use task::{drop_slot, poll_slot, waker_for, Slab, MAIN, NIL};
 pub use backoff::Backoff;
 pub use channel::{channel, Receiver, Sender, TrySendError};
 pub use combine::{join, join_all, select, timeout, timeout_at, Either, Elapsed, Join, Select, Timeout};
+#[cfg(feature = "rt2-dns")]
+pub use dns::Resolver;
 pub use net::{TcpListener, TcpStream};
 #[cfg(feature = "rt2-io")]
 pub use net::std_io::{ReadHalf, ReuniteError, WriteHalf};
