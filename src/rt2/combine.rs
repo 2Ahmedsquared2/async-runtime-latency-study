@@ -127,6 +127,8 @@ impl<A, B> Select<A, B> {
 /// asks `b` first.
 ///
 /// If `a` is ready each time, a loop of `select`s never looks at `b`. In a loop, put the one that is seldom ready first.
+/// A `select` that is made anew in each round has forgotten whose turn it was: `docs/rt2-guide.md`, "128 calls in one
+/// poll", shows what that can hide.
 pub fn select<A: Future, B: Future>(a: A, b: B) -> Select<A, B> {
     Select { a, b, turn: Turn::A }
 }

@@ -1,4 +1,6 @@
 //! Panics while a `Runtime` is dropped (`--features rt2`). Safe code only.
+//! Miri's leak check refuses the tests that leak a payload on purpose, so they are ignored there. To run them under Miri too:
+//! `-Zmiri-ignore-leaks` in MIRIFLAGS, and `-- --include-ignored --skip registry_entry`.
 #![cfg(feature = "rt2")]
 use async_runtime_latency::rt2::{self, Runtime};
 use std::any::Any;
@@ -89,6 +91,7 @@ fn on_own_thread(f: impl FnOnce() + Send + 'static) {
 // The use after free: the second payload was dropped inside `Runtime::drop`, its panic left that function early, and
 // the thread kept a pointer to the freed runtime. AddressSanitizer reports it at the `spawn`.
 #[test]
+#[cfg_attr(miri, ignore = "leaks on purpose")]
 fn after_a_surplus_payload_panics_in_its_drop_the_thread_is_outside_the_runtime() {
     on_own_thread(|| {
         let (rt, _alive) = runtime_with(vec![text("first"), bomb()]);
@@ -101,6 +104,7 @@ fn after_a_surplus_payload_panics_in_its_drop_the_thread_is_outside_the_runtime(
 
 // The same fault without a sanitizer and without touching freed memory.
 #[test]
+#[cfg_attr(miri, ignore = "leaks on purpose")]
 fn a_surplus_payload_that_panics_in_its_drop_stops_nothing() {
     on_own_thread(|| {
         let (rt, alive) = runtime_with(vec![text("first"), bomb(), None, bomb(), None]);
@@ -112,6 +116,7 @@ fn a_surplus_payload_that_panics_in_its_drop_stops_nothing() {
 
 // The payload that a payload raises is user code too.
 #[test]
+#[cfg_attr(miri, ignore = "leaks on purpose")]
 fn a_surplus_payload_that_raises_a_payload_that_panics_stops_nothing() {
     on_own_thread(|| {
         let (rt, alive) = runtime_with(vec![text("first"), Some(Box::new(DoubleBomb)), None]);
@@ -136,6 +141,7 @@ fn a_surplus_payload_that_panics_in_its_drop_leaves_no_registry_entry() {
 
 // The first payload is not re-raised if the thread is unwinding already. Dropping it there aborts the process.
 #[test]
+#[cfg_attr(miri, ignore = "leaks on purpose")]
 fn a_first_payload_that_panics_in_its_drop_does_not_abort_an_unwinding_thread() {
     on_own_thread(|| {
         let (rt, alive) = runtime_with(vec![bomb(), bomb(), None]);
@@ -188,6 +194,7 @@ fn an_ordinary_surplus_payload_is_dropped_and_not_leaked() {
 
 // Dropped inside the `block_on` of another runtime, it must hand the thread back to that one.
 #[test]
+#[cfg_attr(miri, ignore = "leaks on purpose")]
 fn a_panicking_drop_inside_another_runtime_restores_the_outer_one() {
     on_own_thread(|| {
         let got = Runtime::new().block_on(async {

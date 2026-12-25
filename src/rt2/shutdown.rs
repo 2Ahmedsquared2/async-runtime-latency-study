@@ -29,6 +29,8 @@ impl State {
 /// Where the signal handler writes. A handler may do almost nothing itself, so a thread reads the other end.
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 /// The process that called `on_signals`. A forked child has the handler and the pipe too, but not the thread.
+/// Limit: if process 1 of a PID namespace forks into a new namespace, the child is number 1 too, and its signal goes to
+/// the parent.
 static SIGNAL_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_signal(sig: libc::c_int) {
@@ -67,6 +69,9 @@ impl Shutdown {
     ///
     /// Works once per process; a second call is an error. It starts a thread that sleeps until a signal comes. Call it
     /// before a runtime with `pin_core` is made, or that thread is bound to the same core.
+    ///
+    /// The thread wakes the waiters. If the waker of another library never returns, or panics with a payload whose `Drop`
+    /// never returns, the second signal does not work.
     ///
     /// A forked child does not share the signal: it ends by its own Ctrl-C. It cannot call this either, because the call
     /// of its parent counts for it too. A program that forks and wants the signal in the child calls this after the fork.
@@ -115,7 +120,8 @@ impl Shutdown {
         Ok(stop)
     }
 
-    /// Give the signal. If the waker of a waiter panics, the others are woken first.
+    /// Give the signal. If the waker of a waiter panics, the others are woken first and the panic goes on to the caller. In
+    /// a `Drop` that may run during a panic, call this inside `catch_unwind`: a second panic that leaves it aborts the process.
     pub fn trigger(&self) {
         // Under the lock, so that a waiter either sees the flag or is in the list.
         let woken = {
