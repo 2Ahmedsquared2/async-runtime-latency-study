@@ -7,6 +7,8 @@ use std::time::Instant;
 /// Decimals of a [`Num`].
 const DECIMALS: u32 = 12;
 const ONE: u128 = 10u128.pow(DECIMALS);
+/// Digits that a number may have before the point, and after it.
+const MOST_DIGITS: usize = 24;
 
 /// A price or a quantity as an exact decimal number: a whole number of 10^-12. Never a float, so that `0.1` is `0.1`
 /// and a level is found again under the price it came with.
@@ -15,9 +17,32 @@ pub struct Num(u128);
 
 impl Num {
     /// Digits with at most one point between them. `None` for anything else: a sign, an exponent, more than 12
-    /// decimals that are not zero, or more than 24 digits before the point.
-    pub fn parse(_s: &str) -> Option<Num> {
-        None
+    /// decimals that are not zero, or more than 24 digits on either side of the point.
+    pub fn parse(s: &str) -> Option<Num> {
+        let (whole, part) = match s.split_once('.') {
+            Some((_, "")) => return None,
+            Some(r) => r,
+            None => (s, ""),
+        };
+        if whole.is_empty() || whole.len() > MOST_DIGITS || part.len() > MOST_DIGITS {
+            return None;
+        }
+        // At most 24 + 12 digits: a u128 holds 38.
+        let mut n = 0;
+        for b in whole.bytes() {
+            n = n * 10 + digit(b)?;
+        }
+        let mut one = ONE;
+        for b in part.bytes() {
+            let d = digit(b)?;
+            one /= 10;
+            if one == 0 && d != 0 {
+                return None;
+            }
+            n = if one == 0 { n } else { n * 10 + d };
+        }
+        // The decimals that were not written.
+        Some(Num(n * one.max(1)))
     }
 
     pub fn is_zero(self) -> bool {
@@ -28,6 +53,10 @@ impl Num {
     pub fn digits(self, decimals: u32) -> u128 {
         self.0 / 10u128.pow(DECIMALS - decimals.min(DECIMALS))
     }
+}
+
+fn digit(b: u8) -> Option<u128> {
+    b.is_ascii_digit().then(|| u128::from(b - b'0'))
 }
 
 impl fmt::Display for Num {
@@ -75,11 +104,13 @@ pub struct Book {
     changed: Instant,
 }
 
-impl Book {
-    pub fn new() -> Self {
+impl Default for Book {
+    fn default() -> Self {
         Book { bids: BTreeMap::new(), asks: BTreeMap::new(), in_sync: false, changed: Instant::now() }
     }
+}
 
+impl Book {
     pub fn in_sync(&self) -> bool {
         self.in_sync
     }
