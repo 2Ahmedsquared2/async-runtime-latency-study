@@ -20,6 +20,12 @@ pub fn start(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         "mini-knob" => start_mini_knob(spec),
         "rt2" => start_rt2(spec),
         "null" => start_null(spec),
+        #[cfg(feature = "floor")]
+        "null-et" => start_floor(spec, false),
+        #[cfg(feature = "floor")]
+        "null-batch" => start_floor(spec, true),
+        #[cfg(feature = "floor")]
+        "tokio-buffered" => start_tokio_buffered(spec),
         other => Err(fail(format!("unknown runtime {other}"))),
     }
 }
@@ -674,6 +680,267 @@ fn start_null_linux(spec: &ServerSpec, nd: bool) -> Result<ServerHandle, StartEr
         }),
         Some(thread),
     ))
+}
+
+/// tokio with its own buffered reader and writer, and a flush when no whole message is left in the reader: what a user of
+/// tokio writes to join replies. The twin of `null-batch`. Everything else is as in `start_tokio`.
+#[cfg(feature = "floor")]
+fn start_tokio_buffered(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+    let nd = nodelay(&spec.knobs)?;
+    let knobs = spec.knobs.clone();
+    let size = spec.msg_bytes.max(1);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (addr, thread) = spawn_server("tput-tokio-buf", spec.core, move |ready| {
+        let rt = match tokio_runtime(&knobs) {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
+        rt.block_on(async move {
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.and_then(|l| Ok((l.local_addr()?, l)));
+            let (addr, listener) = match bound {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = ready.send(Err(e.into()));
+                    return;
+                }
+            };
+            if ready.send(Ok(addr)).is_err() {
+                return;
+            }
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut stop_rx => break,
+                    a = listener.accept() => a,
+                };
+                let Ok((s, _)) = accepted else { continue };
+                tokio::spawn(async move {
+                    let _ = s.set_nodelay(nd);
+                    let (r, w) = s.into_split();
+                    let (mut r, mut w) = (BufReader::with_capacity(FLOOR_BUF, r), BufWriter::with_capacity(FLOOR_BUF, w));
+                    let mut b = vec![0u8; size];
+                    while r.read_exact(&mut b).await.is_ok() {
+                        if w.write_all(&b).await.is_err() {
+                            break;
+                        }
+                        if r.buffer().len() < size && w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    })?;
+    Ok(ServerHandle::new(
+        addr,
+        Box::new(move || {
+            let _ = stop_tx.send(());
+        }),
+        Some(thread),
+    ))
+}
+
+/// Bytes the servers below take in one read: as much as the read-ahead of rt2.
+#[cfg(feature = "floor")]
+const FLOOR_BUF: usize = 32 * 1024;
+
+/// `null-et` and `null-batch`: the least an echo server on epoll can do, to compare the runtimes with.
+///
+/// What makes `null` above slower than a runtime is left out: it takes one message an event, so every message costs a turn
+/// of the epoll loop, and level-triggered epoll looks at each socket once more after that. Here an event is answered in full.
+/// A read that is not full says that the socket is empty and no failing read follows. nginx (`ngx_unix_recv`) and tokio
+/// (`PollEvented::poll_read`) rely on the same rule, and like them this reads on after a hang-up, which has no later event.
+#[cfg(feature = "floor")]
+fn start_floor(spec: &ServerSpec, batch: bool) -> Result<ServerHandle, StartError> {
+    refuse_unknown(&spec.knobs, &["nodelay", "pin_core"])?;
+    let nd = nodelay(&spec.knobs)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (nd, batch);
+        Err(StartError::NotBuilt)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        start_floor_linux(spec.core, spec.msg_bytes.max(1), nd, batch)
+    }
+}
+
+#[cfg(all(feature = "floor", target_os = "linux"))]
+fn start_floor_linux(core: Option<usize>, size: usize, nd: bool, batch: bool) -> Result<ServerHandle, StartError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let owned = |fd: i32| {
+        if fd < 0 {
+            return Err(StartError::from(io::Error::last_os_error()));
+        }
+        // SAFETY: a new descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    // SAFETY: plain calls without pointers.
+    let (epoll, stop) = unsafe { (owned(libc::epoll_create1(libc::EPOLL_CLOEXEC))?, owned(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC))?) };
+    let stop = Arc::new(stop);
+    let stop2 = stop.clone();
+    let name = if batch { "tput-null-batch" } else { "tput-null-et" };
+    let (addr, thread) = spawn_server(name, core, move |ready| {
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| {
+            l.set_nonblocking(true)?;
+            let ep = epoll.as_raw_fd();
+            watch(ep, l.as_raw_fd(), libc::EPOLLIN)?;
+            watch(ep, stop2.as_raw_fd(), libc::EPOLLIN)?;
+            Ok((l.local_addr()?, l))
+        });
+        match bound {
+            Ok((addr, listener)) => {
+                if ready.send(Ok(addr)).is_ok() {
+                    // An error of epoll itself ends the server; the generator then reports closed connections.
+                    let _ = floor_loop(&epoll, &listener, &stop2, size, nd, batch);
+                }
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e.into()));
+            }
+        }
+    })?;
+    Ok(ServerHandle::new(
+        addr,
+        Box::new(move || {
+            // SAFETY: the descriptor is open as long as `stop` lives.
+            unsafe { libc::eventfd_write(stop.as_raw_fd(), 1) };
+        }),
+        Some(thread),
+    ))
+}
+
+#[cfg(all(feature = "floor", target_os = "linux"))]
+fn watch(epoll: i32, fd: i32, events: i32) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events: events as u32, u64: fd as u64 };
+    // SAFETY: both descriptors are open, and `ev` is alive.
+    if unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "floor", target_os = "linux"))]
+fn floor_loop(epoll: &impl std::os::fd::AsRawFd, listener: &std::net::TcpListener, stop: &impl std::os::fd::AsRawFd, size: usize, nd: bool, batch: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (ep, stop, listen) = (epoll.as_raw_fd(), stop.as_raw_fd(), listener.as_raw_fd());
+    // By descriptor. The kernel gives out the lowest free number, so this stays short.
+    let mut conns: Vec<Option<FloorConn>> = Vec::new();
+    let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 128];
+    // One for all connections, so that it stays in the cache. Room for a message that a connection held back, and more.
+    let mut buf = vec![0u8; FLOOR_BUF.max(2 * size)];
+    loop {
+        // SAFETY: `ep` is open, and `evs` has room for 128 events.
+        let n = unsafe { libc::epoll_wait(ep, evs.as_mut_ptr(), 128, -1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        for ev in &evs[..n as usize] {
+            let fd = ev.u64 as i32;
+            if fd == stop {
+                return Ok(());
+            }
+            if fd == listen {
+                while let Ok((s, _)) = listener.accept() {
+                    let _ = s.set_nodelay(nd);
+                    s.set_nonblocking(true)?;
+                    let fd = s.as_raw_fd();
+                    // Once, for both directions: with edges there is nothing to switch on and off later.
+                    watch(ep, fd, libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET)?;
+                    if conns.len() <= fd as usize {
+                        conns.resize_with(fd as usize + 1, || None);
+                    }
+                    conns[fd as usize] = Some(FloorConn { sock: s, held: Vec::new(), unsent: 0, ending: false });
+                }
+                continue;
+            }
+            let slot = &mut conns[fd as usize];
+            let Some(conn) = slot else { continue };
+            conn.ending |= ev.events & (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
+            if !conn.serve(&mut buf, size, batch) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "floor", target_os = "linux"))]
+struct FloorConn {
+    sock: std::net::TcpStream,
+    /// Bytes read and not answered yet: `unsent` of whole messages that did not fit into a full socket, then a part of one.
+    held: Vec<u8>,
+    unsent: usize,
+    /// The peer has closed. No event follows, so only the end of the stream stops the reading.
+    ending: bool,
+}
+
+#[cfg(all(feature = "floor", target_os = "linux"))]
+impl FloorConn {
+    /// Answer everything that is here. False when the connection is over.
+    fn serve(&mut self, buf: &mut [u8], size: usize, batch: bool) -> bool {
+        use std::io::Read;
+        if self.unsent > 0 {
+            match send_whole(&self.sock, &self.held[..self.unsent], size, batch) {
+                Ok(n) => {
+                    self.held.drain(..n);
+                    self.unsent -= n;
+                }
+                Err(_) => return false,
+            }
+            if self.unsent > 0 {
+                return true; // still full: EPOLLOUT comes when it is not
+            }
+        }
+        loop {
+            let old = self.held.len();
+            let got = match self.sock.read(&mut buf[old..]) {
+                Ok(0) => return false,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            };
+            if old > 0 {
+                buf[..old].copy_from_slice(&self.held);
+                self.held.clear();
+            }
+            let all = old + got;
+            let whole = all - all % size;
+            let Ok(sent) = send_whole(&self.sock, &buf[..whole], size, batch) else { return false };
+            if sent < all {
+                self.held.extend_from_slice(&buf[sent..all]);
+                self.unsent = whole - sent;
+            }
+            if self.unsent > 0 || (all < buf.len() && !self.ending) {
+                return true;
+            }
+        }
+    }
+}
+
+/// Write whole messages, one a call or all in one. Returns how many bytes went out: fewer when the socket is full.
+#[cfg(all(feature = "floor", target_os = "linux"))]
+fn send_whole(mut sock: &std::net::TcpStream, bytes: &[u8], size: usize, batch: bool) -> io::Result<usize> {
+    use std::io::Write;
+    let mut sent = 0;
+    while sent < bytes.len() {
+        // The end of the message that `sent` is in. What is left of `bytes` can start inside a message, and always ends with one.
+        let to = if batch { bytes.len() } else { bytes.len() - (bytes.len() - sent - 1) / size * size };
+        match sock.write(&bytes[sent..to]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
 }
 
 #[cfg(all(test, target_os = "linux"))]

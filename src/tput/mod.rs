@@ -3,10 +3,12 @@
 //! Dispatch of these names follows the existing workload match in `src/main.rs`. Corrected latency
 //! (from the intended send time) and uncorrected latency (from the actual send) follow wrk2, as
 //! `loadgen` already records them.
-#[cfg(feature = "floor-count")]
+#[cfg(all(target_os = "linux", feature = "floor-count"))]
 pub mod calls;
 mod echo_std;
 mod echo_tpc;
+#[cfg(feature = "floor")]
+mod fixed;
 pub mod search;
 
 use crate::adapters::Knobs;
@@ -128,6 +130,8 @@ pub fn start_server(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     check_pin_core(spec)?;
     match spec.runtime.as_str() {
         "tokio" | "smol" | "mini-knob" | "rt2" | "null" => echo_std::start(spec),
+        #[cfg(feature = "floor")]
+        "null-et" | "null-batch" | "tokio-buffered" => echo_std::start(spec),
         "monoio" | "glommio" | "compio" => echo_tpc::start(spec),
         other => Err(io_err(format!("unknown runtime {other}"))),
     }
@@ -369,7 +373,11 @@ fn msg_bytes(wl: &str) -> Result<usize, String> {
 /// Read the `ARL_TPUT_*` environment, start the server, run the search, print one JSON line.
 /// Returns the process exit code: 0 on success, 2 on a bad variable or I/O error, 3 when the server is `NotBuilt`.
 pub fn run(rt: &str, wl: &str) -> i32 {
-    match run_inner(rt, wl) {
+    #[cfg(feature = "floor")]
+    let ran = if std::env::var("ARL_TPUT_MODE").is_ok_and(|m| m == "fixed") { fixed::run(rt, wl) } else { run_inner(rt, wl) };
+    #[cfg(not(feature = "floor"))]
+    let ran = run_inner(rt, wl);
+    match ran {
         Ok(()) => 0,
         Err(RunFail::Usage(msg)) => {
             eprintln!("{msg}");
