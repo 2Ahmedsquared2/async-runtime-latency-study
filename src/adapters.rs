@@ -18,7 +18,7 @@ fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
         if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
         // A value of the wrong type would be read as "not set" below and measure the baseline.
         let ok = match key.as_str() {
-            "driver" | "timer" => v.is_string(),
+            "driver" | "timer" | "awake" => v.is_string(),
             "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(),
             "spinner_us" => v.is_u64() || v.as_str() == Some("forever"),
             _ => v.is_u64(),
@@ -345,8 +345,9 @@ fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us"])?;
+    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us", "awake"])?;
     refuse_timer_here(k, "compio-knob")?;
+    let awake = crate::w2::parse_awake(k, wl)?;
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
@@ -360,7 +361,11 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
-    rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await })
+    match awake {
+        Some(crate::w2::Awake::Turn) => crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}),
+        Some(crate::w2::Awake::Op) => crate::awake::compio_op(&rt, compio_body(&wl, w, m, nd), || {}),
+        None => rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await }),
+    }
 }
 async fn with_spinner_compio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
     let spin = crate::w2::activate_spinner(us);

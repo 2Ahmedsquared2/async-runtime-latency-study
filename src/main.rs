@@ -169,7 +169,7 @@ fn main() {
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed" | "floor", _)
             if w2_knob_present() => {
-            eprintln!("timer, spinner_us and driven are not {rt} settings");
+            eprintln!("timer, spinner_us, driven and awake are not {rt} settings");
             std::process::exit(2);
         }
         ("tokio-mt" | "tokio-ct", "fanout64") => {
@@ -299,9 +299,15 @@ fn main() {
             let timerfd = async_runtime_latency::w2::parse_timer(&k, "smol", wl).unwrap_or_else(|e| knob_exit(&e));
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&k).unwrap_or_else(|e| knob_exit(&e));
             let local = async_runtime_latency::w2::parse_local_executor(&k, wl).unwrap_or_else(|e| knob_exit(&e));
+            let awake = async_runtime_latency::w2::parse_awake(&k, wl).unwrap_or_else(|e| knob_exit(&e));
+            if awake == Some(async_runtime_latency::w2::Awake::Op) { knob_exit("awake=op is a compio-knob setting"); }
+            if awake.is_some() && !local { knob_exit("awake on smol needs local_executor=true: smol's own executor threads sleep"); }
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             smol_env();
-            if local {
+            if awake.is_some() {
+                let ex = smol::LocalExecutor::new();
+                async_runtime_latency::awake::smol(&ex, smol_local_body(&ex, wl, w, m), || {})
+            } else if local {
                 smol::block_on(smol_local(wl, w, m))
             } else if wl == "uneven" {
                 let u = smol::block_on(smol_with_spinner(spinner_us, async {
@@ -432,7 +438,7 @@ fn knob_exit(e: &str) -> ! {
 fn w2_knob_present() -> bool {
     let Ok(raw) = std::env::var("ARL_KNOBS") else { return false; };
     let Ok(k) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else { return false; };
-    k.contains_key("timer") || k.contains_key("spinner_us") || k.contains_key("driven")
+    k.contains_key("timer") || k.contains_key("spinner_us") || k.contains_key("driven") || k.contains_key("awake")
 }
 
 fn tokio_driven(settings: &serde_json::Map<String, serde_json::Value>) -> Result<bool, String> {
@@ -453,7 +459,7 @@ fn tokio_driven(settings: &serde_json::Map<String, serde_json::Value>) -> Result
 
 fn smol_knobs_ok(k: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     for key in k.keys() {
-        if !["timer", "spinner_us", "local_executor"].contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
+        if !["timer", "spinner_us", "local_executor", "awake"].contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
     }
     Ok(())
 }
@@ -483,13 +489,14 @@ async fn smol_with_spinner<T>(us: u64, body: impl std::future::Future<Output = T
 /// `local_executor`: the body and the tasks it spawns share one `LocalExecutor` on the `block_on` thread.
 async fn smol_local(wl: &str, w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
     let ex = smol::LocalExecutor::new();
-    ex.run(async {
-        match wl {
-            "spawn" => async_runtime_latency::adapters::smol_local_spawn(&ex, w, m).await,
-            "echo64" | "echo4k" => async_runtime_latency::adapters::smol_local_echo(&ex, wl, w, m).await,
-            _ => smol_workloads(wl, w, m).await, // the others spawn nothing
-        }
-    }).await
+    ex.run(smol_local_body(&ex, wl, w, m)).await
+}
+async fn smol_local_body(ex: &smol::LocalExecutor<'_>, wl: &str, w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    match wl {
+        "spawn" => async_runtime_latency::adapters::smol_local_spawn(ex, w, m).await,
+        "echo64" | "echo4k" => async_runtime_latency::adapters::smol_local_echo(ex, wl, w, m).await,
+        _ => smol_workloads(wl, w, m).await, // the others spawn nothing
+    }
 }
 
 async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
