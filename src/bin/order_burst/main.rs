@@ -2,7 +2,8 @@
 //!
 //! Usage: order_burst <runtime> <workload> <warmup_s> <measure_s> <out.json>
 //! runtimes: tokio, smol, glommio, monoio, compio, rt2 (build with --features rt2), plain and plain-held (no runtime; plain-held is the planted slow one)
-//! workloads: order-calm, order-alone, order-burst-8, order-burst-32, order-burst-64
+//! workloads: order-calm, order-alone-10, order-alone-200, order-burst-8x10, order-burst-32x10, order-burst-64x10, order-burst-32x200
+//! (order-burst-<feeds>x<messages that each feed gets at one time>; order-alone-<messages> is the same with one feed that is not silent)
 //! ARL_KNOBS: the settings of the runtime, and `urgent`: the tool it ships for work that must not wait.
 //! ARL_ORDER_CPUS=<a>,<b>: the CPUs of the exchange's two threads. Every other thread of the process stays off them and off the CPUs that
 //! share a core with them.

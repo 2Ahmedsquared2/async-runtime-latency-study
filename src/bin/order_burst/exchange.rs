@@ -17,13 +17,9 @@ use hdrhistogram::Histogram;
 
 /// Bytes of a feed message and of an order.
 pub const MSG: usize = 64;
-/// Messages that a feed gets at one time in a flood.
-const GROUP: usize = 200;
 /// In a flood the groups of all feeds are due at the same moment. One thread cannot write them all in a moment, so it starts this much
 /// earlier for each feed, and the program gets no message of a burst before the burst is due and all of it is in the kernel.
 const LEAD_PER_FEED_NS: u64 = 25_000;
-/// Time per feed and group in a flood: 400,000 messages a second whatever the number of feeds, so that only the number of feeds changes.
-const NS_PER_FEED: u64 = 500_000;
 const QUIET_PERIOD_NS: u64 = 4_000_000;
 /// How long after the last message the program may still read and send.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -45,14 +41,28 @@ pub struct Shape {
 }
 
 pub fn shape(wl: &str) -> Option<Shape> {
-    let flood = |feeds: usize| Shape { feeds, group: GROUP, period_ns: feeds as u64 * NS_PER_FEED, slot_ns: 0, lead_ns: feeds as u64 * LEAD_PER_FEED_NS, all: true };
+    // `group` messages for every feed at one time. The time from one burst to the next grows with the number of feeds, so that the messages a
+    // second stay the same and only the number of feeds changes.
+    let flood = |feeds: usize, group: usize, ns_per_feed: u64| Shape {
+        feeds,
+        group,
+        period_ns: feeds as u64 * ns_per_feed,
+        slot_ns: 0,
+        lead_ns: feeds as u64 * LEAD_PER_FEED_NS,
+        all: true,
+    };
+    // 40,000 and 400,000 messages a second.
+    let (of_10, of_200) = (|feeds| flood(feeds, 10, 250_000), |feeds| flood(feeds, 200, 500_000));
+    // A name is feeds x messages. The list is fixed: a name that is not in it is refused, so no run has a shape that nobody described.
     Some(match wl {
         // One message at a time, evenly spread: nothing ever waits for anything.
         "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, lead_ns: 0, all: true },
-        "order-alone" => Shape { all: false, ..flood(8) },
-        "order-burst-8" => flood(8),
-        "order-burst-32" => flood(32),
-        "order-burst-64" => flood(64),
+        "order-alone-10" => Shape { all: false, ..of_10(8) },
+        "order-alone-200" => Shape { all: false, ..of_200(8) },
+        "order-burst-8x10" => of_10(8),
+        "order-burst-32x10" => of_10(32),
+        "order-burst-64x10" => of_10(64),
+        "order-burst-32x200" => of_200(32),
         _ => return None,
     })
 }
