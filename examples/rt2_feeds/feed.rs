@@ -12,7 +12,6 @@ use futures_rustls::client::TlsStream;
 use futures_rustls::pki_types::ServerName;
 use futures_rustls::TlsConnector;
 use futures_util::{AsyncWriteExt, StreamExt};
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub struct Setup {
@@ -44,7 +43,7 @@ pub struct Limits {
     /// The wait after the first failure. It doubles up to `longest_wait`.
     pub first_wait: Duration,
     pub longest_wait: Duration,
-    /// More gaps than this within a minute: a new connection.
+    /// More wrong checksums than this within a minute: a new connection. Books that only stand still do not count.
     pub max_gaps: usize,
     pub longest_message: usize,
     pub longest_frame: usize,
@@ -153,7 +152,8 @@ async fn follow(
     on: &mut impl FnMut(Event<'_>),
 ) -> Result<(), String> {
     let mut last = Instant::now();
-    let mut gaps = VecDeque::new();
+    // When a checksum was wrong, for the last minute.
+    let mut gaps = Vec::new();
     // One timer for all limits. A message only moves a limit further away, so the timer is set anew when it fires and
     // not for every message.
     let mut timer = sleep_until(next_limit(kraken, limits, last));
@@ -171,21 +171,23 @@ async fn follow(
                 match message {
                     None => return Err("closed by the server".into()),
                     Some(Err(e)) => return Err(e.to_string()),
-                    Some(Ok(Message::Text(text))) => kraken.read(&text, on).map_err(|e| e.to_string())?,
+                    Some(Ok(Message::Text(text))) => {
+                        let wrong = kraken.read(&text, on).map_err(|e| e.to_string())?;
+                        if let Some(gap) = wrong.last() {
+                            gaps.extend(wrong.iter().map(|_| last));
+                            gaps.retain(|at| last - *at <= MINUTE);
+                            if gaps.len() > limits.max_gaps {
+                                return Err(format!("{} gaps within a minute, the last: {}", gaps.len(), gap.why));
+                            }
+                        }
+                        wrong
+                    }
                     // The library answers a ping by itself. After a close frame it says `None`.
                     Some(Ok(_)) => Vec::new(),
                 }
             }
         };
         for gap in new_gaps {
-            let now = Instant::now();
-            gaps.push_back(now);
-            while gaps.front().is_some_and(|at| now - *at > MINUTE) {
-                gaps.pop_front();
-            }
-            if gaps.len() > limits.max_gaps {
-                return Err(format!("{} gaps within a minute, the last: {}", gaps.len(), gap.why));
-            }
             on(Event::Gap(&gap));
             let send = async {
                 for text in kraken.resubscribe(gap.symbol) {
@@ -193,9 +195,10 @@ async fn follow(
                 }
                 Ok::<_, async_tungstenite::tungstenite::Error>(())
             };
-            match timeout(limits.send, send).await {
-                Err(_) => return Err(format!("the server did not read for {:?}", limits.send)),
-                Ok(sent) => sent.map_err(|e| e.to_string())?,
+            match select(&mut *stopped, timeout(limits.send, send)).await {
+                Either::Left(()) => return Ok(()),
+                Either::Right(Err(_)) => return Err(format!("the server did not read for {:?}", limits.send)),
+                Either::Right(Ok(sent)) => sent.map_err(|e| e.to_string())?,
             }
         }
         // Other tasks get their turn, and the next round starts with all of its socket calls.
@@ -205,7 +208,8 @@ async fn follow(
 
 /// When the first limit passes if nothing more comes.
 fn next_limit(kraken: &Kraken, limits: &Limits, last: Instant) -> Instant {
-    let books = (0..kraken.symbols().len()).map(|i| kraken.book(i).changed() + limits.book_silence);
+    let followed = (0..kraken.symbols().len()).filter(|i| !kraken.refused(*i));
+    let books = followed.map(|i| kraken.book(i).changed() + limits.book_silence);
     books.fold(last + limits.silence, Instant::min)
 }
 
@@ -217,7 +221,7 @@ fn late(kraken: &mut Kraken, limits: &Limits, last: Instant) -> Result<Vec<Gap>,
     }
     let mut gaps = Vec::new();
     for symbol in 0..kraken.symbols().len() {
-        if now < kraken.book(symbol).changed() + limits.book_silence {
+        if kraken.refused(symbol) || now < kraken.book(symbol).changed() + limits.book_silence {
             continue;
         }
         if !kraken.book(symbol).in_sync() {

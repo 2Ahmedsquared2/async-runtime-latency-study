@@ -353,7 +353,7 @@ The share comes back only when the poll of the task ends. So do not run another 
 
 ## WebSocket over TLS
 
-`futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams. `examples/rt2_feeds/` follows one exchange for as long as it runs: whole order books checked against the exchange's checksum, a new snapshot after a gap, a new connection after a failure, and a limit on every wait and every buffer.
+`futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams. `examples/rt2_feeds/` follows one exchange for as long as it runs: the best 25 levels of each order book checked against the exchange's checksum, a new snapshot after a gap, a new connection after a failure, and a limit on every wait and every buffer.
 
 ```rust,no_run
 use async_runtime_latency::rt2::{self, Config, Idle, Resolver};

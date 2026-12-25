@@ -1,13 +1,17 @@
 //! The order books and trades of Kraken as a table, once a second, on one thread.
 //!
 //! `async-tungstenite`, `futures-rustls` and `serde_json` run unchanged on `rt2`. Public data: no key, no account, no
-//! order. The books are exact, and each change is checked with the checksum that Kraken sends.
+//! order. The books hold the best 25 levels of each side, exact, and each change is checked with the checksum that Kraken
+//! sends.
 //!
 //! ```sh
 //! cargo run --release --features rt2-io,rt2-dns --example rt2_feeds -- 20 BTC/USD ETH/USD   # seconds, symbols
 //! ```
 //!
 //! The table goes to stdout, what happens to the connection to stderr. Ctrl-C ends it early, in order.
+//!
+//! A symbol that Kraken refuses is named on stderr and its row stays empty, while the others go on. The next connection
+//! asks for it again.
 
 pub mod book;
 pub mod feed;
@@ -84,7 +88,13 @@ fn show(symbol: &str, row: &Row) {
 
 /// The symbols without repeats: Kraken sends one book for each name.
 pub fn each_once(names: impl IntoIterator<Item = String>) -> Vec<String> {
-    names.into_iter().collect()
+    let mut once = Vec::new();
+    for name in names {
+        if !once.contains(&name) {
+            once.push(name);
+        }
+    }
+    once
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -25,7 +25,7 @@ const SHOWN: usize = 200;
 pub enum Error {
     /// Not a message of this protocol, or a value in it that makes no sense.
     Malformed(String),
-    /// Kraken refused a subscription.
+    /// Kraken refused a subscription, and the others cannot simply go on.
     Refused(String),
 }
 
@@ -33,7 +33,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Malformed(why) => write!(f, "malformed message: {why}"),
-            Error::Refused(why) => write!(f, "subscription refused: {why}"),
+            Error::Refused(why) => write!(f, "subscription refused: {why:?}"),
         }
     }
 }
@@ -46,21 +46,31 @@ pub struct Gap {
     pub why: String,
 }
 
+/// What came for a symbol on this connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    None,
+    Snapshot,
+    Refused,
+}
+
 /// The books of some symbols, and the messages that keep them up to date. It does no input or output.
 pub struct Kraken {
     symbols: Vec<String>,
     books: Vec<Book>,
+    answers: Vec<Answer>,
     /// Decimals of price and quantity on the wire, per symbol. Numbers come with all their decimals, trailing zeros
     /// included, and the checksum needs them.
     decimals: Vec<(u32, u32)>,
 }
 
 impl Kraken {
-    /// `symbols` as in `BTC/USD`.
+    /// `symbols` as in `BTC/USD`, each once.
     pub fn new(symbols: &[&str]) -> Self {
         Kraken {
             symbols: symbols.iter().map(ToString::to_string).collect(),
             books: symbols.iter().map(|_| Book::default()).collect(),
+            answers: vec![Answer::None; symbols.len()],
             decimals: vec![(0, 0); symbols.len()],
         }
     }
@@ -73,14 +83,20 @@ impl Kraken {
         &self.books[symbol]
     }
 
+    /// Kraken refused this symbol on this connection, so nothing will come for it.
+    pub fn refused(&self, symbol: usize) -> bool {
+        self.answers[symbol] == Answer::Refused
+    }
+
     /// Empties one book. Its changes are ignored until the next snapshot.
     pub fn lose_sync(&mut self, symbol: usize) {
         self.books[symbol].lose_sync();
     }
 
-    /// Empties every book, as a connection must when it starts and when it ends.
+    /// Empties every book and forgets every refusal, as a connection must when it starts and when it ends.
     pub fn lose_all(&mut self) {
         self.books.iter_mut().for_each(Book::lose_sync);
+        self.answers.fill(Answer::None);
     }
 
     /// What to send first on a new connection.
@@ -112,7 +128,8 @@ impl Kraken {
         let m: Envelope = serde_json::from_str(text).map_err(bad)?;
         // An `unsubscribe` may fail without harm: the `subscribe` after it brings the snapshot.
         if m.method == "subscribe" && m.success == Some(false) {
-            return Err(Error::Refused(short(&m.error.unwrap_or_default())));
+            self.refuse(&m.symbol.unwrap_or_default(), short(&m.error.unwrap_or_default()), on)?;
+            return Ok(Vec::new());
         }
         let mut gaps = Vec::new();
         if m.channel != "book" && m.channel != "trade" {
@@ -138,6 +155,22 @@ impl Kraken {
         Ok(gaps)
     }
 
+    /// Reports a refused symbol, once although its book and its trades are refused one by one. An error if there is no
+    /// symbol left to follow, or if this one had a book: then a new connection finds out what is still there.
+    fn refuse(&mut self, name: &str, why: String, on: &mut impl FnMut(Event<'_>)) -> Result<(), Error> {
+        let Some(symbol) = self.find(name).filter(|s| self.answers[*s] != Answer::Snapshot) else {
+            return Err(Error::Refused(why));
+        };
+        if !self.refused(symbol) {
+            self.answers[symbol] = Answer::Refused;
+            on(Event::Refused { symbol, why: &why });
+        }
+        if self.answers.iter().all(|a| *a == Answer::Refused) {
+            return Err(Error::Refused(why));
+        }
+        Ok(())
+    }
+
     fn find(&self, name: &str) -> Option<usize> {
         self.symbols.iter().position(|s| s == name)
     }
@@ -147,6 +180,7 @@ impl Kraken {
         let (book, known) = (&mut self.books[symbol], &mut self.decimals[symbol]);
         if snapshot {
             book.start();
+            self.answers[symbol] = Answer::Snapshot;
             *known = (0, 0);
         } else if !book.in_sync() {
             return Ok(None);
@@ -189,6 +223,7 @@ struct Envelope<'a> {
     method: Cow<'a, str>,
     success: Option<bool>,
     error: Option<String>,
+    symbol: Option<String>,
 }
 
 #[derive(Deserialize)]
