@@ -60,7 +60,9 @@ The delay decides nothing. A run whose sender was late is left out of the delay 
 
 ## compio
 
-compio 0.13.2, the version in `Cargo.lock`, fires timeouts early once others were cancelled. So all its runs fail here, and the test in `tests/many_timers.rs` expects that. If a later version is put in and the test goes red, that is why.
+compio 0.13.2, the version in `Cargo.lock`, fires timeouts early once others were cancelled. A cancelled timer stays in its heap, and when its time comes it completes the newer timer that got the same key. With one added line that also takes a cancelled timer out of the heap, no timeout was early. compio-runtime 0.9.0 still has the fault and 0.9.1 does not.
+
+So all its runs fail here, and the test in `tests/many_timers.rs` expects that. If a later version is put in and the test goes red, that is why.
 
 Its cost is still measured, and it is in the second comparison above. If it were the lowest, `rt2` could be within 1.1 of the others and not of compio, and the answer would be OPEN.
 
