@@ -237,6 +237,8 @@ fn burst_step_is_not_invalid_because_a_window_is_sent_back_to_back() {
     // milliseconds. Lag is judged where the window starts: one sample per window, and it is small.
     // The window has to be longer than the writes, or the windows run into each other and the step is rightly
     // invalid. It was 10 ms, and on some of GitHub's runners 1000 plain writes alone took up to 24 ms.
+    // The wider window also lets through writes that take between 10 and 40 ms: a sender of 25,000 to 100,000
+    // requests a second passes here now.
     let mut c = cfg(25_000, 2000);
     c.warmup = Duration::from_millis(200);
     c.conns = 1;

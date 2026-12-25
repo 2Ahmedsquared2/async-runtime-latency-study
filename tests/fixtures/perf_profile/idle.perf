@@ -1,0 +1,75 @@
+swapper       0
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 arch_cpu_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 default_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 intel_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_enter_state ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_enter ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 mwait_idle_with_hints.constprop.0 ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_enter_state ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 poll_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_enter_state ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 acpi_idle_do_entry ([kernel.kallsyms])
+	ffffffff81a2b3c4 acpi_idle_enter ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_enter_state ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 finish_task_switch.isra.0 ([kernel.kallsyms])
+	ffffffff81a2b3c4 __schedule ([kernel.kallsyms])
+	ffffffff81a2b3c4 schedule_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 finish_task_switch.isra.0 ([kernel.kallsyms])
+	ffffffff81a2b3c4 __schedule ([kernel.kallsyms])
+	ffffffff81a2b3c4 schedule_idle ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 tick_nohz_idle_enter ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 default_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 cpuidle_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 update_wall_time ([kernel.kallsyms])
+	ffffffff81a2b3c4 hrtimer_interrupt ([kernel.kallsyms])
+	ffffffff81a2b3c4 asm_sysvec_apic_timer_interrupt ([kernel.kallsyms])
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 default_idle_call ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+swapper       0
+	ffffffff81a2b3c4 net_rx_action ([kernel.kallsyms])
+	ffffffff81a2b3c4 handle_softirqs ([kernel.kallsyms])
+	ffffffff81a2b3c4 pv_native_safe_halt ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_idle ([kernel.kallsyms])
+
+tput-rt2  4242
+	ffffffff81a2b3c4 finish_task_switch.isra.0 ([kernel.kallsyms])
+	ffffffff81a2b3c4 __schedule ([kernel.kallsyms])
+	ffffffff81a2b3c4 schedule ([kernel.kallsyms])
+	ffffffff81a2b3c4 do_epoll_wait ([kernel.kallsyms])
+	ffffffff81a2b3c4 __x64_sys_epoll_wait ([kernel.kallsyms])

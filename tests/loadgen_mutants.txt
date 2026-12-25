@@ -2,8 +2,14 @@
 # and cargo test --test loadgen must fail the named test. Patterns are unique in that file.
 # An "in:" line names another file and test for the mutants after it.
 #
-# M1 the schedule moves after a late send
+# M1 the schedule moves after a late send (three replacements, made together)
 # fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+    let mut prev_due = None;
+    let mut prev_due = None; let mut late = Duration::ZERO;
+        let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window));
+        let due = t0 + Duration::from_nanos(intended_offset_ns(i, cfg.rate, cfg.burst_window)) + late;
+        let reached = Instant::now();
+        let reached = Instant::now(); late += reached.saturating_duration_since(due);
 # M2 burst window not floored to the window start
 # fails: burst_mode_releases_each_window_at_its_start
 # M3 lag rule inverted
@@ -18,14 +24,22 @@
 # fails: blocked_sender_is_charged_in_corrected_not_in_uncorrected_and_is_not_lag
 # M8 window_write mid-loop records 0
 # fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+            if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
+            if win_counted { record_ns(&mut window_write, 0); }
 # M8b windows never counted
 # fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
-# M8c last window write time not recorded
+cfg.burst_window.is_some() && i >= warm_n);
+false);
+# M8c last window write time not recorded (the line after the loop, indented by four spaces; the one in the loop has twelve)
 # fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+    if win_counted { record_ns(&mut window_write, last_send.saturating_sub(win_start)); }
+    let _ = (win_counted, win_start);
 # M9 uncorrected_ns does not take the clock again after the wait
 # fails: uncorrected_latency_waits_for_the_send_time_and_takes_the_clock_again
 # M10 every burst request is judged for lag
 # fails: burst_step_is_not_invalid_because_a_window_is_sent_back_to_back
+let first_of_window = prev_due != Some(due);
+let first_of_window = true;
 #
 # Added in B1b:
 # M11 remove the seen duplicate check
