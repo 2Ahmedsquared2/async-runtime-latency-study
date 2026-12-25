@@ -77,7 +77,8 @@ class Run:
         v, mst = t.split("-")[0], self.value(330_000, t, "mst1ms", i)
         cpu = {"server_cpu_ms": 80, "gen_cpu_ms": 50, "ops_per_cpu_s": 12000.0}
         points = [{"name": n, "offered": x if x >= 1 else x * mst, "achieved": x if x >= 1 else x * mst, "p50": round(self.value(9_000_000, t, (n, "p50"), i)), "p75": 1,
-                   "p99": round(self.value(20_000_000, t, (n, "p99"), i)), "lost": 0, "valid": True, **cpu} for n, x in POINTS.items()]
+                   "p99": round(self.value(20_000_000, t, (n, "p99"), i)), "lost": 0, "valid": True, "wall_ms": 4520,
+                   "echoes": round(4.5 * (x if x >= 1 else x * mst)), **cpu} for n, x in POINTS.items()]
         return {"kind": "tput", "runtime": "rt2", "workload": w, "trial": t, "knobs": json.loads(self.trials[t]), "mst1ms": mst, "mst_capped": False,
                 "gen_limited": False, "gen_invalid": False, "dropped": 0, "points": points, "rep": rep, "commit": COMMIT[v], "bin_sha256": SHA[v],
                 "steps": [{"offered_rate": mst, "achieved_rate": mst, "passed": True, "blocked_ms": 0, "recv_busy": 0.4, **cpu}]}
@@ -96,6 +97,14 @@ class Run:
                 h["rows"] = [r for r in h["rows"] if not gone(r["trial"], r["workload"], int(r["rep"]))]
                 for k, lines in h["orders"].items():
                     h["orders"][k] = [x for x in lines if not gone(x.split("|")[0], x.split("|")[4], int(x.split("|")[5]))]
+        return self
+
+    def fixed(self, test, figure, before, after):
+        """The same whole number of nanoseconds in every run of a version, in both passes."""
+        for h in self.hosts:
+            for r in h["rows"]:
+                if r["workload"] == test:
+                    r[figure + "_ns"] = h["raw"][r["file"].split("/", 2)[2]][figure] = before if r["trial"].startswith("before") else after
         return self
 
     def reorder(self, key, hosts=None):
@@ -147,13 +156,20 @@ def latency(**k): return Run("latency", **k)
 def tput(**k): return Run("tput", **k)
 
 
+@pytest.fixture(scope="session")
+def plain(tmp_path_factory):
+    """The two stages without a change, written once: they are only read."""
+    top = tmp_path_factory.mktemp("plain")
+    return latency().write(str(top / "one")), tput().write(str(top / "two"))
+
+
 @pytest.fixture
-def score(tmp_path, capsys):
+def score(tmp_path, capsys, plain):
     """Score two stages in this process: (exit code, the whole output, its last line)."""
     def go(one=None, two=None, *options):
         import rt2_before_after as S
         n = len(os.listdir(tmp_path))
-        dirs = [(r or make()).write(str(tmp_path / f"{n}-{k}")) for k, r, make in (("one", one, latency), ("two", two, tput))]
+        dirs = [r.write(str(tmp_path / f"{n}-{k}")) if r else plain[k] for k, r in enumerate((one, two))]
         capsys.readouterr()
         code = S.main([*options, *dirs])
         out = capsys.readouterr().out
@@ -173,7 +189,7 @@ def row(out, *words):
 def test_no_change_is_said_with_the_smallest_change_it_could_see(score):
     code, out, last = score()
     assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
-    assert "67 scored cells" in out and "18 scored cells" in out
+    assert "67 scored cells and 4 judged for a slowdown only, intervals corrected for 71" in out and "18 scored cells, intervals corrected for 18" in out
     head = [c.strip() for c in next(ln for ln in out.splitlines() if ln.startswith("| pass | test")).strip("|").split("|")]
     r = row(out, "aws-pinned", "echo64", "p50", "epoll")
     # never below the 2% floor: a change under it is not called one, so it cannot be seen
@@ -208,11 +224,19 @@ def test_3_percent_is_published_as_a_cost(score):
     assert "published as a cost" in last and "nothing is published" not in last
 
 
-def test_a_p99_stops_the_publication_only_above_10_percent(score):
-    _, _, last = score(latency(effect={("after-park", ("aws-pinned", "wake", "p99")): 1.08}))
-    assert "SLOWDOWN aws-pinned/wake/p99/park" in last and "published as a cost" in last, last
-    _, _, last = score(latency(effect={("after-park", ("aws-pinned", "wake", "p99")): 1.12}))
-    assert "nothing is published" in last, last
+@pytest.mark.parametrize("figure, within, over", [("p50", 1.045, 1.055), ("p99", 1.095, 1.105)])
+def test_the_limits_of_a_latency_are_5_percent_in_the_p50_and_10_in_the_p99(score, figure, within, over):
+    _, _, last = score(latency(effect={("after-park", ("aws-pinned", "wake", figure)): within}))
+    assert f"SLOWDOWN aws-pinned/wake/{figure}/park" in last and "published as a cost" in last, last
+    _, _, last = score(latency(effect={("after-park", ("aws-pinned", "wake", figure)): over}))
+    assert f"SLOWDOWN aws-pinned/wake/{figure}/park" in last and "nothing is published" in last, last
+
+
+def test_the_limit_of_the_peak_is_5_percent(score):
+    _, _, last = score(two=tput(effect={("after-park", "mst1ms"): 0.955}))
+    assert last.startswith("SLOWDOWN echo64r/peak/mst1ms/park +4.") and "published as a cost" in last, last
+    _, _, last = score(two=tput(effect={("after-park", "mst1ms"): 0.945}))
+    assert last.startswith("SLOWDOWN echo64r/peak/mst1ms/park +5.") and "nothing is published" in last, last
 
 
 def test_a_lower_peak_is_a_slowdown_and_a_higher_one_is_not(score):
@@ -236,14 +260,19 @@ def test_a_certain_change_under_2_percent_is_not_called_a_change(score):
     code, out, last = score(latency(effect={("after-epoll", ("aws-pinned", "echo64", "p50")): 1.015}, noise=0.001))
     r = row(out, "aws-pinned", "echo64", "p50", "epoll")
     assert float(r[8].strip("[]").split(" to ")[0]) > 1.0        # the interval alone would say slower
-    assert r[-1] == "no change beyond noise" and code == 0 and last.startswith("NO SLOWDOWN"), last
+    assert r[-1] == "no change by the rule: under 2%" and code == 0 and last.startswith("NO SLOWDOWN"), last
 
 
-def test_a_host_that_points_the_other_way_stops_the_claim(score):
+def test_a_host_that_points_the_other_way_stops_the_claim_and_x_is_what_was_left_open(score):
     what = ("aws-pinned", "echo64", "p50")
-    e = {("after-epoll", what, 0): 1.06, ("after-epoll", what, 1): 1.06, ("after-epoll", what, 2): 0.99}
+    e = {("after-epoll", what, 0): 1.2, ("after-epoll", what, 1): 1.2, ("after-epoll", what, 2): 0.98}
     _, out, last = score(latency(effect=e))
-    assert row(out, *what, "epoll")[-1] == "no change beyond noise" and last.startswith("NO SLOWDOWN"), last
+    r = row(out, *what, "epoll")
+    assert r[-1] == "no change by the rule: hosts disagree" and last.startswith("NO SLOWDOWN"), last
+    # "could see" is about 2% here: a sentence with that figure would be false
+    could_see, left_open = (float(x.rstrip("%")) for x in r[10:12])
+    assert could_see < 3 and 20 < left_open < 21
+    assert f"- aws-pinned/echo64 p50 (direct, epoll, park): no slowdown larger than {left_open:.1f}% was found" in out.splitlines()
 
 
 def test_a_wide_interval_is_no_change_and_says_how_little_it_saw(score):
@@ -263,7 +292,7 @@ def test_a_wide_interval_is_no_change_and_says_how_little_it_saw(score):
 def test_a_difference_no_larger_than_the_twins_is_not_a_slowdown(score):
     what = ("aws-pinned", "echo64", "p50")
     _, out, last = score(latency(effect={("after-direct", what): 1.03, ("after-direct-aa", what): 1.03 * 1.04}))
-    assert row(out, *what, "direct")[-1] == "no change beyond noise" and last.startswith("NO SLOWDOWN"), last
+    assert row(out, *what, "direct")[-1] == "no change by the rule: not above the A/A difference" and last.startswith("NO SLOWDOWN"), last
 
 
 def test_a_twin_over_5_percent_leaves_the_cell_without_a_result(score):
@@ -271,7 +300,29 @@ def test_a_twin_over_5_percent_leaves_the_cell_without_a_result(score):
     code, out, last = score(latency(effect={("after-direct-aa", what): 0.93}))
     assert row(out, *what, "direct")[-1].startswith("NO RESULT: the twin differs by")
     assert code == 1 and last.startswith("NO RESULT for 1 of 85 scored cells: aws-pinned/echo64/p50/direct"), last
-    assert "no slowdown in the other 84" in last
+    assert "no slowdown in the other 84" in last and "larger than" not in out
+
+
+# --- latencies are kept in whole nanoseconds, so a cell of a few ns cannot say 0.0%
+
+@pytest.mark.parametrize("figure, before, after, could_see, left_open, words", [
+    ("p50", 43, 43, "2.3%", "2.4%", "no change beyond noise"),                # one ns is 2.33%
+    ("p99", 57, 57, "3.5%", "1.8%", "no change beyond noise"),                # one ns is 1.75%, under the 2%: the first that counts is two
+    ("p99", 57, 58, "3.5%", "3.6%", "no change by the rule: under 2%"),
+    ("p50", 43, 44, "2.3%", "4.8%", "SLOWDOWN +2.3%"),
+    ("p99", 57, 59, "3.5%", "5.4%", "SLOWDOWN +3.5%")])
+def test_a_cell_of_a_few_nanoseconds_says_what_its_step_hides(score, figure, before, after, could_see, left_open, words):
+    _, out, last = score(latency().fixed("spawn", figure, before, after))
+    r = row(out, "aws-pinned", "spawn", figure, "epoll")
+    assert r[10:] == [could_see, left_open, words]
+    if "SLOWDOWN" not in words:
+        assert f"- aws-pinned/spawn {figure} (direct, epoll, park): no slowdown larger than {left_open} was found" in out.splitlines()
+
+
+def test_the_step_of_a_recorded_time():
+    import rt2_before_after as S
+    # exact up to 2047 ns, then in steps of 2, 4, 8 ns and so on (a histogram of three figures)
+    assert [round(ns * math.expm1(S.step(ns)), 6) for ns in (43, 2047, 2048, 4095, 4096, 9_000_000)] == [1, 1, 2, 2, 4, 8192]
 
 
 # --- cells without a verdict
@@ -294,14 +345,36 @@ def test_parked_steady_p99_counts_in_the_quiet_pass_only(score):
 
 @pytest.mark.parametrize("pair", ["direct", "epoll"])
 @pytest.mark.parametrize("figure", ["p50", "p99"])
-def test_spinning_wake_counts_in_the_quiet_pass_only(score, pair, figure):
-    code, out, last = score(latency(effect={(f"after-{pair}", ("aws-unpinned", "wake", figure)): 1.5}))
-    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+def test_spinning_wake_in_the_ordinary_pass_counts_as_a_slowdown_and_as_nothing_else(score, pair, figure):
+    cell = lambda f, label="aws-unpinned": {(t, (label, "wake", figure)): f for t in (f"after-{pair}", f"after-{pair}-aa")}   # the twin is the new version too
+    for label in PASSES:
+        code, out, last = score(latency(effect=cell(1.5, label)))
+        assert code == 0 and last.startswith(f"SLOWDOWN {label}/wake/{figure}/{pair} +") and "nothing is published" in last, last
+        assert row(out, label, "wake", figure, pair)[-1].startswith("SLOWDOWN +")
+    _, _, last = score(latency(effect=cell(1.04)))
+    assert last.startswith(f"SLOWDOWN aws-unpinned/wake/{figure}/{pair} +") and "published as a cost" in last, last
+    assert last.count(f"wake/{figure}/{pair}") == 1                          # it was judged, so it is not in the other list
+    # faster, or no change: not judged, with its figure
+    code, out, last = score(latency(effect=cell(0.7)))
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells") and "\nfaster" not in out, last
     r = row(out, "aws-unpinned", "wake", figure, pair)
-    assert r[-1].startswith("no verdict") and float(r[7].split()[0]) == pytest.approx(1.5, abs=0.02)
-    # the twin is the new version too, so it is slower with it
-    _, _, last = score(latency(effect={(t, ("aws-pinned", "wake", figure)): 1.5 for t in (f"after-{pair}", f"after-{pair}-aa")}))
-    assert last.startswith(f"SLOWDOWN aws-pinned/wake/{figure}/{pair}"), last
+    assert r[-1].startswith("not judged: ") and float(r[7].split()[0]) == pytest.approx(0.7, abs=0.01)
+    assert f"aws-unpinned/wake/{figure}/{pair} {r[7].split()[0]} {r[8]}" in last
+
+
+def test_the_reason_for_not_judging_is_given_by_figure_and_by_pair(score):
+    _, out, _ = score()
+    why = {(f, p): row(out, "aws-unpinned", "wake", f, p)[-1] for f in ("p50", "p99") for p in ("direct", "epoll")}
+    assert len(set(why.values())) == 4 and "the limits here" not in out
+    assert all("second copy" in why[f, "epoll"] and "not measured" in why[f, "epoll"] for f in ("p50", "p99"))
+
+
+def test_the_intervals_are_corrected_for_the_cells_that_count_one_way_too(score, monkeypatch):
+    import rt2_before_after as S
+    seen, judge = [], S.judge
+    monkeypatch.setattr(S, "judge", lambda c, n: seen.append(n) or judge(c, n))
+    score()
+    assert seen == [71] * 72 + [18] * 42
 
 
 def test_parked_wake_counts_in_the_ordinary_pass_too(score):
@@ -309,30 +382,74 @@ def test_parked_wake_counts_in_the_ordinary_pass_too(score):
     assert last.startswith("SLOWDOWN aws-unpinned/wake/p50/park"), last
 
 
-def test_a_noisy_twin_of_a_cell_without_a_verdict_does_not_take_the_result_away(score):
-    code, _, last = score(latency(effect={("after-direct-aa", ("aws-unpinned", "wake", "p99")): 0.9}))
+def test_the_second_copy_of_spinning_wake_in_the_ordinary_pass_voids_nothing(score):
+    what = ("aws-unpinned", "wake", "p99")
+    code, _, last = score(latency(effect={("after-direct-aa", what): 0.9}))
     assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    # a slowdown larger than the difference of the copies counts, also when they are over 5% apart; a smaller one does not
+    _, _, last = score(latency(effect={("after-direct", what): 1.5, ("after-direct-aa", what): 1.35}))
+    assert last.startswith("SLOWDOWN aws-unpinned/wake/p99/direct"), last
+    _, _, last = score(latency(effect={("after-direct", what): 1.05, ("after-direct-aa", what): 1.2}))
+    assert last.startswith("NO SLOWDOWN"), last
 
 
-NOT_JUDGED = ("not judged, too noisy: aws-unpinned/wake/p50/direct, aws-unpinned/wake/p50/epoll, aws-unpinned/wake/p99/direct, "
-              "aws-unpinned/wake/p99/epoll, aws-unpinned/t2o-steady/p99/park")
+NOT_JUDGED = ("aws-unpinned/wake/p50/direct", "aws-unpinned/wake/p50/epoll", "aws-unpinned/wake/p99/direct", "aws-unpinned/wake/p99/epoll",
+              "aws-unpinned/t2o-steady/p99/park")
 
 
-def test_no_slowdown_is_never_said_without_the_cells_that_were_not_judged(score):
+def not_judged(out):
+    """The end of a last line: every cell that was not judged, with its figure and its corrected interval as the table has them."""
+    rows = [row(out, *c.split("/")) for c in NOT_JUDGED]
+    return "; not judged, too noisy: " + ", ".join(f"{c} {r[7].split()[0]} {r[8]}" for c, r in zip(NOT_JUDGED, rows))
+
+
+def test_no_slowdown_is_never_said_without_the_figures_that_were_not_judged(score):
     code, out, last = score()
-    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells") and last.endswith("; " + NOT_JUDGED), last
-    # the table with the sentence for each test has no row for spinning wake, so it says why
-    assert NOT_JUDGED in out.split("## What the run could see")[1].split("\n| test |")[0]
-    # "no slowdown in the other 84" is the same claim
-    code, _, last = score(latency(effect={("after-direct-aa", ("aws-pinned", "echo64", "p50")): 0.93}))
-    assert code == 1 and last.endswith("no slowdown in the other 84; " + NOT_JUDGED), last
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells") and last.endswith(not_judged(out)), last
+    # "no slowdown in the other 84" is the same claim, and so is a cost beside which nothing else is named
+    code, out, last = score(latency(effect={("after-direct-aa", ("aws-pinned", "echo64", "p50")): 0.93}))
+    assert code == 1 and last.endswith("no slowdown in the other 84" + not_judged(out)), last
+    code, out, last = score(latency(effect={("after-epoll", ("aws-pinned", "echo64", "p50")): 1.03}))
+    assert code == 0 and last.endswith("published as a cost of the fixes" + not_judged(out)), last
+
+
+# --- the sentences that may be published
+
+def sentences(out):
+    return [ln for ln in out.splitlines() if "no slowdown larger than" in ln]
+
+
+def test_there_is_one_sentence_for_each_test_and_figure_with_its_worst_left_open(score):
+    _, out, _ = score(latency(effect={("after-epoll", ("aws-pinned", "echo64", "p50")): 1.015}))
+    assert len(sentences(out)) == 24 + 1 + 8
+    worst = max(float(row(out, "aws-pinned", "echo64", "p50", p)[11].rstrip("%")) for p in ("direct", "epoll", "park"))
+    assert worst > 1.4 and f"- aws-pinned/echo64 p50 (direct, epoll, park): no slowdown larger than {worst:.1f}% was found" in sentences(out)
+    # it speaks of the cells that were scored, and names the others with their figures
+    line = next(x for x in sentences(out) if x.startswith("- aws-unpinned/wake p50 (park): "))
+    assert "; not judged, too noisy: aws-unpinned/wake/p50/direct " in line and "aws-unpinned/wake/p50/epoll " in line
+
+
+def test_a_test_with_a_slowdown_has_no_such_sentence(score):
+    for label, pair in (("aws-pinned", "park"), ("aws-unpinned", "epoll")):   # the second one counts as a slowdown only
+        _, out, last = score(latency(effect={(f"after-{pair}", (label, "wake", "p50")): 1.04}))
+        assert "published as a cost" in last and len(sentences(out)) == 32
+        assert not any(x.startswith(f"- {label}/wake p50") for x in sentences(out))
+        assert f"- {label}/wake p50: SLOWDOWN {label}/wake/p50/{pair} +" in out
+
+
+def test_no_sentence_when_nothing_may_be_published(score):
+    _, out, last = score(latency(effect={("after-park", ("aws-pinned", "wake", "p50")): 1.08}))
+    assert "nothing is published" in last and sentences(out) == []
+    _, out, _ = score(None, None, "--rehearsal")
+    assert sentences(out) == []
 
 
 def test_a_rehearsal_names_the_cells_that_were_not_judged_only_with_the_stage_that_has_them(score):
-    _, _, last = score(None, None, "--rehearsal")
-    assert "NO SLOWDOWN" in last and last.endswith(NOT_JUDGED), last
+    _, out, last = score(None, None, "--rehearsal")
+    assert "NO SLOWDOWN" in last and last.endswith(not_judged(out)), last
     import rt2_before_after as S
-    line, _ = S.last_line([(None, {"verdict": "no change"})], [(0.02, 0.02)], [])
+    c = S.Cell("echo64r/idle", "p50", "spin", [[0.0] * 20] * 2)
+    line = S.last_line([(c, S.judge(c, 18))], [])[0]
     assert line.startswith("NO SLOWDOWN in 1 ") and "not judged" not in line, line
 
 
@@ -345,6 +462,13 @@ def test_late_ticks_leave_the_trials_cells_without_a_result(score):
     code, out, last = score(r)
     assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
     assert "ticks sent late" in row(out, "aws-pinned", "t2o-burst", "p50", "epoll")[-1]
+    r = latency()                                                            # the second copy alone: its cell cannot be compared with it
+    for k, d in r.hosts[1]["raw"].items():
+        if k.startswith("aws-pinned/after-direct-aa/t2o-burst/"):
+            d["t2o_send_lag_p99_ns"] = 10_001
+    code, out, last = score(r)
+    assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
+    assert row(out, "aws-pinned", "t2o-burst", "p99", "direct")[-1].startswith("NO RESULT: after-direct-aa: ")
 
 
 def test_an_invalid_point_and_a_bound_leave_the_cell_without_a_result(score):
@@ -357,10 +481,56 @@ def test_an_invalid_point_and_a_bound_leave_the_cell_without_a_result(score):
     assert "invalid" in row(out, "echo64r", "ladder2", "p50", bad["trial"].split("-")[1])[-1]
 
 
-def test_a_slowdown_stays_the_last_word_when_another_cell_has_no_result(score):
-    e = {("after-direct-aa", ("aws-pinned", "echo64", "p50")): 0.93, ("after-epoll", ("aws-pinned", "spawn", "p50")): 1.07}
-    _, _, last = score(latency(effect=e))
-    assert last.startswith("SLOWDOWN aws-pinned/spawn/p50/epoll") and "no result for aws-pinned/echo64/p50/direct" in last, last
+def point_of(r, host, trial, name):
+    """The point in the first run of a trial on a host."""
+    rec = next(x for x in r.hosts[host]["rows"] if x["trial"] == trial)
+    return rec, next(p for p in rec["points"] if p["name"] == name)
+
+
+@pytest.mark.parametrize("figure", ["p50", "p99"])
+def test_a_server_that_could_not_keep_up_leaves_the_cell_without_a_result(score, figure):
+    r = tput()
+    point_of(r, 0, "after-park", "ladder3")[1][figure] = 2 ** 64 - 1
+    code, out, last = score(two=r)
+    assert code == 1 and last.startswith(f"NO RESULT for 1 of 85 scored cells: echo64r/ladder3/{figure}/park"), last
+    assert "after-park could not keep up" in row(out, "echo64r", "ladder3", figure, "park")[-1]
+
+
+@pytest.mark.parametrize("why", ["mst_capped", "gen_limited", "zero"])
+def test_a_peak_that_is_not_known_leaves_only_its_own_cell_without_a_result(score, why):
+    r = tput()
+    rec, _ = point_of(r, 1, "before-spin", "idle")
+    rec.update({"mst1ms": 0} if why == "zero" else {why: True})
+    code, _, last = score(two=r)
+    assert code == 1 and last.startswith("NO RESULT for 1 of 85 scored cells: echo64r/peak/mst1ms/spin;"), last
+
+
+def test_requests_that_were_never_echoed_leave_the_cell_without_a_result(score):
+    r = tput()
+    point_of(r, 0, "after-spin", "ladder1")[1]["lost"] = 1
+    code, out, last = score(two=r)
+    assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
+    assert "lost" in row(out, "echo64r", "ladder1", "p99", "spin")[-1]
+
+
+def test_a_late_send_that_was_the_servers_doing_is_a_valid_point(score):
+    r = tput()                                                               # rule A18
+    _, p = point_of(r, 0, "after-spin", "ladder2")
+    p.update(valid=False, lag_p99=60_000, blocked_ms=100, recv_busy=0.4, server_cpu_ms=4500, achieved=0.9 * p["offered"])
+    code, _, last = score(two=r)
+    assert code == 0 and last.startswith("NO SLOWDOWN in 85 scored cells"), last
+    p.update(valid=False, recv_busy=0.9)                                     # here the generator was busy
+    code, _, last = score(two=r)
+    assert code == 1 and last.startswith("NO RESULT for 2 of 85 scored cells"), last
+
+
+def test_a_slowdown_beside_a_cell_without_a_result(score):
+    gone, slow = ("after-direct-aa", ("aws-pinned", "echo64", "p50")), ("after-epoll", ("aws-pinned", "spawn", "p50"))
+    code, _, last = score(latency(effect={gone: 0.93, slow: 1.07}))          # over the limit: that is decided
+    assert code == 0 and last.startswith("SLOWDOWN aws-pinned/spawn/p50/epoll") and last.endswith("nothing is published; no result for aws-pinned/echo64/p50/direct"), last
+    code, out, last = score(latency(effect={gone: 0.93, slow: 1.03}))        # under it: the other cell can hide more
+    assert code == 1 and last.startswith("NO RESULT for 1 of 85 scored cells: aws-pinned/echo64/p50/direct; SLOWDOWN aws-pinned/spawn/p50/epoll +"), last
+    assert last.endswith("nothing is published") and "published as a cost" not in out and sentences(out) == []
 
 
 # --- NO RESULT: the data
@@ -393,6 +563,14 @@ def test_short_data(score):
     for r in few.hosts[0]["rows"][:1]:
         r["count"] = few.hosts[0]["raw"][r["file"].split("/", 2)[2]]["count"] = 500
     no_result(score(few), "500 samples")
+
+
+@pytest.mark.parametrize("new, words", [({"wall_ms": 3999}, "ladder1 was measured for 3999 ms, under 4000"), ({"wall_ms": None}, "ladder1 was measured for None ms"),
+                                        ({"echoes": 999}, "ladder1 has 999 echoes, under 1000"), ({"echoes": None}, "ladder1 has None echoes")])
+def test_a_short_point_of_the_throughput_stage(score, new, words):
+    r = tput()
+    point_of(r, 1, "before-park", "ladder1")[1].update(new)
+    no_result(score(two=r), "host-1", "before-park", words)
 
 
 def test_a_missing_host_and_a_missing_stage(score, tmp_path, capsys):
@@ -434,6 +612,25 @@ def test_versions_that_were_not_mixed(score):
     no_result(score(latency().reorder(lambda t, w, rep: (t.startswith("after"), rep))), "not run as blocks")
 
 
+@pytest.mark.parametrize("first, good", [(0.18, False), (0.22, True), (0.78, True), (0.82, False)])
+@pytest.mark.parametrize("stage", ["latency", "tput"])
+def test_before_has_to_come_first_in_20_to_80_percent_of_the_pairs(score, stage, first, good):
+    names, tests = (("direct", "epoll", "park"), TESTS) if stage == "latency" else (("spin", "park"), ("echo64r",))
+    r = latency() if stage == "latency" else tput()
+    pairs = len(names) * len(tests) * r.reps
+
+    def key(t, w, rep):
+        version, pair = t.split("-")[:2]
+        n = (rep - 1) * len(names) * len(tests) + tests.index(w) * len(names) + names.index(pair)   # the number of the pair on its host
+        return rep, n, (version == "after") == (n < round(first * pairs))
+    r.reorder(key)
+    got = score(r) if stage == "latency" else score(two=r)
+    if good:
+        assert got[0] == 0 and got[2].startswith("NO SLOWDOWN"), got[2]
+    else:
+        no_result(got, "not mixed", f"before ran first in {first:.0%}")
+
+
 def test_rows_in_another_order_than_the_order_file(score):
     r = latency()
     rows = r.hosts[0]["rows"]
@@ -473,6 +670,22 @@ def test_other_settings_than_registered(score):
     r.each(change("after-park", settings=f"ARL_KNOBS={DIRECT};ARL_T2O_CPU=2"))
     no_result(score(r), "after-park", "settings")
     no_result(score(two=tput().each(change("after-park", knobs=json.loads(DIRECT)))), "after-park", "settings")
+
+
+@pytest.mark.parametrize("make, key", [(latency, "aws-pinned"), (tput, "tput")])
+@pytest.mark.parametrize("old, new, words", [(PATH["after"], PATH["before"], "names another binary"), ('"idle":"park",', "", "the order file has other settings")])
+def test_an_order_file_with_another_binary_or_other_settings(score, make, key, old, new, words):
+    r = make()
+    lines = r.hosts[1]["orders"][key]
+    n = next(i for i, x in enumerate(lines) if x.startswith("after-park|"))
+    lines[n] = lines[n].replace(old, new)
+    no_result(score(r) if make is latency else score(two=r), "host-1", "after-park", words)
+
+
+def test_a_raw_record_with_other_settings(score):
+    r = latency()
+    r.hosts[0]["raw"]["aws-pinned/after-park/wake/rep3.json"]["knobs"] = json.loads(DIRECT)
+    no_result(score(r), "after-park/wake", "raw record")
 
 
 def test_a_raw_record_that_disagrees_with_its_row(score):

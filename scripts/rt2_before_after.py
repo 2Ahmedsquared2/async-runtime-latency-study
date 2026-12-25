@@ -8,14 +8,18 @@ Each is the folder of a collected run (round2_launch.sh collect), with host-<i>/
 First the data is checked. Any fault there (a version, host, repeat or point that is missing, a short measurement, a record of another
 commit, binary or setting, versions that were not mixed on a host) ends in NO RESULT, and no figure is printed.
 Then, for each cell: the runs of a repeat are paired, because they ran close together; the figure is the median of after / before, for each
-host and over all hosts, with its 95% bootstrap interval (resampled within hosts) and the same interval corrected for all scored cells of
-the stage (Bonferroni). For the peak (mst1ms) lower is slower; for all others higher is slower.
+host and over all hosts, with its 95% bootstrap interval (resampled within hosts) and the same interval corrected for all cells of the stage
+that can be called a slowdown (Bonferroni: 71 and 18). For the peak (mst1ms) lower is slower; for all others higher is slower.
 A slowdown is a cell where all of these hold: over 2%, the corrected interval excludes 1, larger than the difference of the A/A twin
 where there is one, and every host on the same side. "faster" is the same the other way round.
+Four cells are too noisy to show that there is no slowdown (ONE_WAY). They count when the rule calls them a slowdown; otherwise they are "not
+judged", and their twin takes no result away.
 "could see": the smallest slowdown that this rule finds four times in five, from the spread of this run; never under 2%.
-"left open": the largest slowdown that the corrected interval does not exclude.
+"left open": the largest slowdown that the corrected interval does not exclude. Times are kept in whole steps (1 ns up to 2047 ns), so it is one
+step more than the interval says, and "could see" is a whole number of steps.
 
-The last line is NO SLOWDOWN, SLOWDOWN <cells> or NO RESULT <why>. Where it says "no slowdown" it names the cells that were too noisy to judge. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call.
+The last line is NO SLOWDOWN, SLOWDOWN <cells> or NO RESULT <why>. Unless nothing may be published it gives the figures of the cells that were
+not judged. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call.
 --rehearsal takes any number of hosts and repeats and any measuring time, and "-" for a stage that was not run. It is never a result."""
 import argparse, collections, csv, functools, gzip, io, json, math, os, re, statistics, sys, tarfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,11 +32,17 @@ TWIN = {"direct": ("after-direct-aa", "after-direct")}   # one binary twice: wha
 PASSES = ("aws-unpinned", "aws-pinned")                  # the ordinary pass, and the quiet one after the reboot
 MEASURE_S = {"spawn": 10, "wake": 10, "timer1ms": 30, "echo64": 10, "t2o-steady": 10, "t2o-burst": 10}
 MIN_COUNT = 1000                                         # fewer samples have no p99
+POINT_MS = 4000                                          # how long a point of the throughput stage is measured, after half a second of warm-up
 COMMON = ("idle", "ladder1", "ladder2", "ladder3")       # points at a rate that is the same for both versions
 SHARE = "no verdict: its rate is a share of each run's own peak, so the versions get different loads"
 UNSCORED = {**dict.fromkeys(("c25", "c50", "c75", "c90", "burst"), SHARE), "ladder4": "no verdict: too close to the peak, the spread is too large"}
-NOISY = {("aws-unpinned", "t2o-steady", "p99", "park"): "no verdict: the spread between runs is about as large as the figure",
-         **{("aws-unpinned", "wake", f, p): "no verdict: two copies of one binary differ by more than the limits here" for f in ("p50", "p99") for p in ("direct", "epoll")}}
+NOISY = {("aws-unpinned", "t2o-steady", "p99", "park"): "no verdict: the spread between runs is about as large as the figure"}
+# Judged for a slowdown only: a large one is found here, one near the limits is not (A24, point 4, has the shares).
+ONE_WAY = {("aws-unpinned", "wake", *k): "not judged: " + why for k, why in {
+    ("p50", "direct"): "in A22 8 of 90 runs were near 190 ns and the others at 733 to 935 ns, so a slowdown near 5% is not found",
+    ("p99", "direct"): "in A22 the runs were spread by 25%, so a slowdown near 10% is not found, and the two copies can be over 5% apart",
+    ("p50", "epoll"): "not measured in A22 in this pass, taken to be as noisy as direct; it has no second copy",
+    ("p99", "epoll"): "not measured in A22 in this pass, taken to be as noisy as direct (25%); it has no second copy"}.items()}
 Stage = collections.namedtuple("Stage", "name archive hosts reps trials pairs tests")
 LATENCY = Stage("latency", "phase2.tgz", 3, 12, {"before-direct": DIRECT, "after-direct": DIRECT, "after-direct-aa": DIRECT, "before-epoll": EPOLL,
                 "after-epoll": EPOLL, "before-park": PARK, "after-park": PARK}, ("direct", "epoll", "park"), tuple(MEASURE_S))
@@ -201,7 +211,11 @@ def tput_host(at, i, files, reps, built, rehearsal, say):
                 say(f"{at}: {trial}: no point {name}")
             else:
                 positive(r["points"][name]["p50"]), positive(r["points"][name]["p99"])
-        positive(r["mst1ms"])
+        for p in (r["points"][name] for name in COMMON if name in r["points"] and not rehearsal):
+            if (p.get("wall_ms") or 0) < POINT_MS:
+                say(f"{at}: {trial}: {p['name']} was measured for {p.get('wall_ms')} ms, under {POINT_MS}")
+            if (p.get("echoes") or 0) < MIN_COUNT and max(p["p50"], p["p99"]) < NEVER:
+                say(f"{at}: {trial}: {p['name']} has {p.get('echoes')} echoes, under {MIN_COUNT}")
         out[trial][r["rep"]] = r
     return out
 
@@ -256,10 +270,11 @@ def read_stage(stage, run, rehearsal, say):
 # --- the arithmetic. All in ln(after / before), turned so that above 0 is slower.
 
 class Cell:
-    """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result."""
-    def __init__(self, where, figure, pair, groups, twin=None, void="", unscored=""):
+    """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result.
+    unscored: why it never has a verdict. one_way: why it has one only when it is a slowdown. step: see step(), 0 for a rate."""
+    def __init__(self, where, figure, pair, groups, twin=None, void="", unscored="", one_way="", step=0.0):
         self.where, self.figure, self.pair, self.groups, self.twin, self.void, self.unscored = where, figure, pair, groups, twin, void, unscored
-        self.name = f"{where}/{figure}/{pair}"
+        self.one_way, self.step, self.name = one_way, step, f"{where}/{figure}/{pair}"
 
     def ratio(self, x):
         return math.exp(-x if self.figure == "mst1ms" else x)
@@ -267,6 +282,11 @@ class Cell:
     def cost(self, x):
         """As a share: 0.03 is 3% slower, which is a ratio of 1.03, and for the peak one of 0.97."""
         return 1 - self.ratio(x) if self.figure == "mst1ms" else self.ratio(x) - 1
+
+
+def step(ns):
+    """The next time that can be recorded after this one, as ln of the ratio. The histograms keep three figures: 1 ns up to 2047, then 2, 4, 8 and so on."""
+    return math.log1p(max(1, 2 ** (int(ns).bit_length() - 11)) / ns)
 
 
 @functools.lru_cache(maxsize=None)
@@ -306,22 +326,43 @@ def judge(c, cells):
     z = statistics.NormalDist().inv_cdf
     floor = -math.log(1 - FLOOR) if c.figure == "mst1ms" else math.log(1 + FLOOR)
     see = max(floor, twin, z(1 - ALPHA / cells / 2) * se) + z(POWER) * se
-    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if math.exp(twin) > TWIN_LIMIT else "")
-    if void:
+    if c.step:   # the first whole number of steps above it
+        one = math.expm1(c.step)
+        see = math.log1p(one * (math.floor(math.expm1(see) / one + 1e-9) + 1))
+    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if math.exp(twin) > TWIN_LIMIT and not c.one_way else "")
+    if c.unscored:
+        verdict = "no verdict"
+    elif void:
         verdict = "no result"
     elif c.cost(mid) > FLOOR and clo > 0 and mid > twin and min(sides) > 0:
         verdict = "slowdown"
+    elif c.one_way:
+        verdict = "not judged"
     elif c.cost(mid) < -FLOOR and chi < 0 and -mid > twin and max(sides) < 0:
         verdict = "faster"
     else:
         verdict = "no change"
-    return {"mid": mid, "sides": sides, "ci": (lo, hi), "corrected": (clo, chi), "twin": twin if c.twin else None, "see": see, "open": max(0.0, chi), "void": void, "verdict": verdict}
+    return {"mid": mid, "sides": sides, "ci": (lo, hi), "corrected": (clo, chi), "twin": twin if c.twin else None, "see": see, "open": max(0.0, chi) + c.step, "void": void, "verdict": verdict}
+
+
+def why_not(c, j):
+    """The words for "no change": the change is within the noise, or the parts of the rule that it does not meet."""
+    (lo, hi), mid = j["corrected"], j["mid"]
+    if lo <= 0 <= hi:
+        return "no change beyond noise"
+    failed = {f"under {FLOOR:.0%}": abs(c.cost(mid)) <= FLOOR, "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
+              "hosts disagree": min(j["sides"]) <= 0 <= max(j["sides"])}
+    return "no change by the rule: " + ", ".join(k for k, v in failed.items() if v)
 
 
 # --- the cells
 
 def paired(hosts, a, b, get, reps):
     return [[math.log(get(h[a][r]) / get(h[b][r])) for r in reps(h[a])] for h in hosts]
+
+
+def step_of(hosts, before, get):
+    return step(statistics.median(get(r) for h in hosts for r in h[before].values()))
 
 
 def latency_cells(hosts):
@@ -338,7 +379,7 @@ def latency_cells(hosts):
                         late = [(t, w) for t in trials for h in hosts if (w := no_result([x[2] for x in h[label, t, test].values()]))]
                         void = f"{late[0][0]}: {late[0][1]} (limit {LATE_NS // 1000} us)" if late else ""
                     out.append(Cell(f"{label}/{test}", figure, pair, diff(f"after-{pair}", f"before-{pair}"), diff(*TWIN[pair]) if pair in TWIN else None, void,
-                                    NOISY.get((label, test, figure, pair), "")))
+                                    NOISY.get((label, test, figure, pair), ""), ONE_WAY.get((label, test, figure, pair), ""), step_of(hosts, (label, f"before-{pair}", test), get)))
     return out
 
 
@@ -348,14 +389,20 @@ def tput_cells(hosts):
         a, b = f"after-{pair}", f"before-{pair}"
         runs = [(t, r) for h in hosts for t in (b, a) for r in h[t].values()]
         bound = [t for t, r in runs if r["mst_capped"] or r["gen_limited"]]
-        peak = paired(hosts, b, a, lambda r: r["mst1ms"], sorted)   # b over a: a lower peak is slower
-        out.append(Cell("echo64r/peak", "mst1ms", pair, peak, void=f"the peak is only a lower bound in {len(bound)} runs of {' and '.join(sorted(set(bound)))}" if bound else ""))
+        none = [t for t, r in runs if not r["mst1ms"]]   # no rate passed: taken as 1 a second, so that there is a ratio to print
+        peak = paired(hosts, b, a, lambda r: r["mst1ms"] or 1, sorted)   # b over a: a lower peak is slower
+        void = f"no rate passed in {len(none)} runs of {' and '.join(sorted(set(none)))}" if none else \
+               f"the peak is only a lower bound in {len(bound)} runs of {' and '.join(sorted(set(bound)))}" if bound else ""
+        out.append(Cell("echo64r/peak", "mst1ms", pair, peak, void=void))
         for name in (*COMMON, *UNSCORED):
             for figure in ("p50", "p99"):
+                get = lambda r: r["points"][name][figure]
                 late = sum(not r["points"][name]["valid"] for _, r in runs)
-                behind = sorted({t for t, r in runs if r["points"][name][figure] >= NEVER})
-                void = f"the server of {' and '.join(behind)} could not keep up" if behind else f"the point is invalid in {late} runs" if late else ""
-                out.append(Cell(f"echo64r/{name}", figure, pair, paired(hosts, a, b, lambda r: r["points"][name][figure], sorted), void=void, unscored=UNSCORED.get(name, "")))
+                lost = sum(r["points"][name]["lost"] for _, r in runs)   # the percentiles are over received echoes only
+                behind = sorted({t for t, r in runs if get(r) >= NEVER})
+                void = f"the server of {' and '.join(behind)} could not keep up" if behind else f"the point is invalid in {late} runs" if late else \
+                       f"{lost:.0f} requests were lost" if lost else ""
+                out.append(Cell(f"echo64r/{name}", figure, pair, paired(hosts, a, b, get, sorted), void=void, unscored=UNSCORED.get(name, ""), step=step_of(hosts, b, get)))
     return out
 
 
@@ -366,61 +413,78 @@ def span(c, ends):
     return f"[{lo:.3f} to {hi:.3f}]"
 
 
-def table(stage, cells, scored):
-    """Print the cells of a stage; returns [(cell, its figures)] of the scored ones."""
-    out = []
-    n = len(cells[0].groups)
-    print(f"\n## {stage.name}: after / before, {n} host{'s' if n != 1 else ''}, {scored} scored cells\n")
+def up(x):
+    """A share as a percentage that is never below it: X stands in a sentence that says "no slowdown larger than X"."""
+    return f"{math.ceil(x * 1000 - 1e-6) / 10:.1f}%"
+
+
+def table(stage, cells):
+    """Print the cells of a stage; returns [(cell, its figures)] of the scored ones, and of the noisy ones that count one way or not at all."""
+    scored, noisy = [], []
+    n, both, one = len(cells[0].groups), sum(not (c.unscored or c.one_way) for c in cells), sum(bool(c.one_way) for c in cells)
+    print(f"\n## {stage.name}: after / before, {n} host{'s' if n != 1 else ''}, {both} scored cells{f' and {one} judged for a slowdown only' if one else ''}, intervals corrected for {both + one}\n")
     head = ["pass" if stage is LATENCY else "test", "test" if stage is LATENCY else "point", "figure", "pair", *(f"host-{i}" for i in range(n)),
             "pooled", "corrected", "A/A", "could see", "left open", "verdict"]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
     for c in cells:
-        j = judge(c, scored)
-        if not c.unscored:
-            out.append((c, j))
-        words = {"no result": f"NO RESULT: {j['void']}", "no change": "no change beyond noise", "slowdown": f"SLOWDOWN {c.cost(j['mid']):+.1%}",
+        j = judge(c, both + one)
+        if c.one_way or c.unscored in NOISY.values():
+            noisy.append((c, j))
+        elif not c.unscored:
+            scored.append((c, j))
+        words = {"no result": f"NO RESULT: {j['void']}", "no change": why_not(c, j), "slowdown": f"SLOWDOWN {c.cost(j['mid']):+.1%}", "no verdict": c.unscored, "not judged": c.one_way,
                  "faster": f"faster by {-c.cost(j['mid']):.1%}: a difference, not a planned speed-up"}[j["verdict"]]
         print("| " + " | ".join([*c.where.split("/"), c.figure, c.pair, *(f"{c.ratio(m):.3f} {span(c, interval([g], ALPHA))}" for m, g in zip(j["sides"], c.groups)),
                                  f"{c.ratio(j['mid']):.3f} {span(c, j['ci'])}", span(c, j["corrected"]), "-" if j["twin"] is None else f"{math.exp(j['twin']) - 1:.1%}",
-                                 f"{c.cost(j['see']):.1%}", f"{c.cost(j['open']):.1%}", c.unscored or words]) + " |")
-    return out
+                                 f"{c.cost(j['see']):.1%}", up(c.cost(j["open"])), words]) + " |")
+    return scored, noisy
 
 
 def not_judged(noisy):
-    """What has to stand beside every "no slowdown": the cells it does not speak of."""
-    return f"; not judged, too noisy: {', '.join(noisy)}" if noisy else ""
+    """What has to stand beside every "no slowdown": the cells it does not speak of, each with after / before and its corrected interval."""
+    left = [f"{c.name} {c.ratio(j['mid']):.3f} {span(c, j['corrected'])}" for c, j in noisy if j["verdict"] != "slowdown"]
+    return f"; not judged, too noisy: {', '.join(left)}" if left else ""
 
 
-def summary(scored, noisy):
-    """Per test, the sentence that may be published: no slowdown larger than X was found."""
-    print("\n## What the run could see\n\nThe worst scored cell of each test. A slowdown under \"could see\" may be there and not be found. One above \"left open\" is outside the corrected 95% interval" + (not_judged(noisy) or ".") + "\n")
+def slowdowns(pairs):
+    return ", ".join(f"{c.name} {c.cost(j['mid']):+.1%}" for c, j in pairs if j["verdict"] == "slowdown")
+
+
+def summary(scored, noisy, publish):
+    """For each test and figure the worst scored cell and, when the result may be published, the sentence for it."""
+    print("\n## What the run could see\n\nThe worst scored cell of each test. A slowdown under \"could see\" may be there and not be found. One above \"left open\" is outside the corrected 95% interval.\n")
     print("| test | figure | cells | could see | left open |\n|---|---|---|---|---|")
     groups = collections.defaultdict(list)
     for c, j in scored:
         if j["verdict"] != "no result":
-            groups[c.where, c.figure].append((c.cost(j["see"]), c.cost(j["open"])))
+            groups[c.where, c.figure].append((c, j))
+    worst = lambda xs, k: max(c.cost(j[k]) for c, j in xs)
     for (where, figure), xs in groups.items():
-        print(f"| {where} | {figure} | {len(xs)} | {max(x[0] for x in xs):.1%} | {max(x[1] for x in xs):.1%} |")
-    return [x for xs in groups.values() for x in xs]
+        print(f"| {where} | {figure} | {len(xs)} | {worst(xs, 'see'):.1%} | {up(worst(xs, 'open'))} |")
+    print("\n## What may be published\n")
+    if not publish:
+        print("Nothing from this run.")
+        return
+    for (where, figure), xs in groups.items():
+        beside = [(c, j) for c, j in noisy if (c.where, c.figure) == (where, figure)]
+        if slow := slowdowns(xs + beside):
+            print(f"- {where} {figure}: SLOWDOWN {slow}")
+        else:
+            print(f"- {where} {figure} ({', '.join(c.pair for c, _ in xs)}): no slowdown larger than {up(worst(xs, 'open'))} was found{not_judged(beside)}")
 
 
-def last_line(scored, seen, noisy):
-    """(the last line, the exit code)"""
-    by = collections.defaultdict(list)
-    for c, j in scored:
-        by[j["verdict"]].append((c, j))
-    names = lambda v: ", ".join(c.name for c, _ in by[v])
-    if by["faster"]:
-        print(f"\nfaster: {names('faster')}")
-    if by["slowdown"]:
-        what = ", ".join(f"{c.name} {c.cost(j['mid']):+.1%}" for c, j in by["slowdown"])
-        stop = any(c.cost(j["mid"]) > STOP[c.figure] for c, j in by["slowdown"])
-        rest = f"; no result for {names('no result')}" if by["no result"] else ""
-        return f"SLOWDOWN {what}: {'over the limit, nothing is published' if stop else 'published as a cost of the fixes'}{rest}", 0
-    if by["no result"]:
-        return f"NO RESULT for {len(by['no result'])} of {len(scored)} scored cells: {names('no result')}; no slowdown in the other {len(scored) - len(by['no result'])}{not_judged(noisy)}", 1
-    see, left = zip(*seen)
-    return (f"NO SLOWDOWN in {len(scored)} scored cells. By cell it could see {min(see):.1%} to {max(see):.1%}, and slowdowns up to {max(left):.1%} are left open{not_judged(noisy)}", 0)
+def last_line(scored, noisy):
+    """(the last line, the exit code, whether anything may be published)"""
+    gone, slow = [c.name for c, j in scored if j["verdict"] == "no result"], slowdowns(scored + noisy)
+    if any(j["verdict"] == "slowdown" and c.cost(j["mid"]) > STOP[c.figure] for c, j in scored + noisy):
+        return f"SLOWDOWN {slow}: over the limit, nothing is published{'; no result for ' + ', '.join(gone) if gone else ''}", 0, False
+    if gone:   # such a cell can hide more than the limit, so a small slowdown elsewhere does not make the run publishable
+        rest = f"SLOWDOWN {slow}: nothing is published" if slow else f"no slowdown in the other {len(scored) - len(gone)}{not_judged(noisy)}"
+        return f"NO RESULT for {len(gone)} of {len(scored)} scored cells: {', '.join(gone)}; {rest}", 1, False
+    if slow:
+        return f"SLOWDOWN {slow}: published as a cost of the fixes{not_judged(noisy)}", 0, True
+    see, left = ([c.cost(j[k]) for c, j in scored] for k in ("see", "open"))
+    return f"NO SLOWDOWN in {len(scored)} scored cells. By cell it could see {min(see):.1%} to {max(see):.1%}, and slowdowns up to {up(max(left))} are left open{not_judged(noisy)}", 0, True
 
 
 def main(argv=None):
@@ -447,9 +511,12 @@ def main(argv=None):
     scored, noisy = [], []
     for stage, hosts in data:
         cells = (latency_cells if stage is LATENCY else tput_cells)(hosts)
-        scored += table(stage, cells, sum(not c.unscored for c in cells))
-        noisy += [c.name for c in cells if c.unscored in NOISY.values()]
-    line, code = last_line(scored, summary(scored, noisy), noisy)
+        for all_stages, new in zip((scored, noisy), table(stage, cells)):
+            all_stages += new
+    line, code, publish = last_line(scored, noisy)
+    if fast := ", ".join(c.name for c, j in scored if j["verdict"] == "faster"):
+        print(f"\nfaster: {fast}")
+    summary(scored, noisy, publish and not a.rehearsal)
     print(f"\nNO RESULT: rehearsal; with registered data the last line would be: {line}" if a.rehearsal else f"\n{line}")
     return 1 if a.rehearsal else code
 
