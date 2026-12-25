@@ -1,5 +1,6 @@
 //! `awake`: smol and compio kept awake so that every turn looks at events once. With `"turn"` the loop that drives them never waits.
 //! With `"op"`, on compio only, its own loop runs and always has a finished operation to take.
+//! With `"helper"`, on smol only, the loop never waits either, and leaves the events to smol's own helper thread.
 //! A task that is always ready (`spinner_us`) also keeps the thread awake, but both runtimes then run that task many times
 //! between two looks: smol 200 times, compio `event_interval` times. Only public functions of the two libraries are used.
 use std::future::Future;
@@ -13,18 +14,29 @@ const SMOL_TASKS: usize = 200;
 /// This future wakes itself, and `block_on` then polls the reactor without waiting before it polls the future again.
 /// The exception: while another thread holds the reactor, that thread takes the events and wakes this one.
 /// smol's "async-io" thread holds it whenever no `block_on` runs, and a loop that never waits does not make it let go. A new timer does.
-pub fn smol<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, mut turn: impl FnMut()) -> T {
-    let mut body = std::pin::pin!(async {
+pub fn smol<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, turn: impl FnMut()) -> T {
+    smol::block_on(smol_turns(ex, async {
         smol::Timer::after(Duration::from_millis(1)).await;
         body.await
-    });
-    smol::block_on(std::future::poll_fn(|cx| {
+    }, turn))
+}
+
+/// The same turns under `smol::future::block_on`, which knows nothing of the reactor: this thread never looks at events. As long as no
+/// `smol::block_on` runs in the process, the "async-io" thread waits for them all the time, takes each one and wakes its task here.
+/// `smol::spawn` would end that: it starts smol's pool, and the pool's idle thread is such a `block_on`.
+pub fn smol_helper<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, turn: impl FnMut()) -> T {
+    smol::future::block_on(smol_turns(ex, body, turn))
+}
+
+async fn smol_turns<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, mut turn: impl FnMut()) -> T {
+    let mut body = std::pin::pin!(body);
+    std::future::poll_fn(|cx| {
         turn();
         if let Poll::Ready(v) = body.as_mut().poll(cx) { return Poll::Ready(v); }
         for _ in 0..SMOL_TASKS { if !ex.try_tick() { break; } }
         cx.waker().wake_by_ref();
         Poll::Pending
-    }))
+    }).await
 }
 
 /// `Runtime::block_on` with one difference: it never waits for an event. `turn` is called once per turn.

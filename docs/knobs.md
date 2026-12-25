@@ -18,7 +18,7 @@ On `tokio-knob`, `pin_core=<cpu>` pins the measured thread to that CPU: the work
 
 On smol, the tasks that `spawn`, `echo64` and `echo4k` start run on a `LocalExecutor` on the measured thread, with the same loop and socket options as before. Without it they run on smol's own executor thread. It is refused together with `timer` or `spinner_us`, and in workloads other than these, `wake` and the two timers.
 
-## `awake` = `"turn"` or `"op"`
+## `awake` = `"turn"`, `"op"` or `"helper"`
 
 `"turn"`: on smol together with `local_executor`, and on `compio-knob`, the loop that drives the runtime never sleeps and looks at events once per turn. A turn runs the tasks that are ready (at most 200 on smol, `event_interval` on compio) and then takes the ready sockets and the due timers. With `spinner_us` the thread stays awake too, but an always-ready task runs 200 times on smol, and `event_interval` times on compio, between two looks at events, so a socket or a timer can wait that long.
 
@@ -26,7 +26,9 @@ The loops are in `src/awake.rs` and use public functions only. On smol a future 
 
 `"op"`, on `compio-knob` only: `Runtime::block_on` runs unchanged, beside one task that submits an operation that is done at once (a poll for writing on an empty eventfd), waits for it and submits the next. The loop's wait for events therefore always ends at once, and it takes sockets and timers in the same step. The cost is one more task run, submission and completion per turn; `"turn"` pays for a wait of zero instead.
 
-Both values are refused beside `spinner_us` and `sqpoll_idle_ms`, on every other runtime, and in workloads other than `spawn`, `wake`, `timer1ms`, `timer100us`, `echo64` and `echo4k`.
+`"helper"`, on smol only and together with `local_executor`: the same turns as `"turn"`, but the thread runs them under `smol::future::block_on`, which does not know the reactor, so it never looks at events. smol's helper thread `async-io` waits for sockets and timers all the time and wakes the tasks from there. smol's pool is not started, because its idle thread would share that wait. A turn is cheaper, it makes no kernel call to look at events. The cost is that events come from another thread, which also uses a second CPU, and that each new timer has to wake that thread. With `"turn"` and with `"helper"` the measured body is polled on every turn and then tries its own socket or timer again, so only spawned tasks, such as the server of the echo, depend on events alone.
+
+All values are refused beside `spinner_us` and `sqpoll_idle_ms`, on every other runtime, and in workloads other than `spawn`, `wake`, `timer1ms`, `timer100us`, `echo64` and `echo4k`.
 
 ## `spinner_us`
 
