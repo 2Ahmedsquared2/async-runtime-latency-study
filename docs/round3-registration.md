@@ -1294,7 +1294,7 @@ The author has not reviewed this amendment yet.
 ## Amendment A26: two throughput options of rt2, beside the same two of every runtime (2026-12-25 19:32Z, written before any run of it)
 The author has not reviewed this amendment yet. No run of this round has happened.
 
-**Why.** With TCP_NODELAY on in every trial, `rt2` measured 1.04 to 1.28 times the highest rate of the tuned runtimes on `echo64r` (A22, which did not count all of these as leads). `smol-final`, which turns it off, reached about 2.5 times `smol-base` (T1, A20). This round asks what `rt2` reaches with the same setting, and with joined writes. Both are options; neither becomes a default of `rt2`.
+**Why.** With TCP_NODELAY on in every trial, `rt2` measured 1.04 to 1.28 times the highest rate of the tuned runtimes on `echo64r` (A22, which did not count all of these as leads). `smol-final`, which turns it off, reached about 2.5 times `smol-base` (T1, A20). This round asks what `rt2` reaches with the same setting, and with joined writes. Both are options of the test's servers, which set TCP_NODELAY unless a trial turns it off. No default of `rt2` changes.
 
 **What was known before this page**, so the round is exploratory and changes no earlier verdict: T1, A20, A22, A23, the throughput stage of A24, and the floor run (`floor-profile.md`). In A20 TCP_NODELAY off gave smol, tokio and glommio 2.0 to 2.5 times their rate on `echo64r`,
 and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `tokio-buffered` reached about 3 times `rt2-base`, and 6 of its 20 searches on one host were ended by the load generator. Nothing was known about `rt2` with either option.
