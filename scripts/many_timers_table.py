@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Many timers: the cost of a re-arm per runtime with 100, 1,000 and 10,000 timeouts live, and whether rt2 needs a timer wheel.
 
-Usage: many_timers_table.py HOST_FOLDER...      each folder holds the records of one host, at any depth, and nothing else that ends in .json
+Usage: many_timers_table.py --runs N --hosts M HOST_FOLDER...
+N and M are what was planned, not what came back: N runs of each runtime, size and order on each of M hosts. Each folder holds the records of one host, at any
+depth, and nothing else that ends in .json.
 
 Cost of a re-arm: mean time per message with a timeout that is cancelled and set again, less the same without one (`rearm_ns`). A figure of a trial is the
 median over its runs. Hosts and orders are never pooled. A run counts only when `failed` is null.
@@ -9,18 +11,37 @@ The rule, fixed before any result: no wheel when rt2's heap is within 1.1x of th
 Ratio: rt2's median cost over the lowest median of the other five, with a 95% bootstrap interval in which the lowest is picked anew each time. NO WHEEL: the whole
 interval is at or below 1.1. NOT WITHIN 1.1: the whole interval is above. Otherwise OPEN.
 A runtime whose runs failed does not count. If it would change the answer, the decision is OPEN and says so.
-NO RESULT: a runtime is missing or has under 5 runs, a run has under 10,000 paced messages of a kind (100 above its p99) or under 100,000 in the flood (10 for each
-timer), a cost is not above zero, or the runs of a host differ in their arguments.
+NO RESULT, at 10,000 timers: a runtime has another number of runs than planned, failed ones included, or under 5; a run of rt2 failed; a run has under 10,000 paced
+messages of a kind (313 bursts of 32 that are late together, so about 3 above the p99) or under 100,000 in the flood (10 for each timer); or a cost is not above zero.
+For all sizes: the runs of a host differ in their arguments or were made without pin_core or ARL_TIMERS_CPU. For all hosts: another number than planned, or other times.
 Delay: from the time a paced message was due to the end of the poll that took it. A run is left out of it when the sender's own p99 lateness is over 10 us and over a
 tenth of the delay's p99. SENT LATE: that is more than a tenth of the runs, and the delay has no result. The cost does not depend on the sender.
+Longest time inside a poll: from the moment a paced message was taken to the end of that poll, the largest of all runs that count. It decides nothing.
 Exit code: 0 with a decision, 1 without a result, 2 for input that is refused."""
-import collections, json, os, random, statistics, sys
+import argparse, collections, json, math, os, random, statistics, sys
 
 from round2_verdict import MIN_RUNS, NBOOT, SEED
 
 SIX, SIZES, ORDERS, LIMIT = ("tokio", "smol", "glommio", "monoio", "compio", "rt2"), (100, 1000, 10_000), ("usual", "mixed"), 1.1
 LEAST = {"count": 10_000, "delay_control_count": 10_000, "flood_messages": 100_000}
 median = statistics.median
+
+
+def whole(x):
+    return type(x) is int and x >= 0
+
+
+def finite(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+# What each field that is read here must be. A run with no messages in the flood has no cost.
+FIELDS = {
+    "runtime": lambda x: x in SIX, "timers": lambda x: whole(x) and x in SIZES, "order": lambda x: x in ORDERS,
+    "knobs": lambda x: type(x) is dict and whole(x.get("pin_core", 0)), "sender_cpu": lambda x: x is None or whole(x),
+    "failed": lambda x: x is None or type(x) is str and x != "", "rearm_ns": lambda x: x is None or finite(x),
+    "warmup_s": lambda x: finite(x) and x >= 0, "measure_s": lambda x: finite(x) and x > 0,
+    **dict.fromkeys(("count", "delay_control_count", "flood_messages", "p50", "p99", "delay_control_p99_ns", "send_late_p99_ns", "inside_timed_max_ns", "inside_control_max_ns"), whole)}
 
 
 def refuse(why):
@@ -33,18 +54,20 @@ def read(folder, seen):
     seen: {text: path} of the records of all hosts."""
     cells = collections.defaultdict(lambda: collections.defaultdict(list))
     for path in sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json")):
-        with open(path) as f:
-            text = f.read()
         try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
             r = json.loads(text)
-            trial = " ".join([r["runtime"]] + [f"{k}={v}" for k, v in sorted(r["knobs"].items()) if k != "pin_core"])
-            r["failed"], r["rearm_ns"], where = r["failed"], r["rearm_ns"], (r["order"], r["timers"])
-        except (ValueError, KeyError, TypeError):
-            refuse(f"error: {path} is not a record of many_timers")
+            wrong = [k for k, ok in FIELDS.items() if not ok(r[k])]
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+            refuse(f"error: {path} is not a record of many_timers: {type(e).__name__}: {e}")
+        if wrong:
+            refuse(f"error: {path} is not a record of many_timers: {', '.join(wrong)}")
+        trial = " ".join([r["runtime"]] + [f"{k}={v}" for k, v in sorted(r["knobs"].items()) if k != "pin_core"])
         if text in seen:
             refuse(f"error: {seen[text]} and {path} are the same record")
         seen[text] = path
-        cells[where][trial].append(r)
+        cells[r["order"], r["timers"]][trial].append(r)
     return cells or refuse(f"error: no record in {folder}")
 
 
@@ -56,22 +79,31 @@ def good(runs):
     return [r for r in runs if r["failed"] is None]
 
 
-def why_not(name, runs):
-    """Why these runs give no decision, or an empty string."""
+def why_not(name, runs, planned):
+    """Why these runs give no decision, or an empty list."""
     if not runs:
-        return f"{name} is missing"
-    ok = good(runs)
-    if name == "rt2" and len(ok) < MIN_RUNS and len(ok) < len(runs):
-        return f"rt2 has {len(ok)} runs that count, {len(runs) - len(ok)} failed"
-    if len(runs) < MIN_RUNS:
-        return f"{name} has {len(runs)} runs"
+        return [f"{name} is missing"]
+    ok, why = good(runs), []
+    if len(runs) != planned:
+        why.append(f"{name} has {len(runs)} runs of the {planned} planned")
+    elif len(runs) < MIN_RUNS:
+        why.append(f"{name} has {len(runs)} runs, under {MIN_RUNS}")
+    if name == "rt2" and len(ok) < len(runs):
+        why.append(f"rt2 has {len(runs) - len(ok)} failed runs of {len(runs)} ({' | '.join(sorted({r['failed'] for r in runs} - {None}))})")
     for r in ok if len(ok) >= MIN_RUNS else runs:
         for what, least in LEAST.items():
             if r[what] < least:
-                return f"{name} has a run with {what} {r[what]}, under {least}"
+                return why + [f"{name} has a run with {what} {r[what]}, under {least}"]
         if r["rearm_ns"] is None or r["rearm_ns"] <= 0:
-            return f"{name} has a run with a cost of {'none' if r['rearm_ns'] is None else r['rearm_ns']}"
-    return ""
+            return why + [f"{name} has a run with a cost of {'none' if r['rearm_ns'] is None else r['rearm_ns']}"]
+    return why
+
+
+def unlike(runs):
+    """What is wrong with the arguments of the runs of one host, or an empty string."""
+    if len({arguments(r) for r in runs}) != 1:
+        return "the runs of this host have different arguments"
+    return "the runs of this host were made without pin_core or ARL_TIMERS_CPU" if None in arguments(runs[0]) else ""
 
 
 def compare(costs, rng):
@@ -85,11 +117,9 @@ def compare(costs, rng):
     return answer, min((t for t in now if t != "rt2"), key=now.get), ratio(now), low, high
 
 
-def decide(host, order, trials, same):
-    """The decision at 10,000 timers on one host in one order."""
-    if not same:
-        return "NO RESULT: the runs of this host have different arguments"
-    if why := [w for t in SIX if (w := why_not(t, trials.get(t, [])))]:
+def decide(host, order, trials, planned, wrong):
+    """The decision at 10,000 timers on one host in one order. wrong: what `unlike` says."""
+    if why := [wrong] * bool(wrong) + [w for t in SIX for w in why_not(t, trials.get(t, []), planned)]:
         return "NO RESULT: " + "; ".join(why)
     counts = {t: [r["rearm_ns"] for r in good(trials[t])] for t in SIX if len(good(trials[t])) >= MIN_RUNS}
     out = [t for t in SIX if t not in counts]
@@ -126,19 +156,37 @@ def delay(runs):
     return " / ".join(f"{median(r[k] for r in on_time) / 1e3:.1f}" for k in ("p50", "p99", "delay_control_p99_ns"))
 
 
-def main(folders):
-    if not folders:
-        refuse(__doc__)
+def inside(runs):
+    """The largest of the runs that count: a median would hide the one with a stall."""
+    runs = good(runs) or runs
+    return " / ".join(f"{max(r[k] for r in runs) / 1e3:.1f}" for k in ("inside_timed_max_ns", "inside_control_max_ns")) if runs else "-"
+
+
+def number(text):
+    if (n := int(text)) < 1:
+        raise ValueError
+    return n
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0], allow_abbrev=False)
+    p.add_argument("--runs", type=number, required=True, help="the runs planned for each runtime, size and order on one host")
+    p.add_argument("--hosts", type=number, required=True, help="the hosts planned")
+    p.add_argument("folders", nargs="+", metavar="HOST_FOLDER", help="the records of one host, at any depth, and nothing else that ends in .json")
+    plan = p.parse_args()
+    folders = plan.folders
     hosts = [os.path.basename(os.path.abspath(f)) for f in folders]
     if twice := [h for h in hosts if hosts.count(h) > 1]:
         refuse(f"error: {twice[0]} is given twice")
     print("# Many timers\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
-    said, seen = {}, {}
+    said, seen, times = {}, {}, set()
     for host, folder in zip(hosts, folders):
         cells = read(folder, seen)
-        same = len({arguments(r) for by in cells.values() for runs in by.values() for r in runs}) == 1
+        records = [r for by in cells.values() for runs in by.values() for r in runs]
+        wrong = unlike(records)
+        times |= {(r["warmup_s"], r["measure_s"]) for r in records}
         names = {t for by in cells.values() for t in by}
-        names = sorted(names, key=lambda t: (SIX.index(t.split()[0]) if t.split()[0] in SIX else len(SIX), t))
+        names = sorted(names, key=lambda t: (SIX.index(t.split()[0]), t))
         for order in ORDERS:
             row = lambda t: [cells[order, n].get(t, []) if (order, n) in cells else [] for n in SIZES]
             head = " | ".join(f"{n:,}" for n in SIZES)
@@ -148,15 +196,25 @@ def main(folders):
             print(f"\n## {host}, {order} order: delay p50 / p99 / p99 of connections without a timeout, us\n\n| trial | {head} |\n" + "|---" * 4 + "|")
             for t in names:
                 print(f"| {t} | {' | '.join(map(delay, row(t)))} |")
+            print(f"\n## {host}, {order} order: longest time inside a poll, with a timeout / without, us\n\n| trial | {head} |\n" + "|---" * 4 + "|")
+            for t in names:
+                print(f"| {t} | {' | '.join(map(inside, row(t)))} |")
             print()
-            said[f"{host}, {order}"] = decide(host, order, cells.get((order, SIZES[-1]), {}), same)
+            said[f"{host}, {order}"] = decide(host, order, cells.get((order, SIZES[-1]), {}), plan.runs, wrong)
     for k, v in said.items():
         print(f"DECISION {k}: {v}")
-    answers = sorted({v.split(":")[0] for v in said.values()})
-    everywhere = "NO RESULT" if "NO RESULT" in answers else answers[0] if len(answers) == 1 else "OPEN"
-    print(f"DECISION ALL: {everywhere}: " + ("the same on every host and in both orders" if len(answers) == 1 else "not the same everywhere, see above"))
-    sys.exit(everywhere == "NO RESULT")
+    answers = {v.split(":")[0] for v in said.values()}
+    why = [f"{len(hosts)} hosts of the {plan.hosts} planned"] * (len(hosts) != plan.hosts) + ["the hosts were measured for different times"] * (len(times) > 1)
+    if "NO RESULT" in answers:
+        why.append("not every host and order has a result, see above")
+    if why:
+        print(f"DECISION ALL: NO RESULT: {'; '.join(why)}")
+    elif len(answers) == 1:
+        print(f"DECISION ALL: {answers.pop()}: the same on every host and in both orders")
+    else:
+        print("DECISION ALL: OPEN: not the same everywhere, see above")
+    sys.exit(bool(why))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

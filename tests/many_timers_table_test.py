@@ -16,11 +16,12 @@ def record(trial, timers, order, cost, **more):
     r = {"runtime": runtime, "workload": f"timers-{timers}-{order}", "timers": timers, "order": order, "warmup_s": 1.0, "measure_s": 10.0,
          "knobs": {"pin_core": 2, **knobs}, "sender_cpu": 3, "failed": EARLY if runtime == "compio" else None, "rearm_ns": cost,
          "flood_timed_ns": None if cost is None else cost + 300.0, "flood_control_ns": 300.0, "flood_messages": 4_000_000, "count": 80_000, "p50": 40_000, "p99": 90_000,
-         "delay_control_count": 80_000, "delay_control_p50_ns": 30_000, "delay_control_p99_ns": 80_000, "send_late_p99_ns": 300}
+         "delay_control_count": 80_000, "delay_control_p50_ns": 30_000, "delay_control_p99_ns": 80_000, "send_late_p99_ns": 300,
+         "inside_timed_max_ns": 50_000, "inside_control_max_ns": 20_000}
     return r | more
 
 
-def report(tmp_path, cost={}, change=None, hosts=("host-0",), reps=7, only=tuple(COST), sizes=(10_000,), spread=0.001):
+def write(tmp_path, cost={}, change=None, hosts=("host-0",), reps=7, only=tuple(COST), sizes=(10_000,), spread=0.001):
     """cost: {trial or (trial, timers) or (host, trial, order): ns, or one figure for each run}. The runs lie evenly around it, so it is their median.
     change: called with (host, trial, timers, order, run from 1); gives fields of the record to replace, or False for no record."""
     for h in hosts:
@@ -36,11 +37,17 @@ def report(tmp_path, cost={}, change=None, hosts=("host-0",), reps=7, only=tuple
                         f = tmp_path / h / t.replace(" ", "-") / f"timers-{n}-{o}" / f"rep{r}.json"
                         f.parent.mkdir(parents=True, exist_ok=True)
                         f.write_text(json.dumps(record(t, n, o, ns, clock_read_ns=20 + r / 100 + hosts.index(h), **(more or {}))))      # no two runs are the same to the last digit
-    return table(*(tmp_path / h for h in hosts))
 
 
-def table(*folders):
-    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts/many_timers_table.py"), *map(str, folders)], capture_output=True, text=True)
+def report(tmp_path, *args, hosts=("host-0",), reps=7, planned=None, **more):
+    """Write the records and score them. planned: (runs, hosts), when it is not what is there."""
+    write(tmp_path, *args, hosts=hosts, reps=reps, **more)
+    runs, n_hosts = planned or (reps, len(hosts))
+    return table("--runs", runs, "--hosts", n_hosts, *(tmp_path / h for h in hosts))
+
+
+def table(*args):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts/many_timers_table.py"), *map(str, args)], capture_output=True, text=True)
 
 
 def decisions(r):
@@ -121,9 +128,39 @@ def test_a_runtime_missing_at_ten_thousand_only(tmp_path):
 
 @pytest.mark.parametrize("few", ["tokio", "compio", "rt2"])
 def test_under_five_runs_is_no_result(tmp_path, few):
+    """Also when no more were planned."""
     four = report(tmp_path / "4", change=lambda h, t, n, o, r: False if t == few and r > 4 else {})
     assert f"{few} has 4 runs" in one(four, "NO RESULT")
-    one(report(tmp_path / "5", change=lambda h, t, n, o, r: False if t == few and r > 5 else {}), "NO WHEEL")
+    assert f"{few} has 4 runs, under 5" in one(report(tmp_path / "all-4", reps=4), "NO RESULT")
+    one(report(tmp_path / "5", reps=5), "NO WHEEL")
+
+
+@pytest.mark.parametrize("short, left", [("rt2", 5), ("rt2", 19), ("tokio", 5), ("tokio", 19), ("smol", 19), ("compio", 19)])
+def test_runs_that_left_no_record_are_no_result(tmp_path, short, left):
+    """20 runs were planned. compio's runs fail, and a failed run is there too."""
+    said = one(report(tmp_path, change=lambda h, t, n, o, r: False if t == short and r > left else {}, reps=20), "NO RESULT")
+    assert f"{short} has {left} runs of the 20 planned" in said and said.count("planned") == 1, said
+
+
+def test_a_run_missing_in_one_order_of_one_host(tmp_path):
+    got = decisions(report(tmp_path, change=lambda h, t, n, o, r: (h, t, o, r) != ("host-1", "monoio", "mixed", 2) and {}, hosts=("host-0", "host-1")))
+    assert {k for k, v in got.items() if v.startswith("NO RESULT")} == {"host-1, mixed", "ALL"}, got
+    assert "monoio has 6 runs of the 7 planned" in got["host-1, mixed"]
+
+
+def test_more_runs_than_planned_are_no_result(tmp_path):
+    """The first runs and their repeat in one folder."""
+    assert "tokio has 20 runs of the 10 planned" in one(report(tmp_path, reps=20, planned=(10, 1)), "NO RESULT")
+
+
+@pytest.mark.parametrize("planned", [1, 3])
+def test_another_number_of_hosts_than_planned_is_no_result(tmp_path, planned):
+    got = decisions(report(tmp_path, hosts=("host-0", "host-1"), planned=(7, planned)))
+    assert f"2 hosts of the {planned} planned" in got["ALL"] and got["ALL"].startswith("NO RESULT"), got
+
+
+def test_only_the_runs_that_decide_must_be_complete(tmp_path):
+    one(report(tmp_path, change=lambda h, t, n, o, r: False if r > 5 and (n < 10_000 or t == PARK) else {}, only=(*COST, PARK), sizes=SIZES), "NO WHEEL")
 
 
 @pytest.mark.parametrize("what, least", [("count", 10_000), ("delay_control_count", 10_000), ("flood_messages", 100_000)])
@@ -141,6 +178,22 @@ def test_different_arguments_are_no_result(tmp_path, other):
     assert "different arguments" in one(report(tmp_path / "b", change=lambda h, t, n, o, r: other if t == "rt2" and r == 2 else {}), "NO RESULT")
 
 
+def test_hosts_with_different_times_are_no_result(tmp_path):
+    """The CPUs may differ from host to host."""
+    two = ("host-0", "host-1")
+    for i, other in enumerate(({"measure_s": 9.0}, {"warmup_s": 2.0})):
+        got = decisions(report(tmp_path / str(i), change=lambda h, t, n, o, r: other if h == "host-1" else {}, hosts=two))
+        assert got["ALL"].startswith("NO RESULT") and "the hosts were measured for different times" in got["ALL"], got
+    got = decisions(report(tmp_path / "cpus", change=lambda h, t, n, o, r: {"sender_cpu": 7, "knobs": {"pin_core": 6}} if h == "host-1" else {}, hosts=two))
+    assert got["ALL"].startswith("NO WHEEL"), got
+
+
+@pytest.mark.parametrize("free", [{"sender_cpu": None}, {"knobs": {}}])
+def test_a_thread_without_its_own_cpu_is_no_result(tmp_path, free):
+    """In all runs alike, so no two of them differ."""
+    assert "without pin_core or ARL_TIMERS_CPU" in one(report(tmp_path, change=lambda h, t, n, o, r: free), "NO RESULT")
+
+
 def test_a_cost_at_or_below_zero_is_no_result(tmp_path):
     for i, ns in enumerate((0, -3.5)):
         r = report(tmp_path / str(i), change=lambda h, t, n, o, r: {"rearm_ns": ns} if t == "smol" and r == 1 else {})
@@ -153,7 +206,20 @@ def test_a_failed_run_does_not_count(tmp_path):
     bad = lambda trial, good: lambda h, t, n, o, r: {"failed": "tasks were woken for nothing 3 times", "rearm_ns": 1.0} if t == trial and r > good else {}
     said = one(report(tmp_path / "a", {"tokio": 200}, bad("tokio", 5), spread=0), "NO WHEEL")
     assert "1.05x of tokio 200.0 ns" in said and "failed runs not counted: tokio 2" in said
-    assert "rt2 has 4 runs that count, 3 failed" in one(report(tmp_path / "b", change=bad("rt2", 4)), "NO RESULT")
+
+
+@pytest.mark.parametrize("bad", [1, 15, 20])
+def test_a_failed_run_of_rt2_is_no_result(tmp_path, bad):
+    """However many are left. An rt2 that loses timeouts is not one whose heap is good enough."""
+    lost = "9999 of 10000 timeouts fired"
+    said = one(report(tmp_path, change=lambda h, t, n, o, r: {"failed": lost} if t == "rt2" and r <= bad else {}, reps=20), "NO RESULT")
+    assert f"rt2 has {bad} failed runs of 20 ({lost})" in said, said
+
+
+def test_a_failed_run_of_rt2_counts_only_where_it_decides(tmp_path):
+    fail = lambda which: lambda h, t, n, o, r: {"failed": "x"} if which(t, n) and r == 1 else {}
+    for i, which in enumerate((lambda t, n: t == "rt2" and n < 10_000, lambda t, n: t == PARK)):
+        one(report(tmp_path / str(i), change=fail(which), only=(*COST, PARK), sizes=SIZES), "NO WHEEL")
 
 
 def test_compio_fails_and_would_change_nothing(tmp_path):
@@ -209,6 +275,18 @@ def test_three_sizes_side_by_side(tmp_path):
     assert rows.count("| tokio | 40.0 / 90.0 / 80.0 | 40.0 / 90.0 / 80.0 | 40.0 / 90.0 / 80.0 |") == 2
 
 
+def test_the_longest_time_inside_a_poll(tmp_path):
+    """The largest of all runs that count, with a timeout and without. A median would hide the one run with a stall."""
+    def change(h, t, n, o, r):
+        if t == "rt2" and n == 10_000 and r in (3, 5):
+            return {"inside_timed_max_ns": 100_000 * r, "inside_control_max_ns": 7_000 * r}
+        return {"inside_timed_max_ns": 9_000_000, "failed": "x"} if t == "smol" and r == 1 else {}
+    rows = report(tmp_path, change=change, sizes=SIZES).stdout.splitlines()
+    assert rows.count("| rt2 | 50.0 / 20.0 | 50.0 / 20.0 | 500.0 / 35.0 |") == 2
+    assert rows.count("| smol | 50.0 / 20.0 | 50.0 / 20.0 | 50.0 / 20.0 |") == 2
+    assert sum("longest time inside a poll" in l for l in rows if l.startswith("## ")) == 2
+
+
 def test_a_size_that_was_not_run_is_shown_and_does_not_stop_the_decision(tmp_path):
     r = report(tmp_path, sizes=(100, 10_000))
     one(r, "NO WHEEL")
@@ -217,7 +295,7 @@ def test_a_size_that_was_not_run_is_shown_and_does_not_stop_the_decision(tmp_pat
 
 def test_a_late_sender_takes_the_delay_and_not_the_cost(tmp_path):
     """90 us at p99 and 80 us without a timeout: the limit is 10 us. With 800 us and more it is a tenth of the lower one."""
-    row = lambda r: next(l for l in r.stdout.splitlines() if l.startswith("| tokio | ") and ("/" in l or "SENT LATE" in l))
+    row = lambda r: next(l for l in r.stdout.splitlines() if l.startswith("| tokio | ") and (l.count("/") == 2 or "SENT LATE" in l))
     late = lambda n_late, more: lambda h, t, n, o, r: {k: v(r) if callable(v) else v for k, v in more.items()} if t == "tokio" and (r <= n_late or "p99" in more) else {}
     ok, none = "40.0 / 90.0 / 80.0", "NO RESULT: SENT LATE"
     for i, (n_late, fields, want) in enumerate([
@@ -238,21 +316,67 @@ def test_a_late_sender_takes_the_delay_and_not_the_cost(tmp_path):
 # ---- what is no input ----
 
 def refused(r, says):
-    assert r.returncode not in (0, 1) and says in r.stderr and "DECISION" not in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 2 and says in r.stderr and "Traceback" not in r.stderr and "DECISION" not in r.stdout, r.stdout + r.stderr
 
 
 def test_wrong_input_is_refused(tmp_path):
-    report(tmp_path, only=("tokio",), reps=1)
-    host = tmp_path / "host-0"
-    refused(table(), "Usage")
-    refused(table(host, host), "host-0 is given twice")
-    refused(table(tmp_path / "no-such"), "no record in")
+    write(tmp_path, only=("tokio",), reps=1)
+    host, plan = tmp_path / "host-0", ("--runs", 1, "--hosts", 1)
+    refused(table(), "usage")
+    refused(table(*plan, host, host), "host-0 is given twice")
+    refused(table(*plan, tmp_path / "no-such"), "no record in")
     (host / "tokio" / "copy.json").write_text((host / "tokio" / "timers-10000-usual" / "rep1.json").read_text())
-    refused(table(host), "are the same record")
+    refused(table(*plan, host), "are the same record")
     other = tmp_path / "host-1"
     other.mkdir()
     (host / "tokio" / "copy.json").rename(other / "copy.json")
-    refused(table(host, other), "are the same record")
-    for i, text in enumerate(["{", "[]", '{"runtime": "tokio", "workload": "spawn"}']):
-        (host / "tokio" / "copy.json").write_text(text)
-        refused(table(host), "copy.json is not a record of many_timers")
+    refused(table(*plan, host, other), "are the same record")
+
+
+def test_the_plan_must_be_given(tmp_path):
+    write(tmp_path)
+    host = tmp_path / "host-0"
+    refused(table(host), "--runs, --hosts")
+    refused(table("--runs", 7, host), "--hosts")
+    refused(table("--hosts", 1, host), "--runs")
+    for wrong in (0, -7, "x", 7.5):
+        refused(table(f"--runs={wrong}", "--hosts=1", host), "--runs")
+        refused(table("--runs=7", f"--hosts={wrong}", host), "--hosts")
+
+
+GONE = object()
+
+
+@pytest.mark.parametrize("field, value", [
+    *[(k, GONE) for k in ("runtime", "timers", "order", "knobs", "failed", "rearm_ns", "warmup_s", "measure_s", "sender_cpu", "count", "delay_control_count", "flood_messages",
+                          "p50", "p99", "delay_control_p99_ns", "send_late_p99_ns", "inside_timed_max_ns", "inside_control_max_ns")],
+    ("runtime", ""), ("runtime", "tokyo"), ("runtime", ["tokio"]), ("timers", 500), ("timers", "10000"), ("timers", 10_000.0), ("timers", [10_000]), ("order", "Usual"), ("order", None),
+    ("knobs", []), ("knobs", None), ("knobs", {"pin_core": "2"}), ("knobs", {"pin_core": True}), ("knobs", {"pin_core": -1}), ("sender_cpu", "3"), ("sender_cpu", -1),
+    ("failed", False), ("failed", ""), ("failed", 1),
+    ("rearm_ns", float("nan")), ("rearm_ns", float("inf")), ("rearm_ns", float("-inf")), ("rearm_ns", "200"), ("rearm_ns", True), pytest.param("rearm_ns", 10 ** 400, id="rearm_ns-400-digits"),
+    ("measure_s", None), ("measure_s", float("nan")), ("measure_s", 0), ("warmup_s", -1), ("warmup_s", "1"),
+    ("count", None), ("count", "80000"), ("count", 80_000.5), ("flood_messages", -1), ("p99", "x"), ("send_late_p99_ns", None), ("inside_timed_max_ns", None),
+])
+def test_one_broken_field_is_refused(tmp_path, field, value):
+    """In one record among those of a good trial."""
+    write(tmp_path)
+    f = tmp_path / "host-0" / "tokio" / "timers-10000-usual" / "rep3.json"
+    r = json.loads(f.read_text())
+    del r[field]
+    f.write_text(json.dumps(r if value is GONE else r | {field: value}))
+    refused(table("--runs", 7, "--hosts", 1, tmp_path / "host-0"), "rep3.json is not a record of many_timers")
+
+
+@pytest.mark.parametrize("text", [b"", b"{", b"[]", b"null", b'{"runtime": "tokio", "workload": "spawn"}', b'\xff\xfe{"runtime": "tokio"}'])
+def test_a_file_that_is_no_record_is_refused(tmp_path, text):
+    write(tmp_path)
+    (tmp_path / "host-0" / "tokio" / "cut.json").write_bytes(text)
+    refused(table("--runs", 7, "--hosts", 1, tmp_path / "host-0"), "cut.json is not a record of many_timers")
+
+
+def test_a_cost_too_large_for_a_float_is_refused(tmp_path):
+    """Python reads 1e999 as infinity."""
+    write(tmp_path)
+    f = tmp_path / "host-0" / "rt2" / "timers-10000-usual" / "rep3.json"
+    f.write_text(f.read_text().replace('"rearm_ns": ', '"rearm_ns": 1e999, "was": '))
+    refused(table("--runs", 7, "--hosts", 1, tmp_path / "host-0"), "rep3.json is not a record of many_timers")

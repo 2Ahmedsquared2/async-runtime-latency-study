@@ -9,7 +9,8 @@
 //!
 //! Three parts, one after the other. Flood: 64 messages at a time, blocks with and without a timeout in turn; the difference is the cost of
 //! a timeout that is cancelled and set again. Paced: 32 messages every millisecond over TCP, for the delay. Silence: every timeout must
-//! fire, on time. A run that breaks a check ends with exit code 1, and its record says why in `failed`.
+//! fire, on time. A run that breaks a check ends with exit code 1, and its record says why in `failed`. One that hangs and cannot be
+//! stopped ends with exit code 4 and leaves no record.
 //!
 //! A binary of its own, so that the study's program does not change by it.
 mod program;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use async_runtime_latency::{placement, summarize};
 use hdrhistogram::Histogram;
-use program::{shape, Plan, Program, BLOCK};
+use program::{shape, Plan, Program, BLOCK, PATIENCE};
 use serde_json::{json, Map, Value};
 
 fn refuse(e: &str) -> ! {
@@ -29,9 +30,27 @@ fn refuse(e: &str) -> ! {
     std::process::exit(if e.starts_with("NOT RUN") { 3 } else { 2 })
 }
 
+/// Neither the warm-up nor the measured part may be longer than this, in seconds.
+const LONGEST: f64 = 600.0;
+
+/// A variable that may be absent. One that is no UTF-8 is refused: taken as absent, the run would have other settings than it was given.
+fn var(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// A time on the command line.
+fn seconds(s: &str) -> Duration {
+    let x = s.parse().ok().filter(|x| (0.0..=LONGEST).contains(x)).unwrap_or_else(|| refuse(&format!("not a time from 0 to {LONGEST} seconds: {s}")));
+    Duration::from_secs_f64(x)
+}
+
 /// The CPU of the sending thread. Every thread that starts later stays off it.
 fn sender_cpu(pin: Option<usize>) -> Result<Option<usize>, String> {
-    let Ok(v) = std::env::var("ARL_TIMERS_CPU") else { return Ok(None) };
+    let Some(v) = var("ARL_TIMERS_CPU")? else { return Ok(None) };
     let cpu = v.parse().map_err(|_| format!("ARL_TIMERS_CPU: not a CPU: {v}"))?;
     if pin == Some(cpu) {
         return Err(format!("ARL_TIMERS_CPU: the runtime is pinned to CPU {cpu}"));
@@ -60,18 +79,17 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
     }
     let shape = shape(wl).ok_or_else(|| format!("no workload {wl}"))?;
     let knobs: Map<String, Value> =
-        serde_json::from_str(&std::env::var("ARL_KNOBS").unwrap_or_else(|_| "{}".into())).map_err(|e| format!("ARL_KNOBS: {e}"))?;
+        serde_json::from_str(var("ARL_KNOBS")?.as_deref().unwrap_or("{}")).map_err(|e| format!("ARL_KNOBS: {e}"))?;
     let setup = serve::Setup::new(rt, &knobs)?;
     let cpu = sender_cpu(setup.pin)?;
     placement::remember_start_cpus();
     let clock = clock_read_ns();
-    let p = Program::new(Plan { shape, warm, measure, sender_cpu: cpu });
+    let p = Program::new(Plan { shape, warm, measure, sender_cpu: cpu, patience: PATIENCE });
     let all = p.all.clone();
     setup.serve(p)?;
     let o = all.outcome();
 
-    let mut why = o.counts.failures();
-    why.extend(o.error);
+    let why = o.failures();
     let failed = if why.is_empty() { None } else { Some(why.join("; ")) };
     let per_message = |d: Duration| if o.flood_messages == 0 { Value::Null } else { json!(d.as_secs_f64() * 1e9 / o.flood_messages as f64) };
     let (with, without) = (per_message(o.flood_time[1]), per_message(o.flood_time[0]));
@@ -99,9 +117,11 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
         ("delay_control_hist_base64_v2", whole(&o.delay[0])),
         ("inside_timed_p50_ns", q(&o.inside[1], 0.5)),
         ("inside_timed_p99_ns", q(&o.inside[1], 0.99)),
+        ("inside_timed_max_ns", json!(o.inside[1].max())),
         ("inside_timed_hist_base64_v2", whole(&o.inside[1])),
         ("inside_control_p50_ns", q(&o.inside[0], 0.5)),
         ("inside_control_p99_ns", q(&o.inside[0], 0.99)),
+        ("inside_control_max_ns", json!(o.inside[0].max())),
         ("inside_control_hist_base64_v2", whole(&o.inside[0])),
         ("send_late_p99_ns", q(&o.late, 0.99)),
         ("clock_read_ns", json!(clock)),
@@ -114,8 +134,7 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<(Value, 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let [rt, wl, warm, measure, out] = &a[..] else { refuse("usage: many_timers <runtime> <workload> <warmup_s> <measure_s> <out.json>") };
-    let secs = |s: &str| s.parse().ok().and_then(|x| Duration::try_from_secs_f64(x).ok()).unwrap_or_else(|| refuse(&format!("not a time in seconds: {s}")));
-    let (record, failed) = run(rt, wl, secs(warm), secs(measure)).unwrap_or_else(|e| refuse(&e));
+    let (record, failed) = run(rt, wl, seconds(warm), seconds(measure)).unwrap_or_else(|e| refuse(&e));
     if let Err(e) = std::fs::write(out, record.to_string()) {
         refuse(&format!("{out}: {e}"));
     }
