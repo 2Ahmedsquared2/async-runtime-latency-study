@@ -91,7 +91,10 @@ def inside_gdb():
 def count(binary, symbols, setting, wakes):
     env = dict(os.environ, ARL_KNOBS='{"idle":"%s"}' % setting, REMOTE_WAKE_SYMBOLS=" ".join(symbols), REMOTE_WAKE_WAKES=str(wakes))
     command = ["gdb", "-nx", "-q", "-batch", "-x", os.path.abspath(__file__), "--args", binary, "rt2", "pair1-expected", "0", "600", os.devnull]
-    p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    try:
+        p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired as e:
+        sys.exit(refused(f"gdb did not end within {e.timeout} s with idle={setting}"))
     found = [json.loads(line[len("WAKE "):]) for line in p.stdout.splitlines() if line.startswith("WAKE ")]
     if len(found) != wakes:
         sys.exit(refused(f"{len(found)} of {wakes} wakes were counted with idle={setting}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}"))

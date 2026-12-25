@@ -150,6 +150,18 @@ def test_too_few_wakes_are_refused(tmp_path, monkeypatch):
     assert r.returncode == 2 and "2 of 3 wakes were counted with idle=park" in r.stderr
 
 
+def test_a_gdb_that_hangs_is_refused(monkeypatch, capsys):
+    """Not exit 1, which says that rt2's number changed."""
+
+    def hangs(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(m.subprocess, "run", hangs)
+    with pytest.raises(SystemExit) as e:
+        m.count("remote_wake", ["waker_wake"], "park", 3)
+    assert e.value.code == 2 and "gdb did not end within 600 s with idle=park" in capsys.readouterr().err
+
+
 def test_without_gdb_it_says_so(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     r = run(SCRIPT)
