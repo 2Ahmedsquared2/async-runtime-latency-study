@@ -1,0 +1,563 @@
+//! The mock exchange: one thread sends the feeds, one takes the orders. Neither ever sleeps, and neither waits for the program.
+//!
+//! Every message has a time at which it is due, known before the run. An order's delay counts from the due time of the message
+//! that asked for it, so a message that this side sent late makes the figure larger and is not lost. How late is in the record.
+//!
+//! Local, made-up data. No exchange, account or key is involved.
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_runtime_latency::placement::spawn_notifier;
+use async_runtime_latency::workloads::{hist, record_ns};
+use hdrhistogram::Histogram;
+
+/// Bytes of a feed message and of an order.
+pub const MSG: usize = 64;
+/// Messages that a feed gets at one time in a flood.
+const GROUP: usize = 200;
+/// In a flood the feeds get their groups one after the other, this far apart: 12,800 bytes in 8 us are 12.8 Gbit/s.
+const SLOT_NS: u64 = 8_000;
+/// Time per feed and group in a flood: 400,000 messages a second whatever the number of feeds, so that only the number of feeds changes.
+const NS_PER_FEED: u64 = 500_000;
+const QUIET_PERIOD_NS: u64 = 4_000_000;
+/// How long after the last message the program may still read and send.
+const DRAIN: Duration = Duration::from_secs(10);
+/// How long the exchange listens for a surplus order.
+const SURPLUS: Duration = Duration::from_millis(50);
+
+/// What one workload sends.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub feeds: usize,
+    group: usize,
+    period_ns: u64,
+    slot_ns: u64,
+    /// Every feed gets its group; otherwise only the marked one does, and the others are open and silent.
+    all: bool,
+}
+
+pub fn shape(wl: &str) -> Option<Shape> {
+    let flood = |feeds: usize| Shape { feeds, group: GROUP, period_ns: feeds as u64 * NS_PER_FEED, slot_ns: SLOT_NS, all: true };
+    Some(match wl {
+        // One message at a time, evenly spread: nothing ever waits for anything.
+        "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, all: true },
+        "order-alone" => Shape { all: false, ..flood(8) },
+        "order-burst-8" => flood(8),
+        "order-burst-32" => flood(32),
+        "order-burst-64" => flood(64),
+        _ => return None,
+    })
+}
+
+/// splitmix64
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn words(w: [u64; 8]) -> [u8; MSG] {
+    let mut b = [0u8; MSG];
+    for (to, w) in b.chunks_exact_mut(8).zip(w) {
+        to.copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+
+/// All that is sent, when, and what must come back. The same for every runtime: it follows from the workload and the length alone.
+pub struct Plan {
+    pub shape: Shape,
+    /// Groups before the measured part, and in all.
+    skip: usize,
+    groups: usize,
+    /// The place of each feed in each group, and the feeds of each group in that order.
+    place: Vec<u16>,
+    order: Vec<u16>,
+}
+
+impl Plan {
+    pub fn new(shape: Shape, warm: Duration, measure: Duration) -> Self {
+        let count = |d: Duration| usize::try_from(d.as_nanos() / u128::from(shape.period_ns)).expect("group count");
+        let skip = count(warm);
+        let groups = skip + count(measure).max(1);
+        let (mut place, mut order) = (vec![0u16; groups * shape.feeds], Vec::with_capacity(groups * shape.feeds));
+        for g in 0..groups {
+            let mut o: Vec<u16> = (0..u16::try_from(shape.feeds).expect("few feeds")).collect();
+            for i in (1..o.len()).rev() {
+                let r = mix(mix(g as u64) ^ i as u64) % (i as u64 + 1);
+                o.swap(i, usize::try_from(r).expect("small"));
+            }
+            for (at, feed) in o.iter().enumerate() {
+                place[g * shape.feeds + usize::from(*feed)] = u16::try_from(at).expect("few feeds");
+            }
+            order.extend(o);
+        }
+        Plan { shape, skip, groups, place, order }
+    }
+
+    /// The feed whose messages can carry a mark. Not the first and not the last connection.
+    pub fn marked(&self) -> usize {
+        self.shape.feeds / 2
+    }
+
+    fn sends(&self, feed: usize) -> bool {
+        self.shape.all || feed == self.marked()
+    }
+
+    /// Nanoseconds after the start at which this feed's group is due.
+    fn due(&self, group: usize, feed: usize) -> u64 {
+        let place = if self.shape.all { u64::from(self.place[group * self.shape.feeds + feed]) } else { 0 };
+        group as u64 * self.shape.period_ns + place * self.shape.slot_ns
+    }
+
+    /// One message in each group of the marked feed asks for an order, at a place that is not the same in every group.
+    fn is_marked(&self, feed: usize, seq: usize) -> bool {
+        feed == self.marked() && seq % self.shape.group == usize::try_from(mix(!(seq as u64 / self.shape.group as u64)) % self.shape.group as u64).expect("small")
+    }
+
+    fn message(&self, feed: usize, seq: usize) -> [u8; MSG] {
+        let m = mix(((feed as u64) << 40) | seq as u64);
+        words([seq as u64, feed as u64, u64::from(self.is_marked(feed, seq)), m, m ^ 0x5555, m.rotate_left(13), m.rotate_left(29), !m])
+    }
+
+    fn order_of(group: usize) -> [u8; MSG] {
+        let m = mix(!0 ^ group as u64);
+        words([group as u64, 0x006F_7264_6572, m, !m, m.rotate_left(7), m.rotate_left(19), m.rotate_left(37), m ^ 0xAAAA])
+    }
+
+    fn sent_to(&self, feed: usize, groups: usize) -> u64 {
+        if self.sends(feed) { (groups * self.shape.group) as u64 } else { 0 }
+    }
+}
+
+/// A counter on a cache line of its own: the program writes it after each message, the exchange reads it twice in a run.
+#[repr(align(128))]
+#[derive(Default)]
+struct Count(AtomicU64);
+
+struct Shared {
+    plan: Plan,
+    start: OnceLock<Instant>,
+    read: Vec<Count>,
+    /// When the message that asks for the order of a group was handed to the kernel, in nanoseconds after the start.
+    handed: Vec<AtomicU64>,
+    /// How long after its due time a feed's group was read to the end.
+    feed_delay: Mutex<Histogram<u64>>,
+    /// CPU clock of the order thread, for the feed thread to read.
+    order_clock: AtomicI32,
+}
+
+/// The program's side of one feed: checks every byte, and says when to send an order.
+pub struct Feed {
+    shared: Arc<Shared>,
+    feed: usize,
+    next: usize,
+    delay: Histogram<u64>,
+}
+
+impl Feed {
+    fn check(&mut self, b: &[u8; MSG]) -> Result<Option<[u8; MSG]>, String> {
+        let plan = &self.shared.plan;
+        let (seq, group) = (self.next, self.next / plan.shape.group);
+        if *b != plan.message(self.feed, seq) {
+            return Err(format!("feed {}: message {seq} is not the one that was sent", self.feed));
+        }
+        self.next += 1;
+        self.shared.read[self.feed].0.store(self.next as u64, Relaxed);
+        if self.next % plan.shape.group == 0 && group >= plan.skip {
+            let now = self.shared.start.get().expect("a message came, so the start is set").elapsed();
+            record_ns(&mut self.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
+        }
+        Ok((b[16] != 0).then(|| Plan::order_of(group)))
+    }
+
+    /// Take a message. A wrong one ends the process: a runtime that lost or mixed up bytes has no result.
+    pub fn take(&mut self, b: &[u8; MSG]) -> Option<[u8; MSG]> {
+        self.check(b).unwrap_or_else(|e| {
+            eprintln!("order-burst: {e}");
+            std::process::exit(1)
+        })
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.shared.feed_delay.lock().expect("no holder panics").add(&self.delay).expect("the same bounds");
+    }
+}
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// What a good run gives.
+pub struct Outcome {
+    /// From the due time of the marked message until the whole order was read.
+    pub delay: Histogram<u64>,
+    pub from_sent: Histogram<u64>,
+    pub feed_delay: Histogram<u64>,
+    /// How late the groups were handed to the kernel.
+    pub late: Histogram<u64>,
+    pub messages: u64,
+    pub messages_per_s: f64,
+    /// Messages read in the measured part, over those sent in it.
+    pub kept_up_pct: f64,
+    /// CPU time of the process in the measured part without the two threads of the exchange.
+    pub cpu_ms: u64,
+}
+
+struct Sent {
+    late: Histogram<u64>,
+    read: u64,
+    cpu_us: u64,
+}
+
+pub struct Exchange {
+    pub feeds: SocketAddr,
+    pub orders: SocketAddr,
+    shared: Arc<Shared>,
+    feeder: std::thread::JoinHandle<Result<(Sent, std::thread::JoinHandle<Result<Orders, String>>), String>>,
+}
+
+type Orders = (Histogram<u64>, Histogram<u64>);
+
+fn pin(cpu: Option<usize>) -> Result<(), String> {
+    match cpu {
+        Some(id) if !core_affinity::set_for_current(core_affinity::CoreId { id }) => Err(format!("could not pin the exchange to CPU {id}")),
+        _ => Ok(()),
+    }
+}
+
+fn prepared(s: TcpStream) -> io::Result<TcpStream> {
+    s.set_nodelay(true)?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+impl Exchange {
+    /// Listen. The run starts when the program has connected to `feeds` once per feed, in the order of the feeds, and then to `orders`.
+    /// `cpus`: for the feed thread and for the order thread.
+    pub fn start(plan: Plan, cpus: Option<(usize, usize)>) -> io::Result<(Self, Vec<Feed>)> {
+        let (feeds_l, orders_l) = (TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?);
+        let (feeds, orders) = (feeds_l.local_addr()?, orders_l.local_addr()?);
+        let n = plan.shape.feeds;
+        let shared = Arc::new(Shared {
+            start: OnceLock::new(),
+            read: (0..n).map(|_| Count::default()).collect(),
+            handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
+            feed_delay: Mutex::new(hist()),
+            order_clock: AtomicI32::new(0),
+            plan,
+        });
+        let programs = (0..n).map(|feed| Feed { shared: shared.clone(), feed, next: 0, delay: hist() }).collect();
+        let s = shared.clone();
+        let feeder = spawn_notifier(move || {
+            pin(cpus.map(|c| c.0))?;
+            let accept = |l: &TcpListener| l.accept().and_then(|(s, _)| prepared(s)).map_err(|e| e.to_string());
+            let streams = (0..n).map(|_| accept(&feeds_l)).collect::<Result<Vec<_>, _>>()?;
+            let orders = accept(&orders_l)?;
+            let start = Instant::now() + Duration::from_millis(20);
+            s.start.set(start).expect("set once");
+            let s2 = s.clone();
+            let taker = spawn_notifier(move || {
+                pin(cpus.map(|c| c.1))?;
+                take_orders(orders, &s2, start)
+            });
+            let sent = send_feeds(&streams, &s, start);
+            // The feeds close here, also after an error, which ends the program's tasks.
+            drop(streams);
+            Ok((sent?, taker))
+        });
+        Ok((Exchange { feeds, orders, shared, feeder }, programs))
+    }
+
+    /// The program has ended and dropped its feeds. Err says why the run does not count.
+    pub fn finish(self) -> Result<Outcome, String> {
+        let (sent, taker) = self.feeder.join().map_err(|_| "the feed thread panicked")??;
+        let (delay, from_sent) = taker.join().map_err(|_| "the order thread panicked")??;
+        let plan = &self.shared.plan;
+        for (feed, read) in self.shared.read.iter().enumerate() {
+            let (read, want) = (read.0.load(Relaxed), plan.sent_to(feed, plan.groups));
+            if read != want {
+                return Err(format!("feed {feed}: {read} messages were read of {want}"));
+            }
+        }
+        let groups = plan.groups - plan.skip;
+        let messages: u64 = (0..plan.shape.feeds).map(|f| plan.sent_to(f, groups)).sum();
+        let feed_delay = self.shared.feed_delay.lock().expect("no holder panics").clone();
+        Ok(Outcome {
+            delay,
+            from_sent,
+            feed_delay,
+            late: sent.late,
+            messages,
+            messages_per_s: sent.read as f64 * 1e9 / (groups as f64 * plan.shape.period_ns as f64),
+            kept_up_pct: sent.read as f64 * 100.0 / messages as f64,
+            cpu_ms: sent.cpu_us / 1_000,
+        })
+    }
+}
+
+fn clock_us(clock: libc::clockid_t) -> u64 {
+    // SAFETY: a zeroed timespec is valid, and clock_gettime fills it in.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
+    assert!(rc == 0, "clock_gettime({clock}): {}", io::Error::last_os_error());
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000
+}
+
+impl Shared {
+    fn read_so_far(&self) -> u64 {
+        self.read.iter().map(|c| c.0.load(Relaxed)).sum()
+    }
+
+    /// CPU time of the process without the feed thread, which calls this, and the order thread.
+    fn program_cpu_us(&self) -> u64 {
+        let own = clock_us(libc::CLOCK_THREAD_CPUTIME_ID) + clock_us(self.order_clock.load(Relaxed));
+        async_runtime_latency::proc_cpu_us().saturating_sub(own)
+    }
+}
+
+/// A feed connection, and what the kernel has not taken yet.
+struct Out<'a> {
+    to: &'a TcpStream,
+    owed: Vec<u8>,
+}
+
+impl Out<'_> {
+    fn push(&mut self) -> Result<(), String> {
+        while !self.owed.is_empty() {
+            match self.to.write(&self.owed) {
+                Ok(n) => drop(self.owed.drain(..n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(format!("feed: {e}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent, String> {
+    let plan = &s.plan;
+    let mut out: Vec<Out> = streams.iter().map(|to| Out { to, owed: Vec::new() }).collect();
+    // Until `at`, hand over what a full socket did not take before.
+    let wait = |out: &mut Vec<Out>, at: Instant| -> Result<(), String> {
+        while Instant::now() < at {
+            for o in out.iter_mut().filter(|o| !o.owed.is_empty()) {
+                o.push()?;
+            }
+            std::hint::spin_loop();
+        }
+        Ok(())
+    };
+    let at = |t: u64| start + Duration::from_nanos(t);
+    let (mut late, mut before) = (hist(), (0, 0));
+    let mut bytes: Vec<Vec<u8>> = vec![Vec::new(); streams.len()];
+    for g in 0..plan.groups {
+        // Made ahead, in the pause between two groups.
+        for (feed, b) in bytes.iter_mut().enumerate().filter(|(f, _)| plan.sends(*f)) {
+            b.clear();
+            b.extend((g * plan.shape.group..(g + 1) * plan.shape.group).flat_map(|seq| plan.message(feed, seq)));
+        }
+        if g == plan.skip {
+            wait(&mut out, at(g as u64 * plan.shape.period_ns))?;
+            before = (s.read_so_far(), s.program_cpu_us());
+        }
+        for &feed in &plan.order[g * streams.len()..(g + 1) * streams.len()] {
+            let feed = usize::from(feed);
+            if !plan.sends(feed) {
+                continue;
+            }
+            let due = at(plan.due(g, feed));
+            wait(&mut out, due)?;
+            let now = Instant::now();
+            if g >= plan.skip {
+                record_ns(&mut late, ns(now - due));
+            }
+            if feed == plan.marked() {
+                s.handed[g].store(ns(now - start), Relaxed);
+            }
+            out[feed].owed.extend_from_slice(&bytes[feed]);
+            out[feed].push()?;
+        }
+    }
+    let end = at(plan.groups as u64 * plan.shape.period_ns);
+    wait(&mut out, end)?;
+    let (read, cpu_us) = (s.read_so_far() - before.0, s.program_cpu_us().saturating_sub(before.1));
+    while out.iter().any(|o| !o.owed.is_empty()) {
+        if Instant::now() > end + DRAIN {
+            return Err("the program did not read its feeds to the end".into());
+        }
+        for o in &mut out {
+            o.push()?;
+        }
+    }
+    Ok(Sent { late, read, cpu_us })
+}
+
+fn take_orders(mut from: TcpStream, s: &Shared, start: Instant) -> Result<Orders, String> {
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: the calling thread is alive, and `clock` is where the call puts its answer.
+    let rc = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+    if rc != 0 {
+        return Err(format!("pthread_getcpuclockid: {}", io::Error::from_raw_os_error(rc)));
+    }
+    s.order_clock.store(clock, Relaxed);
+    let plan = &s.plan;
+    let limit = start + Duration::from_nanos(plan.groups as u64 * plan.shape.period_ns) + DRAIN;
+    let (mut delay, mut from_sent) = (hist(), hist());
+    let mut b = [0u8; MSG];
+    for g in 0..plan.groups {
+        let mut have = 0;
+        while have < MSG {
+            match from.read(&mut b[have..]) {
+                Ok(0) => return Err(format!("the program closed its order connection before order {g}")),
+                Ok(n) => have += n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                    if Instant::now() > limit {
+                        return Err(format!("{} orders did not arrive", plan.groups - g));
+                    }
+                }
+                Err(e) => return Err(format!("orders: {e}")),
+            }
+        }
+        let now = ns(start.elapsed());
+        if b != Plan::order_of(g) {
+            return Err(format!("a wrong order in place of order {g}"));
+        }
+        // Order bytes that come before their message are a fault of the program, and `handed` is 0 or later than now.
+        let handed = s.handed[g].load(Relaxed);
+        if (handed == 0 && g > 0) || handed > now {
+            return Err(format!("order {g} came before the message that asks for it"));
+        }
+        if g >= plan.skip {
+            record_ns(&mut delay, now.saturating_sub(plan.due(g, plan.marked())));
+            record_ns(&mut from_sent, now - handed);
+        }
+    }
+    from.set_nonblocking(false).and_then(|()| from.set_read_timeout(Some(SURPLUS))).map_err(|e| e.to_string())?;
+    match from.read(&mut b) {
+        Ok(0) => Ok((delay, from_sent)),
+        Ok(_) => Err("an order that no message asked for, after the last one".into()),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok((delay, from_sent)),
+        Err(e) => Err(format!("orders: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn every_feed_gets_one_slot_in_a_group_and_the_marked_one_moves() {
+        let p = Plan::new(shape("order-burst-64").unwrap(), 64 * MS, 6_400 * MS);
+        assert_eq!((p.skip, p.groups), (2, 202));
+        let mut places = std::collections::HashSet::new();
+        for g in 0..p.groups {
+            let mut due: Vec<u64> = (0..64).map(|f| p.due(g, f)).collect();
+            places.insert(p.due(g, p.marked()) % p.shape.period_ns);
+            due.sort_unstable();
+            assert!(due.iter().enumerate().all(|(i, d)| *d == g as u64 * 32_000_000 + i as u64 * 8_000), "group {g}: {due:?}");
+        }
+        assert!(places.len() > 50, "{} places in 202 groups", places.len());
+    }
+
+    /// Where the mark stands decides whether a share of calls is used up before it, so it must be anywhere in the group.
+    #[test]
+    fn one_message_in_each_group_is_marked_and_before_and_after_the_128th_alike() {
+        let p = Plan::new(shape("order-burst-8").unwrap(), MS, 4_000 * MS);
+        let at: Vec<usize> = (0..p.groups * 200).filter(|&s| p.is_marked(p.marked(), s)).collect();
+        assert!(at.len() == p.groups && at.iter().enumerate().all(|(g, s)| s / 200 == g));
+        let late = at.iter().filter(|&s| s % 200 >= 128).count() as f64 / at.len() as f64;
+        assert!((0.30..0.42).contains(&late), "{late} of the marks after the 128th message, 0.36 expected");
+        assert!((0..p.groups * 200).all(|s| !p.is_marked(0, s)));
+    }
+
+    fn start(wl: &str) -> (Exchange, Vec<Feed>) {
+        async_runtime_latency::placement::remember_start_cpus();
+        Exchange::start(Plan::new(shape(wl).unwrap(), 8 * MS, 80 * MS), None).unwrap()
+    }
+
+    /// A plain program that sends `answer(group, order)`, and `end` after the last message.
+    fn trade(answer: impl Fn(usize, [u8; MSG]) -> Vec<u8> + Send + Copy + 'static, end: &[u8]) -> Result<Outcome, String> {
+        let (x, feeds) = start("order-burst-8");
+        let marked = x.shared.plan.marked();
+        let streams: Vec<_> = feeds.iter().map(|_| TcpStream::connect(x.feeds).unwrap()).collect();
+        let orders = Arc::new(TcpStream::connect(x.orders).unwrap());
+        let tasks: Vec<_> = feeds.into_iter().zip(streams).enumerate().map(|(i, (mut f, mut s))| {
+            let to = (i == marked).then(|| orders.clone());
+            std::thread::spawn(move || {
+                let mut b = [0u8; MSG];
+                let mut g = 0;
+                while s.read_exact(&mut b).is_ok() {
+                    if let Some(o) = f.take(&b) {
+                        let _ = to.as_ref().unwrap().as_ref().write_all(&answer(g, o));
+                        g += 1;
+                    }
+                }
+            })
+        }).collect();
+        for t in tasks {
+            t.join().unwrap();
+        }
+        let _ = orders.as_ref().write_all(end);
+        drop(orders);
+        x.finish()
+    }
+
+    #[test]
+    fn right_orders_count_and_wrong_missing_or_extra_ones_fail_the_run() {
+        let r = trade(|_, o| o.to_vec(), &[]).unwrap();
+        assert_eq!((r.delay.len(), r.from_sent.len(), r.feed_delay.len(), r.messages), (20, 20, 160, 32_000));
+        assert!(r.delay.min() > 1_000);
+        let fails = |r: Result<Outcome, String>, says: &str| {
+            let e = r.err().unwrap_or_else(|| panic!("accepted, should say: {says}"));
+            assert!(e.contains(says), "{e}");
+        };
+        fails(trade(|g, mut o| { o[63] ^= u8::from(g == 5); o.to_vec() }, &[]), "a wrong order in place of order 5");
+        fails(trade(|g, o| if g == 5 { Vec::new() } else { o.to_vec() }, &[]), "a wrong order in place of order 5");
+        fails(trade(|g, o| if g == 21 { Vec::new() } else { o.to_vec() }, &[]), "before order 21");
+        fails(trade(|_, o| o.to_vec(), &[1]), "after the last one");
+    }
+
+    #[test]
+    fn one_wrong_byte_anywhere_in_a_feed_message_is_noticed() {
+        let (x, mut feeds) = start("order-calm");
+        x.shared.start.set(Instant::now()).unwrap();
+        for at in 0..MSG {
+            let mut b = x.shared.plan.message(3, 0);
+            b[at] ^= 1;
+            assert!(feeds[3].check(&b).is_err(), "byte {at}");
+        }
+        let second = x.shared.plan.message(3, 1);
+        assert!(feeds[3].check(&second).is_err(), "the first message is missing");
+        assert_eq!(feeds[3].check(&x.shared.plan.message(3, 0)), Ok(None));
+    }
+
+    /// Late by 30 ms on purpose: the delay holds it, the time from the hand-over does not.
+    #[test]
+    fn a_message_sent_late_counts_from_the_time_it_was_due() {
+        let (x, feeds) = start("order-calm");
+        let s = x.shared.clone();
+        drop((x, feeds));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut to = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let from = prepared(l.accept().unwrap().0).unwrap();
+        let start = Instant::now();
+        for g in 0..s.plan.groups {
+            s.handed[g].store(s.plan.due(g, s.plan.marked()) + 30_000_000, Relaxed);
+            to.write_all(&Plan::order_of(g)).unwrap();
+        }
+        // read after everything was due and handed over
+        std::thread::sleep(Duration::from_nanos(s.plan.groups as u64 * s.plan.shape.period_ns) + 40 * MS);
+        let (delay, from_sent) = take_orders(from, &s, start).unwrap();
+        assert!(delay.min() >= from_sent.min() + 29_000_000, "{} and {}", delay.min(), from_sent.min());
+    }
+}
