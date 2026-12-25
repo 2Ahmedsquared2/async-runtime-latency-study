@@ -51,21 +51,26 @@ Exit code 0 is a good run, 1 a run that broke a check, 2 a refused command, and 
 Then, with one folder of records for each host:
 
 ```
-python3 scripts/remote_wake_table.py /tmp/host-0 /tmp/host-1
-python3 scripts/remote_wake_table.py --decide padding /tmp/two-builds/host-0 /tmp/two-builds/host-1
+python3 scripts/remote_wake_table.py --runs 20 --hosts 2 /tmp/host-0 /tmp/host-1
+python3 scripts/remote_wake_table.py --runs 20 --hosts 2 --decide padding /tmp/two-builds/host-0 /tmp/two-builds/host-1
 ```
 
 The first compares all trials on one build. The second compares two builds of `rt2`, for `padding` or `lifetime`. There each host folder holds `base/` and `candidate/`, with the records of one build in each. Both exit with 0 when there is a decision, 1 with NO RESULT and 2 when they refuse the input.
+
+`--runs` and `--hosts` are the numbers that were planned, whatever came back: the runs of each trial, layout and load on one host, and the hosts. Both are required.
+
+The folder of a host, or `base/` and `candidate/` in it, is laid out as `scripts/knob_sweep.sh` leaves it: an `index.csv` with a row for each run that ended well, and beside it the records in `<label>/<trial>/<layout>-<load>/rep<k>.json`. `rt2` that parks is the trial `rt2-idle=park` there. The scorer takes the commit and the seed from the index.
 
 `python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
 
 ## Registration
 
-Fixed before the first scored run:
+Fixed before the first scored run. The rule on lost data, under "No result", was added after the rest of this registration and before any run was scored. Until then a failed run was only printed, so a build that lost wakes in a few runs could still be kept. No threshold, trial or load changed with it.
 
 - **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. Two builds of `rt2` take turns on the same host.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
-- **Runs that count.** Those whose `failed` is empty. The others are printed.
+- **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost.
+- **A repeat is scored alone.** It has a seed and a folder of its own and is never pooled with the first runs.
 
 ### Is there anything to gain?
 
@@ -92,7 +97,16 @@ The 5% are there because of the number of cells. When nothing has changed, about
 
 ### No result
 
-**NO RESULT** is not an answer. It is printed when
+**NO RESULT** is not an answer.
+
+**No decision is made with lost data.** One lost run is enough, on either host and in either build, in a cell that a ratio of the decision uses. A run is lost when it failed, hung, left no record or one that cannot be read, did not end well, or has fewer than 10,000 hops. The answer names the build, the cell and the number of runs, in the line of the host. When the program itself found the fault in `rt2`, it says so: a lost wake or message is a fault of that build and not noise. More runs than planned, or another number of hosts, are NO RESULT too.
+
+These cells are used:
+
+- for the first question, `rt2` that never parks and the control in `ring4`, `pairs2`, `fanin` and `pair1-busy`,
+- for two builds, `rt2` that never parks in `ring4`, `pairs2` and `fanin` of both, and the control in `pairs2` and `pair1-busy` of the base.
+
+Beyond that, NO RESULT is printed when
 
 - a trial is missing in a cell or has fewer than 5 runs that count there,
 - a run has fewer than 10,000 hops,
@@ -103,7 +117,13 @@ The 5% are there because of the number of cells. When nothing has changed, about
 
 When two builds are compared, only the cells that this needs must be there: `rt2` in the three layouts in both builds, and the control in `pairs2` and `pair1-busy` in the base.
 
-Records are refused when two threads of a run shared a core, or when that is not known.
+Input is refused, with no table and no decision, when
+
+- two threads of a run shared a core, or that is not known,
+- two hosts have the same seed, because then they may be one host under two names,
+- one build has runs of more than one commit, or of a commit that is not known,
+- one folder has more than one seed, because then a repeat may be mixed with the first runs,
+- a folder has no record at all or no index.
 
 ## What it cannot show
 

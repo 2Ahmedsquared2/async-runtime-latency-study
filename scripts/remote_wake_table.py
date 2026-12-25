@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Remote wake: what a hop from a runtime on one core to one on another costs, and whether a change to rt2's wake is worth building or keeping.
 
-Usage: remote_wake_table.py HOST_FOLDER...                                 all trials on one build, and stop 1
-       remote_wake_table.py --decide padding|lifetime HOST_FOLDER...       two builds of rt2: each folder holds `base` and `candidate`
-Each folder holds the records of one host, at any depth, and nothing else that ends in .json. The rules are in docs/remote-wake.md.
+Usage: remote_wake_table.py --runs N --hosts M HOST_FOLDER...                                 all trials on one build, and stop 1
+       remote_wake_table.py --runs N --hosts M --decide padding|lifetime HOST_FOLDER...       two builds of rt2: each folder holds `base` and `candidate`
+N and M are what was planned, not what came back: N runs of each trial, layout and load on each of M hosts. Each folder holds the records of one host and the index.csv of
+knob_sweep.sh, and nothing else that ends in .json. The rules are in docs/remote-wake.md.
 
 The figure of a run is its hop p50, or at peak its hops a second; the figure of a cell is the median over its runs. Hosts are never pooled. A run counts only when
-`failed` is null. Every ratio is a ratio of medians with a 95% bootstrap interval. `rt2` is rt2 that never parks.
+`failed` is null and the index has it, which means that the program ended well. Every ratio is a ratio of medians with a 95% bootstrap interval. `rt2` is rt2 that never parks.
 Stop 1. STOP: rt2 is within 1.1x of the floor in ring4, pairs2 and fanin at every load, and its pair 0 and 1 in pairs2 within 1.1x of the same pair in pair1-busy, each with
 its whole interval. Then no change to the wake can gain 1.1x. Otherwise GO ON.
 Two builds. Padding is decided by ring4 and pairs2, a lifetime change by fanin. KEPT: one deciding cell is 1.1x faster or more with its whole interval above 1.0, and no cell of
 the three layouts is worse. NOT KEPT: no deciding cell reaches 1.1x. Otherwise OPEN. A cell is worse when a hop costs 1.05x or more of the base and the whole interval of
 base over candidate is below 1.0. With such an interval and less than 1.05x it is printed as a cost and blocks nothing.
-NO RESULT: a trial is missing or has under 5 runs in a cell, a run has under 10,000 hops (100 above its p99), the sender was over 10 us late (median of its p99), the runs of a
-host differ in their arguments, the floor's own pair 0 and 1 in pairs2 is not within 0.95 to 1.05 of pair1-busy, there is one host only, or the hosts disagree.
-Exit code: 0 with a decision, 1 without a result, 2 for input that is refused. A run with two of its threads on one core, or where that is not known, is refused."""
-import collections, json, os, random, statistics, sys
+NO RESULT, for lost data: in a cell that a ratio of the decision uses, any planned run failed, left no record or one that cannot be read, did not end well, or has under 10,000
+hops, or there are more runs than planned; or there is another number of hosts. For stop 1 those cells are rt2 and the floor in ring4, pairs2, fanin and pair1-busy. For two
+builds they are rt2 in ring4, pairs2 and fanin of both, and the floor in pairs2 and pair1-busy of the base. Lost runs of other cells stand beside their figure.
+NO RESULT, for the rest: a trial is missing or has under 5 runs in a cell, a run has under 10,000 hops (100 above its p99), the sender was over 10 us late (median of its p99),
+the runs of a host differ in their arguments, the floor's own pair 0 and 1 in pairs2 is not within 0.95 to 1.05 of pair1-busy, there is one host only, or the hosts disagree.
+Exit code: 0 with a decision, 1 without a result, 2 for input that is refused. Refused: a run with two of its threads on one core, or where that is not known; two hosts with one
+seed; and more than one commit in a build, or more than one seed in a folder. A repeat has its own seed: it is scored alone, never with the first runs."""
+import argparse, collections, csv, json, os, random, re, statistics, sys
 
 from round2_verdict import LATE_NS, MIN_RUNS, NBOOT, SEED
 
@@ -27,6 +32,7 @@ WIDE = ("ring4", "pairs2", "fanin")      # four runtimes with something to do
 DECIDES = {"padding": ("ring4", "pairs2"), "lifetime": ("fanin",)}
 LIMIT, WORSE, COUPLED, LEAST = 1.1, 1.05, (0.95, 1.05), 10_000
 FIGURES = ("p50", "p99", "hops_per_s", "count", "wake_mean_ns", "wake_p50_ns", "wake_p99_ns", "warmup_s", "measure_s")
+UNREAD, NOT_ENDED = "its record cannot be read", "it is not in index.csv, so the program did not end well"
 median = statistics.median
 
 
@@ -49,45 +55,109 @@ def record(text):
     return r
 
 
-def read(folder, seen):
-    """{(trial, layout, load): [record]} of one folder. seen: {text: path} of all records so far."""
-    cells = collections.defaultdict(list)
-    for path in sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json")):
-        with open(path) as f:
-            text = f.read()
+def index(folder):
+    """The runs that ended well, by the path of their record, with the commits and the seeds of all of them. From each index.csv that knob_sweep.sh wrote here."""
+    rows, commits, seeds = set(), set(), set()
+    paths = sorted(os.path.join(d, "index.csv") for d, _, files in os.walk(folder) if "index.csv" in files)
+    for path in paths or refuse(f"error: no index.csv in {folder}"):
         try:
+            with open(path, newline="") as f:
+                table = [[r[k] for k in ("label", "trial", "workload", "rep", "commit", "seed")] for r in csv.DictReader(f)]
+        except (OSError, ValueError, KeyError, csv.Error):
+            table = [[None]]
+        for row in table:
+            if None in row:
+                refuse(f"error: {path} is not an index of knob_sweep.sh")
+            *run, rep, commit, seed = row
+            run = os.path.join(os.path.dirname(path), *run, f"rep{rep}.json")
+            if run in rows:
+                refuse(f"error: {path}: {run} is there twice")
+            if not re.fullmatch("[0-9a-f]{40}", commit):
+                refuse(f"error: {path}: {commit!r} is not a commit")
+            rows.add(run), commits.add(commit), seeds.add(seed)
+    if len(seeds) > 1:
+        refuse(f"error: {folder} has more than one seed: {', '.join(sorted(seeds))}. A repeat is scored alone, in a folder of its own")
+    return rows, commits, seeds
+
+
+def lost_record(path):
+    """The cell of a record that cannot be read, by its folders, and what stands in for it."""
+    *_, trial, workload, name = path.split(os.sep)
+    cell = {(t.replace(" ", "-"), f"{a}-{b}"): (t, a, b) for t in TRIALS for a, b in CELLS}.get((trial, workload))
+    if cell is None or not re.fullmatch(r"rep\d+\.json", name):
+        refuse(f"error: {path} is not a record of remote_wake")
+    return cell, {"failed": UNREAD}
+
+
+def read(folder, seen):
+    """{(trial, layout, load): [record]} of one folder, its commits and its seeds. seen: {text: path} of all records so far."""
+    cells = collections.defaultdict(list)
+    paths = sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json"))
+    ended, commits, seeds = index(folder) if paths else refuse(f"error: no record in {folder}")
+    for path in paths:
+        try:
+            with open(path) as f:
+                text = f.read()
             r = record(text)
-        except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError):
-            refuse(f"error: {path} is not a record of remote_wake")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError):
+            cell, r = lost_record(path)
+            cells[cell].append(r)
+            continue
+        if r["failed"] is None and path not in ended:
+            r["failed"] = NOT_ENDED
         if r["shared_core"] is not False or not r["cpus"]:
             refuse(f"error: {path}: shared_core is {json.dumps(r['shared_core'])}: each runtime and the sender need a core of their own")
         if text in seen:
             refuse(f"error: {seen[text]} and {path} are the same record")
         seen[text] = path
         cells[r["trial"], r["layout"], r["load"]].append(r)
-    return cells or refuse(f"error: no record in {folder}")
+    return cells, commits, seeds
 
 
 def good(runs):
     return [r for r in runs if r["failed"] is None]
 
 
+def fate(runs, planned):
+    """{why: number} of the runs that failed or are not there."""
+    gone = collections.Counter(r["failed"] for r in runs if r["failed"] is not None)
+    return gone + collections.Counter({None: planned - len(runs)})      # the sum leaves out what is not above zero
+
+
 def arguments(builds):
     """What must be the same in all runs of a host. pair1 has the first two CPUs of the others, and the same sender."""
-    runs = [r for cells in builds for by in cells.values() for r in by]
+    runs = [r for cells in builds for by in cells.values() for r in by if "cpus" in r]
     return {(r["warmup_s"], r["measure_s"], *r["cpus"][:2], r["cpus"][-1]) for r in runs}, {tuple(r["cpus"]) for r in runs if r["layout"] != "pair1"}
 
 
-def why_not(cells, needed, of=""):
-    """Why the cells that are needed give no result: a list."""
-    why, missing = [], collections.defaultdict(list)
+def lost(name, at, runs, planned):
+    """What is wrong with a cell that a ratio of the decision uses: every planned run has to count, and no other."""
+    ok, gone, why = good(runs), fate(runs, planned), []
+    absent = gone.pop(None, 0)
+    if gone or absent:
+        say = [f"{sum(gone.values())} failed ({' | '.join(sorted(gone))})"] * bool(gone) + [f"{absent} left no record"] * bool(absent)
+        fault = name.startswith("rt2") and set(gone) - {UNREAD, NOT_ENDED}      # the program itself found it
+        why.append(f"{name} has {len(ok)} runs in {at} that count, {', '.join(say)}, of {planned} planned"
+                   + ": a lost wake or message is a fault of this build, not noise" * bool(fault))
+    if len(runs) > planned:
+        why.append(f"{name} has {len(runs)} runs in {at}, more than the {planned} planned")
+    if short := [r["count"] for r in ok if r["count"] < LEAST]:
+        why.append(f"{name} has a run with {min(short)} hops in {at}, under {LEAST}: {len(short)} of {len(runs)} runs are short")
+    return why
+
+
+def why_not(cells, needed, used, planned, of=""):
+    """Why the cells that are needed give no result. used: those of them that a ratio of the decision is made of. Two lists: what is lost, and the rest."""
+    gone, why, missing = [], [], collections.defaultdict(list)
     for cell in needed:
         t, at, runs = cell[0] + of, "-".join(cell[1:]), cells.get(cell, [])
         ok = good(runs)
         if not runs:
             missing[t].append(at)
+        elif cell in used and (some := lost(t, at, runs, planned)):
+            gone += some
         elif len(ok) < MIN_RUNS:
-            why.append(f"{t} has {len(ok)} runs in {at}" + (f" that count, {len(runs) - len(ok)} failed" if len(ok) < len(runs) else ""))
+            why.append(f"{t} has {len(ok)} runs in {at}" + (f" that count, {len(runs) - len(ok)} failed" if len(ok) < len(runs) else "") + f", under {MIN_RUNS}")
         elif min(r["count"] for r in ok) < LEAST:
             why.append(f"{t} has a run with {min(r['count'] for r in ok)} hops in {at}, under {LEAST}")
         elif cell[2] in ("expected", "burst"):
@@ -96,7 +166,7 @@ def why_not(cells, needed, of=""):
                 why.append(f"no lateness in {at} of {t}")
             elif median(late) > LATE_NS:
                 why.append(f"messages were sent late in {at} of {t}, by {median(late) / 1e3:.1f} us")
-    return [f"{t} is missing in {', '.join(at)}" for t, at in missing.items()] + why
+    return [f"{t} is missing in {', '.join(at)}: none of the {planned} runs planned" for t, at in missing.items()] + gone, why
 
 
 def costs(runs, load, pair=False):
@@ -135,18 +205,21 @@ def coupled(cells):
     return why
 
 
-def no_result(why):
-    return "NO RESULT: " + "; ".join(why[:10]) + (f"; and {len(why) - 10} more" if len(why) > 10 else "")
+def no_result(gone, why):
+    """All that is lost is named, and ten of the other reasons."""
+    return "NO RESULT: " + "; ".join(gone + why[:10]) + (f"; and {len(why) - 10} more" if len(why) > 10 else "")
 
 
 def same_arguments(builds):
     return [] if all(len(x) <= 1 for x in arguments(builds)) else ["the runs of this host have different arguments"]
 
 
-def stop_1(host, cells):
-    why = same_arguments([cells]) + why_not(cells, [(t, *c) for t in TRIALS for c in CELLS]) + coupled(cells)
-    if why:
-        return no_result(why)
+def stop_1(host, cells, planned):
+    used = {(t, layout, load) for t in ("floor", "rt2") for layout in (*WIDE, "pair1-busy") for load in LOADS}
+    gone, why = why_not(cells, [(t, *c) for t in TRIALS for c in CELLS], used, planned)
+    why = same_arguments([cells]) + why + coupled(cells)
+    if gone or why:
+        return no_result(gone, why)
     found = []
     for layout in WIDE:
         for load in LOADS:
@@ -158,12 +231,14 @@ def stop_1(host, cells):
     return "GO ON: " + "; ".join(above) if above else f"STOP: the whole interval is at or below {LIMIT} in all {len(found)} ratios"
 
 
-def two_builds(host, base, candidate, what):
+def two_builds(host, base, candidate, what, planned):
     floor = [("floor", layout, load) for layout in ("pairs2", "pair1-busy") for load in LOADS]
     rt2 = [("rt2", layout, load) for layout in WIDE for load in LOADS]
-    why = same_arguments([base, candidate]) + why_not(base, floor + rt2, " of base") + why_not(candidate, rt2, " of candidate") + coupled(base)
-    if why:
-        return no_result(why)
+    gone, why = why_not(candidate, rt2, rt2, planned, " of candidate")
+    gone_base, why_base = why_not(base, floor + rt2, floor + rt2, planned, " of base")
+    gone, why = gone + gone_base, same_arguments([base, candidate]) + why + why_base + coupled(base)
+    if gone or why:
+        return no_result(gone, why)
     gains = {(layout, load): ratio(costs(base[t, layout, load], load), costs(candidate[t, layout, load], load), f"{host}|{layout}|{load}") for t, layout, load in rt2}
     show = lambda cells: ", ".join(f"{'-'.join(c)} {text(*gains[c])}" for c in cells)
     deciding = [c for c in gains if c[0] in DECIDES[what]]
@@ -175,16 +250,21 @@ def two_builds(host, base, candidate, what):
     return ("NOT KEPT: " if not reach else "KEPT: " if sure and not worse else "OPEN: ") + say
 
 
-def tables(host, cells):
-    """All trials, side by side. Nothing here decides."""
-    cell = lambda t, layout, load, keys: " / ".join(f"{median(r[k] for r in good(runs)):.0f}" for k in keys) if good(runs := cells.get((t, layout, load), [])) else "-"
+def tables(host, cells, planned):
+    """All trials, side by side, each figure with the runs that it does not have. Nothing here decides."""
+    def beyond(t, load, *layouts):
+        n = sum(sum(fate(cells[t, layout, load], planned).values()) for layout in layouts if (t, layout, load) in cells)
+        return f" ({n} lost)" if n else ""
+    def cell(t, layout, load, keys, form=lambda x: f"{x:.0f}"):
+        runs = good(cells.get((t, layout, load), []))
+        return (" / ".join(form(median(r[k] for r in runs)) for k in keys) if runs else "-") + beyond(t, load, layout)
     trials = [t for t in TRIALS if any(c[0] == t for c in cells)]
     for layout in LAYOUTS:
-        print(f"## {host}, {layout}: hop p50 / p99, ns\n\n| trial | runs that count, of all | {' | '.join(LOADS)} | million hops a second at peak |\n" + "|---" * 7 + "|")
+        print(f"## {host}, {layout}: hop p50 / p99, ns\n\n| trial | runs that count, of those planned | {' | '.join(LOADS)} | million hops a second at peak |\n" + "|---" * 7 + "|")
         for t in trials:
             runs = [cells.get((t, layout, load), []) for load in LOADS]
-            count = f"{', '.join(str(len(good(x))) for x in runs)} of {', '.join(str(len(x)) for x in runs)}"
-            peak = f"{median(r['hops_per_s'] for r in good(runs[-1])) / 1e6:.3f}" if good(runs[-1]) else "-"
+            count = f"{', '.join(str(len(good(x))) for x in runs)} of {', '.join([str(planned)] * len(LOADS))}"
+            peak = cell(t, layout, "peak", ["hops_per_s"], lambda x: f"{x / 1e6:.3f}")
             print(f"| {t} | {count} | {' | '.join(cell(t, layout, load, ('p50', 'p99')) for load in LOADS)} | {peak} |")
         print(f"\n## {host}, {layout}: the wake call, mean / p50 / p99, ns\n\n| trial | {' | '.join(LOADS)} |\n" + "|---" * 5 + "|")
         for t in trials:
@@ -192,41 +272,66 @@ def tables(host, cells):
         print()
     print(f"## {host}: the pair 0 and 1, by what the other two cores do ({', '.join(LOADS)})\n\n| trial | pairs2 over pair1-busy | pair1-busy over pair1 |\n|---|---|---|")
     for t in trials:
-        both = [", ".join(f"{over(a, b):.2f}" if a and b else "-" for load in LOADS for a, b in [beside(cells, t, *x, load)]) for x in (("pairs2", "pair1-busy"), ("pair1-busy", "pair1"))]
+        both = [", ".join((f"{over(a, b):.2f}" if a and b else "-") + beyond(t, load, *x) for load in LOADS for a, b in [beside(cells, t, *x, load)])
+                for x in (("pairs2", "pair1-busy"), ("pair1-busy", "pair1"))]
         print(f"| {t} | {' | '.join(both)} |")
     print()
 
 
-def failures(cells, of=""):
+def failures(cells, planned, of=""):
     for (t, layout, load), runs in sorted(cells.items()):
-        for why, n in sorted(collections.Counter(r["failed"] for r in runs if r["failed"] is not None).items()):
-            print(f"FAILED {t}{of} {layout}-{load}, {n} of {len(runs)} runs: {why}")
+        for why, n in sorted(fate(runs, planned).items(), key=lambda x: x[0] or ""):
+            print(f"FAILED {t}{of} {layout}-{load}, {n} of {max(planned, len(runs))} runs: {why or 'no record'}")
 
 
-def main(args):
-    what = None
-    if args[:1] == ["--decide"]:
-        what, args = (args[1] if len(args) > 1 else ""), args[2:]
-    if not args or (what is not None and what not in DECIDES) or any(a.startswith("--") for a in args):
-        refuse(__doc__)
+def number(text):
+    if (n := int(text)) < 1:
+        raise ValueError
+    return n
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0], allow_abbrev=False)
+    p.error = lambda why: refuse(f"error: {why}\n\n{__doc__}")
+    p.add_argument("--runs", type=number, required=True, help="the runs planned for each trial, layout and load on one host")
+    p.add_argument("--hosts", type=number, required=True, help="the hosts planned")
+    p.add_argument("--decide", choices=DECIDES, help="compare two builds of rt2: each folder holds `base` and `candidate`")
+    p.add_argument("folders", nargs="+", metavar="HOST_FOLDER", help="the records of one host and their index.csv")
+    plan = p.parse_args()
+    what, args = plan.decide, plan.folders
     hosts = [os.path.basename(os.path.abspath(f)) for f in args]
     if twice := [h for h in hosts if hosts.count(h) > 1]:
         refuse(f"error: {twice[0]} is given twice")
     seen = {}
     # All of it is read before anything is printed, so that refused input leaves no table behind.
-    data = [[read(os.path.join(f, build), seen) for build in (("base", "candidate") if what else ("",))] for f in args]
+    names = ("base", "candidate") if what else ("",)
+    data = [[read(os.path.join(f, build), seen) for build in names] for f in args]
+    of_seed, of_build = {}, collections.defaultdict(set)
+    for host, builds in zip(hosts, data):
+        for build, (_, commits, seeds) in zip(names, builds):
+            of_build[build] |= commits
+            if len(of_build[build]) > 1:
+                refuse(f"error: more than one commit{' in ' * bool(build)}{build}: {', '.join(sorted(of_build[build]))}")
+            for seed in seeds:
+                if of_seed.setdefault(seed, host) != host:
+                    refuse(f"error: {of_seed[seed]} and {host} have the same seed, {seed}")
     print("# Remote wake\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
     said = {}
     for host, builds in zip(hosts, data):
-        for cells, build in zip(builds, ("base", "candidate") if what else ("",)):
-            tables(f"{host} {build}".strip(), cells)
-            failures(cells, f" of {build}" if build else "")
-        said[host] = two_builds(host, *builds, what) if what else stop_1(host, builds[0])
+        for build, (cells, commits, seeds) in zip(names, builds):
+            name = f"{host} {build}".strip()
+            print(f"{name}: commit {', '.join(commits) or 'not known'}, seed {', '.join(seeds) or 'not known'}\n")
+            tables(name, cells, plan.runs)
+            failures(cells, plan.runs, f" of {build}" if build else "")
+        cells = [b[0] for b in builds]
+        said[host] = two_builds(host, *cells, what, plan.runs) if what else stop_1(host, *cells, plan.runs)
     print()
     for host, answer in said.items():
         print(f"DECISION {host}: {answer}")
     answers = {a.split(":")[0] for a in said.values()}
-    if "NO RESULT" in answers:
+    if len(said) != plan.hosts:
+        everywhere = f"NO RESULT: hosts: {len(said)}, planned: {plan.hosts}"
+    elif "NO RESULT" in answers:
         everywhere = "NO RESULT: a host has none"
     elif len(said) < 2:
         everywhere = "NO RESULT: one host is not enough"
@@ -239,4 +344,4 @@ def main(args):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()
