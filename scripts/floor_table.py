@@ -137,7 +137,7 @@ def highest_table(hosts, trials):
     table(["trial", "host 0", "runs", "over rt2-base", "host 1", "runs", "over rt2-base"], lines)
 
 
-def profile_table(shares, trials):
+def profile_table(hosts, shares, trials):
     print("## Percent of the busy server core outside the kernel, lowest and highest repetition\n")
     print("The busy time is known from the samples and from /proc/stat. Lower divides by the longer of the two, upper by the shorter. With unknown:")
     print("upper, if every sample without a name were outside too. Gap: how much longer /proc/stat is, in percent of it. Rates in requests a second.\n")
@@ -150,7 +150,7 @@ def profile_table(shares, trials):
                 note = f"{len(v)} of {REPS}" + (f", {REPS - len(v)} missing" if len(v) < REPS else "")
                 note += (f", {late} not valid" if late else "") + (f", {slow} did not hold the rate" if slow else "")
                 lines.append([str(i), f"{rate:,}", t, *([span(v, k) for k in ("lower", "upper", "unknown", "gap")] if v else [NONE, "-", "-", "-"]), note])
-        if not set(rates) - {FIXED}:
+        if not set(rates) - {FIXED} and right_rate(hosts[i]) != FIXED:
             lines.append([str(i), "90% of the lower maximum", "every trial", NONE, "-", "-", "-", f"0 of {REPS}, {REPS} missing"])
     table(["host", "rate", "trial", "lower", "upper", "with unknown", "gap", "repetitions"], lines)
 
@@ -183,15 +183,23 @@ def count_table(found, trials):
         table(["host", "trial", "of its highest", "repetition", "achieved / offered", "p99 us", "lost", "generator on time"], apart)
 
 
+def right_rate(h):
+    """The rate that the 25% rule asks for, worked out as scripts/floor_run.sh does. It can be under FIXED, so the highest rate found is not it.
+    None when one of the two medians is not known: too few runs, or one among them that is only a lower bound."""
+    two = [h.get(t, (0, 0, 0)) for t in ("rt2-park", "tokio-base")]
+    if any(n < RUNS or bound for _, n, bound in two):
+        return None
+    return min(int(m) for m, _, _ in two) * 9 // 10 or None
+
+
 def rules(hosts, shares):
     print("## The rules of docs/floor-profile.md\n")
     null = at_least(ratio(hosts, "null-et", "rt2-base"), 1.2)
     print(f"- null-et at 1.2 times rt2-base or more, on both hosts: {null}")
     park = ratio(hosts, "null-et", "rt2-park")
     print("  null-et over rt2-park, which sleeps as null-et does: " + (" and ".join(("at least " if bound else "") + f"{x:.2f}" for x, bound in park) if park else NONE))
-    # With one rate there is no higher one: the profile at the fixed rate never stands in for it.
-    top = [s.get((max(rates), "rt2-park"), []) if len(rates) > 1 else [] for rates, s in shares]
-    if any(len(v) < REPS or not all(x["valid"] for x in v) for v in top):
+    top = [s.get((right_rate(h), "rt2-park"), []) for h, (_, s) in zip(hosts, shares)]
+    if any(len(v) < REPS or not all(x["held"] for x in v) for v in top):   # held: also that the generator was on time
         out = NONE
     elif all(x["lower"] > 25 for v in top for x in v):
         out = "yes"
@@ -199,7 +207,7 @@ def rules(hosts, shares):
         out = "no"
     else:
         out = "open"
-    print(f"- rt2-park over 25% outside the kernel at the higher rate, in every repetition on both hosts: {out}")
+    print(f"- rt2-park over 25% outside the kernel at 90% of the lower maximum, in every repetition on both hosts: {out}")
     said = (null, out)
     end = "refuted" if "yes" in said else "stands" if said == ("no", "no") else NONE if NONE in said else "open"
     print(f"- so \"the kernel, and not rt2, limits the echo rate\": {end}")
@@ -225,7 +233,7 @@ def report(dirs):
     seen = {t for h in hosts for t in h} | {t for _, s in shares for _, t in s} | {t for c in found for t, _ in c}
     trials = listed + sorted(seen - set(listed))
     highest_table(hosts, trials)
-    profile_table(shares, trials)
+    profile_table(hosts, shares, trials)
     count_table(found, trials)
     if failed:
         print("## What failed on a host\n\n" + "\n".join(failed) + "\n")

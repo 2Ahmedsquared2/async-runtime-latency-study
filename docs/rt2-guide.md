@@ -355,7 +355,7 @@ The share comes back only when the poll of the task ends. So do not run another 
 
 ## WebSocket over TLS
 
-`futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams.
+`futures-rustls` wraps the TCP stream and `async-tungstenite` runs the WebSocket protocol on top. Neither knows which runtime it is on. `examples/rt2_ws_prices.rs` is the complete program for two public price streams. `examples/rt2_feeds/` follows one exchange for as long as it runs: the best 25 levels of each order book checked against the exchange's checksum, a new snapshot after a gap, a new connection after a failure, and a limit on every wait and every buffer.
 
 ```rust,no_run
 use async_runtime_latency::rt2::{self, Config, Idle, Resolver};
@@ -462,13 +462,13 @@ A server that is broken or hostile can send without end. These are the libraries
 
 A read that such a time limit gives up in the middle of a WebSocket frame loses nothing: call `next` again. A time limit around every read costs one timer for each read that has to wait, and with `Idle::Park` also up to one `timerfd_settime` call each time the runtime goes to sleep, when the earliest deadline has changed.
 
-Some answers that a strict client would refuse are accepted. The same tests hold what happens then:
+Some answers that a strict client would refuse are accepted. The same tests hold most of what happens then; the rest was read in the sources of the libraries:
 
-- **A WebSocket extension that you did not ask for.** The connection opens. With `permessage-deflate`, the first compressed frame has a reserved bit set, and that is an error. An extension that uses no reserved bit would be read as plain data. To refuse the connection yourself, look for `sec-websocket-extensions` in the answer that `client_async` returns.
+- **A WebSocket extension that you did not ask for.** The connection opens. With `permessage-deflate`, the first compressed frame has a reserved bit set, and that is an error. An extension that uses neither a reserved bit nor a reserved opcode would be read as plain data. To refuse the connection yourself, look for `sec-websocket-extensions` in the answer that `client_async` returns.
 - **A close code that may not be sent, such as 1006.** You get a `Close` message with code 1002 in its place, not an error.
-- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks. Your program cannot see that this happened, because the header is gone. With a proxy in between that goes by the length, this can be used to pass off one answer as another (RFC 9112, section 6.3). Do not share such a connection between requests that must not see each other's answers.
+- **`Content-Length` beside `Transfer-Encoding: chunked`.** `hyper` drops the length and reads the chunks. Your program cannot see that this happened, because the header is gone. With a proxy in between that goes by the length, this can be used to pass off one answer as another (RFC 9112, section 6.3). Do not share such a connection between requests that must not see each other's answers. That covers your own connection only: a proxy that shares its connection to the server between clients has to refuse or repair such an answer itself.
 - **`Transfer-Encoding: gzip, chunked`.** There is no error, and the body you get is still packed. Look at the header if your server may do this. If you unpack the body, limit the unpacked size too: `Limited` counts the packed bytes.
-- **A `Transfer-Encoding` that does not end in `chunked`, such as `chunked, gzip`.** `hyper` drops a `Content-Length` beside it and reads until the connection ends. You get the bytes as they came, chunk sizes included, and over plain TCP a cut goes unnoticed even if the server gave a length.
+- **A `Transfer-Encoding` that does not end in `chunked`, such as `chunked, gzip`.** `hyper` drops a `Content-Length` beside it and reads until the connection ends. You get the bytes as they came, chunk sizes included, and over plain TCP a cut goes unnoticed even if the server gave a length. To refuse this answer and the one before, treat a `Transfer-Encoding` that is there and is anything but `chunked` as an error.
 - **A body with no length, which ends with the connection.** Over plain TCP a connection closed too early looks like its end. Over TLS a cut is an error.
 
 After an error in a frame `tungstenite` sends no close frame, so the server is not told why the connection ends.

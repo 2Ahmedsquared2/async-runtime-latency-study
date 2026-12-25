@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
-  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
+  MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE RUST_VERSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null AWS_ENV_FILE=/dev/null
 export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 Q=$(mktemp -d "${TMPDIR:-/tmp}/rt2-launch.XXXXXX"); trap 'rm -rf "${Q:?}"' EXIT
@@ -48,8 +48,39 @@ run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r BUDGET_USD=12.51; t "plan t
 run plan ROUND=rt2 RT2_STAGE=t2o RUNS=10; t "plan t2o: other runs are named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUNS=10 (registered: 20)" "$Q/err"
 run plan ROUND=rt2 RT2_STAGE=t2o INSTANCE_TYPE=c7i.4xlarge; t "plan rt2: another machine type is refused" refused
 
+# ---- the stage main of A24: two commits of rt2 on one host ----
+# 7 trials x 12 runs x 2 passes x (5 x 11 s + 31 s) = 14448 s;  4 x 20 x 86 s = 6880 s
+SIX="spawn wake timer1ms echo64 t2o-steady t2o-burst"
+run plan ROUND=rt2 RT2_STAGE=main
+t "plan main: 3 hosts, 12 runs, both passes, the six workloads, \$6.25, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.6.25 total .* runs/cell=12\$" "$Q/out" &&
+  grep -q "trials_file=configs/rt2/main.trials trials=7 workloads=\"$SIX\" reps=12 phases=2 est_s_per_host=14448 est_cost_usd=4.30 .* max_run_min=315\$" "$Q/out"'
+t "plan main: with 2.1 s more for each of the 1,008 runs, 35 minutes are left for two builds and the reboot" eval '[ $(( 14448 + 1008 * 21 / 10 + 35 * 60 )) -lt $(( 315 * 60 )) ]'
+t "plan main: the estimate is at most 90% of the limit" cheap
+t "plan main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r
+t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$3.75, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -q "type=c7i.4xlarge hosts=2 .* cap=.3.75 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/main.trials trials=4 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=6880 est_cost_usd=2.73 .* max_run_min=141\$" "$Q/out"'
+t "plan throughput main: 25 minutes are left for the two builds" eval '[ $(( 6880 + 25 * 60 )) -lt $(( 141 * 60 )) ]'
+t "plan throughput main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
+run plan ROUND=rt2 RT2_STAGE=t2o; t "plan t2o: no pair of commits in another stage" eval '[ $rc = 0 ] && ! grep -q "^PAIR" "$Q/out"'
+run plan ROUND=rt2 RT2_STAGE=main RUST_VERSION=1.80.0; t "plan main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r RUST_VERSION=1.80.0; t "plan throughput main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
+run plan ROUND=rt2 RT2_STAGE=main HOSTS=4; t "plan main: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
+run plan ROUND=rt2 RT2_STAGE=main BUDGET_USD=6.26; t "plan main: more than 6.25 dollars are refused" eval 'refused && grep -q "above the registered 6.25" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r HOSTS=3; t "plan throughput main: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.76; t "plan throughput main: more than 3.75 are refused" eval 'refused && grep -q "above the registered 3.75" "$Q/err"'
+for wl in echo4kr "echo64r echo4kr" ''; do run plan ROUND=tput TPUT_STAGE=main WORKLOADS="$wl"; t "plan throughput main: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r" "$Q/err"'; done
+# which binaries a trials file may name: the pair in the stage main and nothing else there, and nowhere else
+unb() { ROUND=$1 RT2_STAGE=$2 TPUT_STAGE=$2 bash -c "set -euo pipefail; $(sed -n '/^pair_stage()/p; /^unbuilt()/,/END{exit bad/p' scripts/round2_launch.sh); unbuilt \"\$0\"" "$Q/bins" 2>/dev/null; }
+echo 'before-x|target/release-before/async-runtime-latency|rt2|' > "$Q/bins"
+t "binaries: release-before is built in the stage main only" eval 'unb rt2 main && unb tput main && ! unb rt2 t2o && ! unb tput rt2 && ! unb cmp main'
+for b in release release-mimalloc release-other; do echo "x|target/$b/async-runtime-latency|rt2|" > "$Q/bins"
+  t "binaries: target/$b is not built in the stage main" eval '! unb rt2 main && ! unb tput main'; done
+
 # ---- the trials files ----
-for s in latency t2o tput; do t "$s: the committed trials files are what scripts/rt2_trials.py writes" python3 scripts/rt2_trials.py check $s; done
+for s in latency t2o tput main tput-main; do t "$s: the committed trials files are what scripts/rt2_trials.py writes" python3 scripts/rt2_trials.py check $s; done
 cp configs/rt2/t2o.trials configs/rt2/t2o-aa.trials "$Q/"; sed -i.bak 's/"pin_core":3/"pin_core":1/' "$Q/t2o.trials"
 t "check: a changed setting is refused" eval '! python3 scripts/rt2_trials.py check t2o "$Q/t2o.trials" 2>/dev/null'
 finals() { grep -E '^(tokio|smol|glommio|monoio|compio)-(base|final)\|' "$1" | sort; }
@@ -103,8 +134,22 @@ t "pairs: the A/A files hold the two twins" eval '(for s in latency t2o; do [ "$
 t "t2o: the exchange has its own CPU in every trial" eval '
   [ "$(grep -v "^#" configs/rt2/t2o.trials | grep -c "ARL_T2O_CPU=2\$")" = 21 ]'
 
+# the stage main, written out from A24
+P=target/release-before/async-runtime-latency N=target/release-after/async-runtime-latency
+D='rt2|ARL_KNOBS={"pin_core":3}' E='rt2|ARL_KNOBS={"pin_core":3,"direct_sockets":0}' K='rt2|ARL_KNOBS={"idle":"park","pin_core":3}' X=';ARL_T2O_CPU=2'
+lines() { grep -v '^#' "$1"; }
+t "main: seven trials, each version with its own binary, and the exchange on its own CPU" eval 'printf "%s\n" "before-direct|$P|$D$X" "after-direct|$N|$D$X" "after-direct-aa|$N|$D$X" "before-epoll|$P|$E$X" "after-epoll|$N|$E$X" "before-park|$P|$K$X" "after-park|$N|$K$X" |
+  diff - <(lines configs/rt2/main.trials) >&2'
+t "main: three pairs, and the twin apart from them" eval '[ "$(pairs configs/rt2/main.trials | tr "\n" ,)" = "after-direct|before-direct,after-epoll|before-epoll,after-park|before-park," ] &&
+  [ "$(pairs configs/rt2/main-aa.trials)" = "after-direct-aa|after-direct" ] && [ "$(lines configs/rt2/main-aa.trials)" = "$(lines configs/rt2/main.trials | grep "^after-direct")" ]'
+t "throughput main: four trials" eval 'printf "%s\n" "before-spin|$P|$D" "after-spin|$N|$D" "before-park|$P|$K" "after-park|$N|$K" | diff - <(lines configs/throughput/main.trials) >&2'
+sed 's/release-after/release-before/' configs/rt2/main.trials > "$Q/main.trials"; cp configs/rt2/main-aa.trials "$Q/"
+t "check: the old binary under the name of the new one is refused" eval '! python3 scripts/rt2_trials.py check main "$Q/main.trials" 2>/dev/null'
+t "main: the build script has the two commits that A24 registers, and no others" eval '[ "$(sed -n "/^## Amendment A24:/,/^## How/p" docs/round3-registration.md | sed -nE "s/^[|] .(before|after). [|] .([0-9a-f]+). [|].*/\1=\2/p" | sort)" = "$(grep -E "^(before|after)=" scripts/before_after_build.sh | sort)" ]'
+t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .6.25 and .3.75, .*estimates of the measuring time are .4.30 and .2.73, .7.03 together"'
+
 # ---- the host, and the state of a run ----
-for s in latency t2o; do
+for s in latency t2o main; do
   t "host table: stage $s has its folder and its trials file" eval '
     [ "$(ROUND=rt2 RT2_STAGE=$s bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "rt2-$s configs/rt2/$s.trials" ]'
 done
@@ -172,6 +217,55 @@ for f in scripts/knob_sweep.sh scripts/round2_verdict.py scripts/round2_tput_run
   g checkout -q -- "$f"
 done
 launch ROUND=rt2 RT2_STAGE=t2o; t "launch t2o: with the files of the commit again, three hosts" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ]'
+
+# ---- launch of the stage main: the pair is read from the build script, which here names two commits of the made-up origin ----
+[ -f "$R/scripts/rt2_before_after.py" ] || echo "# stand-in for the scorer" > "$R/scripts/rt2_before_after.py"
+build() { sed -i.bak "s/^before=.*/before=$1/; s/^after=.*/after=$2/" "$R/scripts/before_after_build.sh"; rm "$R/scripts/before_after_build.sh.bak"; }
+page() { sed "s/^| .before. | .[0-9a-f]*. |/| \`before\` | \`$1\` |/; s/^| .after. | .[0-9a-f]*. |/| \`after\` | \`$2\` |/" docs/round3-registration.md > "$R/docs/round3-registration.md"; }
+pair() { build "$1" "$2"; page "$1" "$2"; }   # the build script and the table of A24 name the same two
+main1() { launch ROUND=rt2 RT2_STAGE=main "$@"; }
+main2() { launch ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r "$@"; }
+both_no() { main1; no_host "$1" || return 1; main2; no_host "$1"; }
+OLD=$(g rev-parse HEAD); echo 1 > "$R/one"; save one; NEW=$(g rev-parse HEAD); pair "$OLD" "$NEW"; save "the pair"
+main1
+t "launch main: three hosts, each with the stage, its own seed and the deadline of \$6.25" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/main/$SIX/12/2/315/$i/$((i+1))/10/30" ] || exit 1; done)'
+t "launch main: the state file has the stage, for collect" eval 'grep -qx RT2_STAGE=main "$Q"/st/art2-rrt2-*.state'
+main2
+t "launch throughput main: two hosts, each with the stage, its own seed and the deadline of \$3.75" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
+  (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/141/$i/$((i+1))//" ] || exit 1; done)'
+main1 RUNS=10; t "launch main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 12)"
+main2 RUNS=10; t "launch throughput main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
+main1 MAX_RUN_MIN=240; t "launch main: a deadline before the end of the measuring starts no host" no_host "14448 s of measuring does not fit the on-box deadline of 240 min"
+main2 MAX_RUN_MIN=114; t "launch throughput main: a deadline before the end of the measuring starts no host" no_host "6880 s of measuring does not fit the on-box deadline of 114 min"
+main1 MAX_RUN_MIN=316; t "launch main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 316"
+main2 MAX_RUN_MIN=142; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 142"
+sed -i.bak 's/^## Amendment A24:/## A24:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A24"
+t "launch main: refused while the page has no A24" both_no "Amendment A24"
+pair "$OLD" "$NEW"; save "A24"
+for c in "$NEW $NEW" "$OLD $OLD" "$NEW $OLD"; do page $c; save "a page with $c"; t "launch main: refused when A24 names other commits than the build script" both_no "are not the two that Amendment A24"; done
+page "$NEW" "$OLD"; awk -v b="| \`before\` | \`$OLD\` |" -v a="| \`after\` | \`$NEW\` |" '/^## Amendment A24:/ {print b; print a} {print}' "$R/docs/round3-registration.md" > "$Q/page"; cp "$Q/page" "$R/docs/round3-registration.md"; save "the right rows above A24"
+t "launch main: rows outside A24 do not count" both_no "are not the two that Amendment A24"
+pair "$OLD" "$NEW"; save "A24 again"
+main1 RUST_VERSION=1.80.0; t "launch main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)"
+main2 RUST_VERSION=1.80.0; t "launch throughput main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)"
+for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do   # the last two are imported by the scorer
+  echo "# changed and not committed" >> "$R/$f"
+  t "launch main: refused with a $f that is not the one in the commit" both_no "REFUSED: $f is not the one in "
+  g checkout -q -- "$f"
+done
+for f in configs/rt2/main.trials configs/rt2/main-aa.trials configs/throughput/main.trials; do   # committed, so only the generator can tell
+  sed -i.bak 's/release-after/release-before/' "$R/$f"; rm "$R/$f.bak"; save "changed $f"
+  case $f in *throughput*) main2 ;; *) main1 ;; esac
+  t "launch main: refused with a committed $f that gives the new version the old binary" no_host "is not what rt2_trials.py make writes"
+  cp "$f" "$R/$f"; save "as before"
+done
+# a commit that no main has: on another branch of origin, and nowhere on it
+g checkout -q -b side; echo 2 > "$R/two"; g add -A; g commit -qm side; SIDE=$(g rev-parse HEAD); g push -q origin side; g checkout -q -
+for c in "$SIDE $NEW" "$OLD $SIDE"; do pair $c; save "pair $c"; t "launch main: refused with a commit of the pair that is on a branch and not on main" both_no "is not on main of origin"; done
+for c in "${OLD:0:12} $NEW" "$OLD main" "$OLD "; do pair $c ''; save "pair $c"; t "launch main: refused when the pair is not two whole commits: '$c'" both_no "names no whole commit"; done
+pair "$OLD" "$OLD"; save "one twice"; t "launch main: refused when both versions are one commit" both_no "the same commit"
+pair "$OLD" "$NEW"; save "the pair again"; main1; t "launch main: with the right pair again, three hosts" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ]'
 
 # ---- the report, from made-up runs in which rt2 is twice as fast ----
 python3 - "$Q" <<'P'

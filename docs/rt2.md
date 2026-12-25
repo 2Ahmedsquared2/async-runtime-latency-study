@@ -153,7 +153,7 @@ Three ordinary libraries were run on these sockets as published, with no change 
 
 `hyper` has read and write traits of its own. `rt2::hyper_io::HyperIo` gives them to any stream with the standard ones. A read goes to a buffer of 16 KB first and is copied from there, so the adapter has no `unsafe`. The feature `rt2-hyper` turns on `rt2-io` and `rt2`. WebSocket and TLS libraries are dev-dependencies only: a program brings its own.
 
-The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
+The tests use blocking servers on `std` threads. `tests/rt2_live.rs` runs the examples (`rt2_ws_prices`, `rt2_http_price`, `rt2_soak`) against public feeds and is ignored by default, because it needs the network. `tests/rt2_soak_local.rs` runs `rt2_soak` against local servers that fail in the ways a feed can, and needs none. `tests/rt2_feeds.rs` does the same for `examples/rt2_feeds`, and reads a recording of the exchange; `tests/rt2_feeds_live.rs` is its look at the real one, ignored by default. [`rt2-guide.md`](rt2-guide.md) shows how to use all of this.
 
 ## Waiting, a channel, a stop signal
 
