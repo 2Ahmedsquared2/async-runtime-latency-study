@@ -180,18 +180,20 @@ fn an_http_answer_that_is_cut_is_an_error() {
     });
 }
 
-/// `hyper` accepts both. What it does with them is in the guide.
+/// `hyper` accepts all three. What it does with them is in the guide.
 #[test]
 fn a_length_beside_chunks_is_dropped_and_another_coding_is_not_undone() {
     in_every_mode(20, || async {
-        for (answer, codings) in [
-            ("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "chunked"),
-            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "gzip, chunked"),
+        for (answer, codings, body, ends) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "chunked", "hello", false),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "gzip, chunked", "hello", false),
+            // `chunked` is not the last coding: the body is all that comes until the connection ends.
+            ("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "chunked, gzip", "5\r\nhello\r\n0\r\n\r\n", true),
         ] {
-            let server = http_answers(answer.as_bytes(), false, false);
+            let server = http_answers(answer.as_bytes(), false, ends);
             let r = get(server.connect().await).await.unwrap();
             // Not the one byte of the length. And "hello" is not gzip, so nobody tried to unpack it.
-            assert_eq!(r.body(), "hello", "{answer:?}");
+            assert_eq!(r.body(), body, "{answer:?}");
             assert_eq!(r.headers().get("content-length"), None, "{answer:?}");
             assert_eq!(r.headers()["transfer-encoding"], codings);
             server.join();
