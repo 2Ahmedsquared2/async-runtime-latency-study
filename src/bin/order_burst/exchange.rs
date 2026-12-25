@@ -165,6 +165,9 @@ struct Shared {
     handed: Vec<AtomicU64>,
     /// Of each measured group, how many feeds other than the marked one were read to its end.
     done: Vec<AtomicU64>,
+    /// Of each group that is not held back, how many feeds other than the marked one were handed their messages. A group that is held back
+    /// is out for every feed before the program gets any of it, so it needs no count.
+    sent: Vec<AtomicU64>,
     /// Of all feeds together, added when a feed ends.
     seen: Mutex<Seen>,
     /// CPU clock of the order thread, for the feed thread to read.
@@ -198,10 +201,18 @@ pub struct Feed {
 
 impl Feed {
     /// The other feeds that are not read to the end of this group. The order waits for this, so it is one load whatever the number of feeds:
-    /// a load per feed would cost a runtime with several threads more than the others.
+    /// a load per feed would cost a runtime with several threads more than the others. Where nothing is held back, a feed counts only once
+    /// its messages were handed over, which is a second load.
     fn waiting(&self, group: usize) -> usize {
-        let others = if self.shared.plan.shape.all { self.shared.plan.shape.feeds - 1 } else { 0 };
-        others - usize::try_from(self.shared.done[group].load(Relaxed)).expect("few feeds")
+        let (s, shape) = (&self.shared, &self.shared.plan.shape);
+        // First what was read, then what was sent, so that a feed handed over in between waits and is not missing.
+        let done = usize::try_from(s.done[group].load(Acquire)).expect("few feeds");
+        let others = match (shape.all, shape.lead_ns) {
+            (false, _) => 0,
+            (true, 0) => usize::try_from(s.sent[group].load(Relaxed)).expect("few feeds"),
+            (true, _) => shape.feeds - 1,
+        };
+        others.saturating_sub(done)
     }
 
     fn check(&mut self, b: &[u8; MSG]) -> Result<Option<[u8; MSG]>, String> {
@@ -222,7 +233,7 @@ impl Feed {
             let now = self.shared.start.get().expect("a message came, so the start is set").elapsed();
             record_ns(&mut self.seen.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
             if self.feed != plan.marked() {
-                self.shared.done[group].fetch_add(1, Relaxed);
+                self.shared.done[group].fetch_add(1, Release);
             }
         }
         if b[16] == 0 {
@@ -320,6 +331,7 @@ impl Exchange {
             out: Count::default(),
             handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             done: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
+            sent: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             seen: Mutex::new(Seen::new(n)),
             order_clock: AtomicI32::new(0),
             order_ended_us: AtomicU64::new(0),
@@ -507,6 +519,9 @@ fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent,
             let now = wait(&mut out, write_at(plan.due(g, feed)))?;
             if !held {
                 handed_over(feed, now);
+                if feed != plan.marked() {
+                    s.sent[g].fetch_add(1, Relaxed);
+                }
             }
             out[feed].owed.extend_from_slice(&bytes[feed]);
             out[feed].push()?;
