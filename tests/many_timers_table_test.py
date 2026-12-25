@@ -340,6 +340,25 @@ def test_wrong_input_is_refused(tmp_path):
     refused(table(*plan, host, other), "are the same record")
 
 
+@pytest.mark.parametrize("again", [
+    lambda text: text + "\n", lambda text: json.dumps(json.loads(text), indent=1), lambda text: json.dumps(json.loads(text), sort_keys=True),
+    lambda text: text.replace('"measure_s": 10.0', '"measure_s": 10'),
+], ids=["line-end", "spaces", "order-of-fields", "whole-number"])
+def test_a_copy_that_was_written_again_is_refused(tmp_path, again):
+    """In the place of a run that is missing, and as a second host."""
+    write(tmp_path)
+    host, other = tmp_path / "host-0", tmp_path / "host-1"
+    for f in host.rglob("*.json"):
+        to = other / f.relative_to(host)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        to.write_text(again(f.read_text()))
+        assert to.read_text() != f.read_text()
+    refused(table("--runs", 7, "--hosts", 2, host, other), "are the same record")
+    runs = host / "rt2" / "timers-10000-usual"
+    (runs / "rep3.json").write_text(again((runs / "rep2.json").read_text()))
+    refused(table("--runs", 7, "--hosts", 1, host), "are the same record")
+
+
 def test_the_plan_must_be_given(tmp_path):
     write(tmp_path)
     host = tmp_path / "host-0"
@@ -363,6 +382,10 @@ GONE = object()
     ("rearm_ns", float("nan")), ("rearm_ns", float("inf")), ("rearm_ns", float("-inf")), ("rearm_ns", "200"), ("rearm_ns", True), pytest.param("rearm_ns", 10 ** 400, id="rearm_ns-400-digits"),
     ("measure_s", None), ("measure_s", float("nan")), ("measure_s", 0), ("warmup_s", -1), ("warmup_s", "1"),
     ("count", None), ("count", "80000"), ("count", 80_000.5), ("flood_messages", -1), ("p99", "x"), ("send_late_p99_ns", None), ("inside_timed_max_ns", None),
+    ("inside_timed_max_ns", 2 ** 64), pytest.param("p50", 10 ** 400, id="p50-400-digits"), ("knobs", {"pin_core": 2 ** 64}),
+    # text of a record is printed, so only what the program can write is taken: nobody may add a line DECISION, or end the scorer with half a character
+    ("knobs", {"pin_core": 2, "idle": "park\nDECISION ALL: NO WHEEL: forged"}), ("knobs", {"pin_core": 2, "idle": "\ud800"}), ("knobs", {"pin_core": 2, "idle": None}),
+    ("knobs", {"pin_core": 2, "idle": ["park"]}), ("knobs", {"pin_core": 2, "Idle": "park"}), ("failed", "x\nDECISION ALL: NO WHEEL: forged"), ("failed", "\ud800"),
 ])
 def test_one_broken_field_is_refused(tmp_path, field, value):
     """In one record among those of a good trial."""
@@ -374,7 +397,8 @@ def test_one_broken_field_is_refused(tmp_path, field, value):
     refused(table("--runs", 7, "--hosts", 1, tmp_path / "host-0"), "rep3.json is not a record of many_timers")
 
 
-@pytest.mark.parametrize("text", [b"", b"{", b"[]", b"null", b'{"runtime": "tokio", "workload": "spawn"}', b'\xff\xfe{"runtime": "tokio"}'])
+@pytest.mark.parametrize("text", [b"", b"{", b"[]", b"null", b'{"runtime": "tokio", "workload": "spawn"}', b'\xff\xfe{"runtime": "tokio"}',
+                                  pytest.param(b"[" * 100_000 + b"]" * 100_000, id="100000-deep")])
 def test_a_file_that_is_no_record_is_refused(tmp_path, text):
     write(tmp_path)
     (tmp_path / "host-0" / "tokio" / "cut.json").write_bytes(text)

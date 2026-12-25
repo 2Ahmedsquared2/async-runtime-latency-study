@@ -28,18 +28,19 @@ median = statistics.median
 
 
 def whole(x):
-    return type(x) is int and x >= 0
+    return type(x) is int and 0 <= x < 2 ** 64
 
 
 def finite(x):
     return type(x) in (int, float) and math.isfinite(x)
 
 
-# What each field that is read here must be. A run with no messages in the flood has no cost.
+KNOBS = {"pin_core": whole, "idle": lambda x: x in ("never_park", "park", "prewake")}
+# What each field that is read here must be. A run with no messages in the flood has no cost. Text that is printed is one line.
 FIELDS = {
     "runtime": lambda x: x in SIX, "timers": lambda x: whole(x) and x in SIZES, "order": lambda x: x in ORDERS,
-    "knobs": lambda x: type(x) is dict and whole(x.get("pin_core", 0)), "sender_cpu": lambda x: x is None or whole(x),
-    "failed": lambda x: x is None or type(x) is str and x != "", "rearm_ns": lambda x: x is None or finite(x),
+    "knobs": lambda x: type(x) is dict and all(k in KNOBS and KNOBS[k](v) for k, v in x.items()), "sender_cpu": lambda x: x is None or whole(x),
+    "failed": lambda x: x is None or type(x) is str and x != "" and x.isprintable(), "rearm_ns": lambda x: x is None or finite(x),
     "warmup_s": lambda x: finite(x) and x >= 0, "measure_s": lambda x: finite(x) and x > 0,
     **dict.fromkeys(("count", "delay_control_count", "flood_messages", "p50", "p99", "delay_control_p99_ns", "send_late_p99_ns", "inside_timed_max_ns", "inside_control_max_ns"), whole)}
 
@@ -51,7 +52,7 @@ def refuse(why):
 
 def read(folder, seen):
     """{(order, timers): {trial: [record]}} of one host. A trial is a runtime with its settings, except the CPU that it is pinned to.
-    seen: {text: path} of the records of all hosts."""
+    seen: {content: path} of the records of all hosts. The content is what the record says, however it is written."""
     cells = collections.defaultdict(lambda: collections.defaultdict(list))
     for path in sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json")):
         try:
@@ -59,14 +60,15 @@ def read(folder, seen):
                 text = f.read()
             r = json.loads(text)
             wrong = [k for k, ok in FIELDS.items() if not ok(r[k])]
-        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+            content = json.dumps(json.loads(text, parse_int=float), sort_keys=True)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as e:
             refuse(f"error: {path} is not a record of many_timers: {type(e).__name__}: {e}")
         if wrong:
             refuse(f"error: {path} is not a record of many_timers: {', '.join(wrong)}")
         trial = " ".join([r["runtime"]] + [f"{k}={v}" for k, v in sorted(r["knobs"].items()) if k != "pin_core"])
-        if text in seen:
-            refuse(f"error: {seen[text]} and {path} are the same record")
-        seen[text] = path
+        if content in seen:
+            refuse(f"error: {seen[content]} and {path} are the same record")
+        seen[content] = path
         cells[r["order"], r["timers"]][trial].append(r)
     return cells or refuse(f"error: no record in {folder}")
 
