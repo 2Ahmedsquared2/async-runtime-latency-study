@@ -1,0 +1,313 @@
+"""scripts/remote_wake_table.py on made-up records. By hand: a hop of 280 ns over one of 100 ns is 2.80x, and 100 over 80 is 1.25x."""
+import json, os, subprocess, sys
+
+import pytest
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+LAYOUTS = ("ring4", "pairs2", "pair1", "pair1-busy", "fanin")
+LOADS = ("idle", "expected", "burst", "peak")
+PARK = "rt2 idle=park"
+# ns for a hop. At peak each makes 1e9 / hop hops a second, and pairs2 twice as many.
+HOP = {"floor": 100, "tokio": 9000, "smol": 8500, "glommio": 20_000, "monoio": 10_000, "compio": 10_100, "rt2": 280, PARK: 8700}
+NEAR = {"rt2": 104}      # within 1.1x of the floor in every cell
+
+
+def record(trial, layout, load, hop, **more):
+    runtime, _, knob = trial.partition(" ")
+    n = 2 if layout == "pair1" else 4
+    takes = {"ring4": 4, "pairs2": 4, "fanin": 1}.get(layout, 2)      # the first so many runtimes take hops that count
+    per_s = 1e9 / hop * (2 if layout == "pairs2" else 1) * 100
+    count = int(per_s * 3)
+    r = {"runtime": runtime, "workload": f"{layout}-{load}", "layout": layout, "load": load, "warmup_s": 0.5, "measure_s": 3.0,
+         "knobs": dict([knob.split("=")]) if knob else {}, "cpus": [1, 2, 3, 4, 5][:n] + [5] if n == 2 else [1, 2, 3, 4, 5], "shared_core": False, "failed": None,
+         "count": count, "p50": hop, "p99": 2 * hop, "hops_per_s": per_s, "wake_count": count, "wake_mean_ns": hop / 2, "wake_p50_ns": hop // 2, "wake_p99_ns": hop,
+         "send_late_p99_ns": 300 if load in ("expected", "burst") else None, "clock_read_ns": 20.0,
+         "nodes": [{"node": i, "hops": count // takes if i < takes else 0, "hop_p50_ns": hop if i < takes else 0} for i in range(n)]}
+    return r | more
+
+
+def write(folder, trials, hop, change, reps, spread, where):
+    """hop: {trial, (trial, layout) or (trial, layout, load): ns}. The runs lie evenly around it, so it is their median."""
+    for t in trials:
+        for layout in LAYOUTS:
+            for load in LOADS:
+                ns = next(d[k] for d in (hop, HOP) for k in ((t, layout, load), (t, layout), t) if k in d)
+                for r in range(1, reps + 1):
+                    more = change(*where, t, layout, load, r) if change else {}
+                    if more is False:
+                        continue
+                    f = folder / t.replace(" ", "-") / f"{layout}-{load}" / f"rep{r}.json"
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    rec = record(t, layout, load, ns * (1 + (r - (reps + 1) / 2) * spread))
+                    # no two runs are the same to the last digit
+                    f.write_text(json.dumps(rec | {"clock_read_ns": 20 + r / 100, "at": str(folder)} | (more or {})))
+
+
+def table(*args):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts/remote_wake_table.py"), *map(str, args)], capture_output=True, text=True)
+
+
+def report(tmp_path, hop={}, change=None, hosts=("host-0", "host-1"), reps=5, only=tuple(HOP), spread=0.001):
+    """change: called with (host, trial, layout, load, run from 1); gives fields of the record to replace, or False for no record.
+    hop may be {host: {...}}."""
+    for h in hosts:
+        write(tmp_path / h, only, hop.get(h, hop), change, reps, spread, (h,))
+    return table(*(tmp_path / h for h in hosts))
+
+
+def compare(tmp_path, what, candidate={}, change=None, hosts=("host-0", "host-1"), reps=5, spread=0.001, only=("floor", "rt2")):
+    """The base is as in HOP. change: called with (host, build, trial, layout, load, run)."""
+    for h in hosts:
+        write(tmp_path / h / "base", only, {}, change, reps, spread, (h, "base"))
+        write(tmp_path / h / "candidate", ("rt2",), candidate.get(h, candidate), change, reps, spread, (h, "candidate"))
+    return table("--decide", what, *(tmp_path / h for h in hosts))
+
+
+def said(r):
+    """{"host-0": text, ..., "ALL": text}; the exit code goes with them."""
+    got = dict(l.removeprefix("DECISION ").split(": ", 1) for l in r.stdout.splitlines() if l.startswith("DECISION "))
+    assert "ALL" in got, r.stdout + r.stderr
+    assert r.returncode == (1 if got["ALL"].startswith("NO RESULT") else 0), r.stdout + r.stderr
+    return got
+
+
+def all_say(r, starts):
+    got = said(r)
+    for k, v in got.items():
+        assert v.startswith(starts), f"{k}: {v}"
+    return got["host-0"]
+
+
+def refused(r, says):
+    assert r.returncode == 2 and says in r.stderr and "DECISION" not in r.stdout, r.stdout + r.stderr
+
+
+# ---- stop 1 ----
+
+def test_far_from_the_floor_goes_on(tmp_path):
+    text = all_say(report(tmp_path), "GO ON")
+    assert "ring4-idle 2.80x of the floor (2.79 to 2.81)" in text and "fanin-peak 2.80x" in text
+
+
+def test_near_the_floor_everywhere_stops(tmp_path):
+    assert "in all 16 ratios" in all_say(report(tmp_path, NEAR), "STOP")
+
+
+@pytest.mark.parametrize("cell", [(a, b) for a in ("ring4", "pairs2", "fanin") for b in LOADS])
+def test_one_cell_above_the_limit_goes_on(tmp_path, cell):
+    """In pairs2 two cells of the pair are slower too: that is the other half of the rule, and only this load."""
+    text = all_say(report(tmp_path, NEAR | {("rt2", *cell): 115}), "GO ON")
+    assert f"{'-'.join(cell)} 1.15x of the floor" in text
+    assert text.count("of the floor") == 1 and text.count("of pair1-busy") == (cell[0] == "pairs2"), text
+
+
+@pytest.mark.parametrize("load", LOADS)
+def test_a_pair_that_is_slower_beside_another_goes_on(tmp_path, load):
+    """Within 1.1x of the floor in both layouts, and still 1.15x of itself alone."""
+    text = all_say(report(tmp_path, NEAR | {("rt2", "pair1-busy", load): 90}), "GO ON")
+    assert f"pairs2-{load} 1.16x of pair1-busy" in text and "of the floor" not in text
+
+
+def test_an_interval_across_the_limit_does_not_stop(tmp_path):
+    text = all_say(report(tmp_path, NEAR | {("rt2", "ring4", "idle"): 108}, spread=0.02), "GO ON")
+    assert "ring4-idle 1.08x" in text
+
+
+def test_only_rt2_that_never_parks_is_looked_at(tmp_path):
+    all_say(report(tmp_path / "a", NEAR | {PARK: 90_000, "tokio": 90_000}), "STOP")
+    never = lambda h, t, *_: {"knobs": {"idle": "never_park"}} if t == "rt2" else {}
+    all_say(report(tmp_path / "b", NEAR, never), "STOP")
+
+
+def test_the_pair_is_the_same_two_runtimes_in_both_layouts(tmp_path):
+    """The other pair of pairs2 lies on other cores, and may be slower for that alone."""
+    def far(h, t, layout, load, r):
+        if layout != "pairs2" or t not in ("floor", "rt2"):
+            return {}
+        rec = record(t, layout, load, 100 if t == "floor" else 104)
+        for n in rec["nodes"][2:]:
+            n["hop_p50_ns"], n["hops"] = n["hop_p50_ns"] * 3, n["hops"] // 3
+        return {"nodes": rec["nodes"]}
+    all_say(report(tmp_path, NEAR, far), "STOP")
+
+
+# ---- no result ----
+
+@pytest.mark.parametrize("gone", HOP)
+def test_a_missing_trial_is_no_result(tmp_path, gone):
+    assert f"{gone} is missing in ring4-idle" in all_say(report(tmp_path, only=[t for t in HOP if t != gone]), "NO RESULT")
+
+
+@pytest.mark.parametrize("trial, layout, load", [("rt2", "ring4", "peak"), ("smol", "pair1", "idle"), ("floor", "fanin", "burst")])
+def test_a_trial_missing_in_one_cell(tmp_path, trial, layout, load):
+    r = report(tmp_path, change=lambda h, *cell: (cell[:3] != (trial, layout, load)) and {})
+    assert f"{trial} is missing in {layout}-{load}" in all_say(r, "NO RESULT")
+
+
+def test_under_five_runs_is_no_result(tmp_path):
+    r = report(tmp_path, change=lambda h, t, a, b, r: False if (t, a, b) == ("tokio", "fanin", "idle") and r > 4 else {})
+    assert "tokio has 4 runs in fanin-idle" in all_say(r, "NO RESULT")
+
+
+def test_three_runs_a_cell_is_no_result(tmp_path):
+    all_say(report(tmp_path, reps=3), "NO RESULT")
+
+
+def test_a_failed_run_does_not_count_and_is_shown(tmp_path):
+    lost = "1 messages were lost, doubled or out of order"
+    bad = lambda good: lambda h, t, a, b, r: {"failed": lost, "p50": 1, "hops_per_s": 9e9} if (t, a, b) == ("rt2", "ring4", "idle") and r > good else {}
+    r = report(tmp_path / "five", change=bad(5), reps=7, spread=0)
+    assert "ring4-idle 2.80x of the floor" in all_say(r, "GO ON")
+    assert r.stdout.count(f"FAILED rt2 ring4-idle, 2 of 7 runs: {lost}") == 2
+    r = report(tmp_path / "four", change=bad(4), reps=7)
+    assert "rt2 has 4 runs in ring4-idle that count, 3 failed" in all_say(r, "NO RESULT")
+
+
+def test_too_few_hops_is_no_result(tmp_path):
+    few = lambda n: lambda h, t, a, b, r: {"count": n} if (t, a, b, r) == ("glommio", "pair1", "expected", 2) else {}
+    assert "glommio has a run with 9999 hops in pair1-expected" in all_say(report(tmp_path / "a", change=few(9_999)), "NO RESULT")
+    all_say(report(tmp_path / "b", change=few(10_000)), "GO ON")
+
+
+def test_a_late_sender_is_no_result(tmp_path):
+    """The rule of tick to order: the median over the runs of its p99 lateness is above 10 us."""
+    late = lambda ns, runs: lambda h, t, a, b, r: {"send_late_p99_ns": ns} if (t, a, b) == ("rt2", "fanin", "burst") and r <= runs else {}
+    assert "sent late in fanin-burst of rt2" in all_say(report(tmp_path / "a", change=late(10_001, 3)), "NO RESULT")
+    all_say(report(tmp_path / "b", change=late(10_001, 2)), "GO ON")
+    all_say(report(tmp_path / "c", change=late(10_000, 5)), "GO ON")
+    assert "no lateness in fanin-burst of rt2" in all_say(report(tmp_path / "d", change=late(None, 1)), "NO RESULT")
+
+
+@pytest.mark.parametrize("load", LOADS)
+@pytest.mark.parametrize("ns, ok", [(94, False), (96, True), (104, True), (106, False)])
+def test_a_machine_that_couples_the_cores_is_no_result(tmp_path, load, ns, ok):
+    r = report(tmp_path, {("floor", "pairs2", load): ns}, spread=0)
+    if ok:
+        all_say(r, "GO ON")
+    else:
+        text = all_say(r, "NO RESULT")
+        assert f"the floor's own pairs2-{load} is {ns / 100:.2f}x of pair1-busy" in text, text
+
+
+def test_hosts_that_disagree_are_no_result_and_are_not_pooled(tmp_path):
+    got = said(report(tmp_path, {"host-0": NEAR, "host-1": {}}))
+    assert got["host-0"].startswith("STOP") and got["host-1"].startswith("GO ON")
+    assert got["ALL"].startswith("NO RESULT: the hosts disagree")
+
+
+def test_one_host_is_no_result(tmp_path):
+    got = said(report(tmp_path, hosts=("host-0",)))
+    assert got["host-0"].startswith("GO ON") and got["ALL"].startswith("NO RESULT: one host")
+
+
+def test_one_host_without_a_result_leaves_all_without(tmp_path):
+    got = said(report(tmp_path, change=lambda h, t, a, b, r: (h, t) != ("host-1", "smol") and {}))
+    assert got["host-0"].startswith("GO ON") and got["host-1"].startswith("NO RESULT") and got["ALL"] == "NO RESULT: a host has none"
+
+
+@pytest.mark.parametrize("other", [{"warmup_s": 1.0}, {"measure_s": 2.0}, {"cpus": [1, 2, 3, 6, 5]}, {"cpus": [2, 1, 3, 4, 5]}, {"cpus": [1, 2, 3, 4, 6]}])
+def test_different_arguments_are_no_result(tmp_path, other):
+    r = report(tmp_path, change=lambda h, t, a, b, r: other if (t, a, b, r) == ("rt2", "ring4", "peak", 2) else {})
+    assert "different arguments" in all_say(r, "NO RESULT")
+
+
+# ---- what is refused ----
+
+@pytest.mark.parametrize("shared", [True, None])
+def test_two_runtimes_on_one_core_are_refused(tmp_path, shared):
+    """One run of all is enough, and one that failed too."""
+    for i, failed in enumerate((None, "x")):
+        r = report(tmp_path / str(i), change=lambda h, *cell: {"shared_core": shared, "failed": failed} if (h, *cell) == ("host-1", "smol", "pair1", "idle", 3) else {})
+        refused(r, "shared_core")
+        assert "rep3.json" in r.stderr
+
+
+def test_wrong_input_is_refused(tmp_path):
+    report(tmp_path, only=("tokio",), reps=1)
+    host, other = tmp_path / "host-0", tmp_path / "host-1"
+    refused(table(), "Usage")
+    refused(table("--decide"), "Usage")
+    refused(table("--decide", "speed", host), "Usage")
+    refused(table(host, host), "host-0 is given twice")
+    refused(table(tmp_path / "no-such"), "no record in")
+    refused(table("--decide", "padding", host), "no record in")
+    one, copy = host / "tokio" / "ring4-idle" / "rep1.json", other / "tokio" / "copy.json"
+    copy.write_text(one.read_text())
+    refused(table(host, other), "are the same record")
+    good = json.loads(one.read_text())
+    no_failed = {k: v for k, v in good.items() if k != "failed"}
+    for text in ["{", "[]", *map(json.dumps, ({"runtime": "tokio"}, no_failed, good | {"layout": "pair2"}, good | {"load": "busy"}, good | {"runtime": "async-std"},
+                                              good | {"knobs": {"idle": "park"}}, good | {"nodes": []}))]:
+        copy.write_text(text)
+        refused(table(host, other), "copy.json is not a record of remote_wake")
+
+
+# ---- the tables ----
+
+def test_every_trial_is_in_the_tables(tmp_path):
+    r = report(tmp_path, {("rt2", "pair1"): 140})
+    rows = r.stdout.splitlines()
+    # hop p50 / p99 for each load, then hops a second at peak, in millions
+    assert rows.count("| rt2 | 5, 5, 5, 5 of 5, 5, 5, 5 | 280 / 560 | 280 / 560 | 280 / 560 | 280 / 560 | 357.143 |") == 3 * 2      # ring4, pair1-busy, fanin
+    assert rows.count("| rt2 | 140 / 140 / 280 | 140 / 140 / 280 | 140 / 140 / 280 | 140 / 140 / 280 |") == 4 * 2      # the wake call
+    assert rows.count("| rt2 | 1.00, 1.00, 1.00, 1.00 | 2.00, 2.00, 2.00, 2.00 |") == 2      # what the neighbours cost
+    for t in HOP:
+        assert sum(l.startswith(f"| {t} | ") for l in rows) == 11 * 2, t
+
+
+# ---- the decision between two builds ----
+
+@pytest.mark.parametrize("what, layout", [("padding", "ring4"), ("padding", "pairs2"), ("lifetime", "fanin")])
+@pytest.mark.parametrize("load", LOADS)
+def test_one_faster_cell_is_kept(tmp_path, what, layout, load):
+    text = all_say(compare(tmp_path, what, {("rt2", layout, load): 224}), "KEPT")
+    assert f"{layout}-{load} 1.25x" in text
+
+
+@pytest.mark.parametrize("what, layout", [("padding", "fanin"), ("lifetime", "ring4"), ("lifetime", "pairs2"), ("padding", "pair1")])
+def test_a_layout_that_does_not_decide_keeps_nothing(tmp_path, what, layout):
+    all_say(compare(tmp_path, what, {("rt2", layout): 140}), "NOT KEPT")
+
+
+def test_under_the_limit_is_not_kept(tmp_path):
+    all_say(compare(tmp_path / "a", "padding", {"rt2": 260}), "NOT KEPT")
+    all_say(compare(tmp_path / "b", "padding", {"rt2": 280 / 1.1001}, spread=0), "KEPT")
+    all_say(compare(tmp_path / "c", "padding", {"rt2": 280 / 1.0999}, spread=0), "NOT KEPT")
+
+
+def test_an_interval_that_holds_one_is_open(tmp_path):
+    text = all_say(compare(tmp_path, "lifetime", {("rt2", "fanin", "idle"): 250}, spread=0.1), "OPEN")
+    assert "fanin-idle 1.12x" in text
+
+
+@pytest.mark.parametrize("what, gain", [("padding", "ring4"), ("lifetime", "fanin")])
+@pytest.mark.parametrize("worse", ["ring4", "pairs2", "fanin"])
+def test_a_slower_cell_is_never_kept(tmp_path, what, gain, worse):
+    text = all_say(compare(tmp_path, what, {("rt2", gain): 200, ("rt2", worse, "burst"): 290}), "OPEN")
+    assert f"slower: {worse}-burst 0.97x" in text
+
+
+def test_a_slower_build_is_not_kept(tmp_path):
+    all_say(compare(tmp_path, "padding", {"rt2": 400}), "NOT KEPT")
+
+
+def test_two_builds_have_the_same_rules_for_no_result(tmp_path):
+    at = lambda *want: lambda h, *cell: cell[: len(want)] == want
+    for i, (change, says) in enumerate([
+        (lambda *c: not at("candidate", "rt2", "fanin", "idle")(*c) and {}, "rt2 of candidate is missing in fanin-idle"),
+        (lambda *c: not at("base", "floor", "pairs2", "peak")(*c) and {}, "floor of base is missing in pairs2-peak"),
+        (lambda *c: False if at("base", "rt2", "ring4", "idle")(*c) and c[-1] > 4 else {}, "rt2 of base has 4 runs in ring4-idle"),
+        (lambda *c: {"failed": "x"} if at("candidate", "rt2", "ring4", "idle")(*c) and c[-1] > 4 else {}, "rt2 of candidate has 4 runs in ring4-idle that count, 1 failed"),
+        (lambda *c: {"count": 9_999} if at("candidate", "rt2", "ring4", "idle")(*c) else {}, "9999 hops"),
+        (lambda *c: {"send_late_p99_ns": 10_001} if at("candidate", "rt2", "ring4", "burst")(*c) else {}, "sent late"),
+        (lambda *c: {"measure_s": 4.0} if at("candidate")(*c) else {}, "different arguments"),
+        (lambda *c: {"p50": 1, "nodes": record("floor", "pairs2", "idle", 110)["nodes"]} if at("base", "floor", "pairs2", "idle")(*c) else {}, "floor's own pairs2-idle is 1.10x"),
+    ]):
+        assert says in all_say(compare(tmp_path / str(i), "padding", {"rt2": 200}, change), "NO RESULT"), says
+    refused(compare(tmp_path / "s", "padding", change=lambda *c: {"shared_core": True} if at("candidate")(*c) else {}), "shared_core")
+
+
+def test_two_builds_on_hosts_that_disagree(tmp_path):
+    got = said(compare(tmp_path / "a", "padding", {"host-0": {"rt2": 200}, "host-1": {}}))
+    assert got["host-0"].startswith("KEPT") and got["host-1"].startswith("NOT KEPT") and got["ALL"].startswith("NO RESULT: the hosts disagree")
+    assert said(compare(tmp_path / "b", "padding", {"rt2": 200}, hosts=("host-0",)))["ALL"].startswith("NO RESULT: one host")
