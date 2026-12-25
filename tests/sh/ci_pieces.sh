@@ -206,8 +206,8 @@ grep -qx 'the feature new has no row in lint' <<<"$out" || fail "the feature wit
 copy; sed -i.bak -E 's/^i +(need|later) +tests\/rt2_net\.rs.*/i later tests\/rt2_net.rs/' "$t/r/$p"
 grep -qx 'i later tests/rt2_net.rs - rt2-io' <<<"$(bash "$t/r/$p" --table)" || fail "a later row with no pull request shows its feature in that place"
 # files are there and no command came of it: that is no pass (rows that are later in the copy: a missing need fails before that)
-copy; sed -i.bak -E 's/^(g +)need +(src\/t2o\.rs|tests\/t2o_cli\.rs).*/\1later \2 x/' "$t/r/$p"
-rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs"; echo '// no test' > "$t/r/src/t2o.rs"
+copy; sed -i.bak -E 's/^(g +)need +(src\/t2o\.rs|tests\/t2o_cli\.rs|tests\/many_timers\.rs).*/\1later \2 x/' "$t/r/$p"
+rm -rf "$t/r/src/t2o.rs" "$t/r/tests/t2o_cli.rs" "$t/r/tests/many_timers.rs"; echo '// no test' > "$t/r/src/t2o.rs"
 for how in "--show g" g; do
   # shellcheck disable=SC2086
   if out="$(bash "$t/r/$p" $how 2>&1)"; then fail "a piece that runs no command passes ($how): $out"; fi

@@ -78,6 +78,28 @@ fn a_timeout_that_fires_while_messages_run_is_found() {
     assert!(why.contains("while messages ran") && c.while_running > 0, "{why:?} {c:?}");
 }
 
+/// In a run as many connections wait without a timeout as with one, so a count of the wrong ones would look right. Here the numbers differ.
+#[test]
+fn the_live_count_is_of_the_connections_with_a_timeout() {
+    let Program { all, mut conns, driver } = Program::new(plan("timers-100-usual"));
+    let live = || {
+        driver.live(|c, n| c.live_end = n);
+        all.outcome().counts.live_end
+    };
+    for (timed, n) in [(true, 60), (false, 25)] {
+        conns.iter_mut().filter(|c| c.timed == timed).take(n).for_each(|c| {
+            c.arm();
+        });
+    }
+    assert_eq!(live(), 60);
+    for (timed, n) in [(true, 7), (false, 3)] {
+        conns.iter_mut().filter(|c| c.timed == timed).take(n).for_each(|c| {
+            c.took(None);
+        });
+    }
+    assert_eq!(live(), 53);
+}
+
 /// Each count alone, one off.
 #[test]
 fn every_count_can_fail_the_run() {

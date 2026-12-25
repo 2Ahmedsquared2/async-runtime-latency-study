@@ -482,7 +482,8 @@ impl Driver {
         self.blocks(self.plan.measure / 2, true).await
     }
 
-    fn live(&self, to: impl FnOnce(&mut Counts, u64)) {
+    /// Note how many timeouts are live now.
+    pub fn live(&self, to: impl FnOnce(&mut Counts, u64)) {
         let mut s = self.all.lock();
         let n = s.live[1];
         to(&mut s.out.counts, n);
