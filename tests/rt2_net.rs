@@ -925,6 +925,8 @@ fn with_foreign_sockets(f: impl FnOnce(Foreign)) {
         let taken = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let l = taken.clone();
         drop(rt2::spawn(async move { l.accept().await.map(drop) }));
+        rt2::yield_now().await;
+        assert_eq!(taken.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
         let (mut plain, mut ahead) = pair().await;
         plain.write_all(b"four").await.unwrap();
         ahead.read_exact(&mut [0]).await.unwrap();
