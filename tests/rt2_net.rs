@@ -2,6 +2,7 @@
 #![cfg(feature = "rt2")]
 
 use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpListener, TcpStream};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -580,6 +581,68 @@ fn a_second_task_in_accept_is_refused_and_the_first_gets_its_connection() {
     });
 }
 
+/// The task that is refused tries again at once. That must not keep the other one, or a sleep, from its turn, and when
+/// the other one has its connection the listener is free for this one.
+#[test]
+fn two_tasks_that_retry_accept_at_once_do_not_stop_the_runtime() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let served = Rc::new(Cell::new(0));
+        for _ in 0..2 {
+            let (l, served) = (listener.clone(), served.clone());
+            drop(rt2::spawn(async move {
+                loop {
+                    let Ok(_stream) = l.accept().await else { continue };
+                    served.set(served.get() + 1);
+                    break;
+                }
+            }));
+        }
+        rt2::sleep(Duration::from_millis(20)).await;
+        for n in 1..=2 {
+            assert_eq!(served.get(), n - 1);
+            let _client = std::net::TcpStream::connect(addr).unwrap();
+            let one = async {
+                while served.get() < n {
+                    rt2::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            rt2::timeout(Duration::from_secs(2), one).await.unwrap_or_else(|_| panic!("client {n} is not served"));
+        }
+    });
+}
+
+/// Also while another task waits, the error for the wrong runtime is the one that says so.
+#[test]
+fn an_accept_on_another_runtime_is_not_reported_as_busy() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let l = listener.clone();
+        drop(rt2::spawn(async move { l.accept().await.map(drop) }));
+        rt2::yield_now().await;
+        let e = Runtime::new().block_on(listener.accept()).err().unwrap();
+        assert!(e.to_string().contains("outside the runtime"), "{e}");
+        assert_eq!(listener.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+    });
+}
+
+/// `FuturesUnordered` gives each of its futures a waker of its own, so its second call counts as another task's.
+#[test]
+fn a_second_accept_with_a_waker_of_its_own_is_refused() {
+    in_every_mode(10, || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut calls = FuturesUnordered::new();
+        calls.push(listener.accept());
+        calls.push(listener.accept());
+        let refused = rt2::timeout(Duration::from_secs(1), calls.next()).await.expect("the second accept hangs").unwrap();
+        assert_eq!(refused.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        rt2::timeout(Duration::from_secs(1), calls.next()).await.expect("the first accept hangs").unwrap().unwrap();
+    });
+}
+
 /// One waker is enough for two calls of one task.
 #[test]
 fn two_accepts_in_one_task_both_get_a_connection() {
@@ -653,6 +716,52 @@ fn an_accept_may_go_on_in_another_task() {
         let _client = std::net::TcpStream::connect(addr).unwrap();
         rt2::timeout(Duration::from_secs(1), moved).await.expect("the accept hangs").unwrap();
     });
+}
+
+/// A known limit: of two that move together, the one polled first finds the other still under the old task's waker.
+#[test]
+fn of_two_accepts_that_move_to_another_task_the_first_is_refused() {
+    in_every_mode(10, || async {
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let l = listener.clone();
+        let mut both = Box::pin(async move { rt2::join(l.accept(), l.accept()).await });
+        assert!(rt2::timeout(Duration::from_millis(1), &mut both).await.is_err());
+        let moved = rt2::spawn(both);
+        rt2::yield_now().await;
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        let (a, b) = rt2::timeout(Duration::from_secs(1), moved).await.expect("the other accept hangs");
+        assert_eq!(a.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        b.unwrap();
+    });
+}
+
+/// A task that panicked keeps its future, and an `accept` in it keeps the listener, until its handle is dropped.
+#[test]
+fn an_accept_in_a_task_that_panicked_ends_with_its_handle() {
+    for (name, cfg) in modes() {
+        println!("mode: {name}");
+        with_timeout(10, move || {
+            let rt = Runtime::with_config(cfg);
+            let listener = Rc::new(rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap());
+            let l = listener.clone();
+            let mut handle = None;
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(async {
+                    handle = Some(rt2::spawn(async move { rt2::join(l.accept(), async { panic!("planted") }).await.0.map(drop) }));
+                    rt2::sleep(Duration::from_secs(5)).await;
+                });
+            }));
+            assert!(end.is_err());
+            rt.block_on(async {
+                assert_eq!(listener.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+                drop(handle.take());
+                rt2::yield_now().await;
+                let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                rt2::timeout(Duration::from_secs(1), listener.accept()).await.expect("the accept hangs").unwrap();
+            });
+        });
+    }
 }
 
 #[test]
