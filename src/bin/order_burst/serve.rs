@@ -17,6 +17,9 @@ pub struct Program {
     pub orders_at: SocketAddr,
 }
 
+/// Bytes that a buffered tokio reads ahead of its caller on each feed: as many as rt2 does (`READ_AHEAD` in src/rt2/net.rs).
+const BUFFER: usize = 32 * 1024;
+
 /// What a runtime ships so that one piece of work goes before the rest.
 #[derive(Clone, Copy, PartialEq)]
 enum Urgent {
@@ -34,7 +37,7 @@ enum Urgent {
 
 /// The tools and the settings of each runtime.
 const RUNTIMES: [(&str, &[&str], &[&str]); 8] = [
-    ("tokio", &["unconstrained", "biased"], &["pin_core", "multi_thread"]),
+    ("tokio", &["unconstrained", "biased"], &["pin_core", "multi_thread", "buffered"]),
     ("smol", &["priority", "biased"], &["pin_core"]),
     ("glommio", &["latency"], &["pin_core", "spin_before_park_us"]),
     ("monoio", &["biased"], &["pin_core"]),
@@ -77,7 +80,7 @@ impl Setup {
                 return Err(format!("unsupported setting {k}"));
             }
             let ok = match k.as_str() {
-                "multi_thread" | "read_ahead" => v.is_boolean(),
+                "multi_thread" | "read_ahead" | "buffered" => v.is_boolean(),
                 "idle" => v.is_string(),
                 _ => v.is_u64(),
             };
@@ -87,7 +90,7 @@ impl Setup {
         }
         let pin = knobs.get("pin_core").and_then(Value::as_u64).map(|c| usize::try_from(c).expect("64 bit"));
         let s = Setup { rt, urgent, knobs, pin };
-        if s.on("multi_thread") && (s.pin.is_some() || s.urgent != Urgent::No) {
+        if s.on("multi_thread") && (s.pin.is_some() || s.urgent != Urgent::No || s.on("buffered")) {
             return Err("multi_thread goes with no other setting: it is tokio as it comes".into());
         }
         Ok(s)
@@ -246,28 +249,41 @@ macro_rules! biased {
     }};
 }
 
+/// tokio's tasks, the same for a feed that is read from its socket and for one that is read through a buffer.
+async fn tokio_tasks<R>(urgent: Urgent, marked: (R, tokio::net::TcpStream, Feed), others: Vec<(R, Feed)>) -> Done
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let marked = borrowed!(marked);
+    let others = others.into_iter().map(|x| borrowed!(feed x));
+    if urgent == Urgent::Biased {
+        let all = All::new(others);
+        return tokio::spawn(async move {
+            biased!(marked, all, |m, o| tokio::select! { biased; () = &mut m => true, () = &mut o => false })
+        }).await.map_err(text);
+    }
+    let mut tasks: Vec<_> = others.map(|x| tokio::spawn(x)).collect();
+    tasks.push(if urgent == Urgent::Unconstrained { tokio::spawn(tokio::task::unconstrained(marked)) } else { tokio::spawn(marked) });
+    for t in tasks {
+        t.await.map_err(text)?;
+    }
+    Ok(())
+}
+
 impl Setup {
     fn tokio(&self, p: Program) -> Done {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut b = if self.on("multi_thread") { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
         self.pin_here()?;
-        let urgent = self.urgent;
+        let (urgent, buffered) = (self.urgent, self.on("buffered"));
         b.enable_all().build().map_err(text)?.block_on(async move {
             let (marked, others) = connect!(p, tokio::net::TcpStream::connect, |s: &tokio::net::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = borrowed!(marked);
-            let others = others.into_iter().map(|x| borrowed!(feed x));
-            if urgent == Urgent::Biased {
-                let all = All::new(others);
-                return tokio::spawn(async move {
-                    biased!(marked, all, |m, o| tokio::select! { biased; () = &mut m => true, () = &mut o => false })
-                }).await.map_err(text);
+            if !buffered {
+                return tokio_tasks(urgent, marked, others).await;
             }
-            let mut tasks: Vec<_> = others.map(|x| tokio::spawn(x)).collect();
-            tasks.push(if urgent == Urgent::Unconstrained { tokio::spawn(tokio::task::unconstrained(marked)) } else { tokio::spawn(marked) });
-            for t in tasks {
-                t.await.map_err(text)?;
-            }
-            Ok(())
+            let ahead = |s| tokio::io::BufReader::with_capacity(BUFFER, s);
+            let (s, to, f) = marked;
+            tokio_tasks(urgent, (ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect()).await
         })
     }
 
