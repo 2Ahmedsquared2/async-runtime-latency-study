@@ -78,5 +78,5 @@ for c in "${order[@]}"; do
   hook "$d" "$r"
 done
 whole_round "$last"
-echo "done:$(($(wc -l < "$idx") - 1)) rows in $idx; $(grep -c ^FAILED "$STATUS_FILE" || true) failed (see $STATUS_FILE)"
+echo "done: $(($(wc -l < "$idx") - 1)) rows in $idx; $(grep -c ^FAILED "$STATUS_FILE" || true) failed (see $STATUS_FILE)"
 exit 0
