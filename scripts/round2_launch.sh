@@ -24,6 +24,7 @@
 #      HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1). Run ids art2-rtput-. plan: 40 s per mst run (t0, cal), 86 s per full run (t1). t1 needs a line for
 #      the workload in configs/throughput/ladder. TPUT_STAGE=nagle (A20): nagle.trials, RUNS 20, BUDGET_USD 10, 92 s a run, else as t1. TPUT_STAGE=rounds (A23): rounds.trials, RUNS 20, BUDGET_USD 10, else as t0. TPUT_STAGE=rt2 (A22): rt2.trials, RUNS 20, BUDGET_USD 12.50, else as t1.
 #      TPUT_STAGE=floor (docs/floor-profile.md): exploratory, on no registration page; floor.trials, echo64r only, RUNS 20, BUDGET_USD 8, as t0 and then 80 minutes for counts and profiles. TPUT_STAGE=cal (A14, before T0): t0.trials, WORKLOADS="echo64r echo4kr", HOSTS 1, RUNS 1, BUDGET_USD 0.55.
+#      TPUT_STAGE=options (A26): options.trials, echo64r only, RUNS 20, BUDGET_USD 14, 92 s a run, as nagle.
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials, c7i.4xlarge, HOSTS 2, RUNS 20, BUDGET_USD 18, one phase, no reboot. No other number is taken.
@@ -75,7 +76,7 @@ case "$VERB:${ROUND:-2}" in plan:order|launch:order)
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
-  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; cal) n=1 h=1 b=0.55 ;; esac
+  n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; options) n=20 b=14 ;; cal) n=1 h=1 b=0.55 ;; esac
   [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.75; registered RUST_VERSION 1.88.0; }   # A24
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
@@ -301,16 +302,18 @@ tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS
     main:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage main" >&2; exit 1 ;;
     floor:echo64r) b=8 ;;
     floor:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of floor" >&2; exit 1 ;;
+    options:echo64r) b=14 ;;
+    options:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage options" >&2; exit 1 ;;
     t0:echo64r|t0:echo4kr|t1:echo64r|t1:echo4kr) ;;
     cal:"echo64r echo4kr") h=1 b=0.55 ;;
     t0:*|t1:*|nagle:*|rounds:*|rt2:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r or echo4kr" >&2; exit 1 ;;
     cal:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not \"echo64r echo4kr\", which cal needs" >&2; exit 1 ;;
-    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor or main" >&2; exit 1 ;; esac
+    *) echo "REFUSED: ROUND=tput: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor, options or main" >&2; exit 1 ;; esac
   # not DEVIATION lines: no line on the registration page starts another number of hosts or lifts the cap
   [ "$HOSTS" = $h ] || { echo "REFUSED: ROUND=tput: HOSTS=$HOSTS is not the registered $h" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=tput: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }
   [ -f "$TRIALS" ] || { echo "REFUSED: ROUND=tput has no trials file yet: $TRIALS" >&2; exit 1; }
-  case $TPUT_STAGE in t1|nagle|rt2) tput_ladder "$WORKLOADS" >/dev/null ;; esac
+  case $TPUT_STAGE in t1|nagle|rt2|options) tput_ladder "$WORKLOADS" >/dev/null ;; esac
   [ "$TPUT_STAGE" != main ] || { tput_ladder "$WORKLOADS" >/dev/null
     python3 scripts/rt2_trials.py check tput-main "$TRIALS" >&2 || { echo "REFUSED: ROUND=tput: scripts/rt2_trials.py does not pass $TRIALS" >&2; exit 1; }; }
   [ "$TPUT_STAGE" != rt2 ] || python3 scripts/rt2_trials.py check tput "$TRIALS" >&2 || { echo "REFUSED: ROUND=tput: scripts/rt2_trials.py does not pass $TRIALS" >&2; exit 1; }; }
@@ -328,9 +331,10 @@ tput_ladder() { local line rates=""
 tput_estimate() { awk -F'|' -v k="$RUNS" -v s="$(($2*$(wc -w <<<"$WORKLOADS")))" '$1=="" || /^#/ {next} {n++} END{printf "%d %d\n", n, n*k*s}' "$1"; }
 # ROUND=tput, before the first aws call: files of GIT_SHA, and every DEVIATION line on the registration page.
 tput_registered() { local f line page=docs/round3-registration.md
-  local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; rt2) a=A22 ;; main) a=A24 ;; esac
+  local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; rt2) a=A22 ;; main) a=A24 ;; options) a=A26 ;; esac
   [ -z "$a" ] || grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which TPUT_STAGE=$TPUT_STAGE needs" >&2; exit 1; }
   local more=(); [ "$TPUT_STAGE" != floor ] || more=(scripts/floor_run.sh scripts/floor_table.py scripts/perf_profile.sh scripts/perf_table.py)
+  [ "$TPUT_STAGE" != options ] || more=(scripts/tput_verdict.py scripts/round2_verdict.py)
   for f in "$TRIALS" ${more[@]+"${more[@]}"} configs/throughput/ladder scripts/round2_tput_run.sh scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh $page; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
@@ -449,7 +453,7 @@ case "$VERB" in
     WLS=${WORKLOADS:-spawn wake timer1ms echo64}
     if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
     elif [ "$ROUND" = timers ]; then N=7 EST_S=$((RUNS*300)); WLS=$(echo timers-{100,1000,10000}-{usual,mixed})   # three rounds took 904 s on a CI machine
-    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle) sec=92 ;; esac
+    elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle|options) sec=92 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi

@@ -117,6 +117,30 @@ for wl in echo4kr "echo64r echo4kr"; do
 done
 run plan ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r BUDGET_USD=8.01
 t "plan floor: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
+# ---- options (A26): 16 trials x 20 runs x 92 s = 29440 s; 2 hosts x 8.178 h x $0.714 = $11.68; 14*54/(0.714*2) = 529 min ----
+run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r
+t "plan options: 16 trials, 20 runs, 92 s a run, 2 hosts, \$14, no deviation, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+  grep -q "^PLAN run_id=art2-rtput-.* type=c7i.4xlarge hosts=2 .* cap=\$14 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/options.trials trials=16 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=29440 est_cost_usd=11.68 .* max_run_min=529\$" "$Q/out"'
+for wl in echo4kr "echo64r echo4kr" ''; do
+  run plan ROUND=tput TPUT_STAGE=options WORKLOADS="$wl"
+  t "plan options: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r, the one workload of the stage options" "$Q/err"'
+done
+for b in 14.01 15; do
+  run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r BUDGET_USD=$b
+  t "plan options: BUDGET_USD=$b is refused" eval 'refused && grep -q "BUDGET_USD=$b is above the registered 14\$" "$Q/err"'
+done
+run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r HOSTS=3
+t "plan options: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r RUNS=10
+t "plan options: RUNS=10 is named a deviation from 20" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round tput: RUNS=10 (registered: 20)" "$Q/err"'
+opt_plan() { rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+cp "$Q/no-ladder" "$R/configs/throughput/ladder"; opt_plan
+t "plan options: refused without a ladder line" eval 'refused && grep -q "ladder" "$Q/err"'
+cp "$Q/ladder" "$R/configs/throughput/ladder"
+sed -i.bak '/^smol-buffered|/s#target/release/#target/release-before/#' "$R/configs/throughput/options.trials"; opt_plan
+t "plan options: a trial with a binary that the host does not build is refused" eval 'refused && grep -q "binary not built on the host, smol-buffered: target/release-before/" "$Q/err"'
+mv "$R/configs/throughput/options.trials.bak" "$R/configs/throughput/options.trials"
 grep -Ev '^(#|$)' configs/throughput/rounds.trials > "$Q/rounds" || true
 # trial, runtime, settings; the names are also those of the pairs in scripts/tput_verdict.py
 cat > "$Q/want" <<'N'
@@ -290,7 +314,7 @@ echo "$ARL_TPUT_MODE ${ARL_TPUT_LADDER:-none} ${ARL_TPUT_BURST-none}" >> stage
 shift 4; exec "$@"
 F
 chmod +x "$H/bin/timeout"
-printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/nagle.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/rounds.trials"
+printf 'echo64r|1000,2000,3000,4000\n' > "$H/configs/throughput/ladder"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/t1.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/nagle.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/rounds.trials"; cp "$H/configs/throughput/t0.trials" "$H/configs/throughput/options.trials"
 cat > "$H/bin/fake" <<'F'
 #!/bin/sh
 case "$ARL_TRIAL:$(cat say 2>/dev/null)" in b:empty) ;; b:text) echo "no json" ;; b:two) echo '{"x":1}'; echo '{"x":2}' ;; b:cut) printf '{"x":' ;; b:number) echo 7 ;; *) echo '{"x":1}' ;; esac
@@ -298,7 +322,7 @@ F
 host() { rm -rf "$H/results" "$H/limits" "$H/stage" "$H/late" "$H/say"; [ -z "$2" ] || echo "$2" > "$H/$3"
   rc=0; ( cd "$H" && PATH="$H/bin:$PATH" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=$1 WORKLOADS=echo64r RUNS=1 SEED=1 \
     TRIALS_FILE=configs/throughput/$1.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?; S=$H/results/throughput/status.txt; J=$H/results/throughput/host-0.jsonl; }
-for c in t0:90 t1:180 nagle:180 rounds:90; do
+for c in t0:90 t1:180 nagle:180 rounds:90 options:180; do
   host ${c%:*} "" ""
   t "host ${c%:*}: every run has a limit of ${c#*:} s" eval '[ $rc = 0 ] && [ "$(grep -c "^--foreground -k 5 ${c#*:} taskset -c 3,1,2,4,5,6,7 fake " "$H/limits")" = 3 ] && [ "$(wc -l < "$J")" -eq 3 ] && [ ! -e "$S" ]'
   case $c in t0*|rounds*) want="mst none none" ;; t1*) want="full 1000,2000,3000,4000 none" ;; *) want="full 1000,2000,3000,4000 2000" ;; esac
@@ -365,9 +389,9 @@ for x in 0 101; do
 done
 cal 0 t0 echo64r
 t "host t0: no knob tests" eval '[ $rc = 0 ] && [ ! -e "$W" ] && [ "$(wc -l < "$J")" -eq 3 ]'
-for c in "t0:$BOTH" "t1:$BOTH" cal:echo64r cal:echo4kr; do
+for c in "t0:$BOTH" "t1:$BOTH" cal:echo64r cal:echo4kr options:echo4kr "options:$BOTH"; do
   cal 0 "${c%%:*}" "${c#*:}"
-  t "host: stage ${c%%:*} with WORKLOADS='${c#*:}' is refused" eval '[ $rc = 64 ] && [ ! -e "$H/limits" ]'
+  t "host: stage ${c%%:*} with WORKLOADS='${c#*:}' is refused" eval '[ $rc = 64 ] && [ ! -e "$H/limits" ] && grep -q "is not what TPUT_STAGE=${c%%:*} takes" "$Q/err"'
 done
 
 # ---- launch with a fake EC2, as tests/sh/round3_launch.sh does: each host has its own seed, so its own trial order ----
@@ -412,6 +436,19 @@ for f in floor_run.sh perf_profile.sh perf_table.py floor_table.py; do
   t "launch floor: refused when scripts/$f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "scripts/$f is not the one in" "$Q/err"'
   g checkout -q -- "scripts/$f"
 done
+# A26 for the stage options, and its scorer, which decides the verdict, is the one of the launched commit
+nag TPUT_STAGE=options WORKLOADS=echo64r
+t "launch options: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
+  [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS \$MAX_RUN_MIN\"")" = "options echo64r 20 529" ]'
+for f in configs/throughput/options.trials scripts/tput_verdict.py scripts/round2_verdict.py; do
+  echo "# changed" >> "$R/$f"; nag TPUT_STAGE=options WORKLOADS=echo64r
+  t "launch options: refused when $f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "$f is not the one in" "$Q/err"'
+  g checkout -q -- "$f"
+done
+sed -i.bak 's/^## Amendment A26:/## A26:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; g commit -qam "no A26"; g push -q origin HEAD:refs/heads/main
+nag TPUT_STAGE=options WORKLOADS=echo64r
+t "launch options: refused while the page has no A26" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A26" "$Q/err"'
+cp docs/round3-registration.md "$R/docs/"; g commit -qam "A26"; g push -q origin HEAD:refs/heads/main
 seed() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\${SEED:-none}\""; }
 for c in :1/2 40:40/41; do
   rm -f "$Q"/ud-*; rc=0
@@ -431,6 +468,7 @@ table() { bash -c "ROUND=tput TPUT_STAGE=$1; $(sed -n '/^case $ROUND in/,/^esac/
 t "host table: cal reads t0.trials, t0 and t1 their own" eval '[ "$(table cal)" = "throughput configs/throughput/t0.trials" ] &&
   [ "$(table floor)" = "throughput configs/throughput/floor.trials" ] && [ "$(table t0)" = "throughput configs/throughput/t0.trials" ] && [ "$(table t1)" = "throughput configs/throughput/t1.trials" ] && [ "$(table t2)" = "unknown " ]'
 t "host table: main reads main.trials" eval '[ "$(table main)" = "throughput configs/throughput/main.trials" ]'
+t "host table: options reads options.trials" eval '[ "$(table options)" = "throughput configs/throughput/options.trials" ]'
 
 # ---- status: an unreadable rate counts as the registered one of the type that was launched, 0.714 ----
 printf 'RUN_ID=art2-rtput-1-1\nSTART=%s\nHOSTS=1\nHOURLY_USD=abc\nBUDGET_USD=1\nRESULTS_BUCKET=b\nAWS_REGION=r\nROUND=tput\nPHASES=1\n' $(($(date +%s)-3600)) > "$Q/st/art2-rtput-1-1.state"

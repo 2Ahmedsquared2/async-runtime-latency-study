@@ -1462,6 +1462,25 @@ def test_options_trials_give_every_rival_what_rt2_gets():
     assert OPTIONS["compio-buffered"][1] == {"event_interval": 256, "pin_core": 3} and OPTIONS["glommio-nagle"] == lines_of("nagle")["glommio-nagle"]
 
 
+def test_options_page_launcher_and_host_name_the_same_run():
+    """The page is read here, so a number that is changed in one place only fails."""
+    page = open(os.path.join(ROOT, "docs", "round3-registration.md")).read().split("## Amendment A26:")[1].split("\n## ")[0]
+    trials, features = re.search(r"\*\*Trials\*\*, (\d+), stage `options`, one binary with the features `([^`]+)`", page).groups()
+    workload, hosts, kind, runs = re.search(r"\*\*Runs\.\*\* `(\w+)`, (\d) x (\S+), (\d+) runs a trial", page).groups()
+    low, high, limit = re.search(r"estimate is \$([\d.]+) to \$([\d.]+), the limit \$(\d+)", page).groups()
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR")}
+    env.update(ROUND="tput", TPUT_STAGE="options", WORKLOADS=workload, AWS_ENV_FILE=os.devnull)
+    p = subprocess.run(["bash", "scripts/round2_launch.sh", "plan"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0 and not p.stderr, p.stderr
+    for text in (f" type={kind} hosts={hosts} ", f" cap=${limit} total ", f" runs/cell={runs}\n", f" trials={trials} ", f' workloads="{workload}" '):
+        assert text in p.stdout, (text, p.stdout)
+    assert float(low) <= float(re.search(r"est_cost_usd=([\d.]+)", p.stdout)[1]) <= float(high), p.stdout
+    host = open(os.path.join(ROOT, "scripts", "round2_user_data.sh")).read()
+    assert re.findall(r"= tput:options \]; then (.*)", host) == [f"cargo build --release --locked --features {features}"]
+    rows = [ln.split("|") for ln in open(os.path.join(ROOT, "configs", "throughput", "options.trials")) if ln[0] not in "#\n"]
+    assert {r[1] for r in rows} == {"target/release/async-runtime-latency"}
+
+
 def test_options_pairs_and_a_floor_from_its_two_twins(tmp_path):
     o = options(tmp_path)
     both = o.split("# Both hosts")[1].split("### ")[0]
