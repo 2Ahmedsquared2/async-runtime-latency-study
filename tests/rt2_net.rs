@@ -7,7 +7,9 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -631,6 +633,14 @@ async fn retry_bind(failed: Rc<Cell<u64>>) {
     }
 }
 
+/// Opens a listener and drops it, again and again, as a program does whose next step fails without a wait.
+async fn bind_and_drop(done: Rc<Cell<u64>>) {
+    loop {
+        drop(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        done.set(done.get() + 1);
+    }
+}
+
 /// `tasks` tasks that run `retry`, beside one that waits for a connection and a main future that sleeps.
 fn tasks_that_retry<Fut: Future<Output = ()> + 'static>(tasks: usize, retry: fn(Rc<Cell<u64>>) -> Fut) {
     in_every_mode(10, move || async move {
@@ -672,6 +682,11 @@ fn two_tasks_that_retry_bind_at_once_do_not_stop_the_runtime() {
     tasks_that_retry(2, retry_bind);
 }
 
+#[test]
+fn a_task_that_binds_and_drops_does_not_stop_the_runtime() {
+    tasks_that_retry(1, bind_and_drop);
+}
+
 fn a_timeout_ends<Fut: Future<Output = ()> + 'static>(retry: fn(Rc<Cell<u64>>) -> Fut) {
     in_every_mode(10, move || async move {
         let t = Instant::now();
@@ -709,6 +724,118 @@ fn outside_a_runtime_a_bind_that_fails_at_once_says_so_every_time() {
     }
 }
 
+/// How many calls a single poll completes before one of them waits for the next share.
+async fn calls_in_one_poll<T>(mut call: impl FnMut(&mut Context<'_>) -> Poll<T>) -> u32 {
+    // The poll after this one starts with a whole share.
+    rt2::yield_now().await;
+    std::future::poll_fn(|cx| {
+        let mut n = 0;
+        while call(cx).is_ready() {
+            n += 1;
+            assert!(n < 1_000, "no call waits");
+        }
+        Poll::Ready(n)
+    })
+    .await
+}
+
+#[test]
+fn one_poll_completes_128_calls_that_fail_at_once() {
+    in_every_mode(10, || async {
+        let connect = calls_in_one_poll(|cx| {
+            let call = pin!(TcpStream::connect("224.0.0.1:1".parse().unwrap()));
+            call.poll(cx).map(|r| assert!(r.is_err()))
+        });
+        assert_eq!(connect.await, 128, "connect");
+        let bind = calls_in_one_poll(|cx| pin!(TcpListener::bind("192.0.2.1:0")).poll(cx).map(|r| assert!(r.is_err())));
+        assert_eq!(bind.await, 128, "bind");
+        let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let l = listener.clone();
+        drop(rt2::spawn(async move { l.accept().await.map(drop) }));
+        let accept = calls_in_one_poll(|cx| pin!(listener.accept()).poll(cx).map(|r| assert!(r.is_err())));
+        assert_eq!(accept.await, 128, "accept while another task waits");
+    });
+}
+
+#[test]
+fn one_poll_completes_128_binds_that_work() {
+    in_every_mode(10, || async {
+        let bind = calls_in_one_poll(|cx| pin!(TcpListener::bind("127.0.0.1:0")).poll(cx).map(|r| drop(r.unwrap())));
+        assert_eq!(bind.await, 128);
+    });
+}
+
+/// Runs the test `name` once more, in a process of its own, with the environment variable `var` set to `value`.
+#[cfg(target_os = "linux")]
+fn in_its_own_process(name: &str, var: &str, value: &str) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let out = child.args(["--exact", name, "--nocapture"]).env(var, value).output().unwrap();
+    let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{var}={value}: {text}{err}");
+}
+
+/// Lowers the limit of this process to 64 descriptors and opens files until only `free` are left.
+#[cfg(target_os = "linux")]
+fn leave_descriptors(free: usize) -> Vec<std::fs::File> {
+    let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+    // SAFETY: `limit` lives through the call, which only reads it.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+    let mut files = Vec::new();
+    let full = loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(f) => files.push(f),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
+    files.truncate(files.len() - free);
+    files
+}
+
+/// In a process of its own, because the other tests open and close descriptors all the time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connect_or_bind_that_fails_keeps_no_descriptor() {
+    const ALONE: &str = "RT2_TEST_COUNT_DESCRIPTORS";
+    fn open() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+    if std::env::var(ALONE).is_err() {
+        return in_its_own_process("a_connect_or_bind_that_fails_keeps_no_descriptor", ALONE, "1");
+    }
+    in_every_mode(20, || async {
+        // Nobody listens on port 1, and the kernel gives it to no client.
+        let (multicast, refused) = ("224.0.0.1:1".parse().unwrap(), "127.0.0.1:1".parse().unwrap());
+        let mut before = 0;
+        for n in 0..=300 {
+            assert!(TcpStream::connect(multicast).await.is_err());
+            assert!(TcpStream::connect(refused).await.is_err());
+            assert!(TcpListener::bind("192.0.2.1:0").await.is_err());
+            // The first round may open what the runtime keeps, such as its epoll.
+            if n == 0 {
+                before = open();
+            }
+        }
+        assert_eq!(open(), before, "descriptors after 300 failed calls of each kind");
+    });
+    // The other way to fail: the socket is there and the runtime cannot take it in, as it has no descriptor for the
+    // epoll that it needs from its second socket on.
+    let cfg = Config { idle: Idle::NeverPark, direct_sockets: 1, ..Config::default() };
+    let run = || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let before = open();
+        let files = leave_descriptors(1);
+        for _ in 0..3 {
+            assert_eq!(TcpStream::connect(addr).await.err().unwrap().raw_os_error(), Some(libc::EMFILE));
+            assert_eq!(TcpListener::bind("127.0.0.1:0").await.err().unwrap().raw_os_error(), Some(libc::EMFILE));
+        }
+        drop(files);
+        assert_eq!(open(), before, "descriptors after sockets that the runtime could not take in");
+    };
+    with_timeout(10, move || Runtime::with_config(cfg).block_on(run()));
+}
+
 /// With no descriptor left there is none for the socket. With one left the socket gets it, and there is none for the
 /// epoll that this runtime needs from its second socket on. This runs in a process of its own: the other tests need
 /// descriptors too.
@@ -719,10 +846,7 @@ fn a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runti
     const FREE: &str = "RT2_TEST_FREE_DESCRIPTORS";
     let Ok(free) = std::env::var(FREE) else {
         for free in ["0", "1"] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            let out = child.args(["--exact", NAME, "--nocapture"]).env(FREE, free).output().unwrap();
-            let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success() && text.contains("1 passed"), "{free} free: {text}{err}");
+            in_its_own_process(NAME, FREE, free);
         }
         return;
     };
@@ -731,18 +855,7 @@ fn a_task_that_retries_connect_without_a_free_descriptor_does_not_stop_the_runti
     let run = move || async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
-        // SAFETY: `limit` lives through the call, which only reads it.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
-        let mut files = Vec::new();
-        let full = loop {
-            match std::fs::File::open("/dev/null") {
-                Ok(f) => files.push(f),
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(full.raw_os_error(), Some(libc::EMFILE));
-        files.truncate(files.len() - free);
+        let files = leave_descriptors(free);
 
         let (failed, to) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(addr)));
         let (f, t) = (failed.clone(), to.clone());
@@ -780,6 +893,98 @@ fn an_accept_on_another_runtime_is_not_reported_as_busy() {
         let e = Runtime::new().block_on(listener.accept()).err().unwrap();
         assert!(e.to_string().contains("outside the runtime"), "{e}");
         assert_eq!(listener.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+    });
+}
+
+/// Sockets that a runtime opened which is not the one that runs now.
+struct Foreign {
+    listener: TcpListener,
+    /// A task of its own runtime waits in `accept` on this one.
+    taken: Rc<TcpListener>,
+    /// Has bytes that were read ahead.
+    ahead: TcpStream,
+    plain: TcpStream,
+}
+
+type ForeignCall = fn(&mut Foreign, &mut Context<'_>) -> Poll<io::Error>;
+
+/// Every way to the error for a socket of another runtime.
+const FOREIGN_CALLS: [(&str, ForeignCall); 5] = [
+    ("accept", |s, cx| pin!(s.listener.accept()).poll(cx).map(|r| r.err().unwrap())),
+    ("accept while a task waits", |s, cx| pin!(s.taken.accept()).poll(cx).map(|r| r.err().unwrap())),
+    ("read", |s, cx| s.plain.poll_read(cx, &mut [0]).map(Result::unwrap_err)),
+    ("read of bytes read ahead", |s, cx| s.ahead.poll_read(cx, &mut [0]).map(Result::unwrap_err)),
+    ("write", |s, cx| s.plain.poll_write(cx, &[0]).map(Result::unwrap_err)),
+];
+
+/// Hands `f` the sockets of a runtime that is alive and not running.
+fn with_foreign_sockets(f: impl FnOnce(Foreign)) {
+    let owner = Runtime::new();
+    let sockets = owner.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let l = taken.clone();
+        drop(rt2::spawn(async move { l.accept().await.map(drop) }));
+        rt2::yield_now().await;
+        assert_eq!(taken.accept().await.err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        let (mut plain, mut ahead) = pair().await;
+        plain.write_all(b"four").await.unwrap();
+        ahead.read_exact(&mut [0]).await.unwrap();
+        assert_eq!(ahead.buffered(), 3);
+        Foreign { listener, taken, ahead, plain }
+    });
+    f(sockets);
+}
+
+/// Run `f` for every such call in every mode, with sockets of its own.
+fn on_another_runtime<Fut: Future<Output = ()> + 'static>(f: fn(&'static str, Foreign, ForeignCall) -> Fut) {
+    for (name, call) in FOREIGN_CALLS {
+        for (mode, cfg) in modes() {
+            println!("{name}, mode: {mode}");
+            with_timeout(10, move || with_foreign_sockets(|s| Runtime::with_config(cfg).block_on(f(name, s, call))));
+        }
+    }
+}
+
+#[test]
+fn a_task_that_retries_on_a_socket_of_another_runtime_does_not_stop_this_one() {
+    on_another_runtime(|name, mut s, call| async move {
+        let failed = Rc::new(Cell::new(0_u64));
+        let f = failed.clone();
+        drop(rt2::spawn(async move {
+            loop {
+                let e = std::future::poll_fn(|cx| call(&mut s, cx)).await;
+                assert!(e.to_string().contains("outside the runtime"), "{name}: {e}");
+                f.set(f.get() + 1);
+            }
+        }));
+        rt2::sleep(Duration::from_millis(5)).await;
+        let before = failed.get();
+        rt2::sleep(Duration::from_millis(5)).await;
+        assert!(failed.get() > before, "{name}: the task had no other turn after {before} errors");
+    });
+}
+
+#[test]
+fn one_poll_completes_128_calls_on_sockets_of_another_runtime() {
+    on_another_runtime(|name, mut s, call| async move {
+        assert_eq!(calls_in_one_poll(|cx| call(&mut s, cx)).await, 128, "{name}");
+    });
+}
+
+/// No runtime runs here, so nothing gives a new share and the error must not wait for one.
+#[test]
+fn outside_a_runtime_a_call_on_a_socket_says_so_every_time() {
+    with_timeout(10, || {
+        with_foreign_sockets(|mut s| {
+            for (name, call) in FOREIGN_CALLS {
+                for n in 0..300 {
+                    let first = call(&mut s, &mut Context::from_waker(Waker::noop()));
+                    let said = matches!(&first, Poll::Ready(e) if e.to_string().contains("outside the runtime"));
+                    assert!(said, "{name}, call {n}: {first:?}");
+                }
+            }
+        });
     });
 }
 

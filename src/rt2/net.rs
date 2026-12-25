@@ -412,6 +412,7 @@ impl Reg {
     /// Make the call if it can do something, and store the waker if it would block.
     fn poll<T>(&self, cx: &mut Context<'_>, write: bool, mut call: impl FnMut() -> io::Result<T>) -> Poll<io::Result<T>> {
         if !self.io.is_current() {
+            ready!(count_call(cx));
             return Poll::Ready(Err(outside()));
         }
         if !self.io.may_go_on(cx) {
@@ -484,6 +485,10 @@ impl Drop for Reg {
     }
 }
 
+/// The error for a call on a socket of another runtime. The caller counts it first, on the runtime that runs now.
+/// It does not count by itself, because in that form every read and write was a few instructions longer.
+#[cold]
+#[inline(never)]
 fn outside() -> io::Error {
     io::Error::other("rt2: a socket was used outside the runtime that opened it")
 }
@@ -597,11 +602,11 @@ impl Drop for Accept<'_> {
     }
 }
 
-/// Count an error that comes without a wait like a call into the kernel: a task that tries again at once has to leave
-/// its poll at some point, or the others never get their turn. Outside a runtime nothing gives a new share, so there
-/// it is not counted.
+/// Count a `bind`, or an error that comes without a wait, like a call that `Reg::poll` makes: a task that tries again at
+/// once has to leave its poll at some point, or the others never get their turn. Outside a runtime nothing gives a new
+/// share, so there it is not counted.
 #[cold]
-fn count_error(cx: &mut Context<'_>) -> Poll<()> {
+fn count_call(cx: &mut Context<'_>) -> Poll<()> {
     if let Some(io) = crate::rt2::with_local_if_present(|l| l.io.clone()) {
         if !io.may_go_on(cx) {
             return Poll::Pending;
@@ -613,18 +618,18 @@ fn count_error(cx: &mut Context<'_>) -> Poll<()> {
 
 /// Gives `e` back, an error that came without a wait, once the task has a call left for it.
 pub(super) async fn failed_at_once(e: io::Error) -> io::Error {
-    poll_fn(count_error).await;
+    poll_fn(count_call).await;
     e
 }
 
 /// The answer to an `accept` that may not wait.
 #[cold]
 fn refuse<T>(io: &Io, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
-    // First, because only the runtime of this socket gives a new share.
+    ready!(count_call(cx));
+    // First: on another runtime that is the error that helps, not that another task waits.
     if !io.is_current() {
         return Poll::Ready(Err(outside()));
     }
-    ready!(count_error(cx));
     Poll::Ready(Err(io::Error::new(io::ErrorKind::ResourceBusy, "rt2: another accept waits on this listener with another waker")))
 }
 
@@ -638,14 +643,12 @@ pub struct TcpListener {
 
 impl TcpListener {
     /// `addr` is an IP address and a port. A host name is refused, since looking it up would block the core.
+    ///
+    /// It never waits for the network, but it counts as one of the 128 calls a task has in one poll. When they are used
+    /// up it answers `Pending`, and binds in the next poll.
     pub async fn bind(addr: &str) -> io::Result<Self> {
-        match Self::bind_now(addr) {
-            Ok(l) => Ok(l),
-            Err(e) => Err(failed_at_once(e).await),
-        }
-    }
-
-    fn bind_now(addr: &str) -> io::Result<Self> {
+        // Before the socket is opened, so that nothing has to be kept or closed if the task waits here.
+        poll_fn(count_call).await;
         let addr: SocketAddr = addr
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;
@@ -789,6 +792,7 @@ impl TcpStream {
             return self.poll_socket_read(cx, b);
         }
         if !self.reg.io.is_current() {
+            ready!(count_call(cx));
             return Poll::Ready(Err(outside()));
         }
         if !self.reg.io.may_go_on(cx) {
