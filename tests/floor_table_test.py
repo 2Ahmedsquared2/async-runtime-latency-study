@@ -1,0 +1,206 @@
+"""scripts/floor_table.py: what the two hosts of TPUT_STAGE=floor say. Every expected figure is worked out by hand from the numbers in `host`."""
+import json
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RATES = {"rt2-base": 300000, "null-et": 330000, "null-batch": 480000, "rt2-park": 290000, "tokio-base": 280000}
+STEP = {"offered": 1000, "achieved": 1000.0, "p99": 90000, "lost": 0, "valid": True}
+
+
+def host(d, rates=RATES, runs=20, outside=20, unknown=2, limited=(), valid=True, reps=3, server_cpu_ms=100, step=STEP, second=None, profiled=(137073, 252000), high="rt2-park"):
+    """One host folder: `runs` runs a trial, a profile of 100 busy samples of 1 ms with `outside` of them in the runtime, and two runs that
+    counted. The second of those is late and found something else, or it is as `second` says."""
+    (d / "floor").mkdir(parents=True)
+    with open(d / "host-0.jsonl", "w") as f:
+        for t, m in rates.items():
+            for i in range(runs):
+                f.write(json.dumps({"trial": t, "mst1ms": m and m + (i - (runs - 1) / 2) * 10, "mst_capped": False, "gen_limited": t in limited}) + "\n")
+    for rate, out in zip(profiled, (90, outside)):
+        for r in range(1, reps + 1):
+            p = d / "floor" / f"profile-{rate}-{r}"
+            p.mkdir()
+            rows = {"kernel send": 100 - out - unknown, "runtime": out - 3, "program": 2, "other user code": 1, "unknown": unknown}
+            one = {"rows": rows, "busy": 100, "idle": 50, "sample_ms": 1, "server_cpu_ms": server_cpu_ms, **step, "valid": valid}
+            (p / "shares.json").write_text(json.dumps({high if rate == 252000 else "rt2-park": one}))
+    with open(d / "floor" / "counts.jsonl", "w") as f:
+        for r, change, waiting in ((1, {}, [30, 10, 5, 0, 5]), (2, second or {"valid": False}, [0, 0, 0, 0, 50])):
+            calls = {"waiting": waiting, "reads": 60, "epolls": 40, "asked": 30}
+            one = {"trial": "rt2-park", "echoes": 100, "server_cpu_ms": 100, "ask_ns": 100000.0, "calls": calls, **STEP, **change}
+            f.write(json.dumps({"part": 90, "rep": r, "run": one}) + "\n")
+    return d
+
+
+def run(*a):
+    return subprocess.run([sys.executable, str(ROOT / "scripts/floor_table.py"), *map(str, a)], capture_output=True, text=True)
+
+
+def report(tmp_path, one=None, two=None):
+    r = run("report", host(tmp_path / "a", **(one or {})), host(tmp_path / "b", **(two if two is not None else one or {})))
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def rules(text):
+    """The answers of the last four lines, in order."""
+    return [l.rsplit(": ", 1)[1] for l in text.split("## The rules")[1].splitlines() if l.startswith("- ")]
+
+
+def test_medians_are_what_the_host_script_reads(tmp_path):
+    r = run("medians", host(tmp_path / "a") / "host-0.jsonl")
+    assert r.stdout.splitlines() == [f"{t} {m}" for t, m in RATES.items()]
+
+
+def test_a_median_of_nothing_is_no_rate(tmp_path):
+    r = run("medians", host(tmp_path / "a", rates=RATES | {"null-et": 0}) / "host-0.jsonl")
+    assert r.stdout.splitlines() == [f"{t} {m}" for t, m in RATES.items() if t != "null-et"]
+
+
+def test_the_tables(tmp_path):
+    text = report(tmp_path)
+    assert "| null-et | 330,000 | 20 | 1.10 | 330,000 | 20 | 1.10 |" in text
+    assert "| 0 | 252,000 | rt2-park | 20.0 to 20.0 | 20.0 to 20.0 | 22.0 to 22.0 | 0.0 to 0.0 | 3 of 3 |" in text
+    # the run that was not late, 50 reads: 30 found one, 10 two, 5 three, 5 five; (30 + 20 + 15 + 25) / 50 = 1.8. 60 reads and 40 waits for 100
+    # echoes. The counter asked 30 times for 0.1 ms, 3 of the 100 ms.
+    assert "| 1 | rt2-park | 90% | 60.0 | 20.0 | 10.0 | 10.0 | 1.80 | 0.60 | 0.40 | 3.0 | **1 of 3** |" in text
+    assert "| 1 | rt2-park | 90% | 2 | 1.000 | 90 | 0 | **no** |" in text
+
+
+@pytest.mark.parametrize("second, said", [
+    ({"achieved": 989.0}, "0.989 | 90 | 0 | yes"), ({"p99": 1000001}, "1.000 | 1000 | 0 | yes"), ({"lost": 1}, "1.000 | 90 | 1 | yes"), ({"valid": False}, "1.000 | 90 | 0 | **no**")])
+def test_a_run_that_did_not_hold_its_rate_is_kept_apart(tmp_path, second, said):
+    text = report(tmp_path, {"second": second})
+    assert "| 1.80 | 0.60 | 0.40 | 3.0 | **1 of 3** |" in text
+    assert f"| 0 | rt2-park | 90% | 2 | {said} |" in text
+
+
+def test_a_run_at_the_limits_holds(tmp_path):
+    # with it, 100 reads: 30 one, 10 two, 5 three, 55 five, so (30 + 20 + 15 + 275) / 100 = 3.4
+    assert "| 30.0 | 10.0 | 5.0 | 55.0 | 3.40 | 0.60 | 0.40 | 3.0 | **2 of 3** |" in report(tmp_path, {"second": {"achieved": 990.0, "p99": 1000000}})
+
+
+def test_a_pair_without_a_count_has_a_line(tmp_path):
+    part = report(tmp_path).split("## Messages that a read found")[1].split("\n## ")[0]
+    # ten trials of configs/throughput/floor.trials at four rates on two hosts; each host has one pair
+    assert part.count("| NO RESULT |") == 78
+    assert "| 1 | tokio-buffered | 100% | NO RESULT |" in part
+
+
+def test_a_trial_that_one_host_lacks_is_shown(tmp_path):
+    text = report(tmp_path, {"rates": {t: m for t, m in RATES.items() if t != "null-et"}}, {})
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in text
+    assert "| null | NO RESULT | 0 | - | NO RESULT | 0 | - |" in text
+
+
+@pytest.mark.parametrize("zero", ["rt2-base", "null-et"])
+def test_a_median_of_zero_is_no_result(tmp_path, zero):
+    text = report(tmp_path, {"rates": RATES | {zero: 0}})
+    assert f"| {zero} | NO RESULT | 20 | - |" in text
+    assert rules(text)[0] == "NO RESULT"
+
+
+def test_the_claim_stands_when_neither_rule_is_met(tmp_path):
+    # 330 / 300 = 1.10, 22% with unknown, 480 / 330 = 1.45. The 90% at the lower rate decides nothing.
+    assert rules(report(tmp_path)) == ["no", "no", "stands", "no"]
+
+
+def test_the_plain_server_is_also_put_over_the_runtime_that_sleeps(tmp_path):
+    # 330 / 290; the rule itself stays the one over rt2-base
+    assert "null-et over rt2-park, which sleeps as null-et does: 1.14 and 1.14\n" in report(tmp_path)
+
+
+def test_a_faster_plain_server_refutes_the_claim(tmp_path):
+    assert rules(report(tmp_path, {"rates": RATES | {"null-et": 360000}})) == ["yes", "no", "refuted", "no"]
+
+
+def test_a_large_share_outside_the_kernel_refutes_the_claim(tmp_path):
+    assert rules(report(tmp_path, {"outside": 26})) == ["no", "yes", "refuted", "no"]
+
+
+def test_samples_without_a_name_leave_it_open(tmp_path):
+    assert rules(report(tmp_path, {"outside": 20, "unknown": 6}))[1:3] == ["open", "open"]
+
+
+def test_a_share_over_the_limit_by_one_clock_only_leaves_it_open(tmp_path):
+    # 26 of 100 ms by the samples, 26 of 125 by /proc/stat
+    text = report(tmp_path, {"outside": 26, "server_cpu_ms": 125})
+    assert "| 20.8 to 20.8 | 26.0 to 26.0 | 28.0 to 28.0 | 20.0 to 20.0 | 3 of 3 |" in text
+    assert rules(text)[1:3] == ["open", "open"]
+
+
+def test_a_share_under_the_limit_by_one_clock_only_leaves_it_open(tmp_path):
+    # 24 of 100 ms by the samples, 24 of 80 by /proc/stat
+    assert rules(report(tmp_path, {"outside": 24, "unknown": 0, "server_cpu_ms": 80}))[1:3] == ["open", "open"]
+
+
+def test_both_clocks_over_the_limit_say_yes(tmp_path):
+    # 30 of 100, 30 of 115 = 26.1
+    assert rules(report(tmp_path, {"outside": 30, "server_cpu_ms": 115}))[1] == "yes"
+
+
+@pytest.mark.parametrize("change", [{"high": "tokio-base"}, {"profiled": (137073,)}])
+def test_the_lower_rate_never_stands_in_for_the_higher(tmp_path, change):
+    # rt2-park is over 25% at the lower rate, which the rule does not ask for
+    assert rules(report(tmp_path, change))[1:3] == ["NO RESULT", "NO RESULT"]
+
+
+def test_a_profile_that_is_not_there_has_a_line(tmp_path):
+    assert "| 0 | 252,000 | rt2-park | NO RESULT |" in report(tmp_path, {"high": "tokio-base"})
+
+
+def test_a_profile_that_did_not_hold_its_rate_is_marked_and_the_rule_stays(tmp_path):
+    text = report(tmp_path, {"outside": 26, "step": STEP | {"achieved": 900.0}})
+    assert "| 0.0 to 0.0 | 3 of 3, 3 did not hold the rate |" in text
+    assert rules(text)[1] == "yes"
+
+
+def test_hosts_that_disagree_leave_it_open(tmp_path):
+    assert rules(report(tmp_path, {}, {"rates": RATES | {"null-et": 400000, "null-batch": 700000}})) == ["open", "no", "open", "open"]
+
+
+def test_joined_writes(tmp_path):
+    assert rules(report(tmp_path, {"rates": RATES | {"null-batch": 495000}}))[3] == "yes"
+
+
+@pytest.mark.parametrize("change", [{"runs": 19}, {"limited": ("rt2-base",)}])
+def test_no_ratio_without_twenty_runs_and_a_real_base(tmp_path, change):
+    assert rules(report(tmp_path, change))[0] == "NO RESULT"
+
+
+def test_a_lower_bound_can_say_yes_and_never_no(tmp_path):
+    assert rules(report(tmp_path, {"limited": ("null-et",)}))[0] == "open"
+
+
+def test_a_lower_bound_over_the_limit_says_yes(tmp_path):
+    assert rules(report(tmp_path, {"limited": ("null-et",), "rates": RATES | {"null-et": 360000}}))[0] == "yes"
+
+
+@pytest.mark.parametrize("change", [{"valid": False}, {"reps": 2}])
+def test_no_share_from_a_late_generator_or_too_few_repetitions(tmp_path, change):
+    assert rules(report(tmp_path, change))[1:3] == ["NO RESULT", "NO RESULT"]
+
+
+def test_what_failed_on_a_host_is_in_the_report(tmp_path):
+    d = host(tmp_path / "a")
+    (d / "floor" / "status.txt").write_text("FAILED profile 252000 1 null-et: perf record\n")
+    assert "- host 1: FAILED profile 252000 1 null-et: perf record\n" in run("report", host(tmp_path / "b"), d).stdout
+
+
+def test_missing_counts_are_an_error_after_the_other_tables(tmp_path):
+    d = host(tmp_path / "a")
+    (d / "floor" / "counts.jsonl").unlink()
+    r = run("report", d, d)
+    assert r.returncode != 0 and "counts.jsonl" in r.stderr
+    assert "| null-et | 330,000 | 20 | 1.10 | 330,000 | 20 | 1.10 |" in r.stdout
+    assert rules(r.stdout) == ["no", "no", "stands", "no"]
+
+
+def test_a_missing_host_is_no_result_and_an_error(tmp_path):
+    r = run("report", host(tmp_path / "a"), tmp_path / "gone")
+    assert r.returncode != 0 and "gone" in r.stderr
+    assert "| null-et | 330,000 | 20 | 1.10 | NO RESULT | 0 | - |" in r.stdout
+    assert "| 1 | rt2-park | 90% | NO RESULT |" in r.stdout
+    assert rules(r.stdout) == ["NO RESULT"] * 4

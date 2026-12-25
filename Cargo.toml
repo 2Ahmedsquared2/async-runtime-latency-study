@@ -46,6 +46,8 @@ hyper = { version = "1.5", default-features = false, features = ["client", "http
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 webpki-roots = "1"
+# Socket options through the descriptor of a stream, as docs/rt2-guide.md shows.
+socket2 = { version = "0.6", features = ["all"] }
 
 # rt2 with ordinary libraries on public market data. No key, no account, no order.
 [[example]]
@@ -76,3 +78,7 @@ rt2-io = ["rt2", "dep:futures-io"]
 rt2-hyper = ["rt2-io", "dep:hyper"]
 rt2-dns = ["rt2"]
 rt2-full = ["rt2-hyper", "rt2-dns"]
+# To look at the server core of the throughput harness (docs/floor-profile.md): two echo servers with no runtime, and a mode
+# with one fixed rate. `floor-count` also counts the server's kernel calls, which costs time.
+floor = []
+floor-count = ["floor", "rt2"]

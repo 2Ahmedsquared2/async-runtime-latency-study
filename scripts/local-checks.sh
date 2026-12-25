@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local replacement for CI (GitHub Actions disabled). Run before every PR/merge.
+# The checks with the real release profile, which the jobs on GitHub do not use. Run before every PR/merge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RAN=0
@@ -60,12 +60,12 @@ step cargo test --locked --features rt2-io --target-dir target/rt2 --lib --test 
 # with it. (tests/rt2_channels.rs and tests/rt2_deadline.rs also run in the rt2 step above.)
 step cargo clippy --release --all-targets --locked --features rt2-hyper --target-dir target/rt2 -- -D warnings
 step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --lib
-step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_soak_heap
+step cargo test --release --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_lib_limits --test rt2_soak_local --test rt2_soak_heap
 # The doc tests are the Rust blocks of docs/rt2-guide.md. tests/rt2_live.rs needs the network and is linted only.
 step cargo test --release --locked --features rt2-full --target-dir target/rt2 --doc
 # And without --release, as for rt2 above: the debug assertions of the stream are on only there, and each library
 # calls the stream in its own way.
-step cargo test --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_soak_local --test rt2_soak_heap --test rt2_deadline --test rt2_channels
+step cargo test --locked --features rt2-hyper --target-dir target/rt2 --test rt2_net --test rt2_io --test rt2_ws_lib --test rt2_http_lib --test rt2_lib_limits --test rt2_soak_local --test rt2_soak_heap --test rt2_deadline --test rt2_channels
 # The host lookup is behind rt2-dns, and rt2-full turns on every part of rt2.
 step cargo clippy --release --all-targets --locked --features rt2-dns --target-dir target/rt2 -- -D warnings
 step cargo clippy --release --all-targets --locked --features rt2-full --target-dir target/rt2 -- -D warnings

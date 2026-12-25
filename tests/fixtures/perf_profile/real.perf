@@ -1,0 +1,68 @@
+tput-rt2    7313
+	ffffffffb060e3ff iovec_from_user.part.0 ([kernel.kallsyms])
+	ffffffffb06143c3 __import_iovec ([kernel.kallsyms])
+	ffffffffb06145aa import_iovec ([kernel.kallsyms])
+	ffffffffb023b3ab vfs_readv ([kernel.kallsyms])
+	ffffffffb023b649 do_readv ([kernel.kallsyms])
+	ffffffffb023b69c __x64_sys_readv ([kernel.kallsyms])
+	ffffffffafc90492 x64_sys_call ([kernel.kallsyms])
+	ffffffffb10c7b39 do_syscall_64 ([kernel.kallsyms])
+	ffffffffafa0012b entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+	    7fab5af26c2b readv (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    564dcc46bb9d <isize as std::sys::pal::unix::IsMinusOne>::is_minus_one (inlined)
+	    564dcc46bb9d std::sys::pal::unix::cvt (inlined)
+	    564dcc46bb9d std::sys::fd::unix::FileDesc::read_vectored (inlined)
+	    564dcc46bb9d <&std::net::tcp::TcpStream as std::io::Read>::read_vectored (inlined)
+	    564dcc46bb9d async_runtime_latency::rt2::net::TcpStream::poll_socket_read::{{closure}} (inlined)
+	    564dcc46bb9d async_runtime_latency::rt2::net::Reg::poll (inlined)
+
+swapper       0
+	ffffffffb10cfb1b pv_native_safe_halt ([kernel.kallsyms])
+	ffffffffb10d2129 arch_cpu_idle ([kernel.kallsyms])
+	ffffffffb10d23d3 default_idle_call ([kernel.kallsyms])
+	ffffffffafe210f7 cpuidle_idle_call ([kernel.kallsyms])
+	ffffffffafe21280 do_idle ([kernel.kallsyms])
+	ffffffffafe214f9 cpu_startup_entry ([kernel.kallsyms])
+	ffffffffafd363e8 start_secondary ([kernel.kallsyms])
+	ffffffffafce41cd common_startup_64 ([kernel.kallsyms])
+
+provjobd1797379    1513
+	ffffffffafd61f10 do_user_addr_fault ([kernel.kallsyms])
+	ffffffffb10cff01 exc_page_fault ([kernel.kallsyms])
+	ffffffffafa00bb7 asm_exc_page_fault ([kernel.kallsyms])
+	         185f217 [unknown] (/tmp/provjobd1797379839 (deleted))
+	         1858b37 [unknown] (/tmp/provjobd1797379839 (deleted))
+
+provjobd1797379    1513
+	         185f217 [unknown] (/tmp/provjobd1797379839 (deleted))
+	         1858b37 [unknown] (/tmp/provjobd1797379839 (deleted))
+
+tput-null-et    7272
+	ffffffffb10e39a0 its_return_thunk ([kernel.kallsyms])
+	ffffffffafa0012b entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])
+	    7fe29352be6a recv (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5563e6b2633c <isize as std::sys::pal::unix::IsMinusOne>::is_minus_one (inlined)
+	    5563e6b2633c <std::net::tcp::TcpStream as std::io::Read>::read (/home/runner/work/target/p/release/async-runtime-latency)
+	    5563e69f34dd async_runtime_latency::tput::echo_std::FloorConn::serve (inlined)
+	    5563e69f34dd async_runtime_latency::tput::echo_std::floor_loop (inlined)
+	               1 [unknown] ([unknown])
+
+tput-null-et    7272
+	ffffffffb10e1171 _raw_spin_unlock_irqrestore ([kernel.kallsyms])
+	ffffffffafe3e5b9 __wake_up_sync_key ([kernel.kallsyms])
+	ffffffffb0d8f436 sock_def_readable ([kernel.kallsyms])
+	ffffffffb0ed5e28 tcp_data_ready ([kernel.kallsyms])
+	ffffffffb0ed72be tcp_rcv_established ([kernel.kallsyms])
+	ffffffffb0eec15f tcp_v4_do_rcv ([kernel.kallsyms])
+	ffffffffb0eee491 tcp_v4_rcv ([kernel.kallsyms])
+	ffffffffb0ea8f0c ip_protocol_deliver_rcu ([kernel.kallsyms])
+	ffffffffb0ea918c ip_local_deliver_finish ([kernel.kallsyms])
+	ffffffffb0ea929b ip_local_deliver ([kernel.kallsyms])
+	ffffffffb0ea9965 ip_rcv ([kernel.kallsyms])
+	ffffffffb0dc94df __netif_receive_skb_one_core ([kernel.kallsyms])
+	ffffffffb0dc9565 __netif_receive_skb ([kernel.kallsyms])
+	ffffffffb0dc9803 process_backlog ([kernel.kallsyms])
+	ffffffffb0dc9fc2 __napi_poll ([kernel.kallsyms])
+	ffffffffb0dca3a6 net_rx_action ([kernel.kallsyms])
+	ffffffffafd9abe5 handle_softirqs ([kernel.kallsyms])
+

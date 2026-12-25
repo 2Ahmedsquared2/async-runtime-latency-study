@@ -1,12 +1,19 @@
-//! Panics while a `Runtime` is dropped (`--features rt2`). Safe code only.
+//! Panics while a `Runtime` is dropped, and in the middle of an unwind (`--features rt2`). Safe code only.
 //! Miri's leak check refuses the tests that leak a payload on purpose, so they are ignored there. To run them under Miri too:
 //! `-Zmiri-ignore-leaks` in MIRIFLAGS, and `-- --include-ignored --skip registry_entry`.
 #![cfg(feature = "rt2")]
-use async_runtime_latency::rt2::{self, Runtime};
+use async_runtime_latency::rt2::{self, Config, Idle, Runtime, TcpListener};
 use std::any::Any;
+use std::future::Future;
+use std::io::Write;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 type Payload = Box<dyn Any + Send>;
 
@@ -217,4 +224,125 @@ fn a_panicking_drop_does_not_abort_an_unwinding_thread() {
         assert_eq!(message(raised.expect_err("the outer panic goes on")), "outer");
         assert_eq!(Rc::strong_count(&alive), 1, "a task was never dropped");
     });
+}
+
+/// Run one of the ignored tests of this file in a process of its own and give back what it wrote to stderr. An abort ends
+/// that process and not this one.
+fn in_a_process(test: &str) -> String {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe).args([test, "--exact", "--ignored", "--nocapture"]).output().unwrap();
+    let (told, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(out.status.success(), "{}: {err}", out.status);
+    assert!(told.contains("1 passed"), "{test} did not run: {told}");
+    err
+}
+
+/// A waker of another library that panics, with a payload that panics when dropped.
+struct BombWaker;
+
+impl Wake for BombWaker {
+    fn wake(self: Arc<Self>) {
+        resume_unwind(Box::new(Bomb));
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn a_joiner_whose_waker_raises_a_bomb_does_not_abort() {
+    in_a_process("in_a_process_a_joiner");
+}
+
+#[test]
+#[ignore = "run by the test above"]
+fn in_a_process_a_joiner() {
+    let rt = Runtime::new();
+    let _h = rt.block_on(async {
+        let mut h = rt2::spawn(async {
+            rt2::yield_now().await;
+            resume_unwind(Box::new("the task"));
+        });
+        assert!(Pin::new(&mut h).poll(&mut Context::from_waker(&Waker::from(Arc::new(BombWaker)))).is_pending());
+        [h]
+    });
+    let raised = catch_unwind(AssertUnwindSafe(|| rt.block_on(rt2::sleep(Duration::from_secs(5)))));
+    assert_eq!(message(raised.expect_err("the panic of the task goes on")), "the task");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn two_socket_wakers_that_raise_bombs_do_not_abort() {
+    in_a_process("in_a_process_two_socket_wakers");
+}
+
+#[test]
+#[ignore = "run by the test above"]
+fn in_a_process_two_socket_wakers() {
+    let spin = Config::default();
+    for cfg in [spin.clone(), Config { direct_sockets: 0, ..spin.clone() }, Config { idle: Idle::Park, ..spin }] {
+        let rt = Runtime::with_config(cfg);
+        let raised = catch_unwind(AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (mut peers, mut streams) = (Vec::new(), Vec::new());
+                for _ in 0..2 {
+                    peers.push(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+                    streams.push(listener.accept().await.unwrap().0);
+                }
+                let waker = Waker::from(Arc::new(BombWaker));
+                for s in &mut streams {
+                    assert!(s.poll_read(&mut Context::from_waker(&waker), &mut [0; 1]).is_pending());
+                }
+                // Both in one poll, so that one look at the sockets finds both.
+                for p in &mut peers {
+                    p.write_all(b"x").unwrap();
+                }
+                rt2::sleep(Duration::from_secs(5)).await;
+            });
+        }));
+        std::mem::forget(raised.expect_err("the panic of the first waker goes on"));
+    }
+}
+
+static BELL: Notify = Notify::const_new();
+
+/// Starts the next task like its own when it is dropped, without end.
+struct Again(Arc<AtomicUsize>);
+
+impl Drop for Again {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        start_again(self.0.clone());
+    }
+}
+
+/// The task is polled once, on the spot. From then on `BELL` has a pointer to a waiter that lies inside the task.
+fn start_again(drops: Arc<AtomicUsize>) {
+    let mut h = rt2::spawn(async move {
+        let _again = Again(drops);
+        BELL.notified().await;
+    });
+    assert!(Pin::new(&mut h).poll(&mut Context::from_waker(Waker::noop())).is_pending());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn a_drop_that_always_spawns_does_not_keep_the_runtime_from_ending() {
+    let said = in_a_process("in_a_process_a_drop_that_always_spawns");
+    assert!(said.contains("rt2: 1 task left"), "{said}");
+}
+
+#[test]
+#[ignore = "run by the test above"]
+fn in_a_process_a_drop_that_always_spawns() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let rt = Runtime::new();
+        rt.block_on(async { start_again(drops.clone()) });
+        drop(rt);
+        // The task that is left was never dropped, so its memory must still be there.
+        BELL.notify_waiters();
+        tx.send(drops.load(Ordering::SeqCst)).unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(16), "rounds of drops");
 }
