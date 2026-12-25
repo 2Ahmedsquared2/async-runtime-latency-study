@@ -144,6 +144,49 @@ fn what_is_not_known_is_refused() {
     }
 }
 
+/// The file that a run writes its record to, with the record of an earlier run in it.
+fn old_record(name: &str) -> std::path::PathBuf {
+    let out = std::env::temp_dir().join(format!("timers-old-{name}-{}.json", std::process::id()));
+    std::fs::write(&out, r#"{"runtime":"tokio","failed":null}"#).unwrap();
+    out
+}
+
+/// A run that hangs, or is killed as here, writes no record. An old one in its place would count as its record.
+#[test]
+fn a_run_that_does_not_end_leaves_no_old_record() {
+    let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
+    let out = old_record("killed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_many_timers")).args(["tokio", "timers-100-usual", "0.1", "600", out.to_str().unwrap()]).spawn().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while out.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let running = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let left = out.exists();
+    let _ = std::fs::remove_file(&out);
+    assert!(running && !left, "running: {running}, the old record is there: {left}");
+}
+
+/// Nor does one that is refused. A link is refused itself: to delete it would leave the record that it leads to.
+#[test]
+fn a_refused_run_leaves_no_old_record() {
+    let (out, link) = (old_record("refused"), std::env::temp_dir().join(format!("timers-link-{}.json", std::process::id())));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let refused = |wl: &str, to: &std::path::Path, says: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_many_timers")).args(["tokio", wl, "0.1", "0.1", to.to_str().unwrap()]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.code() == Some(2) && err.contains(says), "{:?}: {err}", o.status);
+    };
+    refused("timers-100-usual", &link, "is a link to a file");
+    assert!(out.exists() && link.exists());
+    refused("timers-7-usual", &out, "no workload timers-7-usual");
+    assert!(!out.exists());
+    std::fs::remove_file(&link).unwrap();
+}
+
 /// The largest first: without a limit it ends in a panic, and 601 would run for ten minutes.
 #[test]
 fn a_time_that_makes_no_sense_is_refused() {
