@@ -196,7 +196,7 @@ fn placed(exchange: &str) -> (Option<Vec<usize>>, String) {
     (j.map(|j| serde_json::from_value(j["order_program_cpus"].clone()).expect("the record names the CPUs")), String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
-/// From the hand-over, as in the decision: on a busy host the exchange itself is late, for both programs alike.
+/// From the hand-over, as in the ratio of the table: on a busy host the exchange itself is late, for both programs alike.
 fn median_p50(rt: &str, wl: &str) -> u64 {
     let mut v: Vec<u64> = (0..5).map(|_| good(rt, wl, "1", "{}").unwrap()["order_from_sent_p50_ns"].as_u64().unwrap()).collect();
     v.sort_unstable();
