@@ -46,7 +46,7 @@ mkdir floor && cp floor-counts.jsonl floor/counts.jsonl
 cat trials/*/echo64r/rep*.json > host-<i>.jsonl
 ```
 
-and give the report that folder. The profiles of that host are gone then.
+and give the report that folder. The profiles of that host are gone then. Before the second line, move away the `rep<n>.json` of every run that `results/throughput/status.txt` in `partial.tgz` names as `FAILED`: the host sends what such a run left too, and a cut record costs the host all its searches in the report.
 
 ## The rows of the profile
 
@@ -63,7 +63,7 @@ and give the report that folder. The profiles of that host are gone then.
 | other processes | another program that ran on this core |
 | unknown | the server's samples that `perf` could not name |
 
-"Outside the kernel" is runtime, program and other user code. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding. Samples in the halt itself are idle and in no row.
+"Outside the kernel" is runtime, program and other user code. libc's functions around the calls are user code as well, but they are in `call entry` and so not in this sum. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding. Samples in the halt itself are idle and in no row.
 
 ### Two clocks
 
@@ -74,6 +74,8 @@ Between 49 and 68% of the gap was a mistake of the table: it counted all work in
 - the nanoseconds of a row come from its own samples, and the total by `/proc/stat` stands under them;
 - the share outside the kernel has a **lower** figure, over the longer busy time, and an **upper** one, over the shorter;
 - `with unknown` is the upper figure with all of `unknown` added, and `gap` is the difference of the clocks in percent of `/proc/stat`.
+
+On the two hosts of the first paid run the gap had the other sign: the samples showed more busy time than `/proc/stat`, by up to 2.2 s of 20 s at 137,073 a second. That excess is the time of the samples in `cpuidle_enter_state`, to within 10 ms at the 90% rates and 101 ms at 137,073. This function is around the halt and counts as `idle loop and wake-up`, so as busy. It fits a halt whose time shows where interrupts go on again, which is suspected and not proven. If it is so, the core slept in that time, `/proc/stat` is the better clock there, and the upper figure is nearer than the lower one.
 
 A recording with fewer than 98% of the samples that its time should give is refused.
 
@@ -94,7 +96,7 @@ They were written before the run.
 - Anything between is **open**.
 - Joined writes are worth building if `null-batch` reaches 1.5 times `null-et` or more on both hosts.
 - A trial with fewer than 20 runs on a host, fewer than 3 profiles at a rate, or a profile that did not hold its rate, is **no result**. Held means the same as for the messages per read. A server that falls behind handles more messages a call, so its share is not the share at that rate. One such repetition is enough.
-- The 90% rate comes from the medians of `rt2-park` and `tokio-base`. So the 25% rule is also **no result** when one of the two has fewer than 20 runs on a host, or when any of those runs is only a lower bound, because the search was capped or the generator ran out first. The profile was then taken at a rate that may not be 90% of the maximum.
+- The 90% rate comes from the medians of `rt2-park` and `tokio-base`. So the 25% rule is also **no result** when one of the two has fewer than 20 runs on a host, or when any of those runs is only a lower bound, because the search was capped or the generator ran out first. The profile was then taken at a rate that may not be 90% of the maximum. The report names the host and the reason under the rule.
 
 The limits are as they were. The last point was settled in [a comment on #197](https://github.com/2Ahmedsquared2/async-runtime-latency-study/pull/197), before the run had a result, and only put into `floor_table.py` afterwards. Added later, also before the run: which rate decides and that it must be held, and, for the two clocks, the 25% rule says yes only if every lower figure is over 25, and no only if every figure with unknown is at most 25.
 
@@ -108,6 +110,7 @@ The limits are as they were. The last point was settled in [a comment on #197](h
 - **What spinning costs.** `rt2-base` and `rt2-noahead` spin when idle, so they are full at any rate. The profile takes `rt2-park` and `rt2-park-noahead`.
 - **Speed, from the counting build.** It adds work to every call. Its rates are never quoted.
 - **The same queue for every server.** `null` and the runtimes without read-ahead take one message a read, so three waiting messages show as a 3, a 2 and a 1. A server that takes them all shows one 3. Compare such a server only with one that reads the same way.
-- **The runtime apart from the program, with every `perf`.** That needs a `perf` that names inlined functions. With one that does not, code of `rt2` inside the echo task counts as `program`. The share outside the kernel stays the same.
+- **The runtime apart from the program, with every `perf`.** That needs a `perf` that names inlined functions. With one that does not, the two are in one function, and all of it counts for whichever of them that function is named after. In the first paid run that was `runtime` for `rt2-park`, with 0 samples in `program`, the echo task's own code included. The split says nothing then. The share outside the kernel stays the same.
+- **A median that is only a lower bound.** The first table prints how many of a trial's runs are lower bounds. If one of them is at or below the median, the median can be too low as well: read it, and a ratio with it on top, as "at least".
 - **Causes below the call.** A large `kernel send` does not say which part of the TCP stack is slow.
 - **The burst.** Its groups come every 10 ms and the CPU counter moves in steps of 10 ms, so no CPU figure is taken there.
