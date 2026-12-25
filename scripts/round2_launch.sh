@@ -78,7 +78,7 @@ esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
   n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; cal) n=1 h=1 b=0.55 ;; esac
-  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.75; registered RUST_VERSION 1.88.0; }   # A24
+  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=4; registered RUST_VERSION 1.88.0; }   # A27; A24 had 3.75
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -304,7 +304,7 @@ tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS
   case ${TPUT_STAGE:-}:${WORKLOADS:-} in
     nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr) b=10 ;;
     rt2:echo64r|rt2:echo4kr) b=12.50 ;;
-    main:echo64r) b=3.75 ;;
+    main:echo64r) b=4 ;;
     main:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage main" >&2; exit 1 ;;
     floor:echo64r) b=8 ;;
     floor:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of floor" >&2; exit 1 ;;
@@ -463,11 +463,15 @@ case "$VERB" in
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
+    # A host that reaches its deadline loses the whole stage. From the file times of A24: 2.0 s more for each run of rt2 (tput's 86 s hold it) and 3.5 minutes until both versions are built
+    if pair_stage; then read -r _ n < <(WARMUP_S=1 MEASURE_S=0 MEASURE_S_timer1ms=0 estimate "$WLS" "$TRIALS"); [ "$ROUND" = rt2 ] || n=0
+      HOST_MIN=$(( (EST_S + n*21/10 + 300 + 59) / 60 ))
+      [ $((HOST_MIN + 30)) -le "$MAX_RUN_MIN" ] || { echo "REFUSED: a host needs about $HOST_MIN min with its builds, and fewer than 30 are left before the deadline of $MAX_RUN_MIN min" >&2; exit 1; }; fi
     RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS${REPS_wake:+ REPS_wake=$REPS_wake} phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
-    ! pair_stage || { echo "PAIR before=$BEFORE after=$AFTER"; ! unnamed || echo "NOT READY: after is a placeholder, and launch refuses it"; }
+    ! pair_stage || { echo "HOST TIME expected_min=$HOST_MIN with the builds, max_run_min=$MAX_RUN_MIN"; echo "PAIR before=$BEFORE after=$AFTER"; ! unnamed || echo "NOT READY: after is a placeholder, and launch refuses it"; }
     [ "$ROUND" != next ] || { printf '%s\n' "${PASSLINES[@]}"
       [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }; }
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || echo "WARNING: the estimate is longer than the on-box deadline; the run will be cut off" >&2

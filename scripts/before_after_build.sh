@@ -4,10 +4,10 @@
 # Both are built in the same folder, so that no path in the binaries differs, and each into its own target folder, so that nothing is reused.
 # Writes target/release-before and target/release-after, and one line for each, path|commit|sha256, to $BINARIES.
 set -euo pipefail
-# Amendment A27 is the second run of that round, for a newer version. PLACEHOLDER: `after` is 40 zeros until its commit is on main; round2_launch.sh
-# refuses to launch until then. The same commit goes into scripts/rt2_before_after.py and into the table of A27.
+# Amendment A27 is the second run of that round, for a newer version. The same two commits are in scripts/rt2_before_after.py and in the table of A27.
+# 40 zeros in the place of `after` stand for a commit that is not on main yet; round2_launch.sh does not launch then.
 before=8c8cde509d3de4ac7f505274a06b114e4f01c8b9
-after=0000000000000000000000000000000000000000
+after=651e47476fb3d801a3ea7bbe63f6edbe854849d1
 : "${TRIALS_FILE:?} ${BINARIES:?}"
 bin() { echo "target/release-$1/async-runtime-latency"; }
 

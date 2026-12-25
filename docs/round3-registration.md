@@ -1291,7 +1291,7 @@ The author has not reviewed this amendment yet.
    Any text about the new version gives them as counted and says that they were not timed.
 8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
 
-## Amendment A27: the round of A24 again, for a newer `rt2` (2026-12-25, 20:45Z, written after A24 was scored and before any run of this round)
+## Amendment A27: the round of A24 again, for a newer `rt2` (2026-12-25, 22:55Z, written after A24 was scored and before any run of this round)
 The author has not reviewed this amendment yet.
 
 **Why.** A24 was scored on 2026-12-25 at 18:34Z and allows no figure of the newer `rt2`. The author's comparisons use the newer version, so they need a round that clears it. `rt2` has changed again since, so this round times the newest version and not the one of A24.
@@ -1300,7 +1300,9 @@ The author has not reviewed this amendment yet.
 | version | commit | what it is |
 |---|---|---|
 | `before` | `8c8cde509d3de4ac7f505274a06b114e4f01c8b9` | tag `launch/rt2`, the version that A22 measured, as in A24 |
-| `after` | `0000000000000000000000000000000000000000` | **PLACEHOLDER, not a commit.** It becomes the commit on `main` with the change of point 2. The launcher and the scorer refuse the placeholder |
+| `after` | `651e47476fb3d801a3ea7bbe63f6edbe854849d1` | `main` with pull request 209, the newest version |
+
+`before` is the version of A22 and not the one before 209. So the round judges everything that changed in `rt2` between the two: pull requests 172, 178, 184, 187, 189, 190, 193, 199, 203 and 209. It does not say what 209 alone does.
 
 **What was known before this page: all of A24.** Its last line was NO RESULT.
 - Two of its 85 scored cells had no result: the p50 and the p99 of spinning `wake`, `direct`, in the quiet pass. The two copies of one binary differed by 28.7% and 19.5% there, over the limit of 5%.
@@ -1311,14 +1313,14 @@ The author has not reviewed this amendment yet.
 
 1. **What stays.** The rules, the scored cells, the four cells that count in one direction, the 71 and 18 cells of the correction, the limits, the table of what follows, the trials, the tests and their lengths, the hosts, the seeds and the compiler are those of A24, points 1 to 6, with its corrections. Nothing was made easier after its result was read.
    The commands are the same too, `ROUND=rt2 RT2_STAGE=main` and `ROUND=tput TPUT_STAGE=main`. They now run this round and no longer that of A24.
-2. **What is new in the version.** After the `after` of A24 `rt2` got pull requests 199, 203 and 209. 199 and 203 count more calls towards the 128 that a task may make in one poll. 209 makes the drop of the handle of an awaited task cheaper, and that of a task nobody waits for dearer. Instructions of one spawn:
+2. **What is new in the version.** After the `after` of A24 `rt2` got pull requests 199, 203 and 209. 199 and 203 count more calls towards the 128 that a task may make in one poll. 209 makes the drop of a task's handle cheaper, for a task that was awaited and for one that nobody waits for. Instructions of one spawn, from `scripts/spawn_counts/count.py`:
 
    | | `before` | `after` of A24 | with 209 |
    |---|---|---|---|
    | a task that is awaited, as in `spawn` | 513.6 | 517.6 | 502.6 |
-   | a task whose handle is dropped at once (no registered test) | 402.0 | 402.4 | 422.0 |
+   | a task whose handle is dropped at once (no registered test) | 402.0 | 402.4 | 391.4 |
 
-   These are counted and not timed. Any text about the new version gives both, beside the three costs of A24, point 7. Those three were counted on the `after` of A24 and not again.
+   These are counted and not timed. Branch misses on x86 were not measured. Any text about the new version gives both, beside the three costs of A24, point 7. Those three were counted on the `after` of A24 and not again.
    That the 4 instructions more made the p99 of `spawn` slower was not shown. For `timer1ms` the count differs by one instruction in 4,915, and on other machines the difference went away when the functions were placed in other orders.
 3. **24 repeats of `wake`, in both passes,** and 12 of the other five tests. Repeats 13 to 24 are blocks that hold only `wake`, so they come last and follow another `wake` run; the pairs in them are as close together as in the others. That is 1,176 runs a host in the first stage.
    They narrow the interval. They do not promise that the two copies agree, because the reason for the 28.7% is not known. When a cell has no result again, nothing is published, as in A24.
@@ -1328,7 +1330,8 @@ The author has not reviewed this amendment yet.
 5. **All data counts, whatever comes out.** Each stage is launched once. A stage is launched again only when the whole of it has no result by A24's checks of the data (a host or a run is missing, for example), then as a whole, by the same command and with a dated line here, and the first data is kept and named.
 6. **Scoring.** `scripts/rt2_before_after.py --amendment A27`. It refuses the data of A24 there, and data of this round without that option. A24's own data gives the same report as before without it.
 7. **Not done: other orders of the functions.** A comparison of `spawn` and `timer1ms` over several placements of the same code was considered as an explanation. It is left out, because it needs another linker on the hosts, which was not tried there. So a slowdown in this round can be placement, and it counts all the same.
-8. **Money.** The limits are $7.50 and $3.75, **$11.25 for both**. The launcher's estimates of the measuring time are $4.85 and $2.73, $7.58 together, without builds, pauses and the reboot. A host ends itself after 378 minutes in the first stage and 141 in the second. In A24 the slowest hosts took 278 and 112 minutes.
+8. **Money.** The limits are $7.50 and $4, **$11.50 for both**. The launcher's estimates of the measuring time are $4.85 and $2.73, $7.58 together, without builds, pauses and the reboot. A host ends itself after 378 minutes in the first stage and 151 in the second. In A24 the slowest hosts took 278 and 112 minutes.
+   With the builds a host is expected to need about 318 and 120 minutes. The launcher now refuses a plan of these two stages that leaves fewer than 30 minutes, because a host that is cut off loses the stage. The $3.75 of A24 left 21 in the second one, so its limit is $4 here.
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.

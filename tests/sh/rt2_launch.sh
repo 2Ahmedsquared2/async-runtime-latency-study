@@ -66,10 +66,23 @@ run plan ROUND=rt2 RT2_STAGE=main
 t "plan main: the estimate is at most 90% of the limit" cheap
 t "plan main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r
-t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$3.75, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
-  grep -q "type=c7i.4xlarge hosts=2 .* cap=.3.75 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/throughput/main.trials trials=4 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=6880 est_cost_usd=2.73 .* max_run_min=141\$" "$Q/out"'
-t "plan throughput main: 25 minutes are left for the two builds" eval '[ $(( 6880 + 25 * 60 )) -lt $(( 141 * 60 )) ]'
+t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$4, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -q "type=c7i.4xlarge hosts=2 .* cap=.4 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/main.trials trials=4 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=6880 est_cost_usd=2.73 .* max_run_min=151\$" "$Q/out"'
+t "plan throughput main: the estimate is at most 90% of the limit" cheap
+# The whole time of a host: the measuring, 2.1 s more for each run of the first stage (the 86 s of a run of the second hold that), and 5 minutes for the builds.
+# (16296 + 1176 x 2.1 + 300) / 60 = 317.8 and (6880 + 300) / 60 = 119.7, rounded up. 30 minutes have to be left.
+whole() { grep -qx "HOST TIME expected_min=$1 with the builds, max_run_min=$2" "$Q/out"; }
+late() { refused && grep -q "a host needs about $1 min with its builds, and fewer than 30 are left before the deadline of $2 min" "$Q/err"; }
+t "plan throughput main: says the whole time of a host" whole 120 151
+run plan ROUND=rt2 RT2_STAGE=main; t "plan main: says the whole time of a host" whole 318 378
+run plan ROUND=rt2 RT2_STAGE=main MAX_RUN_MIN=348; t "plan main: 30 minutes to spare are enough" whole 318 348
+run plan ROUND=rt2 RT2_STAGE=main MAX_RUN_MIN=347; t "plan main: 29 minutes to spare are refused" late 318 347
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r MAX_RUN_MIN=150; t "plan throughput main: 30 minutes to spare are enough" whole 120 150
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r MAX_RUN_MIN=149; t "plan throughput main: 29 minutes to spare are refused" late 120 149
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.75; t "plan throughput main: the limit of A24 is refused, it leaves 21 minutes" late 120 141
+run plan ROUND=rt2 RT2_STAGE=main REPS_wake=48; t "plan main: runs that are added count in the whole time" late 392 378
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r
 t "plan throughput main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
 run plan ROUND=rt2 RT2_STAGE=t2o; t "plan t2o: no pair of commits in another stage" eval '[ $rc = 0 ] && ! grep -q "^PAIR" "$Q/out"'
 run plan ROUND=rt2 RT2_STAGE=main RUST_VERSION=1.80.0; t "plan main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
@@ -77,7 +90,7 @@ run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r RUST_VERSION=1.80.0; t "pl
 run plan ROUND=rt2 RT2_STAGE=main HOSTS=4; t "plan main: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=main BUDGET_USD=7.51; t "plan main: more than 7.50 dollars are refused" eval 'refused && grep -q "above the registered 7.50" "$Q/err"'
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r HOSTS=3; t "plan throughput main: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
-run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.76; t "plan throughput main: more than 3.75 are refused" eval 'refused && grep -q "above the registered 3.75" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=4.01; t "plan throughput main: more than 4 are refused" eval 'refused && grep -q "above the registered 4\$" "$Q/err"'
 for wl in echo4kr "echo64r echo4kr" ''; do run plan ROUND=tput TPUT_STAGE=main WORKLOADS="$wl"; t "plan throughput main: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r" "$Q/err"'; done
 # which binaries a trials file may name: the pair in the stage main and nothing else there, and nowhere else
 unb() { ROUND=$1 RT2_STAGE=$2 TPUT_STAGE=$2 bash -c "set -euo pipefail; $(sed -n '/^pair_stage()/p; /^unbuilt()/,/END{exit bad/p' scripts/round2_launch.sh); unbuilt \"\$0\"" "$Q/bins" 2>/dev/null; }
@@ -153,7 +166,7 @@ t "throughput main: four trials" eval 'printf "%s\n" "before-spin|$P|$D" "after-
 sed 's/release-after/release-before/' configs/rt2/main.trials > "$Q/main.trials"; cp configs/rt2/main-aa.trials "$Q/"
 t "check: the old binary under the name of the new one is refused" eval '! python3 scripts/rt2_trials.py check main "$Q/main.trials" 2>/dev/null'
 t "main: the build script has the two commits that A27 registers, and no others" eval '[ "$(sed -n "/^## Amendment A27:/,/^## How/p" docs/round3-registration.md | sed -nE "s/^[|] .(before|after). [|] .([0-9a-f]+). [|].*/\1=\2/p" | sort)" = "$(grep -E "^(before|after)=" scripts/before_after_build.sh | sort)" ]'
-t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .7.50 and .3.75, .*estimates of the measuring time are .4.85 and .2.73, .7.58 together"'
+t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .7.50 and .4, .*estimates of the measuring time are .4.85 and .2.73, .7.58 together"'
 
 # ---- the host, and the state of a run ----
 for s in latency t2o main; do
@@ -245,15 +258,15 @@ t "launch main: every host gets the 24 runs of wake" eval '(for i in 0 1 2; do [
 t "launch main: the user data is under the 16384 bytes of EC2" eval '[ "$(wc -c < "$Q/ud-0")" -le 15872 ]'
 t "launch main: the state file has the stage, for collect" eval 'grep -qx RT2_STAGE=main "$Q"/st/art2-rrt2-*.state'
 main2
-t "launch throughput main: two hosts, each with the stage, its own seed and the deadline of \$3.75" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
-  (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/141/$i/$((i+1))//" ] || exit 1; done)'
+t "launch throughput main: two hosts, each with the stage, its own seed and the deadline of \$4" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
+  (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/151/$i/$((i+1))//" ] || exit 1; done)'
 main1 RUNS=10; t "launch main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 12)"
 main1 REPS_wake=12; t "launch main: 12 runs of wake start no host" no_host "does not name this: DEVIATION from the registration, round rt2: REPS_wake=12 (registered: 24)"
 main2 RUNS=10; t "launch throughput main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
-main1 MAX_RUN_MIN=271; t "launch main: a deadline before the end of the measuring starts no host" no_host "16296 s of measuring does not fit the on-box deadline of 271 min"
-main2 MAX_RUN_MIN=114; t "launch throughput main: a deadline before the end of the measuring starts no host" no_host "6880 s of measuring does not fit the on-box deadline of 114 min"
+main1 MAX_RUN_MIN=347; t "launch main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 347 min"
+main2 MAX_RUN_MIN=149; t "launch throughput main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 149 min"
 main1 MAX_RUN_MIN=379; t "launch main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 379"
-main2 MAX_RUN_MIN=142; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 142"
+main2 MAX_RUN_MIN=152; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 152"
 sed -i.bak 's/^## Amendment A27:/## A27:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A27"
 t "launch main: refused while the page has no A27, though it has A24" both_no "Amendment A27"
 pair "$OLD" "$NEW"; save "A27"

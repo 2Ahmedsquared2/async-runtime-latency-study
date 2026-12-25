@@ -30,8 +30,8 @@ from tput_verdict import NEVER, check_record, reread
 # What the registration page names: the two commits, and the tests of the latency stage with other repeats than its 12.
 AMENDMENTS = {
     "A24": ({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "1f58bf1f477089da2b80eb07c912f00220896111"}, {}),
-    # PLACEHOLDER: 40 zeros until the commit is on main. The same line is in scripts/before_after_build.sh and in the table of A27.
-    "A27": ({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "0000000000000000000000000000000000000000"}, {"wake": 24})}
+    # the same two as in scripts/before_after_build.sh and in the table of A27
+    "A27": ({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "651e47476fb3d801a3ea7bbe63f6edbe854849d1"}, {"wake": 24})}
 DIRECT, EPOLL, PARK = {"pin_core": 3}, {"pin_core": 3, "direct_sockets": 0}, {"idle": "park", "pin_core": 3}
 TWIN = {"direct": ("after-direct-aa", "after-direct")}   # one binary twice: what two equal versions differ by in this run
 PASSES = ("aws-unpinned", "aws-pinned")                  # the ordinary pass, and the quiet one after the reboot
