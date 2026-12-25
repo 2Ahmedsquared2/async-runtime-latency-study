@@ -110,8 +110,9 @@ fn select_keeps_a_future_that_was_lent() {
         }
         assert_eq!(rounds, 50);
         // Its end stays where it was, however often it is lent.
-        let mut tick = sleep(20 * MS);
+        // The clock first: read after the sleep is made, a pause between the two lines would make the time too short.
         let t = Instant::now();
+        let mut tick = sleep(20 * MS);
         // The first future is never ready when it is first asked. A bare `sleep(MS)` can be: under Miri more than a
         // millisecond passes before its first poll. The next test shows what follows.
         let work = || async {
