@@ -31,7 +31,7 @@ cargo build --release --locked --features rt2 --bin many_timers
 ARL_TIMERS_CPU=1 ARL_KNOBS='{"pin_core":2}' target/release/many_timers tokio timers-10000-usual 0.5 2 /tmp/host-0/tokio-1.json
 ```
 
-The arguments are the runtime, the workload (`timers-<N>-<usual or mixed>`), the warm-up and the measured time in seconds (at most 600 each), and the file for the record. `ARL_TIMERS_CPU` is the CPU of the sending thread. `rt2` also takes `"idle":"park"`. With 0.5 and 2 s a run takes about 6 s in the usual order and up to 10 s in the mixed one, most of it silence.
+The arguments are the runtime, the workload (`timers-<N>-<usual or mixed>`), the warm-up and the measured time in seconds (at most 600 each), and the file for the record. `ARL_TIMERS_CPU` is the CPU of the sending thread. On the hosts `scripts/timers_run.sh` starts the program with `taskset` on one hardware thread of each core, CPU 0 among them, so that no helper thread runs beside the runtime on its core; this was set before any scored run. `rt2` also takes `"idle":"park"`. With 0.5 and 2 s a run takes about 6 s in the usual order and up to 10 s in the mixed one, most of it silence.
 
 Exit code 0 is a good run, 1 a run that broke a check, 2 a refused command, 3 a kernel that refused io_uring and 4 a run that hung.
 
