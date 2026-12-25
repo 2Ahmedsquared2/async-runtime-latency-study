@@ -1,6 +1,6 @@
 """configs/rt2/rivals.trials and its -aa file: rt2 beside every rival at its best known setting (scripts/rt2_trials.py, stage rivals).
 
-Wanted. 25 trials in the order of TRIALS below, 20 of them in all four tests and five in timer1ms alone, each of those with its "# only:" line. 55 pairs.
+Wanted. 27 trials in the order of TRIALS below, 22 of them in all four tests and five in timer1ms alone, each of those with its "# only:" line. 59 pairs.
 The lines are written out here, because the generator's own check cannot see a mistake in the generator. A line that was measured before is that line."""
 import json, os, re, subprocess, sys
 import pytest
@@ -28,11 +28,13 @@ TRIALS = {
     "smol-pin": ("smol", "ARL_SMOL_PIN_CORE=3"),
     "smol-local": ("smol", 'ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true}'),
     "smol-spin": ("smol", 'ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"turn"}'),
+    "smol-spin-helper": ("smol", 'ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"helper"}'),
     "glommio-final": ("glommio-knob", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}'),
     "glommio-awake": ("glommio-knob", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}'),
     "monoio-final": ("monoio-knob", "ARL_KNOBS={" + MONOIO + "}"),
     "compio-final": ("compio-knob", "ARL_KNOBS={" + COMPIO + "}"),
     "compio-spin": ("compio-knob", "ARL_KNOBS={" + COMPIO + ',"awake":"turn"}'),
+    "compio-spin-op": ("compio-knob", "ARL_KNOBS={" + COMPIO + ',"awake":"op"}'),
     "rt2-base": ("rt2", 'ARL_KNOBS={"pin_core":3}'),
     "rt2-aa": ("rt2", 'ARL_KNOBS={"pin_core":3}'),
     "rt2-noahead": ("rt2", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'),
@@ -45,7 +47,7 @@ TRIALS = {
     "monoio-awake": ("monoio-knob", "ARL_KNOBS={" + MONOIO + ',"spinner_us":1000}'),
 }
 TIMER = ["tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake"]
-AWAKE = {"tokio-awake", "tokio-awake-pin", "tokio-ct-awake", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "smol-spin", "glommio-awake", "compio-spin",
+AWAKE = {"tokio-awake", "tokio-awake-pin", "tokio-ct-awake", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "smol-spin", "smol-spin-helper", "glommio-awake", "compio-spin", "compio-spin-op",
          "monoio-awake", "rt2-base", "rt2-aa", "rt2-noahead"}
 SLEEPING = {"tokio-worker", "tokio-ct", "tokio-worker-tfd", "smol-pin", "smol-local", "glommio-final", "monoio-final", "compio-final"}   # the tuned ones that may sleep
 OTHERS = {t for t in TRIALS if not t.startswith("rt2-")} - {"tokio-aa"}
@@ -65,8 +67,8 @@ def pairs(text): return [tuple(m) for m in re.findall(r"^# contrast: ([^|\s]+)\|
 def text(): return read("configs/rt2/rivals.trials")
 
 
-def test_the_trials_are_these_25_lines_in_this_order(text):
-    assert len(TRIALS) == 25 and rows(text) == [f"{t}|{BIN}|{rt}|{env}" for t, (rt, env) in TRIALS.items()]
+def test_the_trials_are_these_27_lines_in_this_order(text):
+    assert len(TRIALS) == 27 and rows(text) == [f"{t}|{BIN}|{rt}|{env}" for t, (rt, env) in TRIALS.items()]
 
 
 def test_a_line_that_was_measured_before_is_the_same_line(text):
@@ -95,12 +97,18 @@ def test_every_trial_says_whether_it_stays_awake(text):
     assert [t for t, s in said.items() if s.startswith("at times")] == ["glommio-final"]
     assert all(s.startswith("never") for t, s in said.items() if t not in AWAKE | {"glommio-final"})
     assert "1 ms" in said["monoio-awake"] and "every turn" in said["smol-spin"] and said["smol-spin"] == said["compio-spin"]
+    assert "helper thread" in said["smol-spin-helper"] and "every turn" not in said["smol-spin-helper"] and "operation" in said["compio-spin-op"]
 
 
-def test_the_pairs_are_these_55(text):
+def test_two_ways_to_stay_awake_differ_in_that_setting_alone():
+    for one, other, way in (("smol-spin", "smol-spin-helper", "helper"), ("compio-spin", "compio-spin-op", "op")):
+        assert TRIALS[one][0] == TRIALS[other][0] and TRIALS[one][1].replace('"awake":"turn"', f'"awake":"{way}"') == TRIALS[other][1] != TRIALS[one][1]
+
+
+def test_the_pairs_are_these_59(text):
     got = pairs(text)
-    assert len(got) == len(set(got)) == 55 and set(got) == PAIRS
-    assert [sum(a == t for a, _ in got) for t in ("rt2-base", "rt2-park", "rt2-noahead", "rt2-park-noahead")] == [19, 9, 19, 8]
+    assert len(got) == len(set(got)) == 59 and set(got) == PAIRS
+    assert [sum(a == t for a, _ in got) for t in ("rt2-base", "rt2-park", "rt2-noahead", "rt2-park-noahead")] == [21, 9, 21, 8]
 
 
 def test_no_trial_of_another_runtime_is_without_its_pairs(text):

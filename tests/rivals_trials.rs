@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::process::Command;
 
 const TESTS: [&str; 4] = ["spawn", "wake", "timer1ms", "echo64"];
-/// Trials with a setting that this binary does not have yet. They must be refused, so this test fails as soon as the setting is there: empty the list then.
-const NOT_YET: [&str; 2] = ["smol-spin", "compio-spin"];
+/// Trials whose way to stay awake this binary does not have yet. They must be refused, so this test fails as soon as it is there: empty the list then.
+const NOT_YET: [&str; 1] = ["smol-spin-helper"];
 
 struct Trial { name: String, rt: String, env: Vec<(String, String)>, only: Option<String> }
 
@@ -37,7 +37,7 @@ fn run(t: &Trial, wl: &str) -> (Option<i32>, String, Option<serde_json::Value>) 
 #[test]
 fn every_trial_runs_where_it_is_meant_to_and_nowhere_else() {
     let all = trials();
-    assert_eq!((all.len(), all.iter().filter(|t| t.only.is_some()).count()), (25, 5));
+    assert_eq!((all.len(), all.iter().filter(|t| t.only.is_some()).count()), (27, 5));
     for n in NOT_YET { assert!(all.iter().any(|t| t.name == n), "{n} is not in the file"); }
     let mut ran = 0;
     for t in &all {
@@ -46,7 +46,7 @@ fn every_trial_runs_where_it_is_meant_to_and_nowhere_else() {
             let what = format!("{}/{wl}", t.name);
             let (code, err, v) = run(t, wl);
             if NOT_YET.contains(&t.name.as_str()) {
-                assert!(code == Some(2) && err.contains("unsupported setting awake"), "{what} is no longer refused for its setting `awake`: take {} out of NOT_YET ({code:?}: {err})", t.name);
+                assert!(code == Some(2) && err.contains("unsupported value awake="), "{what} is no longer refused for its value of `awake`: take {} out of NOT_YET ({code:?}: {err})", t.name);
                 assert!(v.is_none(), "{what} was refused and wrote a result");
                 continue;
             }
@@ -66,6 +66,6 @@ fn every_trial_runs_where_it_is_meant_to_and_nowhere_else() {
             ran += 1;
         }
     }
-    // tokio and smol need no ring, so at least their seven and two trials that are here ran in all four tests, and the four with a timerfd in one.
-    assert!(ran >= 9 * 4 + 4, "only {ran} runs");
+    // tokio and smol need no ring, so at least their seven and three trials that are here ran in all four tests, and the four with a timerfd in one.
+    assert!(ran >= 10 * 4 + 4, "only {ran} runs");
 }

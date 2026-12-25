@@ -79,12 +79,12 @@ est "$Q/noend"; t "estimate: the same" eval '[ "$out" = "1 930" ]'
 sweep "$Q/words"; t "sweep: a comment with the word in it is a comment" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 8 ]'
 est "$Q/words"; t "estimate: the same" eval '[ "$out" = "1 1920" ]'
 
-# the stage itself: 20 x 1920 s + 5 x 930 s = 43050 s a host, 11.96 h, and 12.81 dollars for three hosts at 0.357 an hour
+# the stage itself: 22 x 1920 s + 5 x 930 s = 46890 s of measuring a host, 13.03 h, and 13.95 dollars for three hosts at 0.357 an hour
 est configs/rt2/rivals.trials
-t "stage rivals: 25 trials, 43050 s a host" eval '[ "$out" = "25 43050" ] || { echo "$out" >&2; false; }'
+t "stage rivals: 27 trials, 46890 s a host" eval '[ "$out" = "27 46890" ] || { echo "$out" >&2; false; }'
 echo "stage rivals: $(awk '{printf "%d trials, %.2f h a host, %.2f dollars for three hosts", $1, $2/3600, 3*$2/3600*.357}' <<<"$out")"
 sed "s@target/release/async-runtime-latency@$Q/bin@" configs/rt2/rivals.trials > "$Q/rivals"
-sweep "$Q/rivals" "$ALL" 1; t "stage rivals: the sweep runs 20 trials in four workloads and 5 in timer1ms" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 85 ] && [ "$(grep -c /timer1ms/ "$Q/cells")" -eq 25 ]'
+sweep "$Q/rivals" "$ALL" 1; t "stage rivals: the sweep runs 22 trials in four workloads and 5 in timer1ms" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 93 ] && [ "$(grep -c /timer1ms/ "$Q/cells")" -eq 27 ]'
 # every file of the stages that have been measured: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
   case $f in configs/rt2/rivals.trials) continue ;; esac

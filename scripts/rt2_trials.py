@@ -27,7 +27,9 @@ AWAKE = {"tokio-awake": TASK, "smol-awake": TASK, "compio-awake": TASK, "rt2-bas
          "glommio-final": "at times: the runtime itself, 7 us before it sleeps", "busypoll": "always: a plain loop, no runtime"}
 TURN = "always: the harness's loop around the runtime, which never sleeps and takes events on every turn"
 AWAKE |= {t: TASK for t in ("tokio-awake-pin", "tokio-ct-awake", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd")}
-AWAKE |= {"smol-spin": TURN, "compio-spin": TURN, "monoio-awake": "always: a task of the harness that keeps the thread awake for 1 ms after each wake, as long as a tick"}
+AWAKE |= {"smol-spin": TURN, "smol-spin-helper": "always: the harness's loop around the runtime, which never sleeps, while smol's helper thread takes the events",
+          "compio-spin": TURN, "compio-spin-op": "always: the runtime's own loop, which never sleeps because an operation of the harness is always done, and takes events on every turn",
+          "monoio-awake": "always: a task of the harness that keeps the thread awake for 1 ms after each wake, as long as a tick"}
 RIVALS_TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake")   # refused by the harness in every other test
 
 
@@ -75,11 +77,12 @@ def rivals_trials():
     m |= {"tokio-awake-pin": more("tokio-awake", '"pin_core":3'), "tokio-ct": ["tokio-knob", f"ARL_KNOBS={{{ct}}}"],
           "tokio-ct-awake": ["tokio-knob", f'ARL_KNOBS={{{ct},"spinner_us":"forever"}}'],
           "smol-local": ["smol", m["smol-pin"][1] + ';ARL_KNOBS={"local_executor":true}'], "compio-spin": more("compio-final", '"awake":"turn"'),
+          "compio-spin-op": more("compio-final", '"awake":"op"'),
           "monoio-awake": measured("configs/screening-next/monoio-a10a-spin.trials")["monoio-final-spin1000"]}
-    m["smol-spin"] = more("smol-local", '"awake":"turn"')
+    m |= {"smol-spin": more("smol-local", '"awake":"turn"'), "smol-spin-helper": more("smol-local", '"awake":"helper"')}
     m |= {f"{t}-tfd": more(t, '"timer":"timerfd"') for t in ("tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct-awake")}
-    order = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "smol-spin",
-             "glommio-final", "glommio-awake", "monoio-final", "compio-final", "compio-spin", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
+    order = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "smol-spin", "smol-spin-helper",
+             "glommio-final", "glommio-awake", "monoio-final", "compio-final", "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
     return [(t, *m[t]) for t in (*order, *RIVALS_TIMER)]
 
 
