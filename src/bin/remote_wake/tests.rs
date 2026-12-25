@@ -89,7 +89,7 @@ fn a_wake_that_is_not_sent_is_found() {
 /// The program turns this into a record with the reason. Only what begins with NOT RUN leaves none.
 #[test]
 fn a_panic_in_a_runtime_is_a_failed_run() {
-    let mut runtimes = vec!["floor", "tokio", "smol"];
+    let mut runtimes = vec!["floor", "tokio", "smol", "glommio", "monoio", "compio"];
     if cfg!(feature = "rt2") {
         runtimes.push("rt2");
     }
@@ -101,6 +101,10 @@ fn a_panic_in_a_runtime_is_a_failed_run() {
         let setup = Setup::new(rt, &Map::new(), None).unwrap();
         let ran = setup.run(&all, nodes, Duration::from_millis(32), Duration::from_millis(64));
         let why = ran.err().unwrap_or_else(|| panic!("{rt}: a good run"));
+        eprintln!("PANIC {rt}: {why}");
+        if ["glommio", "monoio", "compio"].contains(&rt) && why.starts_with("NOT RUN: kernel refused io_uring") {
+            continue;
+        }
         assert!(why.contains("panicked"), "{rt}: {why}");
     }
 }
