@@ -3,6 +3,8 @@
 //! Dispatch of these names follows the existing workload match in `src/main.rs`. Corrected latency
 //! (from the intended send time) and uncorrected latency (from the actual send) follow wrk2, as
 //! `loadgen` already records them.
+#[cfg(feature = "floor-count")]
+pub mod calls;
 mod echo_std;
 mod echo_tpc;
 pub mod search;

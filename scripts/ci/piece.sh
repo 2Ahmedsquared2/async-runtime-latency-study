@@ -84,6 +84,7 @@ g       need  tests/t2o_cli.rs
 h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
+h       need  tests/tput_floor.rs
 i       need  tests/rt2_io.rs
 i       need  tests/rt2_net.rs
 i       need  src/rt2/hyper_io.rs
@@ -101,6 +102,8 @@ lint    need  feature:mini-knob
 lint    need  feature:mimalloc
 lint    need  feature:rt2-io
 lint    need  feature:rt2-hyper
+lint    need  feature:floor
+lint    need  feature:floor-count
 lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
 python  need  requirements-dev.txt
@@ -126,6 +129,7 @@ i      tests/rt2_http_lib.rs   rt2-hyper
 i      tests/rt2_soak_local.rs rt2-hyper
 i      tests/rt2_soak_heap.rs  rt2-hyper
 i      docs/rt2-guide.md       rt2-hyper
+h      tests/tput_floor.rs     floor-count
 '
 
 # gitleaks release archives, from gitleaks_8.30.1_checksums.txt of the same release
