@@ -354,7 +354,7 @@ case "$VERB" in
     if [ "$ROUND" = next ]; then read_passes; WLS="per pass"
     elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2) sec=86 ;; nagle) sec=92 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
-      [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 3120 s of measuring, at worst about 3900 s with the rest
+      [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     RUN_ID="art2-$RID-$(date +%s)-$$"

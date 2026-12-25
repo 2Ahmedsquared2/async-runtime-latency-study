@@ -150,19 +150,22 @@ for how in "--show b" b; do
   if out="$(bash "$t/r/$p" $how 2>&1)"; then fail "piece b passes without tests/rt2_timer.rs ($how)"; fi
   grep -qx 'piece b: missing: tests/rt2_timer.rs' <<<"$out" || fail "piece b does not name what is missing: $out"
 done
-copy; rm -f "$t/r/tests/rt2_feeds.rs" "$t/r/tests/rt2_feeds_live.rs"; rm -rf "$t/r/src/rt2/feeds"
+# later rows: in the copy the test of f is one, and so is a second file that never comes
+copy; rm -f "$t/r/tests/rt2_feeds.rs"
+sed -i.bak -E 's/^f +need +(tests\/rt2_feeds\.rs)$/f later \1 x\nf later tests\/rt2_absent.rs x/' "$t/r/$p"
+[ "$(bash "$t/r/$p" --table | grep -c '^f later ')" = 2 ] || fail "the copy does not have the two later rows of piece f"
 out="$(bash "$t/r/$p" f)" || fail "piece f fails where nothing of it is present"
 grep -qx 'piece f: not on this commit' <<<"$out" || fail "piece f does not say that it is not on this commit: $out"
 if grep -q '^+ ' <<<"$out"; then fail "piece f runs something where nothing of it is present"; fi
-echo '#![cfg(feature = "rt2-net")]' > "$t/r/tests/rt2_feeds.rs"
+echo '#![cfg(feature = "rt2-full")]' > "$t/r/tests/rt2_feeds.rs"
 out="$(bash "$t/r/$p" --show f)" || fail "piece f cannot be shown once its test is there"
-grep -qE '^\+ .*cargo test .*--test rt2_feeds( |$)' <<<"$out" || fail "piece f does not pick up tests/rt2_feeds.rs: $out"
-grep -qx 'not on this commit: src/rt2/feeds/mod.rs' <<<"$out" || fail "piece f does not say what is left out: $out"
+grep -qE '^\+ .*cargo test .*--features rt2-full --test rt2_feeds( |$)' <<<"$out" || fail "piece f does not pick up tests/rt2_feeds.rs: $out"
+grep -qx 'not on this commit: tests/rt2_absent.rs' <<<"$out" || fail "piece f does not say what is left out: $out"
 grep -qF 'note: tests/rt2_feeds.rs is on this commit' <<<"$(landed "$t/r")" || fail "a later row that has landed is not reported"
 # the live tests: two files, each with its own feature, none of them in a blocking piece
 rm -f "$t"/r/tests/rt2_*live.rs; sed -i.bak -E 's/^(live +)need +(tests\/rt2_(feeds_)?live\.rs).*/\1later \2 x/' "$t/r/$p"
 grep -qx 'piece live: not on this commit' <<<"$(bash "$t/r/$p" live)" || fail "piece live does not say that it is not on this commit"
-for x in rt2_feeds_live:rt2-net rt2_live:rt2-hyper; do
+for x in rt2_feeds_live:rt2-full rt2_live:rt2-hyper; do
   echo '// here' > "$t/r/tests/${x%:*}.rs"
   grep -qE "^\+ cargo test .*--features ${x#*:} --test ${x%:*} -- --ignored " <<<"$(bash "$t/r/$p" --show live)" || fail "piece live does not run ${x%:*}"
 done
