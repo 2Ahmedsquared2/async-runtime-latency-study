@@ -271,10 +271,11 @@ def read_stage(stage, run, rehearsal, say):
 
 class Cell:
     """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result.
-    unscored: why it never has a verdict. one_way: why it has one only when it is a slowdown. step: see step(), 0 for a rate."""
-    def __init__(self, where, figure, pair, groups, twin=None, void="", unscored="", one_way="", step=0.0):
+    unscored: why it never has a verdict. one_way: why it has one only when it is a slowdown. step: see step(), 0 for a rate.
+    short: the runs that were short of their rate and count, for the table only."""
+    def __init__(self, where, figure, pair, groups, twin=None, void="", unscored="", one_way="", step=0.0, short=""):
         self.where, self.figure, self.pair, self.groups, self.twin, self.void, self.unscored = where, figure, pair, groups, twin, void, unscored
-        self.one_way, self.step, self.name = one_way, step, f"{where}/{figure}/{pair}"
+        self.one_way, self.step, self.short, self.name = one_way, step, short, f"{where}/{figure}/{pair}"
 
     def ratio(self, x):
         return math.exp(-x if self.figure == "mst1ms" else x)
@@ -345,14 +346,19 @@ def judge(c, cells):
     return {"mid": mid, "sides": sides, "ci": (lo, hi), "corrected": (clo, chi), "twin": twin if c.twin else None, "see": see, "open": max(0.0, chi) + c.step, "void": void, "verdict": verdict}
 
 
-def why_not(c, j):
-    """The words for "no change": the change is within the noise, or the parts of the rule that it does not meet."""
+def unmet(c, j):
+    """The parts of the rule that a change beyond the noise does not meet. Empty for one within the noise, and for one that meets them all."""
     (lo, hi), mid = j["corrected"], j["mid"]
     if lo <= 0 <= hi:
-        return "no change beyond noise"
+        return ""
     failed = {f"under {FLOOR:.0%}": abs(c.cost(mid)) <= FLOOR, "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
               "hosts disagree": min(j["sides"]) <= 0 <= max(j["sides"])}
-    return "no change by the rule: " + ", ".join(k for k, v in failed.items() if v)
+    return ", ".join(k for k, v in failed.items() if v)
+
+
+def why_not(c, j):
+    """The words for "no change"."""
+    return f"no change by the rule: {why}" if (why := unmet(c, j)) else "no change beyond noise"
 
 
 # --- the cells
@@ -395,6 +401,8 @@ def tput_cells(hosts):
                f"the peak is only a lower bound in {len(bound)} runs of {' and '.join(sorted(set(bound)))}" if bound else ""
         out.append(Cell("echo64r/peak", "mst1ms", pair, peak, void=void))
         for name in (*COMMON, *UNSCORED):
+            slow = collections.Counter(t for t, r in runs if name in COMMON and r["points"][name]["achieved"] < 0.99 * r["points"][name]["offered"])
+            short = ", ".join(f"{slow[t]} of {sum(x == t for x, _ in runs)} runs of {t}" for t in (b, a) if slow[t])
             for figure in ("p50", "p99"):
                 get = lambda r: r["points"][name][figure]
                 late = sum(not r["points"][name]["valid"] for _, r in runs)
@@ -402,7 +410,7 @@ def tput_cells(hosts):
                 behind = sorted({t for t, r in runs if get(r) >= NEVER})
                 void = f"the server of {' and '.join(behind)} could not keep up" if behind else f"the point is invalid in {late} runs" if late else \
                        f"{lost:.0f} requests were lost" if lost else ""
-                out.append(Cell(f"echo64r/{name}", figure, pair, paired(hosts, a, b, get, sorted), void=void, unscored=UNSCORED.get(name, ""), step=step_of(hosts, b, get)))
+                out.append(Cell(f"echo64r/{name}", figure, pair, paired(hosts, a, b, get, sorted), void=void, unscored=UNSCORED.get(name, ""), step=step_of(hosts, b, get), short=short))
     return out
 
 
@@ -432,8 +440,11 @@ def table(stage, cells):
             noisy.append((c, j))
         elif not c.unscored:
             scored.append((c, j))
-        words = {"no result": f"NO RESULT: {j['void']}", "no change": why_not(c, j), "slowdown": f"SLOWDOWN {c.cost(j['mid']):+.1%}", "no verdict": c.unscored, "not judged": c.one_way,
+        words = {"no result": f"NO RESULT: {j['void']}", "no change": why_not(c, j), "slowdown": f"SLOWDOWN {c.cost(j['mid']):+.1%}", "no verdict": c.unscored,
+                 "not judged": c.one_way + (f"; here: {why}" if (why := unmet(c, j)) else ""),
                  "faster": f"faster by {-c.cost(j['mid']):.1%}: a difference, not a planned speed-up"}[j["verdict"]]
+        if c.short and j["verdict"] != "no result":
+            words += f"; short of its rate and counted: {c.short}"
         print("| " + " | ".join([*c.where.split("/"), c.figure, c.pair, *(f"{c.ratio(m):.3f} {span(c, interval([g], ALPHA))}" for m, g in zip(j["sides"], c.groups)),
                                  f"{c.ratio(j['mid']):.3f} {span(c, j['ci'])}", span(c, j["corrected"]), "-" if j["twin"] is None else f"{math.exp(j['twin']) - 1:.1%}",
                                  f"{c.cost(j['see']):.1%}", up(c.cost(j["open"])), words]) + " |")
@@ -442,7 +453,8 @@ def table(stage, cells):
 
 def not_judged(noisy):
     """What has to stand beside every "no slowdown": the cells it does not speak of, each with after / before and its corrected interval."""
-    left = [f"{c.name} {c.ratio(j['mid']):.3f} {span(c, j['corrected'])}" for c, j in noisy if j["verdict"] != "slowdown"]
+    left = [f"{c.name} {c.ratio(j['mid']):.3f} {span(c, j['corrected'])}" + (f" ({why})" if c.one_way and (why := unmet(c, j)) else "")
+            for c, j in noisy if j["verdict"] != "slowdown"]
     return f"; not judged, too noisy: {', '.join(left)}" if left else ""
 
 
