@@ -72,10 +72,11 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
     for (name, rt, knobs) in all {
         for (wl, feeds, orders, messages) in [
             ("order-calm", 8, 100, 800),
-            ("order-alone-10", 8, 200, 2_000),
-            ("order-alone-200", 8, 100, 20_000),
-            ("order-burst-8x10", 8, 200, 16_000),
-            ("order-burst-32x10", 32, 50, 16_000),
+            // One burst each 16 ms, in every flood and in both controls.
+            ("order-alone-10", 8, 25, 250),
+            ("order-alone-200", 8, 25, 5_000),
+            ("order-burst-8x10", 8, 25, 2_000),
+            ("order-burst-32x10", 32, 25, 8_000),
             ("order-burst-64x10", 64, 25, 16_000),
             ("order-burst-32x200", 32, 25, 160_000),
         ] {
@@ -108,8 +109,8 @@ fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
             Some((half, delay))
         };
         for (wl, feeds, burst) in FLOODS {
-            let measure_s = (feeds as f64 / 40.0).max(0.4).to_string();
-            let (Some((_, one_feed)), Some((half, delay))) = (queue(&alone(burst), 8, "0.4"), queue(wl, feeds, &measure_s)) else { continue };
+            // 50 orders with one feed, 100 in the flood.
+            let (Some((_, one_feed)), Some((half, delay))) = (queue(&alone(burst), 8, "0.8"), queue(wl, feeds, "1.6")) else { continue };
             // With several threads the other feeds can be read at the same time.
             if knobs.contains("multi_thread") {
                 continue;
