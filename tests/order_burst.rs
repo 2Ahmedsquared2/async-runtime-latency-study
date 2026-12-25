@@ -5,7 +5,7 @@
 //! - `plain-held`, the same loop with the order kept until no feed has anything left, comes out slower, and only in a flood;
 //! - in a flood, other feeds have unread messages when the marked message is taken, and the record says how many;
 //! - no thread of the program runs on a core of the exchange;
-//! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a CPU with.
+//! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a core with.
 use std::process::{Command, Output};
 
 /// (workload, feeds, messages per feed in a burst): both numbers are in the name.
@@ -162,17 +162,21 @@ fn the_record_keeps_both_histograms() {
     }
 }
 
+/// The CPUs on the core of `cpu`, as the kernel writes them.
+fn core(cpu: usize) -> String {
+    std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).unwrap()
+}
+
 /// The CPUs next to the exchange's, on the same cores, are nobody's: `tokio-base` would otherwise be the only one to run there.
 #[test]
 fn no_thread_of_the_program_shares_a_core_with_the_exchange() {
-    let core = |cpu: usize| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).unwrap();
     let n = std::thread::available_parallelism().unwrap().get();
     // The first CPU of the first two cores. On a host with two cores that leaves nothing for the program, which is refused.
     let first: Vec<usize> = (0..n).filter(|&c| (0..c).all(|d| core(c) != core(d))).collect();
     if first.len() < 2 {
         return eprintln!("NOT RUN here: {} core", first.len());
     }
-    let (cpus, err) = placed(&format!("{},{}", first[0], first[1]));
+    let (cpus, err) = placed(r#"{"multi_thread":true}"#, &format!("{},{}", first[0], first[1]));
     if first.len() == 2 {
         assert!(cpus.is_none() && err.contains("ARL_ORDER_CPUS"), "{cpus:?} {err}");
         return;
@@ -181,14 +185,32 @@ fn no_thread_of_the_program_shares_a_core_with_the_exchange() {
     assert!(!cpus.is_empty() && cpus.iter().all(|&c| first[..2].iter().all(|&x| core(c) != core(x))), "exchange on {:?}, program on {cpus:?}", &first[..2]);
 }
 
+/// `pin_core` goes past the rule above, so it has a check of its own.
+#[test]
+fn a_pin_on_a_core_of_the_exchange_is_refused_and_one_beside_it_runs() {
+    let mut cpus: Vec<usize> = (0..std::thread::available_parallelism().unwrap().get()).collect();
+    // CPUs of one core side by side: with two on a core the exchange gets one whole core, and a host with two cores is enough.
+    cpus.sort_by_key(|&c| (core(c), c));
+    let [a, b, ..] = cpus[..] else { return eprintln!("NOT RUN here: one CPU") };
+    let (taken, free): (Vec<usize>, Vec<usize>) = cpus.iter().partition(|&&c| [a, b].iter().any(|&x| core(x) == core(c)));
+    let Some(&beside) = free.first() else { return eprintln!("NOT RUN here: no core beside the exchange") };
+    let exchange = format!("{a},{b}");
+    for c in taken {
+        let (ran_on, err) = placed(&format!(r#"{{"pin_core":{c}}}"#), &exchange);
+        assert!(ran_on.is_none() && err.contains(&format!("refused: pin_core {c} is on the core of")), "exchange on {exchange}, pin_core {c}: {ran_on:?} {err}");
+    }
+    let (ran_on, err) = placed(&format!(r#"{{"pin_core":{beside}}}"#), &exchange);
+    assert_eq!(ran_on, Some(vec![beside]), "exchange on {exchange}: {err}");
+}
+
 /// The CPUs that the program may use, as the record has them.
-fn placed(exchange: &str) -> (Option<Vec<usize>>, String) {
+fn placed(knobs: &str, exchange: &str) -> (Option<Vec<usize>>, String) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
     let out = std::env::temp_dir().join(format!("order-cpus-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let o = Command::new(env!("CARGO_BIN_EXE_order_burst"))
         .args(["tokio", "order-calm", "0.1", "0.1", out.to_str().unwrap()])
-        .envs([("ARL_KNOBS", r#"{"multi_thread":true}"#), ("ARL_ORDER_CPUS", exchange)])
+        .envs([("ARL_KNOBS", knobs), ("ARL_ORDER_CPUS", exchange)])
         .output()
         .unwrap();
     let j = std::fs::read_to_string(&out).ok().map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap());

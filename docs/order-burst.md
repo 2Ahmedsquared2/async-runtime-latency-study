@@ -158,7 +158,7 @@ Linux with io_uring, and three free cores: two for the exchange, one for the run
     cargo build --release --locked --features rt2
     ARL_ORDER_CPUS=2,4 ARL_KNOBS='{"pin_core":3}' target/release/order_burst rt2 order-burst-64x10 1 15 out.json
 
-The CPUs here and in `configs/order-burst/trials` are those of the measured host, where 2, 3 and 4 are three cores. Look at `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` before you run it elsewhere: the program does not notice when `pin_core` is on a core of the exchange.
+The CPUs here and in `configs/order-burst/trials` are those of the measured host, where 2, 3 and 4 are three cores. Look at `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` before you run it elsewhere. The program refuses to run when `pin_core` is on a core of the exchange, or when it cannot read which CPUs share one.
 
 Both stages, and then the table:
 

@@ -6,7 +6,7 @@
 //! (order-burst-<feeds>x<messages that each feed gets at one time>; order-alone-<messages> is the same with one feed that is not silent)
 //! ARL_KNOBS: the settings of the runtime, and `urgent`: the tool it ships for work that must not wait.
 //! ARL_ORDER_CPUS=<a>,<b>: the CPUs of the exchange's two threads. Every other thread of the process stays off them and off the CPUs that
-//! share a core with them.
+//! share a core with them; a `pin_core` on one of those is refused.
 //!
 //! A binary of its own, so that the study's program does not change by it.
 mod exchange;
@@ -64,6 +64,16 @@ fn exchange_cpus() -> Result<Option<(usize, usize)>, String> {
     Ok(Some((a, b)))
 }
 
+/// A pinned thread goes where `pin_core` says, also to a CPU that [`exchange_cpus`] has left.
+fn pin_is_free(pin: usize, exchange: [usize; 2], core_of: impl Fn(usize) -> Result<Vec<usize>, String>) -> Result<(), String> {
+    for x in exchange {
+        if core_of(x)?.contains(&pin) {
+            return Err(format!("pin_core {pin} is on the core of CPU {x}, which ARL_ORDER_CPUS gives to the exchange"));
+        }
+    }
+    Ok(())
+}
+
 /// Of values 0, 1, 2 .. that were seen `n[0]`, `n[1]`, `n[2]` .. times.
 fn lower_median(n: &[u64]) -> usize {
     let (all, mut upto) = (n.iter().sum::<u64>(), 0);
@@ -83,8 +93,9 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<Value, S
     async_runtime_latency::placement::remember_start_cpus();
     let cpus = exchange_cpus()?;
     let program_cpus = setup.pin.map_or_else(may_use, |c| vec![c]);
-    if setup.pin.is_some() && cpus.is_none() {
-        return Err("pin_core needs ARL_ORDER_CPUS: the exchange never sleeps and could get the same CPU".into());
+    if let Some(pin) = setup.pin {
+        let (a, b) = cpus.ok_or("pin_core needs ARL_ORDER_CPUS: the exchange never sleeps and could get the same CPU")?;
+        pin_is_free(pin, [a, b], core_of)?;
     }
     let plan = Plan::new(shape, warm, measure);
     let marked = plan.marked();
@@ -132,6 +143,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eight cores with two CPUs each, n and n+8. The exchange has 2 and 4.
+    #[test]
+    fn a_pinned_program_gets_no_cpu_on_a_core_of_the_exchange() {
+        let pairs = |c: usize| Ok(vec![c % 8, c % 8 + 8]);
+        let refused: Vec<usize> = (0..16).filter(|&pin| pin_is_free(pin, [2, 4], pairs).is_err()).collect();
+        assert_eq!(refused, [2, 4, 10, 12]);
+        assert!(pin_is_free(12, [2, 4], pairs).unwrap_err().contains("pin_core 12"));
+        // the same CPU numbers on a machine that pairs neighbours: 3 is next to 2
+        assert!(pin_is_free(3, [2, 4], |c| Ok(vec![c & !1, c | 1])).is_err());
+        // a list that cannot be read does not count as free
+        assert_eq!(pin_is_free(3, [2, 4], |_| Err("cannot read".into())), Err("cannot read".into()));
+    }
 
     #[test]
     fn a_kernel_list_of_cpus_and_the_lower_median() {
