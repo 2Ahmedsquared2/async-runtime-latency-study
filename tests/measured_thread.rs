@@ -167,6 +167,7 @@ fn awake_on_every_turn_does_not_sleep() {
     let sleeps = |v: &Value| (v["measured_thread_vcsw"].as_u64().unwrap(), v["count"].as_u64().unwrap());
     for (rt, way, asleep, awake) in [
         ("smol", "turn", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"turn"}"#.to_string()),
+        ("smol", "helper", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"helper"}"#.to_string()),
         ("compio-knob", "turn", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"turn"}}"#)),
         ("compio-knob", "op", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"op"}}"#)),
     ] {
@@ -196,14 +197,21 @@ fn awake_is_refused_where_it_does_not_work() {
     refused("smol", "wake", r#"{"awake":"turn","local_executor":false}"#, &["awake", "needs local_executor"]);
     refused("smol", "wake", r#"{"awake":"turn","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
     refused("smol", "wake", r#"{"local_executor":true,"awake":"op"}"#, &["awake=op", "compio-knob"]);
+    refused("smol", "wake", r#"{"awake":"helper"}"#, &["awake", "needs local_executor"]);
+    refused("smol", "wake", r#"{"local_executor":true,"awake":"helper","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
+    refused("smol", "fanout64", r#"{"local_executor":true,"awake":"helper"}"#, &["fanout64"]);
+    refused("compio-knob", "wake", r#"{"awake":"helper"}"#, &["awake=helper", "smol"]);
     for way in ["turn", "op"] {
         refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","spinner_us":"forever"}}"#), &["awake beside spinner_us"]);
         refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","sqpoll_idle_ms":1}}"#), &["awake beside sqpoll_idle_ms"]);
         refused("compio-knob", "t2o-steady", &format!(r#"{{"awake":"{way}"}}"#), &["awake", "t2o-steady"]);
     }
-    for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["unsupported setting awake"]); }
-    refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"turn"}}"#), &["unsupported", "awake"]);
-    for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["awake", rt]); }
+    for way in ["turn", "helper"] {
+        let k = format!(r#"{{"awake":"{way}"}}"#);
+        for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", &k, &["unsupported setting awake"]); }
+        refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"{way}"}}"#), &["unsupported", "awake"]);
+        for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", &k, &["awake", rt]); }
+    }
 }
 
 #[test]
