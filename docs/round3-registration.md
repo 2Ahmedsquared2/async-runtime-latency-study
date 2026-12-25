@@ -1371,6 +1371,7 @@ This stage gives the rivals these settings and fixes that reading.
    - smol: each look for events costs it several calls to the kernel. That is smol's own code and no setting that is held back here.
    - The rivals still read one message per call and allocate every task they spawn, as in A22.
 5. **A change after this.** Another commit, trial, pair or rule needs a dated note here before the run. A launch that fails is started again from the same commit with all its trials; runs of two launches are not pooled.
+   The three hosts of the first launch shuffle their runs with the seeds 1, 2 and 3. A later launch takes `SEED=4` or more, so that no host repeats an order; the launcher refuses a smaller one.
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.

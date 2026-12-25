@@ -16,7 +16,7 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
-  rt2) case ${RT2_STAGE:-} in latency|t2o|main) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
