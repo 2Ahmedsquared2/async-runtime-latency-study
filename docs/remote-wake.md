@@ -91,10 +91,9 @@ python3 scripts/remote_wake_table.py --runs 20 --hosts 2 $R/records/host-0 $R/re
 
 A repeat is a whole new launch with `SEED=3`: host 0 then has seed 3 and host 1 seed 4, where the first launch had 1 and 2.
 
-**Still open**, all needed before two builds are compared:
+**Still open**, both needed before two builds are compared:
 
 - How two builds take turns on one host. One sweep writes one folder with one commit, and here each build needs its own. `ROUND=wake` does one build.
-- How many runs a round of two builds has. All trials of both are 320, over 6 hours a host for 20 rounds. The comparison uses 60: 40 of the candidate, and of the base 12 of `rt2` and 8 of the control. The number is to be fixed here before two builds are run.
 - `rt2` against itself. The scorer refuses one commit or one binary on both sides, so there is no way yet to see how far two sets of runs of the same build lie apart. The 1.1x and the 5% below stand against that distance.
 
 `python3 scripts/remote_wake_locked.py target/release/remote_wake` counts the locked instructions of a wake in the program itself, with gdb.
@@ -115,7 +114,10 @@ A second review found that a crash or a hang of the candidate could still pass. 
 
 2026-12-25, 19:20 UTC, before any run was scored: two changes to what is printed, and none to a rule or an answer. A run with fewer than 10,000 hops, which was a lost one before too, now also stands beside its figure and in a `FAILED` line. And the last sentence on the runs that count, on trials that a comparison does not use, is new.
 
+2026-12-25, 19:31 UTC, before any run was scored: the size of the run with two builds is fixed, under "Size of two builds". It was open until then.
+
 - **Size.** Two hosts that run nothing else. 20 rounds on each. A round is every trial in every layout and load once, 8 x 5 x 4 = 160 runs, in a new random order. 0.5 s warm-up and 3 s measured. That is 160 x 20 x 3.5 s, at least 3 h 7 min on each host, and the start of each run comes on top. Two builds of `rt2` take turns on the same host.
+- **Size of two builds.** Two hosts and 20 rounds here too, with 60 runs in a round. The candidate has 40: `rt2` that never parks and `rt2` with `idle=park`, in all 20 cells. The base has 20: `rt2` that never parks in the 12 cells of `ring4`, `pairs2` and `fanin`, and the control in the 8 of `pairs2` and `pair1-busy`. The answer uses these and no others. They take at least 1 h 10 min on each host, where all trials of both builds would take over 6 hours. The scorer still prints the other 8 cells of the base's `rt2` and the other 12 of its control as `FAILED`, with no record. Those 20 lines a host are expected and block nothing.
 - **Figure.** The p50 of a hop, and at `peak` the hops a second. The median over the runs stands for a cell, which is one layout with one load. Ratios are ratios of medians with a 95% bootstrap interval. Hosts are never pooled.
 - **Runs that count.** Those whose `failed` is empty and that ended well. The others are printed, and beside each figure stands how many it lost. Every trial counts as planned in all 20 cells, in each build. So a cell or a trial of which nothing came back is printed as lost too, also when no file names it. When two builds are compared, the trials that the comparison does not use and that left no record stand together in one line, as "not run, or all lost".
 - **A repeat is scored alone.** It has a seed and a folder of its own and is never pooled with the first runs.
