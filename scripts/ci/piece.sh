@@ -15,12 +15,12 @@ PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
 a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
 b       |test|rt2     |the timers of rt2
-b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select and shutdown, under AddressSanitizer
+b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select, shutdown and host lookup, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
 d       |test|rt2     |channel, select, timeout and shutdown
-d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders
-e       |test|rt2-net |TLS, WebSocket, HTTPS and reconnect
+d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders, and host lookup in one
+e       |test|rt2-dns |host lookup on other threads
 f       |test|rt2-net |the example feeds on recorded data
 g       |test|rt2     |tick to order
 h       |test|rt2     |rt2 in the throughput harness
@@ -61,6 +61,7 @@ b-asan  need  tests/rt2_timer.rs
 b-asan  need  tests/rt2_spawn.rs
 b-asan  need  tests/rt2_program.rs
 b-asan  need  tests/rt2_drop_panic.rs
+b-asan  need  tests/rt2_dns.rs
 c       need  src/rt2/fair_tests.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
@@ -74,8 +75,9 @@ c-asan  need  tests/rt2_channels.rs
 c-asan  need  tests/rt2_deadline.rs
 d       need  tests/rt2_program.rs
 d-miri  need  tests/rt2_program.rs
-e       later src/rt2/ws.rs             PR-161
-e       later tests/rt2_ws.rs           PR-161
+d-miri  need  tests/rt2_dns.rs
+e       need  src/rt2/dns.rs
+e       need  tests/rt2_dns.rs
 f       later src/rt2/feeds/mod.rs      PR-163
 f       later src/rt2/feeds/kraken.rs   PR-163
 f       later tests/rt2_feeds.rs        PR-163
@@ -102,9 +104,10 @@ lint    need  feature:mini-knob
 lint    need  feature:mimalloc
 lint    need  feature:rt2-io
 lint    need  feature:rt2-hyper
+lint    need  feature:rt2-dns
+lint    need  feature:rt2-full
 lint    need  feature:floor
 lint    need  feature:floor-count
-lint    later feature:rt2-net           PR-161
 harness need  scripts/ci/timing-tests.txt
 python  need  requirements-dev.txt
 shell   need  tests/sh
@@ -116,6 +119,8 @@ timing  need  scripts/ci/timing-tests.txt
 
 # piece, path, feature: rows that are built with another feature than their piece. Without that feature the row is not here.
 WITH='
+b-asan tests/rt2_dns.rs        rt2-dns
+d-miri tests/rt2_dns.rs        rt2-dns
 c-asan tests/rt2_io.rs         rt2-io
 c-asan tests/rt2_ws_lib.rs     rt2-io
 c-asan src/rt2/hyper_io.rs     rt2-hyper
@@ -128,7 +133,7 @@ i      src/rt2/hyper_io.rs     rt2-hyper
 i      tests/rt2_http_lib.rs   rt2-hyper
 i      tests/rt2_soak_local.rs rt2-hyper
 i      tests/rt2_soak_heap.rs  rt2-hyper
-i      docs/rt2-guide.md       rt2-hyper
+i      docs/rt2-guide.md       rt2-full
 h      tests/tput_floor.rs     floor-count
 '
 
