@@ -17,7 +17,8 @@ With such an interval and less than 1.05x it is printed as a cost and blocks not
 NO RESULT, for lost data: in a cell that a ratio of the decision uses, any planned run failed, left no record or one that cannot be read, did not end well, or has under 10,000
 hops, or there are more runs than planned; or there is another number of hosts. For stop 1 those cells are rt2 and the floor in ring4, pairs2, fanin and pair1-busy. For two
 builds they are rt2 in ring4, pairs2 and fanin of both, and the floor in pairs2 and pair1-busy of the base. Lost runs of other cells stand beside their figure, and those of
-rt2 of the candidate prevent KEPT. Every trial is taken as planned in all 20 cells, in each build, so that what is in no file at all is shown as lost too.
+rt2 of the candidate prevent KEPT. Every trial is taken as planned in all 20 cells, in each build, so that what is in no file at all is shown as lost too. A trial without any
+record that a comparison of two builds does not use stands with the others of its kind in one NOTE line.
 NO RESULT, for the rest: a trial is missing or has under 5 runs in a cell, a run has under 10,000 hops (100 above its p99), the sender was over 10 us late (median of its p99),
 the runs of a host differ in their arguments or those of two hosts in their times, the floor's own pair 0 and 1 in pairs2 is not within 0.95 to 1.05 of pair1-busy, there is one
 host only, or the hosts disagree.
@@ -40,11 +41,16 @@ LIMIT, WORSE, COUPLED, LEAST = 1.1, 1.05, (0.95, 1.05), 10_000
 FIGURES = ("p50", "p99", "hops_per_s", "count", "wake_mean_ns", "wake_p50_ns", "wake_p99_ns", "clock_read_ns")
 NO_RECORD = (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError)
 UNREAD, NOT_ENDED = "its record cannot be read", "it is not in index.csv, so the program did not end well"
+SHORT = f"under {LEAST} hops"
+REP = "[1-9][0-9]{0,8}"      # Python makes no number of over 4300 digits
+# The trials that a comparison of two builds uses. Without one, all are used.
+USED = {"": TRIALS, "base": ("floor", "rt2"), "candidate": ("rt2", "rt2 idle=park")}
 median = statistics.median
 
 
-def refuse(why):
-    print(why, file=sys.stderr)
+def refuse(why, usage=""):
+    """`why` may hold text of the files, so it stays on one line and prints no control character."""
+    print("".join(c if c.isprintable() else repr(c)[1:-1] for c in why) + usage, file=sys.stderr)
     sys.exit(2)
 
 
@@ -114,7 +120,7 @@ def index(folder, planned):
         refuse(f"error: {folder} has more than one label: {', '.join(labels)}. {alone}")
     failed = failed_runs(at)
     for trial, workload, rep, where in failed + [(*row[1:4], path) for row in table]:
-        if (trial, workload) not in FOLDERS or not re.fullmatch("[1-9][0-9]*", rep):
+        if (trial, workload) not in FOLDERS or not re.fullmatch(REP, rep):
             refuse(f"error: {where}: {trial}/{workload}/rep{rep} is not a run of remote_wake")
         if int(rep) > planned:
             refuse(f"error: {where}: rep{rep} is a run above the {planned} planned")
@@ -147,7 +153,7 @@ def read(folder, seen, planned):
     cells = {cell: [] for cell in FOLDERS.values()}
     paths = sorted(os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if f.endswith(".json"))
     for path in paths:
-        if not (m := re.fullmatch(r"rep([1-9][0-9]*)\.json", os.path.basename(path))):
+        if not (m := re.fullmatch(rf"rep({REP})\.json", os.path.basename(path))):
             refuse(f"error: {path} is not a record of remote_wake")
         if int(m[1]) > planned:
             refuse(f"error: {path} is a run above the {planned} planned")
@@ -185,10 +191,14 @@ def faults(runs):
     return sum(r.get("failed") is not None for r in runs)
 
 
+def short(runs):
+    return [r["count"] for r in good(runs) if r["count"] < LEAST]
+
+
 def fate(runs, planned):
-    """{why: number} of the runs that failed or are not there."""
+    """{why: number} of the runs that are lost: they failed, are too short or are not there."""
     gone = collections.Counter(r["why"] for r in runs if r["why"] is not None)
-    return gone + collections.Counter({None: planned - len(runs)})      # the sum leaves out what is not above zero
+    return gone + collections.Counter({SHORT: len(short(runs)), None: planned - len(runs)})      # the sum leaves out what is not above zero
 
 
 def arguments(builds):
@@ -200,15 +210,16 @@ def arguments(builds):
 def lost(name, at, runs, planned):
     """What is wrong with a cell that a ratio of the decision uses: every planned run has to count, and no other."""
     ok, gone, why = good(runs), fate(runs, planned), []
-    absent = gone.pop(None, 0)
+    absent, few = gone.pop(None, 0), short(runs)
+    gone.pop(SHORT, None)      # said below
     if gone or absent:
         say = [f"{sum(gone.values())} failed ({' | '.join(sorted(gone))})"] * bool(gone) + [f"{absent} left no record"] * bool(absent)
         why.append(f"{name} has {len(ok)} runs in {at} that count, {', '.join(say)}, of {planned} planned"
                    + ": a lost wake or message is a fault of this build, not noise" * bool(name.startswith("rt2") and faults(runs)))
     if len(runs) > planned:
         why.append(f"{name} has {len(runs)} runs in {at}, more than the {planned} planned")
-    if short := [r["count"] for r in ok if r["count"] < LEAST]:
-        why.append(f"{name} has a run with {min(short)} hops in {at}, under {LEAST}: {len(short)} of {len(runs)} runs are short")
+    if few:
+        why.append(f"{name} has a run with {min(few)} hops in {at}, under {LEAST}: {len(few)} of {len(runs)} runs are short")
     return why
 
 
@@ -316,7 +327,7 @@ def two_builds(host, base, candidate, what, planned):
     own = [(f"{t} {a}-{b}", runs) for (t, a, b), runs in sorted(candidate.items()) if t.startswith("rt2")]
     fault = [f"{at}, {n} run{'s' * (n > 1)}" for at, runs in own if (n := faults(runs))]
     # A crash or a hang leaves no record. Nobody knows what ended such a run, and so nobody knows that it was not the change.
-    unknown = lambda runs: sum(fate(runs, planned).values()) - faults(runs) + sum(r["count"] < LEAST for r in good(runs))
+    unknown = lambda runs: sum(fate(runs, planned).values()) - faults(runs)
     gone = [f"{at}, {n} of {max(planned, len(runs))} runs" for at, runs in own if (n := unknown(runs))]
     say = f"base over candidate: {show(deciding)}" + (f"; worse: {show(worse)}" if worse else "") + (f"; cost: {show(cost)}" if cost else "")
     say += (f"; fault of candidate: {', '.join(fault)}" if fault else "") + (f"; lost in candidate: {', '.join(gone)}" if gone else "")
@@ -360,9 +371,12 @@ def tables(host, cells, planned):
     print()
 
 
-def failures(cells, planned, of=""):
+def failures(cells, planned, build):
+    of = f" of {build}" * bool(build)
     empty = [t for t in TRIALS if not any(cells[t, *c] for c in CELLS)]
-    for t in empty:
+    if unused := [t for t in empty if t not in USED[build]]:
+        print(f"NOTE {build}: not run, or all lost, and not used here: {', '.join(unused)}")
+    for t in [t for t in empty if t in USED[build]]:
         print(f"FAILED {t}{of} in every layout and load, {planned} of {planned} runs of each: no record")
     for (t, layout, load), runs in sorted((cell, runs) for cell, runs in cells.items() if cell[0] not in empty):
         for why, n in sorted(fate(runs, planned).items(), key=lambda x: x[0] or ""):
@@ -377,7 +391,7 @@ def number(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0], allow_abbrev=False)
-    p.error = lambda why: refuse(f"error: {why}\n\n{__doc__}")
+    p.error = lambda why: refuse(f"error: {why}", f"\n\n{__doc__}")
     p.add_argument("--runs", type=number, required=True, help="the runs planned for each trial, layout and load on one host")
     p.add_argument("--hosts", type=number, required=True, help="the hosts planned")
     p.add_argument("--decide", choices=DECIDES, help="compare two builds of rt2: each folder holds `base` and `candidate`")
@@ -411,7 +425,7 @@ def main():
             name = f"{host} {build}".strip()
             print(f"{name}: commit {', '.join(commits) or 'not known'}, binary {', '.join(binaries) or 'not known'}, seed {', '.join(seeds) or 'not known'}\n")
             tables(name, cells, plan.runs)
-            failures(cells, plan.runs, f" of {build}" if build else "")
+            failures(cells, plan.runs, build)
         cells = [b[0] for b in builds]
         notes(host, names, cells)
         times |= {(r["warmup_s"], r["measure_s"]) for by in cells for runs in by.values() for r in runs if "cpus" in r}
