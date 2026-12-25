@@ -45,9 +45,12 @@ impl Turns {
     }
 }
 
-fn on_smol<T>(turns: &Turns, body: impl std::future::Future<Output = T>) -> T {
+/// `body` runs as a spawned task, which is polled only when something wakes it. The body itself is polled on every turn, and smol's
+/// sockets and timers then try again by themselves, so a loop that never looks at events would pass.
+fn on_smol<'a, T: 'a>(turns: &Turns, body: impl std::future::Future<Output = T> + 'a) -> T {
     let (ex, t) = (smol::LocalExecutor::new(), turns.clone());
-    awake::smol(&ex, body, move || t.turn())
+    let task = ex.spawn(body);
+    awake::smol(&ex, task, move || t.turn())
 }
 fn on_compio<T: 'static>(turns: &Turns, body: impl std::future::Future<Output = T> + 'static) -> T {
     // The interval of the measured trials.
