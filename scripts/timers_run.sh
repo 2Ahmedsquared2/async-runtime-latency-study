@@ -19,6 +19,7 @@ cpus=0,$PIN
 case ${1:-} in
 build)
   cargo build --release --locked --features rt2 --bin many_timers
+  taskset -c "$cpus" true   # its own failure is a 1 too
   rc=0; ARL_KNOBS="{\"pin_core\":$cpu}" timeout -k 5 $lim taskset -c "$cpus" "$bin" rt2 timers-100-usual 0.5 2 "$(mktemp)" || rc=$?
   [ $rc -le 1 ] || exit $rc   # 1 is a check of the run, which the paid runs count
   ;;
@@ -26,14 +27,7 @@ run)
   out=results/${ROUND_DIR:?} rec=results/$ROUND_DIR/host-${HOST_INDEX:?} order=results/$ROUND_DIR/order-seed${SEED:=1}.txt
   [ ! -e "$rec" ] || { echo "timers_run: $rec is there already: the records of an earlier run would count as records of this one" >&2; exit 64; }
   mkdir -p "$rec"
-  # For the reader only, nothing is tuned: 1 beside an idle state means that it is turned off
-  sys=${SYSFS_CPU:-/sys/devices/system/cpu}
-  { m=$(grep -m1 '^model name' "${CPUINFO:-/proc/cpuinfo}" 2> /dev/null) || m=": unknown"; echo "cpu_model=${m#*: }"
-    for c in $cpu $sender; do
-      g=$(cat "$sys/cpu$c/cpufreq/scaling_governor" 2> /dev/null) || g=none
-      idle=""; for s in "$sys/cpu$c"/cpuidle/state*; do [ ! -r "$s/disable" ] || idle="$idle,$(cat "$s/name"):$(cat "$s/disable")"; done
-      idle=${idle#,}; echo "cpu$c governor=$g idle_off=${idle:-none}"
-    done; } >> "$out/env.txt"
+  scripts/cpu_state.sh "$cpu" "$sender" >> "$out/env.txt"
   for r in $(seq "${RUNS:?}"); do for name in tokio smol glommio monoio compio rt2 rt2-park; do for n in 100 1000 10000; do for o in usual mixed; do
     echo "$name|timers-$n-$o|$r"
   done; done; done; done | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3- > "$order"

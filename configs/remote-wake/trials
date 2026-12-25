@@ -1,0 +1,10 @@
+# EXPLORATORY, not registered in docs/round3-registration.md. What a wake from one core to another costs (docs/remote-wake.md): name|binary|runtime|ENV=VAL
+# One binary, built with --features rt2. scripts/wake_run.sh gives all of them the same CPUs. The scorer takes these names and no others.
+floor|target/release/remote_wake|floor|
+tokio|target/release/remote_wake|tokio|
+smol|target/release/remote_wake|smol|
+glommio|target/release/remote_wake|glommio|
+monoio|target/release/remote_wake|monoio|
+compio|target/release/remote_wake|compio|
+rt2|target/release/remote_wake|rt2|
+rt2-idle=park|target/release/remote_wake|rt2|ARL_KNOBS={"idle":"park"}
