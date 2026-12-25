@@ -638,8 +638,14 @@ pub struct TcpListener {
 
 impl TcpListener {
     /// `addr` is an IP address and a port. A host name is refused, since looking it up would block the core.
-    #[allow(clippy::unused_async, reason = "same shape as the other runtimes' listeners, which the harness macro awaits")]
     pub async fn bind(addr: &str) -> io::Result<Self> {
+        match Self::bind_now(addr) {
+            Ok(l) => Ok(l),
+            Err(e) => Err(failed_at_once(e).await),
+        }
+    }
+
+    fn bind_now(addr: &str) -> io::Result<Self> {
         let addr: SocketAddr = addr
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rt2: bind needs an IP address and a port"))?;

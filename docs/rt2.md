@@ -107,7 +107,7 @@ A call holds the listener until it is done or dropped, also when nobody polls it
 
 The peer's close can come in the same event as its last bytes. It is remembered apart from readiness, so the short read that takes those bytes does not hide the end of the stream.
 
-A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too, and so does a `connect` or a host lookup that fails without a wait. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
+A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too, and so does a `bind`, a `connect` or a host lookup that fails without a wait. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 

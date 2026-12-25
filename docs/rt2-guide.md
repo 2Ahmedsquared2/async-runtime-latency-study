@@ -305,7 +305,7 @@ fn main() {
 
 Inside one poll a task may complete 128 socket calls, sleeps and channel receives. After that all of them answer `Pending`, and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
-An `accept`, a `connect` or a host lookup that fails at once counts as well, so a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
+A `bind`, an `accept`, a `connect` or a host lookup that fails at once counts as well, so a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
 
 One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.
 
