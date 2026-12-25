@@ -8,7 +8,7 @@ The claim to test: the kernel, and not `rt2`, limits the echo rate. Two reviews 
 
 1. **The highest rate** with a p99 of at most 1 ms, as in T0, for the ten trials of `configs/throughput/floor.trials`. Three of them have no runtime. `null` is the plain server of T0 and T1. `null-et` reads all that waits and answers each message with its own write. `null-batch` answers everything it read with one write. `tokio-buffered` is tokio with its buffered reader and writer, flushed when no whole message is left, so it is the twin of `null-batch`.
 2. **The share of the server core outside the kernel**, at one fixed rate, with `perf`. Two rates: 137,073 a second, the half load of T1's ladder, and 90% of the lower highest rate of `rt2-park` and `tokio-base`.
-3. **How many messages each read found**, at 50, 75, 90 and 100% of the trial's own highest rate.
+3. **How many messages each read found**, at 50, 75, 90 and 100% of the trial's own highest rate, which is the median of its 20 searches on that host.
 
 `null` reached 0.83 and 0.81 of tokio in T1. Why is open. One repetition on a shared CI machine did not show the gap.
 
@@ -27,11 +27,13 @@ The tables go to the screen and to `/tmp/profile/report.md`. The trials pin `rt2
 
 One step at one rate, without `perf`: `ARL_TPUT_MODE=fixed ARL_TPUT_RATE=100000 ARL_TPUT_SECS=5`, with `ARL_TPUT_SERVER_CPU` and `ARL_TPUT_GEN_CPUS` as always.
 
-The whole thing on two hosts is `ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r` of `scripts/round2_launch.sh`. On the host, `scripts/floor_run.sh` builds both programs and tries `perf` before the paid runs, and takes the profiles after them, three times each. Then:
+The whole thing on two hosts is `ROUND=tput TPUT_STAGE=floor WORKLOADS=echo64r` of `scripts/round2_launch.sh`. On the host, `scripts/floor_run.sh` builds both programs and tries `perf` before the paid runs. After them it takes the counts of messages per read and then the profiles, three times each. The counts come first because they are short, and nothing that goes wrong with `perf` can then cost them. Then:
 
 ```
 python3 scripts/floor_table.py report <host 0>/results/throughput <host 1>/results/throughput
 ```
+
+Every run has a time limit. One that fails or hangs is a `FAILED` line in `floor/status.txt` and costs only itself. The rest goes on, and the status at the end is 1. Without a failure there is no `status.txt`. `floor_table.py` prints what there is, with NO RESULT where something is missing. Each profile folder has the version of `perf` in `perf-version.txt`.
 
 ## The rows of the profile
 
@@ -40,6 +42,7 @@ python3 scripts/floor_table.py report <host 0>/results/throughput <host 1>/resul
 | kernel send, kernel receive, epoll | the kernel's work inside those calls |
 | softirq | software interrupts, wherever they hit |
 | call entry | the way into the kernel and back, with libc's function around it |
+| idle loop and wake-up | what the kernel's idle loop does besides the halt, mostly the switch to the thread that was woken |
 | other kernel | the rest of the kernel |
 | runtime | `rt2`, tokio or mio, with what std does for them |
 | program | the echo task itself |
@@ -47,7 +50,27 @@ python3 scripts/floor_table.py report <host 0>/results/throughput <host 1>/resul
 | other processes | another program that ran on this core |
 | unknown | the server's samples that `perf` could not name |
 
-"Outside the kernel" is runtime, program and other user code. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding.
+"Outside the kernel" is runtime, program and other user code. The row under it adds all of `unknown`, as the worst case. The rows add up to 100%, but for rounding. Samples in the halt itself are idle and in no row.
+
+### Two clocks
+
+There are two figures for how long the core was busy: the samples, and the idle column of `/proc/stat`. They can differ a lot on a core that sleeps often. In runs of 5.5 s at 40,000 a second on a CI machine, `/proc/stat` had 509 to 876 ms more busy time. It was about 0 for `rt2-base`, which never sleeps, and at 137,073 a second, where that core was full.
+
+Between 49 and 68% of the gap was a mistake of the table: it counted all work in the kernel's idle loop as idle. That work has a row of its own now. The rest, 175 to 452 ms, fits the interrupt that wakes the core, but this is not proven. So neither clock is taken as the right one:
+
+- the nanoseconds of a row come from its own samples, and the total by `/proc/stat` stands under them;
+- the share outside the kernel has a **lower** figure, over the longer busy time, and an **upper** one, over the shorter;
+- `with unknown` is the upper figure with all of `unknown` added, and `gap` is the difference of the clocks in percent of `/proc/stat`.
+
+A recording with fewer than 98% of the samples that its time should give is refused.
+
+## Messages per read
+
+A run **held its rate** when the generator was on time, no echo was lost, p99 was at most 1 ms and at least 99% of the offered rate came back. Only those runs are in the table of messages per read. The others have a table of their own. Fewer than 3 of 3 is printed in bold.
+
+At 100% a run will often not hold, because the rate is a median: about half of the searches ended below it. A line there with NO RESULT, or with 1 or 2 runs, is expected and no fault of the host.
+
+The counter costs some servers more than others. After each read that fills its buffer it asks the kernel how much is left (`FIONREAD`). Servers without read-ahead fill their buffer with every message, those with a 32 KB buffer almost never. So near the highest rate a server without read-ahead can fall behind because of the counter, and then find more messages a read. The table prints the time of these calls in percent of the server's CPU time. On a CI machine that was about 3% for `null`, `tokio-base`, `tokio-current` and `rt2-park-noahead`, and 0 with read-ahead.
 
 ## The rules
 
@@ -57,14 +80,20 @@ They were written before the run.
 - It **stands** if both hosts say no to both. For the second rule `unknown` then counts as outside.
 - Anything between is **open**.
 - Joined writes are worth building if `null-batch` reaches 1.5 times `null-et` or more on both hosts.
-- A trial with fewer than 20 runs on a host, or a profile whose generator was late, is **no result**.
+- A trial with fewer than 20 runs on a host, fewer than 3 profiles at a rate, or a profile whose generator was late, is **no result**.
+
+The limits are as they were. What the two clocks added, also before the run: the 25% rule says yes only if every lower figure is over 25, and no only if every figure with unknown is at most 25.
+
+`null-et` sleeps when it has nothing to do and `rt2-base` never does. If sleeping costs something near the highest rate, that lowers `null-et` and helps the claim. So `null-et` over `rt2-park`, which sleeps too, is printed beside the first rule. It decides nothing.
 
 ## What it cannot show
 
-- **The network card.** Client and server share one machine. A send over loopback runs the receive path of the other side inside itself, so `softirq` holds the generator's half of the TCP work too. The kernel's share is larger here than for a server with a real card, and the runtime's is smaller.
+- **The network card.** Client and server share one machine. A send over loopback runs the receive path of the other side inside itself, so `softirq` holds the generator's half of the TCP work too, and the waking of its threads. The kernel's share is larger here than for a server with a real card, and the runtime's is smaller.
 - **Time with interrupts off.** The event is the clock (`cpu-clock`), because a cloud machine may have no hardware counters. It cannot fire while interrupts are off. That time shows at the function that turns them on again.
+- **Calls that a runtime makes for nothing.** A second read that finds the socket empty is time in the kernel, but the runtime chose to make it. So a large kernel share does not clear the runtime. The comparison with `null-et` and the calls for one echo show such calls.
 - **What spinning costs.** `rt2-base` and `rt2-noahead` spin when idle, so they are full at any rate. The profile takes `rt2-park` and `rt2-park-noahead`.
 - **Speed, from the counting build.** It adds work to every call. Its rates are never quoted.
 - **The same queue for every server.** `null` and the runtimes without read-ahead take one message a read, so three waiting messages show as a 3, a 2 and a 1. A server that takes them all shows one 3. Compare such a server only with one that reads the same way.
+- **The runtime apart from the program, with every `perf`.** That needs a `perf` that names inlined functions. With one that does not, code of `rt2` inside the echo task counts as `program`. The share outside the kernel stays the same.
 - **Causes below the call.** A large `kernel send` does not say which part of the TCP stack is slow.
 - **The burst.** Its groups come every 10 ms and the CPU counter moves in steps of 10 ms, so no CPU figure is taken there.
