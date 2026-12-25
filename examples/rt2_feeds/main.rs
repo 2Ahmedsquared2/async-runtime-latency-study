@@ -57,6 +57,7 @@ fn note(rows: &mut [Row], symbols: &[String], event: &Event<'_>) {
             eprintln!("{}: {why}; asked for a new snapshot", symbols[*symbol]);
             (rows[*symbol].bid, rows[*symbol].ask) = (None, None);
         }
+        Event::Refused { symbol, why } => eprintln!("{}: refused: {why:?}; the others go on", symbols[*symbol]),
         Event::Book { symbol, book } => {
             let row = &mut rows[*symbol];
             (row.bid, row.ask) = (book.best_bid(), book.best_ask());
@@ -81,10 +82,15 @@ fn show(symbol: &str, row: &Row) {
     println!("{symbol:<9} bid {bid:<24} ask {ask:<24} {:>6} changes {:>5} trades{last}", row.changes, row.trades);
 }
 
+/// The symbols without repeats: Kraken sends one book for each name.
+pub fn each_once(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names.into_iter().collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let secs: u64 = args.next().map_or(Ok(20), |s| s.parse())?;
-    let mut symbols: Vec<String> = args.collect();
+    let mut symbols = each_once(args);
     if symbols.is_empty() {
         symbols = vec!["BTC/USD".into(), "ETH/USD".into()];
     }

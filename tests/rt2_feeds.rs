@@ -15,7 +15,7 @@ mod feeds;
 #[path = "common/lib_servers.rs"]
 mod servers;
 
-use async_runtime_latency::rt2::{Config, Idle, Resolver, Runtime, Shutdown};
+use async_runtime_latency::rt2::{join, yield_now, Config, Idle, Resolver, Runtime, Shutdown};
 use feeds::book::{Num, Side, Trade};
 use feeds::feed::{self, Event, Limits, Setup, Target};
 use feeds::kraken::{utc_ns, Crc32, Error, Gap, Kraken};
@@ -24,6 +24,7 @@ use servers::{
     client_frame, client_tls, frame, frame_head, modes, small_buffers, with_timeout, ws_handshake, Conn, CLOSE, PING,
     PONG, TEXT,
 };
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -48,6 +49,7 @@ fn line(e: &Event) -> String {
         Event::Connected => "connected".into(),
         Event::Disconnected(why) => format!("disconnected: {why}"),
         Event::Gap(Gap { symbol, why }) => format!("gap {}: {why}", SYMBOLS[*symbol]),
+        Event::Refused { symbol, why } => format!("refused {}: {why}", SYMBOLS[*symbol]),
         Event::Book { symbol, book } => {
             let side = |l: Option<feeds::book::Level>| l.map_or("-".into(), |l| format!("{} x {}", l.price, l.qty));
             format!("book {} {} / {}", SYMBOLS[*symbol], side(book.best_bid()), side(book.best_ask()))
@@ -292,7 +294,39 @@ fn a_wrong_checksum_empties_the_book_until_the_next_snapshot() {
     assert_eq!(read(&mut k, &refilled("BTC/USD")).unwrap().0, ["book BTC/USD 99.5 x 3 / 102 x 0.5"]);
 }
 
+/// The checksum is made of the digits as they were sent, so decimals of an older snapshot would spoil it.
+#[test]
+fn a_snapshot_with_fewer_decimals_than_the_one_before_is_right() {
+    let mut k = kraken();
+    let many = book(
+        "snapshot",
+        "BTC/USD",
+        &[("90071992547409.92", "0.30000000")],
+        &[("90071992547409.93", "0.10000000")],
+        250_472_088,
+    );
+    for text in [many, one_each("BTC/USD")] {
+        let (log, gaps) = read(&mut k, &text).unwrap();
+        assert_eq!((log.len(), gaps), (1, vec![]), "{text}");
+    }
+}
+
 // ---- bad messages ----
+
+#[test]
+fn a_bad_message_empties_every_book() {
+    let mut k = kraken();
+    for symbol in SYMBOLS {
+        read(&mut k, &one_each(symbol)).unwrap();
+    }
+    // Its first level is good, and is in the book when the second one turns out to be bad.
+    let bad = book("update", "BTC/USD", &[("99.5", "3.00"), ("99.0", "null")], &[], 0);
+    assert!(matches!(read(&mut k, &bad), Err(Error::Malformed(_))));
+    for symbol in 0..2 {
+        assert!(!k.book(symbol).in_sync(), "{}", SYMBOLS[symbol]);
+        assert_eq!((k.book(symbol).best_bid(), k.book(symbol).best_ask()), (None, None), "{}", SYMBOLS[symbol]);
+    }
+}
 
 #[test]
 fn a_message_cut_anywhere_is_an_error() {
@@ -378,6 +412,50 @@ fn a_refused_subscription_is_an_error_and_a_refused_unsubscribe_is_not() {
     let e = read(&mut kraken(), &refused("subscribe")).unwrap_err();
     assert_eq!(e, Error::Refused("Currency pair not supported NOPE/USD".into()));
     assert_eq!(read(&mut kraken(), &refused("unsubscribe")).unwrap(), (vec![], vec![]));
+}
+
+/// Kraken's answer to a subscription it does not take.
+fn refused(symbol: &str) -> String {
+    format!(
+        r#"{{"error":"Currency pair not supported {symbol}","method":"subscribe","success":false,"symbol":"{symbol}"}}"#
+    )
+}
+
+#[test]
+fn one_refused_symbol_is_reported_once_and_the_others_go_on() {
+    let mut k = kraken();
+    let reported = ["refused BTC/USD: Currency pair not supported BTC/USD"];
+    // After `lose_all`, as on the next connection, it is reported again.
+    for _ in 0..2 {
+        assert_eq!(read(&mut k, &refused("BTC/USD")).unwrap(), (reported.map(String::from).to_vec(), vec![]));
+        assert_eq!(read(&mut k, &refused("BTC/USD")).unwrap(), (vec![], vec![]), "the answer for the trades");
+        assert_eq!(read(&mut k, &one_each("ETH/USD")).unwrap().0, ["book ETH/USD 100.5 x 1 / 101.5 x 2"]);
+        k.lose_all();
+    }
+}
+
+#[test]
+fn a_refusal_that_leaves_nothing_to_follow_or_stops_a_live_book_is_an_error() {
+    let mut k = kraken();
+    read(&mut k, &refused("BTC/USD")).unwrap();
+    assert_eq!(read(&mut k, &refused("ETH/USD")), Err(Error::Refused("Currency pair not supported ETH/USD".into())));
+    // This book was there and is asked for again. A new connection finds out whether the symbol is gone for good.
+    read(&mut k, &one_each("BTC/USD")).unwrap();
+    k.lose_sync(0);
+    assert_eq!(read(&mut k, &refused("BTC/USD")), Err(Error::Refused("Currency pair not supported BTC/USD".into())));
+}
+
+#[test]
+fn no_control_character_of_the_server_reaches_the_terminal() {
+    let title = r#"{"method":"subscribe","success":false,"error":"\u001b]0;x\u0007"}"#;
+    let shown = read(&mut kraken(), title).unwrap_err().to_string();
+    assert!(shown.starts_with("subscription refused: ") && !shown.contains(char::is_control), "{shown:?}");
+}
+
+#[test]
+fn a_symbol_given_twice_is_followed_once() {
+    let given = ["ETH/USD", "BTC/USD", "ETH/USD", "ETH/USD"].map(String::from);
+    assert_eq!(feeds::each_once(given), ["ETH/USD", "BTC/USD"]);
 }
 
 #[test]
@@ -508,11 +586,15 @@ fn server_on(listener: TcpListener, scripts: Vec<Script>) -> (u16, JoinHandle<Ve
     (port, std::thread::spawn(move || scripts.into_iter().map(serve).collect()))
 }
 
-/// Runs the feed until `stop`, or until it has reported `enough` events. Returns all of them.
-fn feed_log(port: u16, config: Config, limits: Limits, stop: &Shutdown, enough: usize) -> Vec<String> {
+fn setup(port: u16, limits: Limits) -> Setup {
     let find = |_: &str, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
     let target = Target { host: "localhost".into(), port, path: "/v2".into() };
-    let setup = Setup { target, tls: client_tls(), resolver: Resolver::with(&[], find).unwrap(), limits };
+    Setup { target, tls: client_tls(), resolver: Resolver::with(&[], find).unwrap(), limits }
+}
+
+/// Runs the feed until `stop`, or until it has reported `enough` events. Returns all of them.
+fn feed_log(port: u16, config: Config, limits: Limits, stop: &Shutdown, enough: usize) -> Vec<String> {
+    let setup = setup(port, limits);
     let mut log = Vec::new();
     let on = |e: Event<'_>| {
         log.push(line(&e));
@@ -686,6 +768,142 @@ fn a_book_that_stands_still_behind_heartbeats_is_asked_for_again() {
     );
 }
 
+/// Quiet markets are no fault of the connection: they do not count towards `max_gaps`.
+#[test]
+fn quiet_books_are_renewed_on_the_same_connection_however_many_they_are() {
+    let one = script(|s| {
+        s.subscribed();
+        assert!(s.text(&one_each("BTC/USD")) && s.text(&one_each("ETH/USD")));
+        for _ in 0..36 {
+            sleep(ms(50));
+            assert!(s.text(HEARTBEAT));
+        }
+        s.asked_again("BTC/USD");
+        s.asked_again("ETH/USD");
+        assert!(s.text(&refilled("BTC/USD")) && s.text(&refilled("ETH/USD")));
+        s.closed();
+    });
+    let limits = Limits { silence: ms(1_000), book_silence: ms(2_000), max_gaps: 1, ..LIMITS };
+    let (log, _) = follow(limits, vec![one], 7);
+    assert_log(
+        &log,
+        &[
+            "connected",
+            "book BTC/USD 100.5 x 1 / 101.5 x 2",
+            "book ETH/USD 100.5 x 1 / 101.5 x 2",
+            "gap BTC/USD: no change for 2s",
+            "gap ETH/USD: no change for 2s",
+            "book BTC/USD 99.5 x 3 / 102 x 0.5",
+            "book ETH/USD 99.5 x 3 / 102 x 0.5",
+        ],
+    );
+}
+
+/// The refused symbol has no snapshot, and nobody waits for one.
+#[test]
+fn a_refused_symbol_does_not_end_the_connection_of_the_others() {
+    const CHANGES: usize = 30;
+    let one = script(|s| {
+        s.subscribed();
+        // One answer for the book and one for the trades.
+        assert!(s.text(&refused("BTC/USD")) && s.text(&refused("BTC/USD")) && s.text(&one_each("ETH/USD")));
+        // Twice as long as `book_silence`.
+        for _ in 0..CHANGES {
+            sleep(ms(100));
+            assert!(s.text(&bid_gone("ETH/USD")));
+        }
+        s.closed();
+    });
+    let limits = Limits { book_silence: ms(1_500), ..LIMITS };
+    let (log, _) = follow(limits, vec![one], 3 + CHANGES);
+    let mut wanted =
+        vec!["connected", "refused BTC/USD: Currency pair not supported*", "book ETH/USD 100.5 x 1 / 101.5 x 2"];
+    wanted.extend(["book ETH/USD - / 101.5 x 2"; CHANGES]);
+    assert_log(&log, &wanted);
+}
+
+const BURST: usize = 40;
+
+/// So many trades in one piece, small enough for one TLS record: from the first one on, the next is always there.
+fn burst() -> Vec<u8> {
+    let trade = |id| {
+        let text = format!(
+            r#"{{"channel":"trade","type":"update","data":[{{"symbol":"BTC/USD","side":"buy","price":1.0,"qty":1.0,"trade_id":{id},"timestamp":"2026-12-23T23:04:52Z"}}]}}"#
+        );
+        frame(true, TEXT, text.as_bytes())
+    };
+    let all: Vec<u8> = (0..BURST).flat_map(trade).collect();
+    assert!(all.len() < 16 << 10, "{}", all.len());
+    all
+}
+
+/// The client needs 50 ms for each trade, so the limit passes while there are more to read.
+#[test]
+fn a_limit_is_seen_although_the_next_message_is_already_there() {
+    let (trades, end) = with_timeout(30, || {
+        let one = script(|s| {
+            s.subscribed();
+            assert!(s.send(&burst()));
+        });
+        let (port, thread) = server(vec![one]);
+        let (stop, mut trades, mut end) = (Shutdown::new(), 0, String::new());
+        let on = |e: Event<'_>| match e {
+            Event::Trade(_) => {
+                trades += 1;
+                sleep(ms(50));
+            }
+            Event::Disconnected(why) => {
+                end = why.into();
+                stop.trigger();
+            }
+            _ => {}
+        };
+        let setup = setup(port, Limits { book_silence: ms(500), ..LIMITS });
+        let config = Config { idle: Idle::Park, ..Config::default() };
+        Runtime::with_config(config).block_on(feed::run(&setup, &mut kraken(), &stop, on));
+        thread.join().expect("the server saw something wrong");
+        (trades, end)
+    });
+    assert_eq!(end, "no snapshot of BTC/USD for 500ms");
+    // Ten trades fill the 500 ms. A slow machine makes it fewer.
+    assert!(trades < BURST / 2, "{trades} trades were read first");
+}
+
+#[test]
+fn other_work_gets_its_turn_between_two_messages_that_are_already_there() {
+    let mut seen = with_timeout(30, || {
+        let one = script(|s| {
+            s.subscribed();
+            assert!(s.send(&burst()));
+            s.closed();
+        });
+        let (port, thread) = server(vec![one]);
+        let (stop, turns, mut seen) = (Shutdown::new(), Cell::new(0), Vec::new());
+        let on = |e: Event<'_>| {
+            if let Event::Trade(_) = e {
+                seen.push(turns.get());
+                if seen.len() == BURST {
+                    stop.trigger();
+                }
+            }
+        };
+        let other = async {
+            while !stop.is_triggered() {
+                yield_now().await;
+                turns.set(turns.get() + 1);
+            }
+        };
+        let (setup, mut kraken) = (setup(port, LIMITS), kraken());
+        let feed = feed::run(&setup, &mut kraken, &stop, on);
+        Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(join(feed, other));
+        thread.join().expect("the server saw something wrong");
+        seen
+    });
+    assert_eq!(seen.len(), BURST);
+    seen.dedup();
+    assert!(seen.len() > BURST / 2, "the other work had only {} turns: {seen:?}", seen.len());
+}
+
 /// The server never stops sending, so the socket always has something to read. The clock must be seen all the same.
 #[test]
 fn a_snapshot_that_never_comes_is_noticed_under_a_flood() {
@@ -752,39 +970,52 @@ fn a_message_or_a_frame_over_its_limit_ends_the_connection_and_one_at_the_limit_
     }
 }
 
-/// The server never reads. The answers to its pings fill everything between the two and then the client's write buffer,
-/// which is no error yet: the library keeps the newest answer only. The gap after them makes the client send. With a
-/// small buffer there is no room for that, with a large one it waits until the limit for a send.
+/// Runs the feed against a server that never reads. The answers to its pings fill everything between the two and then
+/// the client's write buffer, which is no error yet: the library keeps the newest answer only. The gap after them makes
+/// the client send.
+fn against_a_deaf_server(write_buffer: usize, then: Vec<Script>, enough: usize) -> Vec<String> {
+    let deaf = script(|s| {
+        s.subscribed();
+        let pings = frame(true, PING, &[b'p'; 125]).repeat(1_000);
+        for _ in 0..60 {
+            assert!(s.send(&pings));
+        }
+        // Their answers are so short that not even a small message fits behind them.
+        assert!(s.send(&frame(true, PING, &[]).repeat(100)));
+        assert!(s.text(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)));
+        while s.text(HEARTBEAT) {
+            sleep(ms(20));
+        }
+    });
+    let limits = Limits { write_buffer, book_silence: ms(20_000), ..LIMITS };
+    with_timeout(30, move || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        small_buffers(&listener);
+        let (port, thread) = server_on(listener, std::iter::once(deaf).chain(then).collect());
+        let park = Config { idle: Idle::Park, ..Config::default() };
+        let log = feed_log(port, park, limits, &Shutdown::new(), enough);
+        thread.join().expect("the server saw something wrong");
+        log
+    })
+}
+
+/// With a small buffer there is no room for the new subscription, with a large one it waits until the limit for a send.
 #[test]
 fn a_server_that_does_not_read_is_left_when_the_buffer_is_full_or_the_send_takes_too_long() {
     let small = (64 << 10, "disconnected: Write buffer is full");
     let large = (64 << 20, "disconnected: the server did not read for 1s");
     for (write_buffer, why) in [small, large] {
-        let deaf = script(|s| {
-            s.subscribed();
-            let pings = frame(true, PING, &[b'p'; 125]).repeat(1_000);
-            for _ in 0..60 {
-                assert!(s.send(&pings));
-            }
-            // Their answers are so short that not even a small message fits behind them.
-            assert!(s.send(&frame(true, PING, &[]).repeat(100)));
-            assert!(s.text(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)));
-            while s.text(HEARTBEAT) {
-                sleep(ms(20));
-            }
-        });
-        let limits = Limits { write_buffer, book_silence: ms(20_000), ..LIMITS };
-        let log = with_timeout(30, move || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            small_buffers(&listener);
-            let (port, thread) = server_on(listener, vec![deaf, good()]);
-            let park = Config { idle: Idle::Park, ..Config::default() };
-            let log = feed_log(port, park, limits, &Shutdown::new(), 5);
-            thread.join().expect("the server saw something wrong");
-            log
-        });
+        let log = against_a_deaf_server(write_buffer, vec![good()], 5);
         assert_log(&log, &["connected", "gap BTC/USD: checksum*", why, GOOD[0], GOOD[1]]);
     }
+}
+
+/// The stop comes with the gap, just before the new subscription is sent. Waiting for that send would end in
+/// "the server did not read".
+#[test]
+fn a_stop_does_not_wait_for_a_send() {
+    let log = against_a_deaf_server(64 << 20, vec![], 2);
+    assert_log(&log, &["connected", "gap BTC/USD: checksum*"]);
 }
 
 #[test]
