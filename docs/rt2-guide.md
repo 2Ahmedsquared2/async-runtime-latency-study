@@ -35,7 +35,7 @@ Three things need care when you come from tokio, and each has its own section be
 | `tokio::signal::ctrl_c`, `CancellationToken` of `tokio-util` | `rt2::Shutdown`, for Ctrl-C and SIGTERM. It has no child tokens. After a first Ctrl-C tokio leaves a second one without effect unless you wait for it; here the second ends the process. |
 | `tokio::sync::mpsc` from another thread | `rt2::channel`, if the sender need not wait for room; otherwise as it is |
 | `tokio::net::TcpStream` | `rt2::TcpStream::connect(addr)`. It takes a `SocketAddr`, not a host name. |
-| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")` |
+| `tokio::net::TcpListener` | `rt2::TcpListener::bind("127.0.0.1:9000")`. One task at a time may wait in `accept`; a second one gets an error. |
 | `tokio::io::AsyncReadExt`, `AsyncWriteExt` | `futures_util::io::AsyncReadExt`, `AsyncWriteExt` |
 | `TcpStream::into_split` | `TcpStream::split()`, and `reunite` to get the stream back |
 | `tokio-rustls` | `futures-rustls` |
@@ -82,6 +82,13 @@ fn main() {
 ```
 
 `Config::pin_core` pins the thread to a core and refuses to run if it cannot.
+
+## Threads started from a pinned runtime
+
+On Linux a new thread takes over the set of cores of the thread that starts it. `pin_core` leaves one core in that set. So a thread that is started after the runtime was made, from inside a task or beside it, sits on the runtime's own core, and with `Idle::NeverPark` the two take turns there. Nothing reports it; the runtime is just late now and then. The same goes for threads that a library starts for you.
+
+- Start your helper threads before `Runtime::with_config`. They keep the set that the program was started with.
+- A thread that has to start later moves itself first, for example with `core_affinity::set_for_current` on another core. Read the list of cores (`core_affinity::get_core_ids`) before you make the runtime: a pinned thread sees only its own.
 
 ## Sockets with the standard traits
 
