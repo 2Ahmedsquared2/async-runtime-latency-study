@@ -338,16 +338,16 @@ for l in 's/^run_id=.*//' 's/^host_index=0$/host_index=1/'; do
   sed "$l" "$e" > "$q/env"; ! cmp -s "$q/env" "$e" || fail "A25: env.txt has no line for $l"; cp "$q/env" "$e"; tar czf "$RV/host-0/phase2.tgz" -C "$q/cut" results
   ! again && [ ! -e "$RV/report/VERDICTS.md" ] && grep -q '^error: host-0: its env.txt .*No decision' "$q/col/log" || fail "A25: a report with env.txt changed by $l: $(tail -2 "$q/col/log")"
 done
-# The sweep ends itself 300 s before the deadline, in either boot: exit 8, and what was measured until then is in the bucket. Each run may take 1 + 10 + 60 + 5 s here
-# and takes 10, so from 499 s before the deadline the 13th run is the last one that may start.
-late="NOW=9999999500 RUN_TAKES=10 MEASURE_S=10 MEASURE_S_timer1ms=10"
+# The sweep ends itself 300 s before the deadline, in either boot: exit 8, and what was measured until then is in the bucket. Each run may take 1 + 10 + 15 + 5 s here
+# (the grace of 15 s is that of this stage) and takes 10, so from 491 s before the deadline the 17th run is the last one that may start, and it has not a second to spare.
+late="NOW=9999999508 RUN_TAKES=10 MEASURE_S=10 MEASURE_S_timer1ms=10"
 early_end() { # <pass> <runs of it> <rows in all>
-  done_is 8 && ran '^shutdown -h now$' && ! ran '^reboot' && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = "$2" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && grep -q '^STOPPED before ' "$q/host/s3/DONE" || fail "A25: the end before the deadline, $1: $(why)"
+  done_is 8 && ran '^shutdown -h now$' && ! ran '^reboot' && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = "$2" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && grep -q '^STOPPED before .*: it may take 26s and 5s more' "$q/host/s3/DONE" || fail "A25: the end before the deadline, $1: $(why)"
   local a; for a in results partial; do [ "$(tar xzOf "$q/host/s3/$a.tgz" results/rt2-rivals/index.csv | tail -n +2 | wc -l | tr -d ' ')" = "$3" ] || fail "A25: the end before the deadline, $1: $a.tgz does not have the $3 rows"; done
   [ "$(find "$q/host/s3/trials/$1" -name 'rep*.json' | wc -l | tr -d ' ')" = "$2" ] || fail "A25: the end before the deadline, $1: not every record is in the bucket"
 }
-hostr $late; early_end aws-unpinned 13 13; [ ! -e "$q/host/s3/phase1.tgz" ] || fail "A25: a first pass that was not finished left phase1.tgz"
-hostr; boot2 $late; early_end aws-pinned 13 106
+hostr $late; early_end aws-unpinned 17 17; [ ! -e "$q/host/s3/phase1.tgz" ] || fail "A25: a first pass that was not finished left phase1.tgz"
+hostr; boot2 $late; early_end aws-pinned 17 110
 # the other stages have no such end
 host NOW=9999999990; done_is 0 && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "another stage ends itself before the deadline: $(why)"
 

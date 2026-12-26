@@ -177,10 +177,10 @@ AS_IF = ("import sys; sys.path.insert(0, sys.argv[1]); import round2_verdict as 
          "v.A25_EVERYWHERE, v.A25_TIMER, v.NBOOT = tuple(sys.argv[2].split()), tuple(sys.argv[3].split()), int(sys.argv[4]); v.main(sys.argv[5:])")
 
 
-def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT, env=lambda h: f"sha=c\nhost_index={h}\nrun_id=art2-rrt2-1-1\n"):
+def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT, env=lambda h: f"sha=c\nhost_index={h}\nrun_id=art2-rrt2-1-1\n", kept={}, sha=None):
     """p99: {trial, (trial, pass) or (trial, pass, host): factor}. gone: {(host, pass, trial)} without a run. more: (trial, workload) that ran outside its scope.
     ran and planned: the trials with rows and those in the order files of the sweep, when they are not those of the trials file. edit: changes the lines of that file. real: the registered names as they are.
-    env: the text of env.txt of a host, None for a host without that file."""
+    env: the text of env.txt of a host, None for a host without that file. kept: {(host, pass, trial): good runs of the 8 planned}. sha: (host, pass, trial) to the sha256 of the binary."""
     fs, p99, ran = [], FAST | (p99 or {}), trials if ran is None else ran
     for h in range(3):
         d = os.path.join(str(tmp), f"host-{h}"); os.makedirs(d, exist_ok=True); rows = []
@@ -188,9 +188,10 @@ def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra
             for t in ran:
                 for w in wls:
                     if (h, lb, t) in gone or (t in TIMER and w != "timer1ms" and (t, w) not in more): continue
-                    for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)): rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10])
-            with open(os.path.join(d, f"order-{lb}-seed1.txt"), "w") as f: f.writelines(f"{t}|b|r||{w}|1\n" for t in (ran if planned is None else planned) for w in WLS if t not in TIMER or w == "timer1ms")
-        fs.append(write(d, "index.csv", rows, H + ["measure_s"]))
+                    for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)[:kept.get((h, lb, t), 8)]):
+                        rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10] + ([sha(h, lb, t)] if sha else []))
+            with open(os.path.join(d, f"order-{lb}-seed1.txt"), "w") as f: f.writelines(f"{t}|b|r||{w}|{i}\n" for t in (ran if planned is None else planned) for w in WLS if t not in TIMER or w == "timer1ms" for i in range(8))
+        fs.append(write(d, "index.csv", rows, H + ["measure_s"] + (["bin_sha256"] if sha else [])))
         if env(h) is not None:
             with open(os.path.join(d, "env.txt"), "w") as f: f.write(env(h))
     tf = os.path.join(str(tmp), "rivals.trials")
@@ -226,6 +227,78 @@ def test_a_trial_that_failed_as_a_whole_is_no_result_and_not_a_lead(tmp_path):
 def test_two_hosts_of_three_are_not_enough(tmp_path):
     got, why = cells(ok(host_run(tmp_path, p99={("tokio-ct", QUIET, 2): 0.5})), "rt2-base", "wake", "tokio")
     assert got == "LEVEL" and "quiet pass LEVEL" in why and "ordinary pass AHEAD" in why, why
+
+
+# ---- cells with fewer good runs than planned ----
+def summary_rows(o): return [l for l in o.split("\n## Both passes")[1].split("\n## host-0")[0].splitlines() if l.startswith("| ")]
+
+
+def test_a_cell_with_fewer_good_runs_than_planned_is_named_in_the_why_and_no_outcome_changes(tmp_path):
+    kept = {(1, QUIET, "rt2-base"): 5, (0, ORD, "tokio-ct"): 6, (2, ORD, "tokio-ct"): 7, (0, QUIET, "tokio-aa"): 7}
+    o = ok(host_run(tmp_path, ("wake", "echo64"), kept=kept))
+    for wl in ("wake", "echo64"):
+        why = {rt: cells(o, "rt2-base", wl, rt)[1] for rt in (*FIVE, "all five")}
+        assert why["tokio"].endswith("; fewer good runs than planned: rt2-base 5 of 8 (host-1, quiet pass), tokio-ct 6 of 8 (host-0, ordinary pass) and 7 of 8 (host-2, ordinary pass), "
+                                     "tokio-aa 7 of 8 (host-0, quiet pass)"), why["tokio"]
+        assert why["smol"].endswith("; fewer good runs than planned: rt2-base 5 of 8 (host-1, quiet pass), tokio-aa 7 of 8 (host-0, quiet pass)"), why["smol"]   # tokio-aa is half of a noise floor
+        assert "tokio-ct" not in why["smol"] and why["all five"] == "ahead of each of them; some of their trials have fewer good runs than planned, see the rows above"
+        assert "tokio-ct 6 of 8" in cells(o, "rt2-park", wl, "tokio")[1]
+    whole = ok(host_run(tmp_path, ("wake", "echo64")))
+    assert "fewer good runs" not in whole
+    outcome = lambda t: [l.split("|")[1:4] for l in summary_rows(t)]
+    assert outcome(o) == outcome(whole) and len(outcome(o)) == 2 * (2 * 6 + 1)
+
+
+def test_the_read_ahead_twin_is_named_where_its_runs_count(tmp_path):
+    o = ok(host_run(tmp_path, ("wake", "echo64"), kept={(1, ORD, "rt2-noahead"): 6}))
+    assert "rt2-noahead 6 of 8 (host-1, ordinary pass)" in cells(o, "rt2-base", "echo64", "smol")[1]
+    assert "fewer good runs" not in cells(o, "rt2-base", "wake", "smol")[1] + cells(o, "rt2-park", "echo64", "smol")[1]
+
+
+def test_the_p50_of_every_smol_spin_run_in_spawn_is_listed_by_host_pass_and_round(tmp_path):
+    row = lambda lb, t, w, rep, p50: ["v1", lb, t, "r", w, rep, "", p50, 9, 9, 1, "h", "c", "f"]
+    f = write(str(tmp_path), "index.csv", [row(ORD, "smol-spin", "spawn", 10, 130), row(ORD, "smol-spin", "spawn", 2, 2245), row(QUIET, "smol-spin", "spawn", 1, 2405),
+                                           row(ORD, "smol-spin", "wake", 1, 777), row(ORD, "smol-spin-helper", "spawn", 1, 888)])
+    said = v.a25_spin_p50({f: "host-1"})
+    assert [l for l in said if l.startswith("- ")] == ["- host-1, ordinary pass: 2245 (round 2), 130 (round 10)", "- host-1, quiet pass: 2405 (round 1)"]
+    assert "777" not in "".join(said) and "888" not in "".join(said)
+    assert v.a25_spin_p50({write(str(tmp_path), "none.csv", [row(ORD, "smol-pin", "spawn", 1, 5)]): "host-1"}) == []
+
+
+def test_the_p50_list_of_smol_spin_is_in_the_report_and_changes_no_outcome(tmp_path):
+    o = ok(host_run(tmp_path, ("spawn",), trials=(*SMALL, "smol-spin")))
+    listed = o.split("\n## Both passes")[1].split("\n## host-0")[0].split("### smol-spin in spawn")[1]
+    assert listed.count("- host-") == 6 and "- host-2, quiet pass: 1 (round 0), 1 (round 1)" in listed
+    assert "### smol-spin in spawn" not in ok(host_run(tmp_path, ("wake",), trials=(*SMALL, "smol-spin")))
+    assert len(summary_rows(o)) == 2 * (6 + 1)
+
+
+@pytest.mark.parametrize("says", ["ranked BETTER", "ranked WORSE", "tie", "no rank", None])
+def test_naming_the_runs_that_are_missing_changes_no_outcome(a25, says):
+    ext = scored({(ORD, "rt2-base", "tokio-ct", "wake"): says, (QUIET, "rt2-park", "smol-pin", "echo64"): says})
+    outcome = lambda short: [l.split("|")[1:4] for l in v.a25_summary(ext, lines(), WLS, 3, short) if l.startswith("| ")]
+    every = {(t, w): ["1 of 15 (host-0, quiet pass)"] for t in ALL for w in WLS}
+    assert outcome(every) == outcome({}) and len(outcome({})) == 2 * (4 * 6 + 1)
+
+
+def test_without_a_list_of_planned_runs_the_registered_number_counts(tmp_path, a25):
+    f = write(str(tmp_path), "index.csv", [])
+    assert v.a25_short({f: "host-0"}, {"host-0": {(ORD, "tokio-ct", "wake"): [1.0] * 14, (ORD, "tokio-base", "wake"): [1.0] * 15}}) == {("tokio-ct", "wake"): ["14 of 15 (host-0, ordinary pass)"]}
+
+
+# ---- one binary ----
+@pytest.mark.parametrize("aa", (False, True))
+@pytest.mark.parametrize("other", (lambda h, lb, t: h == 1 and t.startswith("rt2-"), lambda h, lb, t: h == 1 and lb == QUIET))
+def test_two_binaries_on_a_host_get_no_decision(tmp_path, other, aa):
+    """The commit is the same in every row, so only the sha256 of the binary tells them apart."""
+    r = host_run(tmp_path, aa=aa, sha=lambda *k: ("b" if other(*k) else "a") * 64, extra=("--a25", "--out", str(tmp_path / "report")))
+    assert r.returncode == 2 and r.stdout == "" and re.search("host-1.* 2 binaries.*No decision", r.stderr), (r.returncode, r.stderr)
+    assert not (tmp_path / "report").exists()
+
+
+def test_a_binary_of_its_own_on_each_host_and_records_without_the_column_are_taken(tmp_path):
+    ok(host_run(tmp_path, sha=lambda h, lb, t: str(h) * 64)); ok(host_run(tmp_path))
+    r = host_run(tmp_path, sha=lambda h, lb, t: "" if t == "tokio-ct" else "a" * 64); assert r.returncode == 2 and "2 binaries" in r.stderr   # one row that does not say
 
 
 # ---- the registered names ----
