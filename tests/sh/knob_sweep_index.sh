@@ -18,10 +18,10 @@ awk -F, "NR>1{print \$(NF-6)}" "$idx" | sort -u | grep -qx "$want" || { echo "ba
 # A3: binary hash per run (sha256 of the exact binary executed) and per-workload measure time.
 bh="$(sha256sum "$t/fake" | cut -d' ' -f1)"
 awk -F, 'NR>1{print $(NF-3)}' "$idx" | sort -u | grep -qx "$bh" || { echo "bad bin_sha256 column"; exit 1; }
-rm -rf "$t/r"; printf '#!/bin/sh\necho "$4" > "$5.m"; echo "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' > "$t/fake"; chmod +x "$t/fake"
+rm -rf "$t/r"; printf '#!/bin/sh\necho "$2 $4 $ARL_KNOBS" >> "%s/m"; echo "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' "$t" > "$t/fake"; chmod +x "$t/fake"
 TRIALS="$t/trials" WORKLOADS="spawn timer1ms" REPS=1 SEED=3 RESULTS="$t/r" VERSION=v1 LABEL=local WARMUP_S=0 MEASURE_S=3 MEASURE_S_timer1ms=110 scripts/knob_sweep.sh >/dev/null
-[ "$(cat "$t"/r/v1/local/base/timer1ms/rep1.json.m)" = 110 ] || { echo "timer1ms measure_s override not passed"; exit 1; }
-[ "$(cat "$t"/r/v1/local/base/spawn/rep1.json.m)" = 3 ] || { echo "spawn should use MEASURE_S"; exit 1; }
+[ "$(grep -c '^timer1ms 110 ' "$t/m")" = 2 ] || { echo "timer1ms measure_s override not passed"; exit 1; }
+[ "$(grep -c '^spawn 3 ' "$t/m")" = 2 ] && [ "$(wc -l < "$t/m")" -eq 4 ] || { echo "spawn should use MEASURE_S"; exit 1; }
 grep -q ',local,base,tokio-knob,timer1ms,.*,110,[0-9a-f]\{64\},0,1,3$' "$t/r/v1/index.csv" || { echo "measure_s column missing"; exit 1; }
 # Coordinator scope: randomised complete blocks. Block r = every trial x workload once
 # (rep r), shuffled with the recorded seed; tail_ok = count >= 100,000.

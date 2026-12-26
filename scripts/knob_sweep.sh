@@ -8,6 +8,9 @@
 # A27: REPS_<workload> overrides REPS in the same way. A workload with more repeats than the others has the last blocks to itself.
 # A24: with BINARIES set (the list that scripts/before_after_build.sh writes) each row's commit is the one its binary was built from, and a
 # binary that is not on the list ends the sweep with exit 5 before the run.
+# A27: every run of a sweep gets the same arguments apart from the binary and the test. All write to one file, $RESULTS/$VERSION/run.out, which goes to its
+# place after a good run. Until then the program got rep<k>.json itself, whose length depends on the trial's name and on k, and that length alone moved
+# the times of wake (docs/round3-registration.md, A27). A failed run leaves no record, with one exception: see keep_reason.
 set -euo pipefail
 : "${TRIALS:?} ${LABEL:?}"
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
@@ -54,6 +57,11 @@ printf '%s\n' "${order[@]}" > "$RESULTS/$VERSION/order-$LABEL-seed$SEED.txt"
 # STOP_WITHOUT (optional, names of trials): a whole round without a good run of one of them ends the sweep with exit 6, so that a host that broke is not paid for any longer.
 whole_round() { local t; for t in ${STOP_WITHOUT:-}; do
   grep -q "^$VERSION,$LABEL,$t,[^,]*,[^,]*,$1," "$idx" || { echo "STOPPED after round $1: no good run of $t in it" | tee -a "$STATUS_FILE" >&2; exit 6; }; done; }
+run="$RESULTS/$VERSION/run.out"   # not .json: scripts/remote_wake_table.py takes every .json file for a record
+trap 'rm -f "$run" || true' EXIT
+clear_run() { rm -f "$run" "$1" || { echo "STOPPED: cannot remove $run or $1, which the next run would leave in its place" | tee -a "$STATUS_FILE" >&2; exit 7; }; }
+# The one record that a failed run leaves: remote_wake ends with 1 and writes the reason in `failed`, and docs/remote-wake.md has it kept and printed.
+keep_reason() { [ "$rc" = 1 ] && python3 -c "import json,sys;d=json.load(open(sys.argv[1]));w=isinstance(d,dict) and d.get('failed');sys.exit(not (w and isinstance(w,str)))" "$run" 2>/dev/null && mv "$run" "$1" || true; }
 last=1
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
@@ -64,17 +72,19 @@ for c in "${order[@]}"; do
     made="$(scripts/built_from.sh "$bin")" || { echo "FAILED $name/$wl/rep$r (another binary)" >> "$STATUS_FILE"; exit 5; }
     read -r commit bsha <<< "$made"
   else bsha="$(sha256sum "$bin" | cut -d' ' -f1)"; fi
+  clear_run "$f"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
   lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    timeout --foreground -k 5 "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$f" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
+    timeout --foreground -k 5 "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$run" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
   if [ "$rc" != 0 ]; then
     why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
-    echo "trial $name/$wl/rep$r failed$why" >&2; echo "FAILED $name/$wl/rep$r$why" >> "$STATUS_FILE"; hook "$d" "$r"; continue
+    echo "trial $name/$wl/rep$r failed$why" >&2; echo "FAILED $name/$wl/rep$r$why" >> "$STATUS_FILE"; keep_reason "$f"; hook "$d" "$r"; continue
   fi
-  if ! read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$f"); then
+  if ! read -r p50 p99 p999 n < <(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d['p50'],d['p99'],d['p999'],d['count'])" "$run"); then
     echo "FAILED $name/$wl/rep$r (unreadable json)" >> "$STATUS_FILE"; hook "$d" "$r"; continue
   fi
+  mv "$run" "$f"
   s="${envs//\"/\"\"}"
   echo "$VERSION,$LABEL,$name,$rt,$wl,$r,\"$s\",$p50,$p99,$p999,$n,\"$host\",$commit,$f,$ms,$bsha,$(( n >= 100000 ? 1 : 0 )),$r,$SEED" >> "$idx"
   hook "$d" "$r"

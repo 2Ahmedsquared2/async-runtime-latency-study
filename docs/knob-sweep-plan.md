@@ -48,7 +48,7 @@ A plain loop on one pinned core, non-blocking sockets, spinning on recv/epoll wi
 Runtime order: `ours` is NOT swept in phases 1-2: our runtime is designed only in phase 4, from these findings. glommio/monoio need knob-runner adapters (`glommio-knob`, `monoio-knob`, same `ARL_KNOBS` keys, TDD) in a stacked PR before their AWS rows run; they have no LOCAL pilot rows yet.
 
 ## Phase 3 - every trial's raw data is saved
-- `results/<version>/<label>/<trial>/<workload>/rep<k>.json` raw output (HdrHistogram base64 inside) plus `.err`.
+- `results/<version>/<label>/<trial>/<workload>/rep<k>.json` raw output (HdrHistogram base64 inside) plus `.err`. Every run writes to `results/<version>/run.out`, so that all get the same arguments; the file goes to its place after a good run. A failed run leaves only its `.err`, and the record of `remote_wake` that says why it failed (`docs/remote-wake.md`).
 - `results/<version>/index.csv`: version, label (`local` or `aws`), trial, runtime, workload, rep, settings, p50/p99/p99.9 ns, count, host, commit, file.
 - `results/<version>/order-<label>-seed<seed>.txt` run order. Raw data is never edited; a rerun is a new version.
 

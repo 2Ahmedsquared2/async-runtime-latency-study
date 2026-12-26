@@ -61,12 +61,12 @@ case $me in
 esac
 S
 TAR=$(command -v tar); export TAR
-# The measured binary logs, for every run: the output path (it holds the label), the settings it was given, whether tune.txt was there
+# The measured binary logs, for every run: the folder of the round with the label, the settings it was given, whether tune.txt was there
 # and whether the idle state of CPU 0 was off. HANG is a runtime that does not come back (a real sleep: the sleep stub is not used).
 cat > "$q/fakebin" <<'B'
 #!/bin/bash
 idle=$(cat "$SYSFS/devices/system/cpu/cpu0/cpuidle/state1/disable")
-echo "$5 grace=${TRIAL_GRACE_S:-unset} tune_only=${TUNE_ONLY:-unset} pin=${PIN_CPUS:-unset} tune_file=$([ -e results/screening-next/tune.txt ] && echo yes || echo no) idle_off=$idle" >> "$Q/host/runs"
+echo "results/screening-next/$LABEL/ grace=${TRIAL_GRACE_S:-unset} tune_only=${TUNE_ONLY:-unset} pin=${PIN_CPUS:-unset} tune_file=$([ -e results/screening-next/tune.txt ] && echo yes || echo no) idle_off=$idle" >> "$Q/host/runs"
 [ "$1" != "${HANG:-}" ] || exec /bin/sleep 30
 echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
 B
