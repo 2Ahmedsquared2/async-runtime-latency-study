@@ -234,7 +234,7 @@ def test_the_limits_of_a_latency_are_5_percent_in_the_p50_and_10_in_the_p99(scor
 
 
 @pytest.mark.parametrize("figure, before, after, published", [
-    ("p50", 1000, 1049, True), ("p50", 1000, 1050, True), ("p50", 40, 42, True), ("p50", 1000, 1051, False),
+    ("p50", 1000, 1049, True), ("p50", 1000, 1050, True), ("p50", 40, 42, True), ("p50", 20, 21, True), ("p99", 20, 22, True), ("p50", 1000, 1051, False),
     ("p99", 1000, 1099, True), ("p99", 1000, 1100, True), ("p99", 50, 55, True), ("p99", 1000, 1101, False)])
 def test_exactly_the_limit_is_not_above_it(score, figure, before, after, published):
     """55 / 50 - 1 is 0.10000000000000009 as a float, and times of a few dozen nanoseconds land on the limit often."""
