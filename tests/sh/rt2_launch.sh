@@ -3,7 +3,7 @@
 # Runs on a Mac or Linux. plan needs no credentials and no network. Every check runs even after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-unset REPS_wake RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
+unset REPS_wake WAKE_ANSWER RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
   MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE RUST_VERSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null AWS_ENV_FILE=/dev/null
 export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
@@ -49,48 +49,62 @@ run plan ROUND=rt2 RT2_STAGE=t2o RUNS=10; t "plan t2o: other runs are named a de
 run plan ROUND=rt2 RT2_STAGE=t2o INSTANCE_TYPE=c7i.4xlarge; t "plan rt2: another machine type is refused" refused
 
 # ---- the stage main, two commits of rt2 on one host, with the numbers of A27: those of A24 with 24 runs of wake ----
-# 7 trials x 2 passes x (12 x (4 x 11 s + 31 s) + 24 x 11 s) = 16296 s;  4 x 20 x 86 s = 6880 s
-SIX="spawn wake timer1ms echo64 t2o-steady t2o-burst"
-run plan ROUND=rt2 RT2_STAGE=main
-t "plan main: 3 hosts, 12 runs and 24 of wake, both passes, the six workloads, \$7.50, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
-  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.7.50 total .* runs/cell=12\$" "$Q/out" &&
-  grep -q "trials_file=configs/rt2/main.trials trials=7 workloads=\"$SIX\" reps=12 REPS_wake=24 phases=2 est_s_per_host=16296 est_cost_usd=4.85 .* max_run_min=378\$" "$Q/out"'
-t "plan main: with 2.1 s more for each of the 1,176 runs, an hour is left for two builds and the reboot" eval '[ $(( 16296 + 1176 * 21 / 10 + 60 * 60 )) -lt $(( 378 * 60 )) ]'
+# wake is a launch of its own: 7 trials x 2 passes x 24 x 11 s = 3696 s; the others 7 x 2 x 12 x (4 x 11 s + 31 s) = 12600 s;  4 x 20 x 86 s = 6880 s
+FIVE="spawn timer1ms echo64 t2o-steady t2o-burst"
+prest() { run plan ROUND=rt2 RT2_STAGE=main WORKLOADS="$FIVE" "$@"; }
+pwake() { run plan ROUND=rt2 RT2_STAGE=main WORKLOADS=wake "$@"; }
+prest
+t "plan main, the other tests: 3 hosts, 12 runs, both passes, the five workloads, \$5.46, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.5.46 total .* runs/cell=12\$" "$Q/out" &&
+  grep -q "trials_file=configs/rt2/main.trials trials=7 workloads=\"$FIVE\" reps=12 phases=2 est_s_per_host=12600 est_cost_usd=3.75 .* max_run_min=275\$" "$Q/out"'
+t "plan main, the other tests: the estimate is at most 90% of the limit" cheap
+t "plan main, the other tests: 245 minutes a host, and 30 to spare" eval 'grep -qx "HOST TIME expected_min=245 with the builds, max_run_min=275" "$Q/out"'
+pwake
+t "plan main, wake: 3 hosts, 24 runs of wake, both passes, \$2.17, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -Eq "^PLAN run_id=art2-rrt2-[0-9]+-[0-9]+ type=c7i.2xlarge hosts=3 rate=.0.357/.* cap=.2.17 total .* runs/cell=12\$" "$Q/out" &&
+  grep -q "trials_file=configs/rt2/main.trials trials=7 workloads=\"wake\" reps=12 REPS_wake=24 phases=2 est_s_per_host=3696 est_cost_usd=1.10 .* max_run_min=109\$" "$Q/out"'
+for wl in '' "spawn wake timer1ms echo64 t2o-steady t2o-burst" "wake spawn" "spawn timer1ms echo64 t2o-steady" "wake $FIVE"; do
+  run plan ROUND=rt2 RT2_STAGE=main WORKLOADS="$wl"; t "plan main: WORKLOADS='$wl' is neither of the two launches" eval 'refused && grep -q "RT2_STAGE=main has two launches" "$Q/err"'; done
+prest REPS_wake=24; t "plan main, the other tests: repeats of wake reach no host" eval '[ $rc = 0 ] && ! grep -q REPS_wake "$Q/out"'
 AFTER=$(sed -n 's/^after=//p' scripts/before_after_build.sh)
 t "plan main: says NOT READY exactly while the commit of the new version is the placeholder" eval '[ "$(grep -c "^NOT READY: after is a placeholder" "$Q/out" || true)" = "$([[ $AFTER =~ [1-9a-f] ]] && echo 0 || echo 1)" ]'
-for n in 12 48; do run plan ROUND=rt2 RT2_STAGE=main REPS_wake=$n
+for n in 12 23; do pwake REPS_wake=$n
   t "plan main: $n runs of wake are named a deviation" grep -qxF "DEVIATION from the registration, round rt2: REPS_wake=$n (registered: 24)" "$Q/err"; done
-run plan ROUND=rt2 RT2_STAGE=main REPS_wake='24;x'; t "plan main: runs of wake that are no number are refused" eval 'refused && grep -q "bad REPS_wake" "$Q/err"'
+pwake REPS_wake='24;x'; t "plan main: runs of wake that are no number are refused" eval 'refused && grep -q "bad REPS_wake" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=latency REPS_wake=24; t "plan latency: runs of wake that are set do not count in another stage" eval 'grep -q " reps=15 phases=2 est_s_per_host=42240 " "$Q/out"'
-run plan ROUND=rt2 RT2_STAGE=main
+pwake
 t "plan main: the estimate is at most 90% of the limit" cheap
 t "plan main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r
-t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$4, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
-  grep -q "type=c7i.4xlarge hosts=2 .* cap=.4 total .* runs/cell=20\$" "$Q/out" &&
-  grep -q "trials_file=configs/throughput/main.trials trials=4 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=6880 est_cost_usd=2.73 .* max_run_min=151\$" "$Q/out"'
+t "plan throughput main: 2 hosts, 20 runs of 4 trials, \$3.97, no deviation or warning, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err" &&
+  grep -q "type=c7i.4xlarge hosts=2 .* cap=.3.97 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/main.trials trials=4 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=6880 est_cost_usd=2.73 .* max_run_min=150\$" "$Q/out"'
 t "plan throughput main: the estimate is at most 90% of the limit" cheap
 # The whole time of a host: the measuring, 2.1 s more for each run of the first stage (the 86 s of a run of the second hold that), and 5 minutes for the builds.
-# (16296 + 1176 x 2.1 + 300) / 60 = 317.8 and (6880 + 300) / 60 = 119.7, rounded up. 30 minutes have to be left.
+# (3696 + 336 x 2.1 + 300) / 60 = 78.4, (12600 + 840 x 2.1 + 300) / 60 = 244.4 and (6880 + 300) / 60 = 119.7, rounded up. 30 minutes have to be left.
 whole() { grep -qx "HOST TIME expected_min=$1 with the builds, max_run_min=$2" "$Q/out"; }
 late() { refused && grep -q "a host needs about $1 min with its builds, and fewer than 30 are left before the deadline of $2 min" "$Q/err"; }
-t "plan throughput main: says the whole time of a host" whole 120 151
-run plan ROUND=rt2 RT2_STAGE=main; t "plan main: says the whole time of a host" whole 318 378
-run plan ROUND=rt2 RT2_STAGE=main MAX_RUN_MIN=348; t "plan main: 30 minutes to spare are enough" whole 318 348
-run plan ROUND=rt2 RT2_STAGE=main MAX_RUN_MIN=347; t "plan main: 29 minutes to spare are refused" late 318 347
-run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r MAX_RUN_MIN=150; t "plan throughput main: 30 minutes to spare are enough" whole 120 150
+t "plan throughput main: says the whole time of a host, with 30 minutes to spare" whole 120 150
+pwake; t "plan main, wake: says the whole time of a host, with 30 minutes to spare" whole 79 109
+pwake MAX_RUN_MIN=108; t "plan main, wake: 29 minutes to spare are refused" late 79 108
+prest MAX_RUN_MIN=274; t "plan main, the other tests: 29 minutes to spare are refused" late 245 274
+# a cent less leaves less than half an hour, so $2.17, $5.46 and $3.97 are the smallest limits in whole cents
+pwake BUDGET_USD=2.16; t "plan main, wake: \$2.16 is refused" late 79 108
+prest BUDGET_USD=5.45; t "plan main, the other tests: \$5.45 is refused" late 245 274
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.96; t "plan throughput main: \$3.96 is refused" late 120 149
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r MAX_RUN_MIN=149; t "plan throughput main: 29 minutes to spare are refused" late 120 149
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.75; t "plan throughput main: the limit of A24 is refused, it leaves 21 minutes" late 120 141
-run plan ROUND=rt2 RT2_STAGE=main REPS_wake=48; t "plan main: runs that are added count in the whole time" late 392 378
+pwake REPS_wake=48; t "plan main, wake: runs that are added count in the whole time" late 152 109   # (7392 + 672 x 2.1 + 300) / 60 = 151.7
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r
 t "plan throughput main: names both commits" eval 'grep -Eq "^PAIR before=[0-9a-f]{40} after=[0-9a-f]{40}\$" "$Q/out"'
 run plan ROUND=rt2 RT2_STAGE=t2o; t "plan t2o: no pair of commits in another stage" eval '[ $rc = 0 ] && ! grep -q "^PAIR" "$Q/out"'
-run plan ROUND=rt2 RT2_STAGE=main RUST_VERSION=1.80.0; t "plan main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
+pwake RUST_VERSION=1.80.0; t "plan main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r RUST_VERSION=1.80.0; t "plan throughput main: another compiler is named a deviation" grep -qxF "DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)" "$Q/err"
-run plan ROUND=rt2 RT2_STAGE=main HOSTS=4; t "plan main: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
-run plan ROUND=rt2 RT2_STAGE=main BUDGET_USD=7.51; t "plan main: more than 7.50 dollars are refused" eval 'refused && grep -q "above the registered 7.50" "$Q/err"'
+pwake HOSTS=4; t "plan main: a fourth host is refused" eval 'refused && grep -q "HOSTS=4 is not the registered 3" "$Q/err"'
+pwake BUDGET_USD=2.18; t "plan main, wake: more than 2.17 dollars are refused" eval 'refused && grep -q "above the registered 2.17\$" "$Q/err"'
+prest BUDGET_USD=5.47; t "plan main, the other tests: more than 5.46 dollars are refused" eval 'refused && grep -q "above the registered 5.46\$" "$Q/err"'
 run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r HOSTS=3; t "plan throughput main: a third host is refused" eval 'refused && grep -q "HOSTS=3 is not the registered 2" "$Q/err"'
-run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=4.01; t "plan throughput main: more than 4 are refused" eval 'refused && grep -q "above the registered 4\$" "$Q/err"'
+run plan ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r BUDGET_USD=3.98; t "plan throughput main: more than 3.97 are refused" eval 'refused && grep -q "above the registered 3.97\$" "$Q/err"'
 for wl in echo4kr "echo64r echo4kr" ''; do run plan ROUND=tput TPUT_STAGE=main WORKLOADS="$wl"; t "plan throughput main: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r" "$Q/err"'; done
 # which binaries a trials file may name: the pair in the stage main and nothing else there, and nowhere else
 unb() { ROUND=$1 RT2_STAGE=$2 TPUT_STAGE=$2 bash -c "set -euo pipefail; $(sed -n '/^pair_stage()/p; /^unbuilt()/,/END{exit bad/p' scripts/round2_launch.sh); unbuilt \"\$0\"" "$Q/bins" 2>/dev/null; }
@@ -166,7 +180,8 @@ t "throughput main: four trials" eval 'printf "%s\n" "before-spin|$P|$D" "after-
 sed 's/release-after/release-before/' configs/rt2/main.trials > "$Q/main.trials"; cp configs/rt2/main-aa.trials "$Q/"
 t "check: the old binary under the name of the new one is refused" eval '! python3 scripts/rt2_trials.py check main "$Q/main.trials" 2>/dev/null'
 t "main: the build script has the two commits that A27 registers, and no others" eval '[ "$(sed -n "/^## Amendment A27:/,/^## How/p" docs/round3-registration.md | sed -nE "s/^[|] .(before|after). [|] .([0-9a-f]+). [|].*/\1=\2/p" | sort)" = "$(grep -E "^(before|after)=" scripts/before_after_build.sh | sort)" ]'
-t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .7.50 and .4, .*estimates of the measuring time are .4.85 and .2.73, .7.58 together"'
+t "main: the registration has the estimates and the limits that the launcher prints" eval 'tr "\n" " " < docs/round3-registration.md | grep -q "The limits are .2.17, .5.46 and .3.97, ..\$11.60 together.*estimates of the measuring time are .1.10, .3.75 and .2.73, .7.58 together"'
+t "main: the three limits are no more than the \$11.60 of the page" eval 'awk "BEGIN { exit !(2.17 + 5.46 + 3.97 <= 11.60 + 1e-9) }"'
 
 # ---- the host, and the state of a run ----
 for s in latency t2o main; do
@@ -244,30 +259,55 @@ build() { sed -i.bak "s/^before=.*/before=$1/; s/^after=.*/after=$2/" "$R/script
 page() { sed "/^## Amendment A27:/,/^## How/{s/^| .before. | .[0-9a-f]*. |/| \`before\` | \`$1\` |/;s/^| .after. | .[0-9a-f]*. |/| \`after\` | \`$2\` |/;}" docs/round3-registration.md > "$R/docs/round3-registration.md"; }
 pair() { build "$1" "$2"; page "$1" "$2"; }   # the build script and the table of A27 name the same two
 wakes() { bash -c "$(sed -n 2p "$Q/ud-$1"); env" | sed -n 's/^REPS_wake=//p'; }   # as the sweep gets it, in both boots: the host starts its second one from a copy of the same file
-main1() { launch ROUND=rt2 RT2_STAGE=main "$@"; }
-main2() { launch ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r "$@"; }
+main1() { launch ROUND=rt2 RT2_STAGE=main WORKLOADS=wake "$@"; }
+# the answer about the launch of wake, as scripts/rt2_before_after.py --first writes it; $1 the word, $2 the run, $3 the commit
+says() { printf 'answer=%s\nrun_id=%s\ncommit=%s\n' "$1" "${2:-art2-rrt2-7-7}" "${3:-$(g rev-parse HEAD)}" > "$Q/answer"; }
+mkdir -p "$Q/st"; echo A27_LAUNCH=wake > "$Q/st/art2-rrt2-7-7.state"; echo RT2_STAGE=main > "$Q/st/art2-rrt2-8-8.state"
+rest_now() { launch ROUND=rt2 RT2_STAGE=main WORKLOADS="$FIVE" WAKE_ANSWER="$Q/answer" "$@"; }   # with the answer that is there
+tput_now() { launch ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r WAKE_ANSWER="$Q/answer" "$@"; }
+main2() { says "go on"; tput_now "$@"; }
 both_no() { main1; no_host "$1" || return 1; main2; no_host "$1"; }
 OLD=$(g rev-parse HEAD); echo 1 > "$R/one"; save one; NEW=$(g rev-parse HEAD)
 pair "$OLD" 0000000000000000000000000000000000000000; save "the placeholder"
 t "launch main: the placeholder for the new version starts no host" both_no "after is a placeholder"
 pair "$OLD" "$NEW"; save "the pair"
 main1
-t "launch main: three hosts, each with the stage, its own seed and the deadline of \$7.50" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
-  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/main/$SIX/12/2/378/$i/$((i+1))/10/30" ] || exit 1; done)'
+t "launch main, wake: three hosts with no answer yet, each with the stage, its own seed and the deadline of \$2.17" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/main/wake/12/2/109/$i/$((i+1))/10/30" ] || exit 1; done)'
+W1=$(sed -n 's/^launched .* run_id=\([^;]*\);.*/\1/p' "$Q/out")
 t "launch main: every host gets the 24 runs of wake" eval '(for i in 0 1 2; do [ "$(wakes $i)" = 24 ] || exit 1; done)'
 t "launch main: the user data is under the 16384 bytes of EC2" eval '[ "$(wc -c < "$Q/ud-0")" -le 15872 ]'
 t "launch main: the state file has the stage, for collect" eval 'grep -qx RT2_STAGE=main "$Q"/st/art2-rrt2-*.state'
 main2
-t "launch throughput main: two hosts, each with the stage, its own seed and the deadline of \$4" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
-  (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/151/$i/$((i+1))//" ] || exit 1; done)'
+t "launch throughput main: two hosts, each with the stage, its own seed and the deadline of \$3.97" eval '[ $rc = 0 ] && [ "$(hosts)" = 2 ] &&
+  (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/150/$i/$((i+1))//" ] || exit 1; done)'
+# the second and the third launch start only on a "go on" about a launch of wake that was started here
+rest_no() { rest_now; no_host "$1" || return 1; tput_now; no_host "$1"; }
+says "go on" "$W1"; rest_now
+t "launch main, the other tests: go on about the launch above starts three hosts, with the five tests and the deadline of \$5.46" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ] &&
+  (for i in 0 1 2; do [ "$(gets $i)" = "rt2/main/$FIVE/12/2/275/$i/$((i+1))/10/30" ] && [ -z "$(wakes $i)" ] || exit 1; done)'
+W2=$(sed -n 's/^launched .* run_id=\([^;]*\);.*/\1/p' "$Q/out")
+says "go on" "$W2"; t "launch main: an answer about the launch of the other tests starts no host" rest_no "is not a launch of wake that was started from here"
+says "go on" art2-rrt2-8-8; t "launch main: an answer about a launch that was not of wake starts no host" rest_no "is not a launch of wake that was started from here"
+says "go on" art2-rrt2-9-9; t "launch main: an answer about a run that this machine does not know starts no host" rest_no "is not a launch of wake that was started from here"
+for w in stop rehearsal; do says $w; t "launch main: the answer $w starts no host" rest_no "the answer is $w, not go on"; done
+rm "$Q/answer"; t "launch main: no answer file starts no host" rest_no "this launch needs the file"
+launch ROUND=rt2 RT2_STAGE=main WORKLOADS="$FIVE"; t "launch main: no WAKE_ANSWER starts no host" no_host "this launch needs the file"
+for a in '' 'go on' "answer=go on"; do echo "$a" > "$Q/answer"; t "launch main: a file that is no answer starts no host: '$a'" rest_no "is not an answer of the scorer"; done
+says "go on"; echo "answer=stop" >> "$Q/answer"; t "launch main: an answer with a line too many starts no host" rest_no "is not an answer of the scorer"
+says "go on" "" "$(printf '%040d' 0)"; t "launch main: an answer about a commit that is not known starts no host" rest_no "differs from that in more than docs"
+WAS=$(g rev-parse HEAD); echo "a dated line" >> "$R/docs/round3-registration.md"; save "a line on the page"
+says "go on" "" "$WAS"; rest_now; t "launch main: a line on the page after the first launch stops nothing" eval '[ $rc = 0 ] && [ "$(hosts)" = 3 ]'
+echo "# another sweep" >> "$R/scripts/knob_sweep.sh"; save "another sweep"; t "launch main: an answer about another sweep starts no host" rest_no "differs from that in more than docs"
+cp scripts/knob_sweep.sh "$R/scripts/"; pair "$OLD" "$NEW"; save "as before"
 main1 RUNS=10; t "launch main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 12)"
 main1 REPS_wake=12; t "launch main: 12 runs of wake start no host" no_host "does not name this: DEVIATION from the registration, round rt2: REPS_wake=12 (registered: 24)"
 main2 SEED=7; t "launch throughput main: another seed starts no host, its scorer takes only 1 and 2" no_host "does not name this: DEVIATION from the registration, round tput: SEED=7 (registered: 1)"
 main2 RUNS=10; t "launch throughput main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
-main1 MAX_RUN_MIN=347; t "launch main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 347 min"
+main1 MAX_RUN_MIN=108; t "launch main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 108 min"
 main2 MAX_RUN_MIN=149; t "launch throughput main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 149 min"
-main1 MAX_RUN_MIN=379; t "launch main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 379"
-main2 MAX_RUN_MIN=152; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 152"
+main1 MAX_RUN_MIN=110; t "launch main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 110"
+main2 MAX_RUN_MIN=151; t "launch throughput main: a deadline above the budget's starts no host" no_host "bad MAX_RUN_MIN: 151"
 sed -i.bak 's/^## Amendment A27:/## A27:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; save "no A27"
 t "launch main: refused while the page has no A27, though it has A24" both_no "Amendment A27"
 pair "$OLD" "$NEW"; save "A27"

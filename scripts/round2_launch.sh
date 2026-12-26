@@ -40,7 +40,9 @@
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
 #      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
-#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED, and REPS_wake (ROUND=rt2 RT2_STAGE=main only)
+#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED, and REPS_wake (ROUND=rt2 RT2_STAGE=main WORKLOADS=wake only)
+#      RT2_STAGE=main and TPUT_STAGE=main are the round of A27, three launches: WORKLOADS=wake ($2.17), then the other five latency tests ($5.46) and the
+#      throughput ($3.97), $11.60 together. The last two need WAKE_ANSWER, the file with "go on" that scripts/rt2_before_after.py --first wrote about the first
 # A bucket in another region than AWS_REGION: the host and collect then rely on the aws CLI following S3's redirect to the
 # bucket's region. Its fallback is HeadBucket, which the write-only role of the host may not call, so uploads can fail; the
 # STARTED upload shows that before anything is built. Transfer between regions costs money. Not tested on AWS.
@@ -63,9 +65,11 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered MEASURE_S_timer100us 150; registered SEED 1; registered INSTANCE_TYPE c7i.2xlarge
   registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
+REST="spawn timer1ms echo64 t2o-steady t2o-burst"   # A27: the tests of the second latency launch, as in scripts/rt2_before_after.py
 case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
   case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;;
-    main) n=12 b=7.50 w="spawn wake timer1ms echo64 t2o-steady t2o-burst"; registered REPS_wake 24 ;;   # A27: A24's numbers and 24 repeats of wake
+    main) n=12; case ${WORKLOADS:-} in wake) b=2.17; registered REPS_wake 24 ;; "$REST") b=5.46 ;;   # A27: A24's numbers, 24 repeats of wake, and wake in a launch before the others
+        *) echo "REFUSED: RT2_STAGE=main has two launches: WORKLOADS=wake, and after its answer WORKLOADS=\"$REST\"; not '${WORKLOADS:-}'" >&2; exit 1 ;; esac; w=$WORKLOADS ;;
     *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o or main" >&2; exit 1 ;; esac
   [ "$RT2_STAGE" != main ] || registered RUST_VERSION 1.88.0
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
@@ -79,7 +83,7 @@ esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
   n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; options) n=20 b=14 ;; cal) n=1 h=1 b=0.55 ;; esac
-  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=4; registered RUST_VERSION 1.88.0; registered SEED 1; }   # A27; A24 had 3.75. Its scorer takes seeds 1 and 2 only
+  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=3.97; registered RUST_VERSION 1.88.0; registered SEED 1; }   # A27; A24 had 3.75. Its scorer takes seeds 1 and 2 only
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
@@ -89,7 +93,7 @@ case "$VERB:${ROUND:-2}" in plan:timers|launch:timers|plan:wake|launch:wake)
 esac
 # next: the passes of configs/screening-next/passes, two hosts and the 30 s timer unless said otherwise
 if [ "${ROUND:-}" = next ]; then HOSTS=${HOSTS:-2}; MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-30}; fi
-[ "${ROUND:-}:${RT2_STAGE:-}" = rt2:main ] || REPS_wake=   # no other stage has repeats of its own for one test
+[ "${ROUND:-}:${RT2_STAGE:-}:${WORKLOADS:-}" = rt2:main:wake ] || REPS_wake=   # no other launch has repeats of its own for one test
 RUNS=${RUNS:-10}; HOSTS=${HOSTS:-1}; STATE_DIR=${STATE_DIR:-.round2}; RETRY_S=${RETRY_S:-10}
 # These values reach a root shell on the host through user-data: accept only the characters each one needs.
 check() { local LC_ALL=C; [[ "${!1}" =~ ^$2$ ]] || { case $1 in RESULTS_BUCKET|AWS_REGION) echo "bad $1" >&2 ;; *) echo "bad $1: '${!1}'" >&2 ;; esac; exit 64; }; }   # those two can come from the private file
@@ -305,7 +309,7 @@ tput_ready() { local h=2 b=1.50; [ "${TPUT_STAGE:-}" != t1 ] || { b=10; [ "$RUNS
   case ${TPUT_STAGE:-}:${WORKLOADS:-} in
     nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr) b=10 ;;
     rt2:echo64r|rt2:echo4kr) b=12.50 ;;
-    main:echo64r) b=4 ;;
+    main:echo64r) b=3.97 ;;
     main:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of the stage main" >&2; exit 1 ;;
     floor:echo64r) b=8 ;;
     floor:*) echo "REFUSED: ROUND=tput: WORKLOADS=${WORKLOADS:-} is not echo64r, the one workload of floor" >&2; exit 1 ;;
@@ -361,9 +365,20 @@ pair_registered() { local f named page=docs/round3-registration.md
   done
   grep -q "^## Amendment A27:" $page || { echo "REFUSED: $page has no Amendment A27, which the stage main needs" >&2; exit 1; }
   named=$(awk -F'|' '/^## /{on=/^## Amendment A27:/} on && ($2==" `before` " || $2==" `after` ") {gsub(/[ `]/, "", $3); print $3}' $page)
-  [ "$named" = "$BEFORE"$'\n'"$AFTER" ] || { echo "REFUSED: $BEFORE (before) and $AFTER (after) are not the two that Amendment A27 of $page names" >&2; exit 1; }; }
+  [ "$named" = "$BEFORE"$'\n'"$AFTER" ] || { echo "REFUSED: $BEFORE (before) and $AFTER (after) are not the two that Amendment A27 of $page names" >&2; exit 1; }
+  [ "$ROUND:${WORKLOADS:-}" = rt2:wake ] || wake_answered; }
+# A27, before the first aws call of its second and third launch: the scorer has judged the launch of wake and wrote "go on" (rt2_before_after.py --first). The
+# file has to be about a launch of wake that was started from this STATE_DIR, on a commit from which GIT_SHA differs in docs/ only (a dated line on the page).
+wake_answered() { local LC_ALL=C no="REFUSED: WAKE_ANSWER:" a id c
+  [ -n "${WAKE_ANSWER:-}" ] && [ -f "$WAKE_ANSWER" ] && [ -r "$WAKE_ANSWER" ] || { echo "$no this launch needs the file that scripts/rt2_before_after.py --amendment A27 --first wrote for the launch of wake" >&2; exit 1; }
+  a=$(cat "$WAKE_ANSWER")
+  [[ "$a" =~ ^answer=(go\ on|stop|rehearsal)$'\n'run_id=(art2-rrt2-[0-9]+-[0-9]+|unknown)$'\n'commit=([0-9a-f]{40}|unknown)$ ]] || { echo "$no the file is not an answer of the scorer" >&2; exit 1; }
+  id=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]}
+  [ "${BASH_REMATCH[1]}" = "go on" ] || { echo "$no the answer is ${BASH_REMATCH[1]}, not go on: nothing more of this round is launched" >&2; exit 1; }
+  grep -qx "A27_LAUNCH=wake" "$STATE_DIR/$id.state" 2>/dev/null || { echo "$no $id is not a launch of wake that was started from here" >&2; exit 1; }
+  git diff --quiet "$c" "$GIT_SHA" -- . ':(exclude)docs' 2>/dev/null || { echo "$no it is about commit $c, and $GIT_SHA differs from that in more than docs/, or this checkout does not know it" >&2; exit 1; }; }
 # ROUND=rt2 (A22, and A27 for the stage main). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
-rt2_ready() { local b=16.90; case $RT2_STAGE in t2o) b=8 ;; main) b=7.50 ;; esac
+rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wake) b=2.17 ;; main:*) b=5.46 ;; esac
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
@@ -510,6 +525,7 @@ case "$VERB" in
     printf "RUN_ID=%s\nSTART=%s\nHOSTS=%s\nHOURLY_USD='%s'\nBUDGET_USD='%s'\nRESULTS_BUCKET=%s\nAWS_REGION=%s\nROUND=%s\nPHASES=%s\n" \
       "$RUN_ID" "$(date +%s)" "$HOSTS" "$HOURLY_USD" "$BUDGET_USD" "$RESULTS_BUCKET" "$AWS_REGION" "$ROUND" "$PHASES" > "$STATE_DIR/$RUN_ID.state"
     [ "$ROUND" != rt2 ] || echo "RT2_STAGE=$RT2_STAGE" >> "$STATE_DIR/$RUN_ID.state"   # collect: the results folder of the stage
+    [ "$ROUND:${RT2_STAGE:-}:${WORKLOADS:-}" != rt2:main:wake ] || echo "A27_LAUNCH=wake" >> "$STATE_DIR/$RUN_ID.state"   # wake_answered
     trap - EXIT
     [ "$ROUND:${TPUT_STAGE:-}" != tput:options ] || echo "commit $GIT_SHA"
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
