@@ -17,7 +17,7 @@ frozen text, so that output is marked exploratory, also when only some host-<i> 
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
 say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
 hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen."""
-import csv, glob, itertools, json, math, os, random, re, statistics, sys
+import collections, csv, glob, itertools, json, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
 def holm(ps):
@@ -225,7 +225,7 @@ def main(a):
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
     ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent, only_in) if {"--a7", "--a22", "--a25"} & set(a) else {}
-    both = a25_summary(ext, lines, wls, n) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
+    both = a25_summary(ext, lines, wls, n, a25_short(host, by_host)) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines)
@@ -317,6 +317,7 @@ A25_EVERYWHERE = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "toki
                   "glommio-final", "glommio-awake", "monoio-final", "compio-final", "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
 A25_TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake")   # timer1ms only
 A25_TWINS = ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")   # the A/A file, which gets no summary
+A25_RUNS = 15   # of each trial in a test, a pass and a host
 A25_HEAD = "Scored by amendment A25 (docs/round3-registration.md), which keeps the test, the floors and the read-ahead rule of A22 and has its own trials and lists. "
 RULES = {"rows": NOT_GIVEN, "head": A22_HEAD, "a25": False}
 
@@ -356,15 +357,35 @@ def a25_registered(lines, act, only, files):
     same("the trials file", [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")], A25_TWINS if aa else every)
     if not aa and (off := sorted(set(only.items()) ^ {(t, "timer1ms") for t in A25_TIMER})):
         print(f"error: the '# only:' lines of the trials file are not those of A25 (point 2): {', '.join(sorted({t for t, _ in off}))}. No decision", file=sys.stderr); sys.exit(2)
-    a25_one_launch(files)
-    for f in files:
+    a25_one_launch(files); built = {}
+    for f, h in files.items():
         had = {}
         with open(f, newline="") as fh:
-            for r in csv.DictReader(fh): had.setdefault(r["label"], set()).add(r["trial"])
-        for p in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(f))), "order-*-seed*.txt")):
-            lb = re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))
-            with open(p) as fh: had.setdefault(lb[1], set()).update(l.split("|")[0] for l in fh if l.strip())
+            for r in csv.DictReader(fh): had.setdefault(r["label"], set()).add(r["trial"]); built.setdefault(h, set()).add(r.get("bin_sha256") or "")
+        for lb, planned in a25_planned(f).items(): had.setdefault(lb, set()).update(t for t, _, _ in planned)
         for lb, names in sorted(had.items()): same(f"{f}, {lb},", sorted(names), every)
+    if two := [f"{h} has records of {len(b)} binaries (bin_sha256 {', '.join(sorted(x[:12] or 'not given' for x in b))})" for h, b in built.items() if len(b) > 1]:
+        print(f"error: A25 has all trials and both passes from one binary: {'; '.join(two)} (A25, point 1). No decision", file=sys.stderr); sys.exit(2)
+
+def a25_planned(f):
+    """{label: {(trial, workload, rep)}} from the lists of planned runs that the sweep wrote beside this index.csv."""
+    out = {}
+    for p in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(f))), "order-*-seed*.txt")):
+        with open(p) as fh: runs = [l.strip().split("|") for l in fh if l.strip()]
+        out.setdefault(re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))[1], set()).update((r[0], r[-2], r[-1]) for r in runs)
+    return out
+
+def a25_short(files, by_host):
+    """{(trial, workload): ["5 of 15 (host-1, quiet pass)", ...]}: every cell with fewer good runs than planned. A pass without its list of planned runs has the registered number."""
+    out = {}
+    for f, h in sorted(files.items(), key=lambda x: x[1]):
+        lists = a25_planned(f)
+        for lb, name in PASSES:
+            if lb in lists: want = collections.Counter((t, w) for t, w, _ in lists[lb])
+            else: want = {(t, w): A25_RUNS for x, t, w in by_host.get(h, {}) if x == lb}
+            for (t, w), n in want.items():
+                if (got := len(by_host.get(h, {}).get((lb, t, w), []))) < n: out.setdefault((t, w), []).append(f"{got} of {n} ({h}, {name} pass)")
+    return out
 
 PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
@@ -385,8 +406,9 @@ def a25_pass(ext, key, nhosts):
         return ("NO RESULT" if open_ else "LEVEL"), says[len(NOT_AHEAD):]
     return "LEVEL", says
 
-def a25_summary(ext, lines, wls, nhosts):
-    """The lines of the summary over both passes. The trials it asks for are those of the trials file, so a pair that was left out is NO RESULT and does not go unseen."""
+def a25_summary(ext, lines, wls, nhosts, short={}):
+    """The lines of the summary over both passes. The trials it asks for are those of the trials file, so a pair that was left out is NO RESULT and does not go unseen.
+    short: a25_short. A row names the trials with too few runs that its outcome depends on: its own two sides, the read-ahead twin and the twins of the noise floor. It changes no outcome."""
     names = [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")]; only = scope(lines)
     awake = {t: who.startswith("always") for t, _, who in (l.strip()[len("# awake: "):].partition("|") for l in lines if l.startswith("# awake: "))}
     if silent := [t for t in names if t not in awake]: sys.exit(f"error: no awake line for {', '.join(silent)}")
@@ -397,7 +419,7 @@ def a25_summary(ext, lines, wls, nhosts):
     for ours in ("rt2-base", "rt2-park"):
         L += ["", f"### {ours}", "", "| test | runtime | outcome | why |", "|---|---|---|---|"]
         for w in wls:
-            by = {}
+            by, thin = {}, ""
             for rt in RIVALS:
                 rivals = [t for t in names if t.startswith(rt + "-") and not t.endswith("-aa") and only.get(t, w) == w and (ours == "rt2-base" or not (awake[t] or t.endswith("-base")))]
                 states, held, top = [], [], (0, "")
@@ -412,8 +434,10 @@ def a25_summary(ext, lines, wls, nhosts):
                 by[rt] = worst(states) if states else "NO RESULT"
                 why = "; ".join(held) if held else f"ahead of {', '.join(rivals)}; the highest ratio is {top[0]:.3f} ({top[1]})" if states else "it has no trial here"
                 if by[rt] == "AHEAD" and ours == "rt2-base" and not any(awake[t] for t in rivals): why += "; no trial of it stays awake, so this lead costs a core that they do not spend"
+                used = dict.fromkeys((ours, *rivals, VOUCHER[RULED[w]].get(ours) if w in RULED else "", *A25_TWINS))
+                if few := [f"{t} {_and(short[t, w])}" for t in used if (t, w) in short]: why += f"; fewer good runs than planned: {', '.join(few)}"; thin = "; some of their trials have fewer good runs than planned, see the rows above"
                 L.append(f"| {w} | {rt} | {by[rt]} | {why} |")
-            every = worst(by.values()); L.append(f"| {w} | all five | {every} | {'ahead of each of them' if every == 'AHEAD' else ', '.join(f'{rt} {s}' for rt, s in by.items() if s != 'AHEAD')} |")
+            every = worst(by.values()); L.append(f"| {w} | all five | {every} | {'ahead of each of them' if every == 'AHEAD' else ', '.join(f'{rt} {s}' for rt, s in by.items() if s != 'AHEAD')}{thin} |")
     return L + [""]
 
 def a22_not_given(wls):
