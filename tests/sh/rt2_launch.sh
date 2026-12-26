@@ -3,7 +3,7 @@
 # Runs on a Mac or Linux. plan needs no credentials and no network. Every check runs even after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-unset RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
+unset REPS_wake RUN_ID ROUND PHASES RUNS HOSTS BUDGET_USD HOURLY_USD INSTANCE_TYPE MAX_RUN_MIN GIT_SHA CONFIRM_LAUNCH WORKLOADS SEED WARMUP_S \
   MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us TPUT_STAGE RT2_STAGE RUST_VERSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null AWS_ENV_FILE=/dev/null
 export AWS_ENDPOINT_URL=http://127.0.0.1:1 AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
@@ -262,6 +262,7 @@ t "launch throughput main: two hosts, each with the stage, its own seed and the 
   (for i in 0 1; do [ "$(gets $i)" = "tput/main/echo64r/20/1/151/$i/$((i+1))//" ] || exit 1; done)'
 main1 RUNS=10; t "launch main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 12)"
 main1 REPS_wake=12; t "launch main: 12 runs of wake start no host" no_host "does not name this: DEVIATION from the registration, round rt2: REPS_wake=12 (registered: 24)"
+main2 SEED=7; t "launch throughput main: another seed starts no host, its scorer takes only 1 and 2" no_host "does not name this: DEVIATION from the registration, round tput: SEED=7 (registered: 1)"
 main2 RUNS=10; t "launch throughput main: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
 main1 MAX_RUN_MIN=347; t "launch main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 347 min"
 main2 MAX_RUN_MIN=149; t "launch throughput main: a deadline that leaves 29 minutes starts no host" no_host "fewer than 30 are left before the deadline of 149 min"

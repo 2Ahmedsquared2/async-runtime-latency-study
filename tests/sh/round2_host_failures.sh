@@ -101,7 +101,7 @@ why() { echo "DONE='$(head -1 "$q/host/s3/DONE" 2>/dev/null)' runs=$(wc -l < "$q
 # A good PHASES=1 boot, so that the failures below are the injected ones.
 host
 done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
-tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt | grep -qx 'sha=abc' || fail "env.txt does not hold the measured commit"
+tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt > "$q/env"; grep -qx 'sha=abc' "$q/env" && grep -qx 'host_index=0' "$q/env" && grep -qx 'run_id=r' "$q/env" || fail "env.txt does not hold the measured commit, the host and its launch"
 [ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
 
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.

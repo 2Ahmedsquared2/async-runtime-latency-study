@@ -40,7 +40,7 @@
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
 #      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
-#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED
+#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED, and REPS_wake (ROUND=rt2 RT2_STAGE=main only)
 # A bucket in another region than AWS_REGION: the host and collect then rely on the aws CLI following S3's redirect to the
 # bucket's region. Its fallback is HeadBucket, which the write-only role of the host may not call, so uploads can fail; the
 # STARTED upload shows that before anything is built. Transfer between regions costs money. Not tested on AWS.
@@ -79,7 +79,7 @@ esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
   n=5 h=2 b=1.50; case ${TPUT_STAGE:-} in t1) n=10 b=10; [ "${RUNS:-}" != 20 ] || b=20 ;; nagle|rounds) n=20 b=10 ;; rt2) n=20 b=12.50 ;; floor) n=20 b=8 ;; options) n=20 b=14 ;; cal) n=1 h=1 b=0.55 ;; esac
-  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=4; registered RUST_VERSION 1.88.0; }   # A27; A24 had 3.75
+  [ "${TPUT_STAGE:-}" != main ] || { n=20; b=4; registered RUST_VERSION 1.88.0; registered SEED 1; }   # A27; A24 had 3.75. Its scorer takes seeds 1 and 2 only
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 1; registered HOSTS $h
   registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac

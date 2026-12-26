@@ -91,6 +91,11 @@ def text(files, name):
     return files[name].decode()
 
 
+def plain(message):
+    """A message may quote a record: whatever is not a plain printable character is written as its escape."""
+    return "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in message)
+
+
 def same(x):
     return json.dumps(x, sort_keys=True)   # as text: 1 and true are not the same setting
 
@@ -149,11 +154,13 @@ def check_order(at, stage, reps, lines, ran, built, say):
     if [r for *_, r in ran] != sorted(r for *_, r in ran):
         say(f"{at}: the repeats were not run as blocks")
     place = {x: n for n, x in enumerate(ran)}
-    pairs = [(place[f"before-{p}", w, r], place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps[w] + 1)
+    pairs = [(r, place[f"before-{p}", w, r] < place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps[w] + 1)
              if (f"before-{p}", w, r) in place and (f"after-{p}", w, r) in place]
-    share = sum(b < a for b, a in pairs) / len(pairs) if pairs else 0
-    if len(pairs) >= MIXED_PAIRS and not MIXED[0] <= share <= MIXED[1]:
-        say(f"{at}: the versions were not mixed: before ran first in {share:.0%} of the pairs")
+    most = min(reps.values())   # the repeats after these hold one test only, and are too few to show in the share of the whole
+    for where, some in (("", pairs), (f" in the repeats after {most}", [x for x in pairs if x[0] > most])):
+        share = sum(first for _, first in some) / len(some) if some else 0
+        if len(some) >= MIXED_PAIRS and not MIXED[0] <= share <= MIXED[1]:
+            say(f"{at}: the versions were not mixed{where}: before ran first in {share:.0%} of the pairs")
 
 
 def positive(x):
@@ -210,6 +217,10 @@ def tput_host(at, i, files, reps, commits, built, rehearsal, say):
         check_origin(at, trial, r.get("commit"), r.get("bin_sha256"), commits, built, say)
         if r["runtime"] != "rt2" or same(r.get("knobs")) != same(TPUT.trials[trial]):
             say(f"{at}: {trial}: other settings than registered")
+        if not r["steps"]:
+            say(f"{at}: {trial}: a search with no steps")
+        elif r["mst1ms"] and not any(s["passed"] and s["offered_rate"] == r["mst1ms"] for s in r["steps"]):
+            say(f"{at}: {trial}: its peak is not the rate of a step that passed")
         reread(r)   # rule A18: which late sends were the server's doing
         r["points"] = {p["name"]: p for p in r["points"]}
         for name in (*COMMON, *UNSCORED):
@@ -243,7 +254,7 @@ def read_stage(stage, run, rehearsal, amendment, say):
     except OSError as e:
         say(f"{stage.name}: the folder of the run cannot be read: {e.strerror}")
         return []
-    hosts, checkouts = [], set()
+    hosts, checkouts, launches = [], set(), set()
     if not found or not rehearsal and len(found) != stage.hosts:
         say(f"{stage.name}: {len(found)} hosts, not {stage.hosts}")
     if found != [f"host-{i}" for i in range(len(found))]:
@@ -261,6 +272,9 @@ def read_stage(stage, run, rehearsal, amendment, say):
                     say(f"{at}: {ln}")
             env = dict(ln.split("=", 1) for ln in text(files, "env.txt").splitlines() if "=" in ln)
             checkouts.add(env.get("sha"))
+            launches.add(env.get("run_id"))
+            if amendment != "A24" and not env.get("run_id"):   # the hosts of A24 did not write it
+                say(f"{at}: its env.txt does not name its launch")
             if env.get("host_index") != str(i):
                 say(f"{at}: its env.txt says host_index={env.get('host_index')}")
             tag = "tput" if stage is TPUT else PASSES[0]
@@ -276,6 +290,8 @@ def read_stage(stage, run, rehearsal, amendment, say):
             say(f"{at}: malformed data: {type(e).__name__}: {str(e)[:120]}")
     if len(checkouts) > 1:
         say(f"{stage.name}: the hosts ran different checkouts")
+    if len(launches) > 1:
+        say(f"{stage.name}: the hosts are of {len(launches)} different launches")
     if stage is TPUT:
         for name in COMMON:
             if len({r["points"][name]["offered"] for h in hosts for runs in h.values() for r in runs.values() if name in r["points"]}) > 1:
@@ -284,6 +300,11 @@ def read_stage(stage, run, rehearsal, amendment, say):
 
 
 # --- the arithmetic. All in ln(after / before), turned so that above 0 is slower.
+
+def above(share, limit):
+    """Exactly the limit is not above it. As floats 55 / 50 - 1 is a little over 0.1, and no two recorded times are this close to a limit without being on it."""
+    return share - limit > 1e-9
+
 
 class Cell:
     """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result.
@@ -346,16 +367,16 @@ def judge(c, cells):
     if c.step:   # the first whole number of steps above it
         one = math.expm1(c.step)
         see = math.log1p(one * (math.floor(math.expm1(see) / one + 1e-9) + 1))
-    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if math.exp(twin) > TWIN_LIMIT and not c.one_way else "")
+    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if above(math.exp(twin), TWIN_LIMIT) and not c.one_way else "")
     if c.unscored:
         verdict = "no verdict"
     elif void:
         verdict = "no result"
-    elif c.cost(mid) > FLOOR and clo > 0 and mid > twin and min(sides) > 0:
+    elif above(c.cost(mid), FLOOR) and clo > 0 and mid > twin and min(sides) > 0:
         verdict = "slowdown"
     elif c.one_way:
         verdict = "not judged"
-    elif c.cost(mid) < -FLOOR and chi < 0 and -mid > twin and max(sides) < 0:
+    elif above(-c.cost(mid), FLOOR) and chi < 0 and -mid > twin and max(sides) < 0:
         verdict = "faster"
     else:
         verdict = "no change"
@@ -367,7 +388,7 @@ def unmet(c, j):
     (lo, hi), mid = j["corrected"], j["mid"]
     if lo <= 0 <= hi:
         return ""
-    failed = {f"under {FLOOR:.0%}": abs(c.cost(mid)) <= FLOOR, "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
+    failed = {f"under {FLOOR:.0%}": not above(abs(c.cost(mid)), FLOOR), "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
               "hosts disagree": min(j["sides"]) <= 0 <= max(j["sides"])}
     return ", ".join(k for k, v in failed.items() if v)
 
@@ -511,7 +532,7 @@ def summary(scored, noisy, publish):
 def last_line(scored, noisy):
     """(the last line, the exit code, whether anything may be published)"""
     gone, slow = [c.name for c, j in scored if j["verdict"] == "no result"], slowdowns(scored + noisy)
-    if any(j["verdict"] == "slowdown" and c.cost(j["mid"]) > STOP[c.figure] for c, j in scored + noisy):
+    if any(j["verdict"] == "slowdown" and above(c.cost(j["mid"]), STOP[c.figure]) for c, j in scored + noisy):
         return f"SLOWDOWN {slow}: over the limit, nothing is published{'; no result for ' + ', '.join(gone) if gone else ''}", 0, False
     if gone:   # such a cell can hide more than the limit, so a small slowdown elsewhere does not make the run publishable
         rest = f"SLOWDOWN {slow}: nothing is published" if slow else f"no slowdown in the other {len(scored) - len(gone)}{not_judged(noisy)}"
@@ -537,7 +558,7 @@ def main(argv=None):
     if not stages:
         ap.error("no run given")
     wrong = collections.Counter()
-    say = lambda message: wrong.update([message])
+    say = lambda message: wrong.update([plain(message)])
     data = [(s, read_stage(s, run, a.rehearsal, a.amendment, say)) for s, run in stages]
     print(f"# rt2 before ({commits['before'][:8]}) and after ({commits['after'][:8]}) its fixes, on the same hosts")
     if wrong:

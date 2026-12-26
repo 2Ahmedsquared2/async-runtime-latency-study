@@ -54,7 +54,7 @@ class Run:
         return f"ARL_KNOBS={self.trials[t]}" + (";ARL_T2O_CPU=2" if self.stage == "latency" else "")
 
     def host(self, i):
-        h = {"done": "exit=0\nexit=0 phase=phase2\n", "status": "", "index": i, "sha": "c" * 40, "seed": i + 1,
+        h = {"done": "exit=0\nexit=0 phase=phase2\n", "status": "", "index": i, "sha": "c" * 40, "seed": i + 1, "run": None if self.commit is COMMIT else f"made-up-{self.stage}",
              "binaries": [[PATH[v], self.commit[v], SHA[v]] for v in ("before", "after")], "orders": {}, "rows": [], "raw": {}}
         if self.stage == "tput":
             o = self.order(["echo64r"])
@@ -124,7 +124,7 @@ class Run:
         for i, h in enumerate(self.hosts):
             name = "phase2" if self.stage == "latency" else "phase1"
             base = "results/rt2-main/" if self.stage == "latency" else "results/throughput/"
-            files = {"env.txt": f"sha={h['sha']}\nhost_index={h['index']}\nrustc 1.88.0\n6.18\n", "status.txt": h["status"] + f"exit=0 phase={name}\n"}
+            files = {"env.txt": f"sha={h['sha']}\nhost_index={h['index']}\n" + (f"run_id={h['run']}\n" if h["run"] else "") + "rustc 1.88.0\n6.18\n", "status.txt": h["status"] + f"exit=0 phase={name}\n"}
             if h["binaries"] is not None:
                 files["binaries.txt"] = "".join("|".join(b) + "\n" for b in h["binaries"])
             for k, lines in h["orders"].items():
@@ -231,6 +231,42 @@ def test_the_limits_of_a_latency_are_5_percent_in_the_p50_and_10_in_the_p99(scor
     assert f"SLOWDOWN aws-pinned/wake/{figure}/park" in last and "published as a cost" in last, last
     _, _, last = score(latency(effect={("after-park", ("aws-pinned", "wake", figure)): over}))
     assert f"SLOWDOWN aws-pinned/wake/{figure}/park" in last and "nothing is published" in last, last
+
+
+@pytest.mark.parametrize("figure, before, after, published", [
+    ("p50", 1000, 1049, True), ("p50", 1000, 1050, True), ("p50", 40, 42, True), ("p50", 1000, 1051, False),
+    ("p99", 1000, 1099, True), ("p99", 1000, 1100, True), ("p99", 50, 55, True), ("p99", 1000, 1101, False)])
+def test_exactly_the_limit_is_not_above_it(score, figure, before, after, published):
+    """55 / 50 - 1 is 0.10000000000000009 as a float, and times of a few dozen nanoseconds land on the limit often."""
+    _, _, last = score(latency().fixed("wake", figure, before, after))
+    assert last.startswith("SLOWDOWN ") and ("published as a cost" if published else "nothing is published") in last, last
+
+
+@pytest.mark.parametrize("after, published", [(95_100, True), (95_000, True), (94_900, False)])
+def test_exactly_the_limit_of_the_peak_is_not_above_it(score, after, published):
+    r = tput()
+    for h in r.hosts:
+        for x in h["rows"]:
+            x["mst1ms"] = x["steps"][0]["offered_rate"] = after if x["trial"] == "after-park" else 100_000
+    _, _, last = score(two=r)
+    assert last.startswith("SLOWDOWN echo64r/peak/mst1ms/park") and ("published as a cost" if published else "nothing is published") in last, last
+
+
+@pytest.mark.parametrize("before, after, slower", [(1000, 1019, False), (1000, 1020, False), (50, 51, False), (1000, 1021, True)])
+def test_exactly_2_percent_is_not_over_2_percent(score, before, after, slower):
+    _, _, last = score(latency().fixed("echo64", "p50", before, after))
+    assert last.startswith("SLOWDOWN ") == slower, last
+
+
+@pytest.mark.parametrize("copy, void", [(1049, False), (1050, False), (1051, True)])
+def test_a_second_copy_exactly_5_percent_apart_is_not_over_5_percent(score, copy, void):
+    r = latency().fixed("echo64", "p50", 1000, 1000)
+    for h in r.hosts:
+        for x in h["rows"]:
+            if (x["trial"], x["workload"]) == ("after-direct-aa", "echo64"):
+                x["p50_ns"] = h["raw"][x["file"].split("/", 2)[2]]["p50"] = copy
+    _, _, last = score(r)
+    assert last.startswith("NO RESULT for 2 of 85 scored cells: ") == void, last
 
 
 def test_the_limit_of_the_peak_is_5_percent(score):
@@ -741,6 +777,29 @@ def test_a_host_that_failed(score):
     no_result(score(two=r), "FAILED after-spin/echo64r/rep3")
 
 
+def test_text_from_the_records_reaches_the_terminal_as_plain_letters(score):
+    escape = "\x1b[2J\u202eok\u00e9\nNO SLOWDOWN"
+    for key in ("commit", "trial", "workload"):
+        r = latency()
+        r.hosts[0]["rows"][0][key] = escape
+        code, out, _ = score(r)
+        assert code == 1 and all(c == "\n" or " " <= c <= "~" for c in out) and "\nNO SLOWDOWN" not in out and "\\x1b[2J" in out, ascii(out)
+    r = tput()
+    r.hosts[0]["rows"][0]["trial"] = escape
+    code, out, _ = score(two=r)
+    assert code == 1 and all(c == "\n" or " " <= c <= "~" for c in out) and "[2J" in out, ascii(out)
+
+
+@pytest.mark.parametrize("change, words", [
+    (lambda r: r.update(steps=[]), "a search with no steps"),
+    (lambda r: r.update(mst1ms=1e30), "its peak is not the rate of a step that passed"),
+    (lambda r: r["steps"][0].update(passed=False), "its peak is not the rate of a step that passed")])
+def test_a_peak_that_its_search_does_not_hold(score, change, words):
+    r = tput()
+    change(next(x for x in r.hosts[1]["rows"] if x["trial"] == "after-spin"))
+    no_result(score(two=r), "throughput host-1: after-spin: " + words)
+
+
 def test_hosts_that_are_mixed_up(score):
     r = latency()
     r.hosts[2]["index"] = 1
@@ -908,6 +967,35 @@ def test_a27_uses_every_repeat_of_wake(a27):
 def test_a27_takes_no_other_number_of_repeats(a27, more, words):
     code, out, last = a27(newer("latency", more=more))
     assert code == 1 and last.startswith("NO RESULT: ") and words in out and "| spawn |" not in out, out
+
+
+@pytest.mark.parametrize("wrong, words", [(lambda n: n % 2, None), (lambda n: 0, "before ran first in 100%"), (lambda n: 1, "before ran first in 0%")])
+def test_a27_needs_the_versions_mixed_in_the_repeats_that_only_wake_has(a27, wrong, words):
+    """36 of the 252 pairs of a host and pass: all of them one way round leave the whole between 20 and 80%."""
+    r = newer("latency")
+    pairs = ("direct", "epoll", "park")
+
+    def key(t, w, rep):
+        version, pair = t.split("-")[:2]
+        n = (rep - 1) * len(TESTS) * 3 + TESTS.index(w) * 3 + pairs.index(pair)
+        return rep, n, (version == "before") == bool(n % 2 if rep <= 12 else wrong(n))
+    code, out, last = a27(r.reorder(key, hosts=[1]))
+    if words is None:
+        assert code == 0 and last.startswith("NO SLOWDOWN"), last
+    else:
+        assert code == 1 and "latency host-1 aws-pinned: the versions were not mixed in the repeats after 12: " + words in out and "were not mixed: " not in out, out
+
+
+def test_a27_tells_the_hosts_of_two_launches_apart(a27):
+    for make, stage in ((lambda r: {"one": r}, "latency"), (lambda r: {"two": r}, "tput")):
+        r = newer(stage)
+        r.hosts[1]["run"] = "made-up-other"
+        code, out, last = a27(**make(r))
+        assert code == 1 and "the hosts are of 2 different launches" in last and "made-up" not in out, last
+        r = newer(stage)
+        r.hosts[1]["run"] = None
+        code, _, last = a27(**make(r))
+        assert code == 1 and "host-1: its env.txt does not name its launch" in last, last
 
 
 def test_a_run_of_the_other_amendment_is_not_scored(score, a27):
