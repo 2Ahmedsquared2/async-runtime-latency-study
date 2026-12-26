@@ -9,10 +9,13 @@
 # TPUT_STAGE=floor is mst, and then scripts/floor_run.sh takes the profiles.
 # TPUT_STAGE=main (A24) is full too, with two commits of rt2: it needs BINARIES, the list that scripts/before_after_build.sh writes. Each line of
 # the host file then also has rep, commit and bin_sha256, and a binary that is not on the list ends the host with exit 5 before the run.
+# TPUT_STAGE=joined (A28) has no search: a run is five programs, one for each of the rates below, 4 s measured each, limit 30 s each. A line of its
+# host file is {"rep": n, "steps": [what each program printed]}. A step that fails is left out and costs its own rate only.
 set -euo pipefail
 ladder=""; rates=""; burst=""
-case ${TPUT_STAGE:-} in t0|cal|rounds|floor) mode=mst lim=90 ;; t1|nagle|rt2|main|options) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor, options or main" >&2; exit 64 ;; esac
-case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|floor:echo64r|main:echo64r|options:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+RATES="350000 500000 650000 800000 950000"   # joined, requests a second: the ones of Amendment A28
+case ${TPUT_STAGE:-} in t0|cal|rounds|floor) mode=mst lim=90 ;; t1|nagle|rt2|main|options) mode=full lim=180 ;; joined) mode=fixed lim=30 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor, options, joined or main" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|floor:echo64r|main:echo64r|options:echo64r|joined:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
 [ "$TPUT_STAGE" != main ] || [ -n "${BINARIES:-}" ] || { echo "round2: TPUT_STAGE=main needs BINARIES, the list of the two binaries" >&2; exit 64; }
 eval "$(scripts/round2_pick_cpus.sh)"
 gen=""
@@ -42,25 +45,61 @@ done < "$TRIALS_FILE" | awk -F'|' -v s="${SEED:-1}" 'BEGIN{srand(s)}{print $NF"\
 : > "$host"   # one line a good run: the input of scripts/tput_verdict.py
 # options: without 20 good runs of each of these nothing in A26 has a result, so a round without one ends the host with exit 6, as in scripts/knob_sweep.sh
 need=""; [ "$TPUT_STAGE" != options ] || need="rt2-base rt2-twin smol-final smol-final-twin"
+# joined: a rate at which one of these had a step that is not valid has no result on this host. The other rates go on; without any left the host ends.
+floor=" rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin "
+stopped() { local m="STOPPED after round $last: $1"; echo "$m" >> $out/status.txt; echo "$m" >&2; exit 6; }
+all_lost() { local rate v m=""   # lost_<rate>: which trial lost it, and in which round
+  for rate in $RATES; do v=lost_$rate; [ -n "${!v:-}" ] || return 0; m="$m${m:+, }$rate lost by ${!v}"; done
+  stopped "no rate left ($m)"; }
+# One program, with the settings of the trial. $1: the rate of a step of joined, else empty.
+# || exit: set -e is off on the left of ||, and a run without its settings would be measured as its base
+measure() { ( IFS=';'; for kv in $envs; do [ -z "$kv" ] || export "$kv" || exit 64; done
+      export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen ARL_TPUT_MODE=$mode ARL_TRIAL=$name
+      [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
+      [ -z "$burst" ] || export ARL_TPUT_BURST=$burst
+      [ -z "$1" ] || export ARL_TPUT_RATE=$1 ARL_TPUT_SECS=4 || exit 64
+      exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ); }
+failed_why() { why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac; }
+# between two runs, so nothing is sent during a measurement; a failed upload never stops the runs
+upload() { [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$d" "$r" < /dev/null || echo "trial hook failed for $d rep$r" >&2; }
+# The five steps of a run of joined. rep<r>.json gets what the good ones printed, one a line; what a bad one printed goes to rep<r>.err.
+five_steps() { local rate rc why v
+  : > "$d/rep$r.json"; : > "$d/rep$r.err"
+  for rate in $RATES; do
+    rc=0 v=0; measure "$rate" > "$d/step" 2>> "$d/rep$r.err" < /dev/null || rc=$?
+    [ "$rc" != 143 ] || exit 143   # ended from outside, by the deadline: the run that was cut has no line
+    failed_why
+    # exit 3: a good record of a step whose senders were late (lag p99 over 50 us). Lost requests, with no lag then, are a result and not a fault.
+    [ "$rc" != 0 ] || python3 -c 'import json,sys
+s = open(sys.argv[1]).read().strip()
+o = json.loads(s)
+if "\n" in s or not isinstance(o, dict) or not isinstance(o.get("valid"), bool): sys.exit(1)
+print(s)
+lag = o.get("lag_p99")
+sys.exit(0 if o["valid"] and (lag is None or lag <= 50000) else 3)' "$d/step" >> "$d/rep$r.json" 2>/dev/null || v=$?
+    case $v in 0|3) ;; *) rc=1 why=" (not one line of json)" ;; esac
+    [ "$rc" = 0 ] || { cat "$d/step" >> "$d/rep$r.err"; echo "FAILED $name/$wl/rep$r at $rate$why" >> $out/status.txt; }
+    if [ "$rc:$v" != 0:0 ] && [[ $floor = *" $name "* ]]; then v=lost_$rate
+      [ -n "${!v:-}" ] || { printf -v "$v" %s "$name in round $r"; echo "LOST $rate: $name had no valid step at it in round $r" >> $out/status.txt; }; fi
+  done
+  rm -f "$d/step"
+  [ ! -s "$d/rep$r.json" ] || python3 -c 'import json,sys
+print(json.dumps({"rep": int(sys.argv[2]), "steps": [json.loads(l) for l in open(sys.argv[1])]}))' "$d/rep$r.json" "$r" >> "$host"; }
 good=" " last=1
 while IFS='|' read -r name bin rt envs wl r; do
   [ "$r" = "$last" ] || { for t in $need; do
-    [[ $good = *" $t:$last "* ]] || { m="STOPPED after round $last: no good run of $t in it"; echo "$m" >> $out/status.txt; echo "$m" >&2; exit 6; }; done; last=$r; }
+    [[ $good = *" $t:$last "* ]] || stopped "no good run of $t in it"; done
+    [ "$TPUT_STAGE" != joined ] || all_lost; last=$r; }
   d=$out/$name/$wl; mkdir -p "$d"
+  [ "$TPUT_STAGE" != joined ] || { five_steps; upload; continue; }
   made=(); [ "$TPUT_STAGE" != options ] || made=("$r")   # the scorer counts whole rounds when the deadline cut a host off
   if [ -n "${BINARIES:-}" ]; then
     m=$(scripts/built_from.sh "$bin") || { echo "FAILED $name/$wl/rep$r (another binary)" >> $out/status.txt; exit 5; }
     made=("$r" $m)
   fi
-  rc=0
-  # || exit: set -e is off on the left of ||, and a run without its settings would be measured as its base
-  ( IFS=';'; for kv in $envs; do [ -z "$kv" ] || export "$kv" || exit 64; done
-      export ARL_TPUT_SERVER_CPU=3 ARL_TPUT_GEN_CPUS=$gen ARL_TPUT_MODE=$mode ARL_TRIAL=$name
-      [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
-      [ -z "$burst" ] || export ARL_TPUT_BURST=$burst
-      exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ) > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
+  rc=0; measure "" > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
   [ "$TPUT_STAGE:$rc" != options:143 ] || exit 143   # ended from outside, by the deadline: not a run that failed
-  why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
+  failed_why
   # one bad line in the host file would stop the scorer, so only one line that is a JSON object goes in
   if [ "$rc" = 0 ] && ! python3 -c 'import json,sys
 s = open(sys.argv[1]).read().strip()
@@ -69,8 +108,7 @@ if len(sys.argv) > 2:
     s = json.dumps({**json.loads(s), "rep": int(sys.argv[2]), **dict(zip(("commit", "bin_sha256"), sys.argv[3:]))})
 print(s)' "$d/rep$r.json" "${made[@]}" >> "$host" 2>/dev/null; then rc=1 why=" (not one line of json)"; fi
   if [ "$rc" = 0 ]; then good="$good$name:$r "; else echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt; fi
-  # between two runs, so nothing is sent during a measurement; a failed upload never stops the runs
-  [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$d" "$r" < /dev/null || echo "trial hook failed for $d rep$r" >&2
+  upload
 done < "$order"
 [ -s "$host" ] || { echo "round2: every run failed, see $out/status.txt" >&2; exit 1; }
 [ "$TPUT_STAGE" != floor ] || { GEN_CPUS=$gen scripts/floor_run.sh profile "$host" "$out/floor"; exit; }
