@@ -5,7 +5,7 @@
 
 use super::book::{Book, Num, Side, Trade};
 use super::feed::Event;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -108,9 +108,11 @@ impl Kraken {
         [request("subscribe", &self.symbols), trades.to_string()]
     }
 
-    /// What to send for a new snapshot of one book.
-    pub fn resubscribe(&self, symbol: usize) -> [String; 2] {
-        ["unsubscribe", "subscribe"].map(|method| request(method, &self.symbols[symbol..=symbol]))
+    /// What to send for new snapshots of the books with a gap. Each is named once, though it may have several gaps.
+    pub fn resubscribe(&self, gaps: &[Gap]) -> [String; 2] {
+        let lost = (0..self.symbols.len()).filter(|i| gaps.iter().any(|g| g.symbol == *i));
+        let lost: Vec<&str> = lost.map(|i| self.symbols[i].as_str()).collect();
+        ["unsubscribe", "subscribe"].map(|method| request(method, &lost))
     }
 
     /// Reads one message and reports each book it changed and each trade in it. Gives the books that need a new
@@ -208,7 +210,7 @@ impl Kraken {
     }
 }
 
-fn request(method: &str, symbols: &[String]) -> String {
+fn request(method: &str, symbols: &[impl Serialize]) -> String {
     json!({"method": method, "params": {"channel": "book", "symbol": symbols, "depth": DEPTH}}).to_string()
 }
 

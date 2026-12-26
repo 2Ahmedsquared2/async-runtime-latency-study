@@ -193,10 +193,11 @@ async fn follow(
                 }
             }
         };
-        for gap in new_gaps {
-            on(Event::Gap(&gap));
+        if !new_gaps.is_empty() {
+            new_gaps.iter().for_each(|gap| on(Event::Gap(gap)));
+            // While this sends, nothing is read. So it is one send with one limit, however many books there are.
             let send = async {
-                for text in kraken.resubscribe(gap.symbol) {
+                for text in kraken.resubscribe(&new_gaps) {
                     ws.send(Message::text(text)).await?;
                 }
                 Ok::<_, async_tungstenite::tungstenite::Error>(())
