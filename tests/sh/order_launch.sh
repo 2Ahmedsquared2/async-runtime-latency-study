@@ -62,6 +62,15 @@ for v in SEED=3 BUDGET_USD=20 MAX_RUN_MIN=730 RUST_VERSION=1.88.0; do run plan "
 for v in ${all//-/_} timer1ms timer100us; do
   run plan "MEASURE_S_$v=7"; t "plan: another length for $v is refused" refused "MEASURE_S_$v is fixed"
 done
+# A "# only:" line of part A that is wrong: the plan, in a copy, ends there and prints no price. Each is added after the good lines.
+mkdir "$Q/copy"; cp -R scripts configs "$Q/copy/"; here=$(git rev-parse --absolute-git-dir)
+in_copy() { cp configs/order-burst/idle-on.trials "$Q/copy/configs/order-burst/"; [ -z "$1" ] || echo "$1" >> "$Q/copy/configs/order-burst/idle-on.trials"
+  cd "$Q/copy"; run plan GIT_DIR="$here"; cd "$OLDPWD"; }
+in_copy ""; t "plan: the copy is planned as it is" eval '[ $rc = 0 ] && grep -q "est_s_per_host=31920 " "$Q/out"'
+for v in "# only: tokio-one order-calm=not of the form" "# only: gone|order-calm=gone is not a trial of this file" "# only: tokio-one|order-burst-8x10=order-burst-8x10 is not one of the workloads" \
+  "# only: plain|order-calm=plain has such a line already"; do
+  in_copy "${v%%=*}"; t "plan: part A with the line \"${v%%=*}\" is refused" eval 'refused "REFUSED: ${v%%=*}: ${v#*=}" && ! grep -q "^PLAN\|^ESTIMATE" "$Q/out"'
+done
 
 L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
 for f in configs/order-burst/trials configs/order-burst/idle-on.trials scripts/order_run.sh scripts/round2_host_tune.sh scripts/cpu_state.sh; do
