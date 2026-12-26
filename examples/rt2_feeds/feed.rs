@@ -43,8 +43,9 @@ pub struct Limits {
     /// The wait after the first failure. It doubles up to `longest_wait`.
     pub first_wait: Duration,
     pub longest_wait: Duration,
-    /// More wrong checksums than this within a minute: a new connection. Books that only stand still do not count.
+    /// More wrong checksums than this within `gap_window`: a new connection. Books that only stand still do not count.
     pub max_gaps: usize,
+    pub gap_window: Duration,
     pub longest_message: usize,
     pub longest_frame: usize,
     /// What waits to be written while the server does not read. More than zero.
@@ -63,6 +64,7 @@ impl Default for Limits {
             // Kraken allows about 150 connections in ten minutes. Waits are at least half as long as their step.
             longest_wait: Duration::from_secs(30),
             max_gaps: 5,
+            gap_window: Duration::from_secs(60),
             longest_message: LONGEST_MESSAGE,
             longest_frame: LONGEST_MESSAGE,
             write_buffer: 1 << 20,
@@ -78,6 +80,11 @@ pub enum Event<'a> {
     Gap(&'a Gap),
     /// Kraken does not take this symbol. Its book stays empty until the next connection asks again; the others go on.
     Refused {
+        symbol: usize,
+        why: &'a str,
+    },
+    /// Kraken does not send the trades of this symbol. Its book goes on.
+    TradesRefused {
         symbol: usize,
         why: &'a str,
     },

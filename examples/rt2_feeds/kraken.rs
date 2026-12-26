@@ -17,6 +17,8 @@ const DEPTH: usize = 25;
 const CHECKED: usize = 10;
 /// Bytes of a message. A snapshot of 25 levels has about 2,000.
 pub const LONGEST_MESSAGE: usize = 1 << 20;
+/// The `req_id` of the subscription to the trades, the only one that has any. A refusal names no channel.
+const TRADES: u64 = 1;
 /// Characters of a bad message that go into an error.
 const SHOWN: usize = 200;
 
@@ -102,7 +104,8 @@ impl Kraken {
     /// What to send first on a new connection.
     pub fn subscribe(&self) -> [String; 2] {
         let trades = json!({"channel": "trade", "symbol": self.symbols, "snapshot": false});
-        [request("subscribe", &self.symbols), json!({"method": "subscribe", "params": trades}).to_string()]
+        let trades = json!({"method": "subscribe", "params": trades, "req_id": TRADES});
+        [request("subscribe", &self.symbols), trades.to_string()]
     }
 
     /// What to send for a new snapshot of one book.

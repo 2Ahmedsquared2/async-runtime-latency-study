@@ -50,6 +50,7 @@ fn line(e: &Event) -> String {
         Event::Disconnected(why) => format!("disconnected: {why}"),
         Event::Gap(Gap { symbol, why }) => format!("gap {}: {why}", SYMBOLS[*symbol]),
         Event::Refused { symbol, why } => format!("refused {}: {why}", SYMBOLS[*symbol]),
+        Event::TradesRefused { symbol, why } => format!("no trades of {}: {why}", SYMBOLS[*symbol]),
         Event::Book { symbol, book } => {
             let side = |l: Option<feeds::book::Level>| l.map_or("-".into(), |l| format!("{} x {}", l.price, l.qty));
             format!("book {} {} / {}", SYMBOLS[*symbol], side(book.best_bid()), side(book.best_ask()))
@@ -445,11 +446,67 @@ fn a_refusal_that_leaves_nothing_to_follow_or_stops_a_live_book_is_an_error() {
     assert_eq!(read(&mut k, &refused("BTC/USD")), Err(Error::Refused("Currency pair not supported BTC/USD".into())));
 }
 
+/// The same answer to the subscription to the trades, which is the only one with a `req_id`.
+fn trades_refused(symbol: &str) -> String {
+    refused(symbol).replace(r#""method""#, r#""req_id":1,"method""#)
+}
+
+#[test]
+fn refused_trades_are_reported_once_and_leave_the_book_alone() {
+    let mut k = kraken();
+    let reported = vec!["no trades of BTC/USD: Currency pair not supported BTC/USD".to_string()];
+    for snapshot_first in [true, false] {
+        if snapshot_first {
+            read(&mut k, &one_each("BTC/USD")).unwrap();
+        }
+        assert_eq!(read(&mut k, &trades_refused("BTC/USD")).unwrap(), (reported.clone(), vec![]));
+        assert_eq!(read(&mut k, &trades_refused("BTC/USD")).unwrap(), (vec![], vec![]), "said already");
+        assert!(!k.refused(0), "its book is still followed");
+        if !snapshot_first {
+            read(&mut k, &one_each("BTC/USD")).unwrap();
+        }
+        assert_eq!(read(&mut k, &bid_gone("BTC/USD")).unwrap().0, ["book BTC/USD - / 101.5 x 2"]);
+        k.lose_all();
+    }
+}
+
+#[test]
+fn a_refused_book_hides_its_refused_trades_but_not_the_other_way_round() {
+    let mut k = kraken();
+    read(&mut k, &refused("BTC/USD")).unwrap();
+    assert_eq!(read(&mut k, &trades_refused("BTC/USD")).unwrap(), (vec![], vec![]));
+    // Without any trades there are still books, without any book there is nothing to follow.
+    assert_eq!(read(&mut k, &trades_refused("ETH/USD")).unwrap().0.len(), 1);
+    assert_eq!(read(&mut k, &refused("ETH/USD")), Err(Error::Refused("Currency pair not supported ETH/USD".into())));
+}
+
+#[test]
+fn refused_trades_of_an_unknown_symbol_are_an_error() {
+    assert!(matches!(read(&mut kraken(), &trades_refused("NOPE/USD")), Err(Error::Refused(_))));
+}
+
 #[test]
 fn no_control_character_of_the_server_reaches_the_terminal() {
     let title = r#"{"method":"subscribe","success":false,"error":"\u001b]0;x\u0007"}"#;
     let shown = read(&mut kraken(), title).unwrap_err().to_string();
     assert!(shown.starts_with("subscription refused: ") && !shown.contains(char::is_control), "{shown:?}");
+}
+
+#[test]
+fn what_happens_to_the_connection_is_told_in_one_line() {
+    let symbols = SYMBOLS.map(String::from);
+    let told = |e: Event| feeds::told(&symbols, &e);
+    let why = "\u{1b}]0;x\u{7}\nmore";
+    let gap = Gap { symbol: 1, why: "no change for 60s".into() };
+    assert_eq!(told(Event::Connected).unwrap(), "connected");
+    assert_eq!(told(Event::Disconnected("closed by the server")).unwrap(), "disconnected: closed by the server");
+    assert_eq!(told(Event::Gap(&gap)).unwrap(), "ETH/USD: no change for 60s; asked for a new snapshot");
+    assert_eq!(told(Event::Refused { symbol: 0, why }).unwrap(), r#"BTC/USD: refused: "\u{1b}]0;x\u{7}\nmore""#);
+    assert_eq!(
+        told(Event::TradesRefused { symbol: 1, why }).unwrap(),
+        r#"ETH/USD: trades refused: "\u{1b}]0;x\u{7}\nmore""#
+    );
+    assert_eq!(told(Event::Book { symbol: 0, book: kraken().book(0) }), None, "the table shows it");
 }
 
 #[test]
@@ -479,6 +536,7 @@ const LIMITS: Limits = Limits {
     first_wait: ms(50),
     longest_wait: ms(400),
     max_gaps: 5,
+    gap_window: ms(60_000),
     longest_message: 1 << 20,
     longest_frame: 1 << 20,
     write_buffer: 1 << 20,
@@ -520,15 +578,14 @@ impl Session {
         let head = ws_handshake(&mut self.conn);
         assert!(head.starts_with("GET /v2 HTTP/1.1\r\n"), "{head}");
         self.wants(&json!({"method": "subscribe", "params": {"channel": "book", "symbol": SYMBOLS, "depth": 25}}));
-        self.wants(
-            &json!({"method": "subscribe", "params": {"channel": "trade", "symbol": SYMBOLS, "snapshot": false}}),
-        );
+        let trades = json!({"channel": "trade", "symbol": SYMBOLS, "snapshot": false});
+        self.wants(&json!({"method": "subscribe", "params": trades, "req_id": 1}));
     }
 
-    /// The client asks for a new snapshot of this one symbol.
-    fn asked_again(&mut self, symbol: &str) {
+    /// The client asks for new snapshots of these symbols, all in one request.
+    fn asked_again(&mut self, symbols: &[&str]) {
         for method in ["unsubscribe", "subscribe"] {
-            self.wants(&json!({"method": method, "params": {"channel": "book", "symbol": [symbol], "depth": 25}}));
+            self.wants(&json!({"method": method, "params": {"channel": "book", "symbol": symbols, "depth": 25}}));
         }
     }
 
@@ -656,7 +713,7 @@ fn a_wrong_checksum_or_a_lost_change_forces_a_fresh_snapshot_of_that_book_only()
         let one = script(move |s| {
             s.subscribed();
             assert!(s.text(&one_each("BTC/USD")) && s.text(&one_each("ETH/USD")) && s.text(&bad));
-            s.asked_again("BTC/USD");
+            s.asked_again(&["BTC/USD"]);
             // Still on its way when the client asked. It must not touch the empty book.
             assert!(s.text(&bid_gone("BTC/USD")));
             assert!(s.text(&bid_gone("ETH/USD")) && s.text(&refilled("BTC/USD")));
@@ -684,13 +741,49 @@ fn a_connection_that_only_brings_gaps_is_given_up() {
         for gap in 0..3 {
             assert!(s.text(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)));
             if gap < 2 {
-                s.asked_again("BTC/USD");
+                s.asked_again(&["BTC/USD"]);
             }
         }
     });
     let (log, _) = follow(Limits { max_gaps: 2, ..LIMITS }, vec![bad, good()], 6);
     let gap = "gap BTC/USD: checksum*";
-    assert_log(&log, &["connected", gap, gap, "disconnected: 3 gaps within a minute*", GOOD[0], GOOD[1]]);
+    assert_log(&log, &["connected", gap, gap, "disconnected: 3 gaps within 60s*", GOOD[0], GOOD[1]]);
+}
+
+/// The client reads each one before it asks again, so any two are at least 300 ms apart for it too.
+#[test]
+fn wrong_checksums_further_apart_than_the_window_never_end_the_connection() {
+    let one = script(|s| {
+        s.subscribed();
+        for _ in 0..4 {
+            assert!(s.text(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)));
+            s.asked_again(&["BTC/USD"]);
+            sleep(ms(300));
+        }
+        assert!(s.text(&refilled("BTC/USD")));
+        s.closed();
+    });
+    let (log, _) = follow(Limits { max_gaps: 1, gap_window: ms(200), ..LIMITS }, vec![one], 6);
+    let gap = "gap BTC/USD: checksum*";
+    assert_log(&log, &["connected", gap, gap, gap, gap, "book BTC/USD 99.5 x 3 / 102 x 0.5"]);
+}
+
+#[test]
+fn a_book_that_is_wrong_twice_in_one_message_is_asked_for_once() {
+    let one = script(|s| {
+        s.subscribed();
+        let mut twice: Value =
+            serde_json::from_str(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)).unwrap();
+        let data = twice["data"].as_array_mut().unwrap();
+        data.push(data[0].clone());
+        assert!(s.text(&twice.to_string()));
+        s.asked_again(&["BTC/USD"]);
+        assert!(s.text(&refilled("BTC/USD")));
+        s.closed();
+    });
+    let (log, _) = follow(LIMITS, vec![one], 4);
+    let gap = "gap BTC/USD: checksum*";
+    assert_log(&log, &["connected", gap, gap, "book BTC/USD 99.5 x 3 / 102 x 0.5"]);
 }
 
 #[test]
@@ -747,7 +840,7 @@ fn a_book_that_stands_still_behind_heartbeats_is_asked_for_again() {
             let text = if beat == 18 { bid_gone("ETH/USD") } else { HEARTBEAT.into() };
             assert!(s.text(&text));
         }
-        s.asked_again("BTC/USD");
+        s.asked_again(&["BTC/USD"]);
         // `start` is just before the ETH snapshot, and the BTC one was sent before it, so allow for that.
         assert!(start.elapsed() >= ms(1_900), "{:?}", start.elapsed());
         assert!(s.text(&refilled("BTC/USD")));
@@ -768,7 +861,8 @@ fn a_book_that_stands_still_behind_heartbeats_is_asked_for_again() {
     );
 }
 
-/// Quiet markets are no fault of the connection: they do not count towards `max_gaps`.
+/// Quiet markets are no fault of the connection: they do not count towards `max_gaps`. One request names them all, so
+/// that a slow server cannot hold up the feed for each of them.
 #[test]
 fn quiet_books_are_renewed_on_the_same_connection_however_many_they_are() {
     let one = script(|s| {
@@ -778,8 +872,7 @@ fn quiet_books_are_renewed_on_the_same_connection_however_many_they_are() {
             sleep(ms(50));
             assert!(s.text(HEARTBEAT));
         }
-        s.asked_again("BTC/USD");
-        s.asked_again("ETH/USD");
+        s.asked_again(&SYMBOLS);
         assert!(s.text(&refilled("BTC/USD")) && s.text(&refilled("ETH/USD")));
         s.closed();
     });
@@ -820,6 +913,17 @@ fn a_refused_symbol_does_not_end_the_connection_of_the_others() {
         vec!["connected", "refused BTC/USD: Currency pair not supported*", "book ETH/USD 100.5 x 1 / 101.5 x 2"];
     wanted.extend(["book ETH/USD - / 101.5 x 2"; CHANGES]);
     assert_log(&log, &wanted);
+}
+
+#[test]
+fn refused_trades_do_not_end_the_connection() {
+    let one = script(|s| {
+        s.subscribed();
+        assert!(s.text(&one_each("BTC/USD")) && s.text(&trades_refused("BTC/USD")) && s.text(&bid_gone("BTC/USD")));
+        s.closed();
+    });
+    let (log, _) = follow(LIMITS, vec![one], 4);
+    assert_log(&log, &[GOOD[0], GOOD[1], "no trades of BTC/USD: Currency*", "book BTC/USD - / 101.5 x 2"]);
 }
 
 const BURST: usize = 40;
