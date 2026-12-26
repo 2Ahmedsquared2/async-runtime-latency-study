@@ -1,0 +1,22 @@
+name: scratch-order-burst-trial
+on: {push: {branches: ["ci-proof/order-burst-trial"]}}
+permissions: {contents: read}
+jobs:
+  trial:
+    name: "${{ matrix.what }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ["path", "controls 1", "controls 2", "controls 3", "controls 4"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: lscpu | grep -E 'Model name|Thread|Core|^CPU\(s\)'; cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list; uname -r
+      - run: cargo --version
+      - run: cargo build --release --locked --features mini-knob,rt2 --bin order_burst
+      - name: the real host script stops before part A
+        if: matrix.what == 'path'
+        run: bash .github/trial.sh stop
+      - run: bash .github/trial.sh ${{ matrix.what }}
