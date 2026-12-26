@@ -33,7 +33,12 @@ OFF, ON = "aws", "aws-idle-on"
 STATUS = {OFF: "status*.txt", ON: "order-status-idle-on.txt"}
 # Each part's label and the name of its order file, as they run on a host.
 PARTS = ((ON, "idle-on"), (OFF, "first"), (OFF, "rest"))
-MEASURED = ("2", "3", "4")   # the exchange's two CPUs, and between them the runtime's
+MEASURED, PIN = ("2", "3", "4"), 3   # the exchange's two CPUs, and between them the runtime's
+MEASURED_CORES = (2, 3, 4, 10, 12)   # these and the siblings of the exchange's. The runtime's, 11, is free for smol's own threads.
+PERIOD_NS, HOLD_NS = 16_000_000, 25_000   # between two bursts, and how long a burst is held for each feed
+GROUP_STEP, GROUP_RUNS = 2, 2
+# With one of these a row has no figure to print, and not only a mark beside it.
+BLANK = ("BURSTS RAN TOGETHER", "TWO GROUPS", "HELPERS ON A MEASURED CPU")
 NEEDED = ("plain", "plain-held", "rt2-base", "rt2-biased")
 FIELDS = {"sent99": "order_from_sent_p99_ns", "sent50": "order_from_sent_p50_ns", "late": "order_send_lag_p99_ns", "kept": "order_feed_kept_up_pct",
           "rate": "order_feed_read_per_s", "feed99": "order_feed_delay_p99_ns", "cpu": "cpu_ms", "feeds": "order_feeds", "waiting": "order_waiting_feeds_p50"}
@@ -41,7 +46,7 @@ NEW_FIELDS = ("order_idle", "order_threads", "order_feed_delay_max_ns")   # a re
 READ_THE_OTHERS_FIRST =("smol-biased", "glommio-latency")   # the same two as in tests/order_burst.rs
 HUNG = re.compile(r"orders did not arrive|did not read its feeds to the end|^stopped after |^killed: over ")
 COLUMNS = ("trial", "runs", "failed", "of these hung", "sent late", "p50, us", "p99, us", "p99 from the hand-over, us", "sent late p99, us", "feed messages/s", "read in time, lowest %",
-           "feed delay p99, us", "cores", "other feeds waiting, p50", "rt2-base minus rt2-biased, p99 from the hand-over, us", "")
+           "bursts ran together", "feed delay p99, us", "cores", "other threads that may use CPU 3", "runtime's thread ready without a CPU, ms", "other feeds waiting, p50", "rt2-base minus rt2-biased, p99 from the hand-over, us", "")
 
 
 def control(flood):
@@ -104,10 +109,14 @@ def read(paths):
                     sys.exit(f"error: {raw} is not the run in {path}: another runtime, workload or p99")
                 if gone := [x for x in NEW_FIELDS if x not in d]:
                     sys.exit(f"error: {raw} has no {', '.join(gone)}: a record of an earlier program is not scored here")
+                if sum(t["main"] for t in d["order_threads"]) != 1:
+                    sys.exit(f"error: {raw} does not name one main thread")
+                hold = 0 if r["workload"] == "order-calm" else HOLD_NS * d["order_feeds"]
                 h = hosts.setdefault(host, {"folder": os.path.dirname(path), "seeds": set(), "rows": []})
                 h["seeds"].add(r["seed"])
                 h["rows"].append((r["label"], r["trial"], r["workload"], r["rep"]))
-                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"rep": r["rep"], "idle": d["order_idle"], "threads": d["order_threads"]} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
+                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"rep": r["rep"], "idle": d["order_idle"], "threads": d["order_threads"],
+                       "together": d["order_feed_delay_max_ns"] >= PERIOD_NS - hold} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
                 cells.setdefault((host, r["workload"]), {}).setdefault(r["trial"], []).append(run)
         for label, (_, lost, seen) in parts.items():
             for (trial, wl, rep), why in failures(os.path.dirname(path), label).items():
@@ -188,24 +197,76 @@ def med(runs, name):
     return statistics.median(r[name] for r in runs)
 
 
-def on_time(runs):
-    """The valid runs: those in which the exchange itself was not late."""
-    return [r for r in runs if r["late"] <= LATE_NS]
+def good(runs):
+    """The valid runs: the exchange itself was not late, and every burst was read before the next one came."""
+    return [r for r in runs if r["late"] <= LATE_NS and not r["together"]]
+
+
+def step(v, i):
+    """How many times the i-th of the sorted runs has the p50 of the one before it."""
+    return v[i]["sent50"] / max(v[i - 1]["sent50"], 1)
+
+
+def two_groups(runs):
+    """The valid runs as (faster, slower) when they lie in two groups by their p50 from the hand-over, or None. The widest step is looked for only
+    where enough runs lie on each side, so that one far run cannot hide a real split of the others."""
+    v = sorted(good(runs), key=lambda r: r["sent50"])
+    at = max(range(GROUP_RUNS, len(v) - GROUP_RUNS + 1), key=lambda i: step(v, i), default=None)
+    return (v[:at], v[at:]) if at and step(v, at) >= GROUP_STEP else None
+
+
+def apart(runs):
+    """The one run that lies as far from all others as two groups do, at either end, in words. It changes nothing."""
+    v = sorted(good(runs), key=lambda r: r["sent50"])
+    if len(v) < 3 or two_groups(runs):
+        return ""
+    far = [v[0]] * (step(v, 1) >= GROUP_STEP) + [v[-1]] * (step(v, len(v) - 1) >= GROUP_STEP)
+    return ", ".join(f"ONE RUN APART: run {r['rep']} with p50 {r['sent50'] / 1e3:.1f} us" for r in far)
+
+
+def may_use(thread, cpus):
+    """Whether a thread may run on one of these CPUs. One whose list could not be read may."""
+    ends = [r.partition("-") for r in (thread["cpus"] or "").split(",") if r]
+    return not ends or any(int(a) <= c <= int(b or a) for a, _, b in ends for c in cpus)
+
+
+def helpers_in_the_way(runs):
+    """Whether one of smol's own threads could use a measured core in any run."""
+    return any(re.match(r"smol-|async-io$", t["name"] or "") and may_use(t, MEASURED_CORES) for r in runs for t in r["threads"])
 
 
 def why_not(runs):
     """Why these runs give no result, or an empty string."""
-    late, missing, why = len(runs) - len(on_time(runs)), RUNS - len(runs), []
-    if late + missing > MAX_LOST:
-        why += ["SENT LATE"] * (late > 0) + [f"{len(runs)} of {RUNS} RUNS"] * (missing > 0)
+    late, together = sum(r["late"] > LATE_NS for r in runs), sum(r["together"] for r in runs)
+    missing, why = RUNS - len(runs), []
+    if len(runs) - len(good(runs)) + missing > MAX_LOST:   # a run that is late and ran together is one run
+        why += ["SENT LATE"] * (late > 0) + ["BURSTS RAN TOGETHER"] * (together > 0) + [f"{len(runs)} of {RUNS} RUNS"] * (missing > 0)
     if any(r["kept"] < 99 for r in runs):
         why.append("FEEDS BEHIND")
+    if two_groups(runs):
+        why.append("TWO GROUPS")
+    if helpers_in_the_way(runs):
+        why.append("HELPERS ON A MEASURED CPU")
     return ", ".join(why)
+
+
+def group_words(runs):
+    """The runs and the medians of each group."""
+    return "; ".join(f"{len(g)} runs with p50 {med(g, 'sent50') / 1e3:.1f} and p99 {med(g, 'sent99') / 1e3:.1f} us from the hand-over" for g in two_groups(runs) or ())
+
+
+def beside_the_runtime(runs):
+    """(how many threads beside the main one could use the runtime's CPU, with their CPU time; how long the main thread was ready without a CPU):
+    the largest of the runs."""
+    others = [[t for t in r["threads"] if not t["main"] and may_use(t, {PIN})] for r in runs]
+    ran, waited = [t["run_ns"] for r in others for t in r], [t["wait_ns"] for r in runs for t in r["threads"] if t["main"]]
+    time = "time not read" if None in ran else f"{max(sum(t['run_ns'] for t in r) for r in others) / 1e6:.1f} ms"
+    return f"{max(map(len, others))}" + (f" ({time})" if ran else ""), "not read" if None in waited else f"{max(waited) / 1e6:.2f}"
 
 
 def queued(runs):
     """Whether a quarter of the other feeds waited, in every valid run."""
-    return all(r["waiting"] * 4 >= r["feeds"] - 1 for r in on_time(runs))
+    return all(r["waiting"] * 4 >= r["feeds"] - 1 for r in good(runs))
 
 
 @functools.cache
@@ -219,7 +280,7 @@ def against_control(cells, host, trial, wl):
     flood, alone = (cells.get((host, w), {}).get(trial, []) for w in (wl, control(wl)))
     if why := why_not(flood) or why_not(alone):
         return "no result", None, None, None, why, ""
-    flood, alone = on_time(flood), on_time(alone)
+    flood, alone = good(flood), good(alone)
     a, b = ([r["sent99"] for r in x] for x in (flood, alone))
     lo, hi = interval(tuple(a), tuple(b), trial, wl)
     note = "" if queued(flood) else "FEEDS READ FIRST" if trial in READ_THE_OTHERS_FIRST and med(flood, "sent50") > 2 * med(alone, "sent50") else "NO QUEUE"
@@ -231,7 +292,7 @@ def saving(cell):
     base, biased = (cell.get(t, []) for t in ("rt2-base", "rt2-biased"))
     if why_not(base) or why_not(biased):
         return "no result"
-    return f"{(med(on_time(base), 'sent99') - med(on_time(biased), 'sent99')) / 1e3:.1f}"
+    return f"{(med(good(base), 'sent99') - med(good(biased), 'sent99')) / 1e3:.1f}"
 
 
 def lost_runs(there, lost, host, wl, trial):
@@ -323,12 +384,15 @@ def main(a):
             failed = f"{len(hung)} | {sum(hung)}"
             if runs := cells.get((host, wl), {}).get(t):
                 # Invalid runs are counted, and are in no other figure unless every run is invalid.
-                valid = on_time(runs) or runs
-                us = " | ".join(f"{med(valid, n) / 1e3:.1f}" for n in ("p50", "p99", "sent99", "late"))
+                valid, why = good(runs) or runs, why_not(runs)
+                show = lambda text: "-" if any(b in why for b in BLANK) else text
+                us = [show(f"{med(valid, n) / 1e3:.1f}") for n in ("p50", "p99", "sent99", "late")]
                 cores = statistics.median(r["cpu"] / 1e3 / r["s"] for r in valid)
-                waiting = f"{med(valid, 'waiting'):g} of {med(valid, 'feeds') - 1:g}"
-                saved = saving(cells[host, wl]) if t == "rt2-base" else "-"
-                print(f"| {t} | {len(runs)} | {failed} | {len(runs) - len(on_time(runs))} | {us} | {med(valid, 'rate'):.0f} | {min(r['kept'] for r in runs):.1f} | {med(valid, 'feed99') / 1e3:.1f} | {cores:.2f} | {waiting} | {saved} | {why_not(runs)} |")
+                print(f"| {t} | {len(runs)} | {failed} | " + " | ".join((
+                    str(sum(r["late"] > LATE_NS for r in runs)), *us, show(f"{med(valid, 'rate'):.0f}"), f"{min(r['kept'] for r in runs):.1f}",
+                    str(sum(r["together"] for r in runs)), show(f"{med(valid, 'feed99') / 1e3:.1f}"), show(f"{cores:.2f}"), *beside_the_runtime(runs),
+                    show(f"{med(valid, 'waiting'):g} of {med(valid, 'feeds') - 1:g}"), saving(cells[host, wl]) if t == "rt2-base" else "-",
+                    ", ".join(filter(None, (why, group_words(runs), apart(runs)))))) + " |")
             else:
                 print(f"| {t} | 0 | {failed} |" + " - |" * (len(COLUMNS) - 5) + (" EVERY RUN FAILED |" if hung else " NOT RUN |"))
         print()

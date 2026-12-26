@@ -504,6 +504,120 @@ def test_a_refused_host_is_named_before_a_slow_plain_and_stops_at_the_first_stag
     assert stage(tmp_path / "o", order=swapped(3, 5)).startswith("stop: NO RESULT: one host: order of runs: ")
 
 
+# ---- a burst is read before the next one ----
+
+def until(n, **fields):
+    """These fields in the first n runs."""
+    return lambda r: fields if r <= n else {}
+
+
+def test_two_runs_whose_bursts_ran_together_are_left_out_and_three_leave_no_figure(tmp_path):
+    # 64 feeds are held for 1.6 ms: a feed that is read 14.4 ms late is read as the next burst comes
+    k, far = ("rt2-base", "order-burst-64x10"), {"order_feed_delay_max_ns": 14400000, "order_from_sent_p99_ns": 9000000}
+    r = report(tmp_path, extra={k: until(2, **far)})
+    assert valid(r) and row(r, *k)[11] == "2" and row(r, *k)[7] == "100.1", "their figures are in no median"
+    (tmp_path / "3").mkdir()
+    r = report(tmp_path / "3", extra={k: until(3, **far)})
+    assert result(r) == "NO RESULT: rt2-base on host-0, order-burst-64x10: BURSTS RAN TOGETHER"
+    assert row(r, *k)[5:9] == ["-"] * 4 and "no result: BURSTS RAN TOGETHER" in ratio(r, *k)
+
+
+def test_the_time_for_a_burst_is_the_period_less_the_hold_of_its_feeds(tmp_path):
+    at = {"order-calm": 16000000, "order-alone-10": 15800000, "order-alone-200": 15800000, "order-burst-32x200": 15200000, "order-alone-32x200": 15200000, "order-alone-64x10": 14400000}
+    r = report(tmp_path, extra={(t, wl): {"order_feed_delay_max_ns": ns - less} for wl, ns in at.items() for t, less in (("compio-one", 0), ("tokio-one", 1))})
+    assert valid(r)
+    assert [(row(r, "compio-one", wl)[11], row(r, "tokio-one", wl)[11]) for wl in at] == [("20", "0")] * len(at)
+
+
+def test_late_together_and_missing_runs_count_once_each_and_together(tmp_path):
+    k, both = ("rt2-base", "order-burst-8x10"), {"order_send_lag_p99_ns": 60000, "order_feed_delay_max_ns": 20000000}
+    assert valid(report(tmp_path, extra={k: until(2, **both)})), "two runs, each with both faults"
+    (tmp_path / "3").mkdir()
+    r = report(tmp_path / "3", extra={k: lambda r: {1: {"order_send_lag_p99_ns": 60000}, 2: {"order_feed_delay_max_ns": 20000000}}.get(r, {})}, drop={("host-0", *k, 3)})
+    assert result(r) == "NO RESULT: rt2-base on host-0, order-burst-8x10: SENT LATE, BURSTS RAN TOGETHER, 19 of 20 RUNS"
+
+
+# ---- two groups of runs ----
+
+def at_us(*groups):
+    """p50 from the hand-over: (runs, us) one group after the other, and p99 twice as much."""
+    v = [us for n, us in groups for _ in range(n)]
+    return lambda r: {"order_from_sent_p50_ns": int(v[r - 1] * 1000), "order_from_sent_p99_ns": int(v[r - 1] * 2000)}
+
+
+def test_runs_in_two_groups_have_no_median_and_no_ratio(tmp_path):
+    k = ("compio-one", "order-burst-8x10")
+    for name, fields, words in (("10", at_us((10, 20), (10, 140)), ("10 runs with p50 20.0 and p99 40.0 us", "10 runs with p50 140.0 and p99 280.0 us")),
+                                ("18", at_us((18, 20), (2, 140)), ("18 runs with p50 20.0 ", "2 runs with p50 140.0 ")),
+                                ("2", at_us((2, 20), (18, 40)), ("2 runs with p50 20.0 ", "18 runs with p50 40.0 "))):
+        (tmp_path / name).mkdir()
+        r = report(tmp_path / name, extra={k: fields})
+        assert valid(r) and "TWO GROUPS" in row(r, *k)[-1] and all(w in row(r, *k)[-1] for w in words), row(r, *k)
+        assert row(r, *k)[5:9] == ["-"] * 4 and "no result: TWO GROUPS" in ratio(r, *k)
+
+
+def test_a_step_under_two_times_or_one_run_apart_is_not_two_groups(tmp_path):
+    k = ("rt2-base", "order-burst-8x10")
+    for name, fields in (("step", at_us((10, 20), (10, 39.9))), ("one", at_us((19, 20), (1, 140))), ("first", at_us((1, 5), (19, 20)))):
+        (tmp_path / name).mkdir()
+        r = report(tmp_path / name, extra={k: fields})
+        assert valid(r) and "TWO GROUPS" not in r.stdout.split("## host-0, ")[1] and row(r, *k)[7] != "-", name
+        assert ("ONE RUN APART: run 20 with p50 140.0 us" in row(r, *k)[-1], "ONE RUN APART: run 1 with p50 5.0 us" in row(r, *k)[-1]) == (name == "one", name == "first")
+
+
+def test_one_far_run_does_not_hide_that_the_others_are_two_groups(tmp_path):
+    # the widest step of all is the last one, 9 times
+    r = report(tmp_path, extra={("compio-one", "order-calm"): at_us((8, 20), (11, 100), (1, 900))})
+    assert "TWO GROUPS, 8 runs with p50 20.0 and p99 40.0 us from the hand-over; 12 runs with p50 100.0 " in row(r, "compio-one", "order-calm")[-1]
+
+
+def test_groups_are_looked_for_among_the_valid_runs_only(tmp_path):
+    late = lambda r: {"order_send_lag_p99_ns": 60000, "order_from_sent_p50_ns": 900000} if r <= 2 else {}
+    r = report(tmp_path, extra={("rt2-base", "order-burst-8x10"): late})
+    assert valid(r) and "TWO GROUPS" not in row(r, "rt2-base", "order-burst-8x10")[-1]
+
+
+def test_a_needed_trial_in_two_groups_is_no_result_in_a_flood_and_in_its_control(tmp_path):
+    for wl in ("order-burst-32x200", "order-alone-32x200"):
+        (tmp_path / wl).mkdir()
+        got = result(report(tmp_path / wl, extra={("host-1", "rt2-biased", wl): at_us((10, 20), (10, 140))}))
+        assert got == f"NO RESULT: rt2-biased on host-1, {wl}: TWO GROUPS"
+    # the control with 8 feeds is beside the verdict, and quiet runs too
+    (tmp_path / "beside").mkdir()
+    assert valid(report(tmp_path / "beside", extra={("rt2-biased", wl): at_us((10, 20), (10, 140)) for wl in ("order-alone-200", "order-calm")}))
+
+
+# ---- the threads of the process ----
+
+def test_a_smol_row_has_a_figure_only_if_its_threads_stay_off_the_measured_cores(tmp_path):
+    k = ("smol-one", "order-burst-8x10")
+    for name, cpus, helper in (("runtime", "0-1,3,5-9", "async-io"), ("all", "0-15", "smol-1"), ("exchange", "2", "smol-1"), ("sibling", "0-1,12-15", "async-io"), ("sibling-2", "10", "smol-2")):
+        (tmp_path / name).mkdir()
+        # in one run
+        r = report(tmp_path / name, extra={k: lambda r: {"order_threads": threads("smol-one", (helper, cpus, 1))} if r == 13 else {}}, only=(*FEW, "smol-one"))
+        assert valid(r) and row(r, *k)[-1].startswith("HELPERS ON A MEASURED CPU") and row(r, *k)[5:9] == ["-"] * 4, name
+        assert "no result: HELPERS ON A MEASURED CPU" in ratio(r, *k)
+        assert row(r, "smol-one", "order-calm")[-1] == "|" or "HELPERS" not in row(r, "smol-one", "order-calm")[-1]
+
+
+def test_smol_may_use_the_sibling_of_the_runtime_and_its_runtime_thread_the_runtimes_cpu(tmp_path):
+    r = report(tmp_path, only=(*FEW, "smol-one"))
+    assert valid(r) and "HELPERS" not in r.stdout.split("## host-0, ")[1]
+
+
+def test_every_row_says_which_other_threads_could_use_the_runtimes_cpu(tmp_path):
+    more = lambda r: {"order_threads": threads("x", ("order_burst", "3", 1500000), ("order_burst", "0-15", 500000), ("exchange", "2", 9), wait=7000000 if r == 5 else 1000)}
+    unread = [t | {"run_ns": None, "wait_ns": None} for t in threads("x", ("order_burst", "3", 1))]
+    r = report(tmp_path, extra={("compio-one", "order-calm"): more, ("rt2-park", "order-calm"): {"order_threads": unread}})
+    assert row(r, "compio-one", "order-calm")[14:16] == ["2 (2.0 ms)", "7.00"]
+    assert row(r, "tokio-one", "order-calm")[14:16] == ["0", "0.02"]
+    assert row(r, "rt2-park", "order-calm")[14:16] == ["1 (time not read)", "not read"]
+
+
+def test_a_record_without_a_main_thread_is_an_error(tmp_path):
+    refused(report(tmp_path, extra={("rt2-base", "order-calm"): {"order_threads": []}}), "main thread")
+
+
 def test_p999_is_said_to_be_undecided(tmp_path):
     assert "p99.9 is not decided" in report(tmp_path, hosts=("host-0",), only=("plain",)).stdout
 
