@@ -138,8 +138,8 @@ def test_smol_levers_keep_the_final_s_pin_and_nodelay():
     """src/main.rs: the knob arm of smol calls smol_env(), which reads ARL_SMOL_PIN_CORE and ARL_SMOL_NODELAY."""
     main = open(os.path.join(ROOT, "src", "main.rs")).read()
     arm = main[main.index('("smol" | "smol-knob", _)'):main.index('("smol", _) =>')]
-    assert "smol_env();" in arm
-    env = main[main.index("fn smol_env()"):]
+    assert " smol_env(" in arm
+    env = main[main.index("fn smol_env("):]
     assert "ARL_SMOL_PIN_CORE" in env and "ARL_SMOL_NODELAY" in env
     for name in ("smol-a10a", "smol-a10a-timer"):
         for n, (b, rt, e) in trials(name).items():

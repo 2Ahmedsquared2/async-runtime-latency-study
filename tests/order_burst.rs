@@ -204,6 +204,48 @@ fn a_pin_on_a_core_of_the_exchange_is_refused_and_one_beside_it_runs() {
     assert_eq!(ran_on, Some(vec![beside]), "exchange on {exchange}: {err}");
 }
 
+/// The time of a helper thread on the runtime's CPU would count as delay of its orders, and on the exchange's as delay of the exchange.
+/// Here smol's threads are seen from outside while messages run.
+#[test]
+fn the_helper_threads_of_smol_stay_off_the_cpus_of_the_runtime_and_the_exchange() {
+    let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
+    let mut cpus: Vec<usize> = (0..std::thread::available_parallelism().unwrap().get()).collect();
+    cpus.sort_by_key(|&c| (core(c), c));
+    let [a, b, ..] = cpus[..] else { return eprintln!("NOT RUN here: one CPU") };
+    let (taken, free): (Vec<usize>, Vec<usize>) = cpus.iter().partition(|&&c| [a, b].iter().any(|&x| core(x) == core(c)));
+    let [pin, _, ..] = free[..] else { return eprintln!("NOT RUN here: it needs two CPUs beside the exchange") };
+    for urgent in ["", r#","urgent":"priority""#, r#","urgent":"biased""#] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_order_burst"))
+            .args(["smol", "order-calm", "0.1", "600", "/dev/null"])
+            .envs([("ARL_ORDER_CPUS", format!("{a},{b}")), ("ARL_KNOBS", format!(r#"{{"pin_core":{pin}{urgent}}}"#))])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let ended = child.try_wait().unwrap();
+        let mut threads = Vec::new();
+        for t in std::fs::read_dir(format!("/proc/{}/task", child.id())).into_iter().flatten().flatten() {
+            let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).unwrap_or_default().trim().to_string();
+            threads.push((get("Name:"), get("Cpus_allowed_list:")));
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        eprintln!("THREADS runtime on {pin}, exchange on {a},{b}: {threads:?}");
+        assert!(ended.is_none() && threads.iter().any(|t| t.1 == pin.to_string()), "{ended:?} {threads:?}");
+        for helper in ["smol-", "async-io"] {
+            let on: Vec<_> = threads.iter().filter(|t| t.0.starts_with(helper)).map(|t| kernel_list(&t.1)).collect();
+            assert!(!on.is_empty(), "no thread {helper}: {threads:?}");
+            assert!(on.iter().flatten().all(|c| *c != pin && !taken.contains(c)), "{helper} may run on {on:?}: {threads:?}");
+        }
+    }
+}
+
+/// `0-2,5` as the kernel writes it.
+fn kernel_list(list: &str) -> Vec<usize> {
+    let ends = list.split(',').map(|r| r.split_once('-').unwrap_or((r, r)));
+    ends.flat_map(|(a, b)| a.parse::<usize>().unwrap()..=b.parse().unwrap()).collect()
+}
+
 /// The CPUs that the program may use, as the record has them.
 fn placed(knobs: &str, exchange: &str) -> (Option<Vec<usize>>, String) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());

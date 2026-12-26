@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod analysis;
+pub mod awake;
 pub mod fakex;
 pub mod floor;
 pub mod freeze;

@@ -38,6 +38,13 @@ pub fn spawn_notifier<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(body
     })
 }
 
+/// Run `start` on a thread that may use the CPUs of the caller except `cpu`, and wait for it. The threads that it starts get the same CPUs.
+/// For the helper threads of a runtime that will be pinned to `cpu`: call it before that pin. When `cpu` is the only one, it stays.
+pub fn start_off_cpu(cpu: usize, start: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    let cpus = notifier_cpus(&current_cpus(), &[cpu]);
+    std::thread::spawn(move || { set_cpus(&cpus); start() }).join().map_err(|_| "the helper threads did not start".to_string())
+}
+
 /// A wrong placement would be measured as if it were the right one, so a failed call ends the run.
 fn refuse(call: &str) -> ! {
     eprintln!("notifier placement: {call}: {}", std::io::Error::last_os_error());
