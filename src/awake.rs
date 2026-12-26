@@ -13,28 +13,12 @@ const SMOL_TASKS: usize = 200;
 /// Runs `body` and the tasks of `ex` on this thread until `body` ends. `turn` is called once per turn.
 /// This future wakes itself, and `block_on` then polls the reactor without waiting before it polls the future again.
 /// The exception: while another thread holds the reactor, that thread takes the events and wakes this one.
-/// smol's "async-io" thread holds it whenever no `block_on` runs, and takes it when this loop stands still for some 10 ms, as when the kernel stops the
-/// thread. A loop that never waits does not make it let go. A new timer does, so there is one before `body` and one every `LET_GO_TURNS` turns.
-pub fn smol<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, mut turn: impl FnMut()) -> T {
-    let mut turns = 0u32;
+/// smol's "async-io" thread holds it whenever no `block_on` runs, and a loop that never waits does not make it let go. A new timer does.
+pub fn smol<T>(ex: &smol::LocalExecutor<'_>, body: impl Future<Output = T>, turn: impl FnMut()) -> T {
     smol::block_on(smol_turns(ex, async {
         smol::Timer::after(Duration::from_millis(1)).await;
         body.await
-    }, move || {
-        turn();
-        turns = turns.wrapping_add(1);
-        if turns % LET_GO_TURNS == 0 { let_go(); }
-    }))
-}
-
-/// Some milliseconds of turns. Fewer would cost the measured thread more: each time takes it a few calls to the kernel.
-const LET_GO_TURNS: u32 = 8192;
-
-/// Whoever waits for events is woken when a timer is added. This one is removed at once: a timer that stays would cost the reactor work on every turn.
-#[cold]
-fn let_go() {
-    let mut timer = smol::Timer::after(Duration::from_secs(1));
-    let _ = std::pin::Pin::new(&mut timer).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    }, turn))
 }
 
 /// The same turns under `smol::future::block_on`, which knows nothing of the reactor: this thread never looks at events. As long as no

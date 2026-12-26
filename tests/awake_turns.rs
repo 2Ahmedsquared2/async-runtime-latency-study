@@ -104,33 +104,6 @@ fn smol_takes_a_ready_socket_within_a_few_turns() {
     t.check("smol socket");
 }
 
-/// While the loop stands still for some 10 ms, the "async-io" thread takes the reactor and waits without a limit. The next event makes it let go, but `spawn`
-/// and `wake` have none, and every turn would skip the look at events until the end of the run. So the loop has to get the reactor back by itself:
-/// a socket that becomes ready 40,000 turns after a pause is brought by this thread and not by the other one.
-#[test]
-fn smol_takes_events_itself_again_after_a_pause() {
-    const PAUSES: usize = 20;
-    let (t, w) = (Turns::default(), Arc::new(Wakers::default()));
-    on_smol(&t, async {
-        use futures_lite::AsyncReadExt;
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        peer.set_nodelay(true).unwrap();
-        let (peer, mut s) = (Rc::new(peer), smol::net::TcpStream::try_from(l.accept().unwrap().0).unwrap());
-        for _ in 0..PAUSES {
-            std::thread::sleep(Duration::from_millis(30));
-            let (mut left, peer) = (40_000, peer.clone());
-            t.expect(move || { left -= 1; if left == 0 { (&*peer).write_all(&[7]).unwrap(); } left == 0 });
-            w.watch(s.read_exact(&mut [0])).await.unwrap();
-        }
-    });
-    let from = w.from.lock().unwrap();
-    let other = from.iter().filter(|n| *n == "async-io").count();
-    println!("smol after a pause: {} wakes, {other} from the async-io thread", from.len());
-    // A machine that stops this thread once more can spoil single samples.
-    assert!(from.len() >= PAUSES && other <= PAUSES / 4, "after a pause of 30 ms: {} wakes, {other} from the async-io thread", from.len());
-}
-
 #[test]
 fn compio_takes_a_ready_socket_within_a_few_turns() { compio_socket(Way::Turn, "compio socket"); }
 #[test]
