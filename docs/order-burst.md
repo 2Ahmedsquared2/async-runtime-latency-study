@@ -256,7 +256,7 @@ The first run on measured hosts (commit 521024eb) left three things open.
 
 The repeat is one more launch on two hosts of the same type. It is exploratory like the first: nothing is registered and nobody is ranked. Its rules and three predictions are in this section, committed before the launch. The two runs are never pooled, the table refuses records of two commits, and the figures of the first run stay as its own table printed them. Another launch would need a section of its own.
 
-**All results of the first run were known when the rules and predictions were written**, those of `rt2` included, and the trials and floods to leave out were chosen with them in view. These bear on the rules:
+**All results of the first run were known when the rules and predictions were written**, those of `rt2` included, and the trials and floods to leave out were chosen with them in view. `tokio-buffered` was kept because its p99 at 32x200 was below that of `rt2-base` on both hosts: without it the repeat would flatter `rt2`. These bear on the rules:
 
 - `plain` was `none` and `plain-held` was `delay` in every flood on both hosts.
 - The hosts disagreed on 5 of 80 verdicts.
