@@ -147,6 +147,32 @@ cp "$Q/ladder" "$R/configs/throughput/ladder"
 sed -i.bak '/^smol-buffered|/s#target/release/#target/release-before/#' "$R/configs/throughput/options.trials"; opt_plan
 t "plan options: a trial with a binary that the host does not build is refused" eval 'refused && grep -q "binary not built on the host, smol-buffered: target/release-before/" "$Q/err"'
 mv "$R/configs/throughput/options.trials.bak" "$R/configs/throughput/options.trials"
+# ---- joined (A28): 8 trials x 20 runs x 28 s = 4480 s; 2 hosts x 1.244 h x $0.714 = $1.78; 4*54/(0.714*2) = 151 min ----
+jp() { run plan ROUND=tput TPUT_STAGE=joined WORKLOADS=echo64r "$@"; }
+jp
+t "plan joined: 8 trials, 20 runs, 28 s a run, 2 hosts, \$4, no deviation, and it fits the deadline" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ] && [ ! -s "$Q/aws.log" ] &&
+  grep -q "^PLAN run_id=art2-rtput-.* type=c7i.4xlarge hosts=2 .* cap=\$4 total .* runs/cell=20\$" "$Q/out" &&
+  grep -q "trials_file=configs/throughput/joined.trials trials=8 workloads=\"echo64r\" reps=20 phases=1 est_s_per_host=4480 est_cost_usd=1.78 .* max_run_min=151\$" "$Q/out"'
+for s in 0 1 2; do
+  jp SEED=$s; t "plan joined: SEED=$s, which an earlier host had, is refused" eval 'refused && grep -q "SEED=$s gives a host an order" "$Q/err"'
+done
+jp SEED=3; t "plan joined: SEED=3 is the registered one" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ]'
+jp SEED=5; t "plan joined: another seed is named a deviation" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round tput: SEED=5 (registered: 3)" "$Q/err"'
+for wl in echo4kr "echo64r echo4kr" ''; do
+  jp WORKLOADS="$wl"; t "plan joined: WORKLOADS='$wl' is refused" eval 'refused && grep -q "is not echo64r, the one workload of the stage joined" "$Q/err"'
+done
+# nobody watches this launch, so another number is refused at once and no page line allows it: less money or time cuts the hosts off
+for c in RUNS=10 RUNS=21 HOSTS=1 HOSTS=3 BUDGET_USD=3.99 BUDGET_USD=4.01 BUDGET_USD=14 MAX_RUN_MIN=60 MAX_RUN_MIN=150 MAX_RUN_MIN=152 HOURLY_USD=0.8; do
+  jp "$c"; t "plan joined: $c is refused" eval 'refused && grep -q "^REFUSED: ROUND=tput: $c is not the registered " "$Q/err"'
+done
+jp MAX_RUN_MIN=151; t "plan joined: the minutes of the budget may be named" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ]'
+[ ! -f "$R/configs/throughput/joined.trials" ] || sed -i.bak '/^smol-buffered|/s#target/release/#target/release-before/#' "$R/configs/throughput/joined.trials"
+rc=0; : > "$Q/aws.log"; env ROUND=tput TPUT_STAGE=joined WORKLOADS=echo64r bash "$R/scripts/round2_launch.sh" plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?
+t "plan joined: a trial with a binary that the host does not build is refused" eval 'refused && grep -q "binary not built on the host, smol-buffered: target/release-before/" "$Q/err"'
+[ ! -f "$R/configs/throughput/joined.trials.bak" ] || mv "$R/configs/throughput/joined.trials.bak" "$R/configs/throughput/joined.trials"
+t "joined.trials: the two pairs of twins and every rival, each with the server and settings of A26" eval '[ "$(grep -Ev "^(#|\$)" configs/throughput/joined.trials | cut -d"|" -f1 | tr "\n" " ")" = \
+    "rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin tokio-joined glommio-buffered monoio-buffered compio-buffered " ] &&
+  [ "$(grep -Ev "^(#|\$)" configs/throughput/joined.trials | sed "s/^\([a-z0-9-]*\)-twin|/\1|/" | sort -u)" = "$(grep -E "^[a-z0-9]*-(buffered|joined)[|]" configs/throughput/options.trials | sort)" ]'
 grep -Ev '^(#|$)' configs/throughput/rounds.trials > "$Q/rounds" || true
 # trial, runtime, settings; the names are also those of the pairs in scripts/tput_verdict.py
 cat > "$Q/want" <<'N'
@@ -401,6 +427,73 @@ for c in "t0:$BOTH" "t1:$BOTH" cal:echo64r cal:echo4kr options:echo4kr "options:
   t "host: stage ${c%%:*} with WORKLOADS='${c#*:}' is refused" eval '[ $rc = 64 ] && [ ! -e "$H/limits" ] && grep -q "is not what TPUT_STAGE=${c%%:*} takes" "$Q/err"'
 done
 
+# ---- host, joined: five fixed steps a run, each a program of its own, in one line {"rep": n, "steps": [the lines of the program]} ----
+printf 'rt2-buffered|fake|rt2-buffered|\nrt2-buffered-twin|fake|rt2-buffered|\nsmol-buffered|fake|smol-buffered|\nsmol-buffered-twin|fake|smol-buffered|\ncompio-buffered|fake|compio-buffered|ARL_KNOBS={"x":1}\n' > "$H/configs/throughput/joined.trials"
+cat > "$H/bin/timeout" <<'F'
+#!/bin/sh
+echo "$*" >> limits
+[ "$1 $2 $3" = "--foreground -k 5" ] || exit 99
+shift 4; exec "$@"
+F
+# say holds lines `trial rate nth what`: what the program does at the nth run of that trial at that rate
+cat > "$H/bin/fake" <<'F'
+#!/bin/sh
+r=$ARL_TPUT_RATE; echo "$ARL_TRIAL $r $ARL_TPUT_MODE $ARL_TPUT_SECS ${ARL_TPUT_LADDER-none} ${ARL_TPUT_BURST-none}" >> steps
+n=$(grep -c "^$ARL_TRIAL $r " steps); lag=900 valid=true lost=0
+case "$(sed -n "s/^$ARL_TRIAL $r $n //p" say 2>/dev/null)" in
+  late) lag=50001 valid=false ;; limit) lag=50000 ;; behind) lag=null lost=9 ;; text) echo "no json"; exit ;; two) echo '{"valid":true}' ;; bare) echo '{}'; exit ;;
+  exit*) echo "why it failed" >&2; exit "$(sed -n "s/^$ARL_TRIAL $r $n exit//p" say)" ;; esac
+echo "{\"kind\":\"tput-fixed\",\"trial\":\"$ARL_TRIAL\",\"knobs\":\"$(echo "${ARL_KNOBS-none}" | tr -d '"')\",\"offered\":$r,\"lost\":$lost,\"p99\":18446744073709551615,\"lag_p99\":$lag,\"valid\":$valid}"
+F
+printf '#!/bin/sh\ncat > /dev/null; echo "$1 $2 $(wc -l < "$1/rep$2.json" | tr -d " ") lines, $(wc -l < steps | tr -d " ") steps" >> hooks; exit 1\n' > "$H/bin/hook"; chmod +x "$H/bin/hook"
+joined() { rm -rf "$H/results" "$H/limits" "$H/steps" "$H/hooks" "$H/say"; [ -z "${1:-}" ] || printf '%b' "$1" > "$H/say"
+  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" TRIAL_HOOK="$H/bin/hook" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=joined WORKLOADS=echo64r RUNS=2 SEED=3 \
+    TRIALS_FILE=configs/throughput/joined.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?; S=$H/results/throughput/status.txt; J=$H/results/throughput/host-0.jsonl; }
+# "<round> <trial> <rates of its steps> <only rep and steps>" for each line of the host file, sorted
+lines() { python3 -c '
+import json, sys
+for l in sorted((r["rep"], r["steps"][0]["trial"], " ".join(str(s["offered"]) for s in r["steps"]), sorted(r) == ["rep", "steps"]) for r in map(json.loads, open(sys.argv[1]))): print(*l)' "$J"; }
+FIVE="350000 500000 650000 800000 950000"
+joined
+t "host joined: a run is five steps of 4 s at the five rates, each with a program and a limit of 30 s of its own, without ladder or burst" eval '[ $rc = 0 ] && [ ! -e "$S" ] &&
+  [ "$(grep -c "^--foreground -k 5 30 taskset -c 3,1,2,4,5,6,7 fake .* echo64r\$" "$H/limits")" = 50 ] && [ "$(wc -l < "$H/limits" | tr -d " ")" = 50 ] &&
+  [ "$(cut -d" " -f3- "$H/steps" | sort -u)" = "fixed 4 none none" ] && [ "$(head -5 "$H/steps" | cut -d" " -f2 | tr "\n" " ")" = "$FIVE " ]'
+want=$(for r in 1 2; do for x in compio-buffered rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin; do echo "$r $x $FIVE True"; done; done)
+t "host joined: one line a run, with its round and the five steps, and nothing else" eval '[ "$(lines)" = "$want" ]'
+t "host joined: a step is what the program printed, also its largest number, and the settings reach their own trial only" eval '
+  [ "$(grep -c "\"p99\": 18446744073709551615" "$J")" = 10 ] && [ "$(grep -c "\"knobs\": \"{x:1}\"" "$J")" = 2 ] && [ "$(grep -c "\"knobs\": \"none\"" "$J")" = 8 ]'
+t "host joined: a run is uploaded after its fifth step and before the next run, and a failed upload stops nothing" eval '[ "$(wc -l < "$H/hooks" | tr -d " ")" = 10 ] &&
+  [ "$(sed "s/.* \([0-9]* lines, .*\)/\1/" "$H/hooks" | head -2 | tr "\n" ";")" = "5 lines, 5 steps;5 lines, 10 steps;" ]'
+t "host joined: the order file is what ran" eval '[ "$(cut -d"|" -f1 "$H/results/throughput/order-tput-seed3.txt")" = "$(awk "NR%5==1 {print \$1}" "$H/steps")" ]'
+# a step that fails costs its own rate only
+for c in 'exit101:' 'exit124: (stopped after 30s)' 'exit137: (killed: over 30s, or out of memory)' 'text: (not one line of json)' 'two: (not one line of json)' 'bare: (not one line of json)'; do
+  joined "compio-buffered 800000 1 ${c%%:*}\n"
+  t "host joined: a step that ends with ${c%%:*} is a FAILED line, the other four steps stay and the host goes on" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "FAILED compio-buffered/echo64r/rep1 at 800000${c#*:}" ] &&
+    [ "$(wc -l < "$H/steps" | tr -d " ")" = 50 ] && [ "$(wc -l < "$J" | tr -d " ")" = 10 ] && lines | grep -qx "1 compio-buffered 350000 500000 650000 950000 True"'
+done
+joined "$(for x in $FIVE; do echo "compio-buffered $x 1 exit1"; done)\n"
+t "host joined: a run without any good step has no line, and the host goes on" eval '[ $rc = 0 ] && [ "$(grep -c "^FAILED compio-buffered/echo64r/rep1 at " "$S")" = 5 ] && [ "$(wc -l < "$J" | tr -d " ")" = 9 ]'
+t "host joined: what a failed step said is kept" grep -q "why it failed" "$H/results/throughput/compio-buffered/echo64r/rep1.err"
+# a floor trial without a valid step at one rate: the host ends after that round, not in it
+for x in rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin; do for c in late exit1; do
+  joined "$x 950000 1 $c\n"
+  t "host joined: $x with '$c' at one rate ends the host after the round, with the round's records" eval '[ $rc = 6 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 25 ] && [ "$(wc -l < "$J" | tr -d " ")" = 5 ] &&
+    [ "$(wc -l < "$H/hooks" | tr -d " ")" = 5 ] && grep -qx "STOPPED after round 1: $x had no valid step at 950000 in it" "$S"'
+done; done
+joined "rt2-buffered 950000 1 limit\nsmol-buffered 950000 1 behind\n"
+t "host joined: a step at the lag limit, and one that the server did not hold, are valid" eval '[ $rc = 0 ] && [ ! -e "$S" ] && [ "$(wc -l < "$J" | tr -d " ")" = 10 ]'
+joined "compio-buffered 950000 1 late\n"
+t "host joined: a late step of a trial that the floor does not need stays in the record and stops nothing" eval '[ $rc = 0 ] && [ ! -e "$S" ] && grep -q "\"valid\": false" "$J"'
+joined "compio-buffered 650000 2 exit143\n"
+t "host joined: ended from outside in a step: 143, no FAILED line, and no line for the run that was cut" eval '[ $rc = 143 ] && [ ! -e "$S" ] && [ "$(lines | grep -c "^2 compio")" = 0 ] && [ "$(lines | grep -c "^1 ")" = 5 ]'
+page=$(awk '/^## /{on=/^## Amendment A28:/} on' docs/round3-registration.md)
+t "page: A28 names the rates of the host script, the hosts, the rounds, the seeds and the limit" eval '
+  [ "$(grep -oE "[0-9]{3},000(, [0-9]{3},000)+ and [0-9]{3},000 requests a second" <<< "$page" | sed "s/,000/000/g" | tr -d "a-z," | xargs)" = "$FIVE" ] && grep -qF "$FIVE" scripts/round2_tput_run.sh &&
+  grep -qF "\`echo64r\`, 2 x c7i.4xlarge, 20 rounds" <<< "$page" && grep -q "seeds 3 and 4" <<< "$page" && grep -qF "the limit \$4" <<< "$page"'
+for w in echo4kr "$BOTH"; do
+  cal 0 joined "$w"; t "host: stage joined with WORKLOADS='$w' is refused" eval '[ $rc = 64 ] && [ ! -e "$H/limits" ] && grep -q "is not what TPUT_STAGE=joined takes" "$Q/err"'
+done
+
 # ---- launch with a fake EC2, as tests/sh/round3_launch.sh does: each host has its own seed, so its own trial order ----
 mkdir -p "$Q/ec2" "$R/docs"; cp docs/round3-registration.md "$R/docs/"
 cat > "$Q/ec2/aws" <<'A'
@@ -468,6 +561,27 @@ sed -i.bak 's/^## Amendment A26:/## A26:/' "$R/docs/round3-registration.md"; rm 
 nag TPUT_STAGE=options WORKLOADS=echo64r
 t "launch options: refused while the page has no A26" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "Amendment A26" "$Q/err"'
 cp docs/round3-registration.md "$R/docs/"; g commit -qam "A26"; g push -q origin HEAD:refs/heads/main
+# joined: A28, seeds 3 and 4 without being told, the source of the commit, and its scorer in the commit
+[ -f "$R/scripts/tput_fixed_verdict.py" ] || { echo "# stand-in" > "$R/scripts/tput_fixed_verdict.py"; g add scripts; g commit -qm scorer; g push -q origin HEAD:refs/heads/main; }
+jl() { nag TPUT_STAGE=joined WORKLOADS=echo64r "$@"; }
+no_host() { [ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "$1" "$Q/err"; }
+says() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS \$MAX_RUN_MIN \$SEED\""; }
+jl
+t "launch joined: two hosts, which get the stage, the workload, the deadline and the seeds 3 and 4" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
+  [ "$(says 0)" = "joined echo64r 20 151 3" ] && [ "$(says 1)" = "joined echo64r 20 151 4" ]'
+t "launch joined: prints its commit" grep -qx "commit $(g rev-parse HEAD)" "$Q/out"
+t "launch joined: the user data has 512 bytes left of EC2's 16384" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 15872 ]'
+jl SEED=5; t "launch joined: a seed that the page does not name is refused" no_host "does not name this: DEVIATION .* SEED=5"
+for f in configs/throughput/joined.trials scripts/round2_tput_run.sh scripts/tput_fixed_verdict.py scripts/tput_verdict.py scripts/round2_verdict.py; do
+  echo "# changed" >> "$R/$f"; jl; t "launch joined: refused when $f is not the committed one" no_host "$f is not the one in"; g checkout -q -- "$f" || rm -f "$R/$f"
+done
+echo 4 >> "$R/src/tput/a.rs"; jl; t "launch joined: refused with another source" no_host "src/ or a Cargo or toolchain file is not the one in"; g checkout -q -- src
+g mv scripts/tput_fixed_verdict.py scripts/away.py; g commit -qm "no scorer"; g push -q origin HEAD:refs/heads/main
+jl; t "launch joined: refused while the commit has no scorer" no_host "scripts/tput_fixed_verdict.py is not the one in"
+g mv scripts/away.py scripts/tput_fixed_verdict.py; g commit -qm scorer; g push -q origin HEAD:refs/heads/main
+sed -i.bak 's/^## Amendment A28:/## A28:/' "$R/docs/round3-registration.md"; rm "$R"/docs/*.bak; g commit --allow-empty -qam "no A28"; g push -q origin HEAD:refs/heads/main
+jl; t "launch joined: refused while the page has no A28" no_host "has no Amendment A28"
+cp docs/round3-registration.md "$R/docs/"; g commit --allow-empty -qam "A28"; g push -q origin HEAD:refs/heads/main
 seed() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\${SEED:-none}\""; }
 for c in :1/2 40:40/41; do
   rm -f "$Q"/ud-*; rc=0
@@ -488,6 +602,7 @@ t "host table: cal reads t0.trials, t0 and t1 their own" eval '[ "$(table cal)" 
   [ "$(table floor)" = "throughput configs/throughput/floor.trials" ] && [ "$(table t0)" = "throughput configs/throughput/t0.trials" ] && [ "$(table t1)" = "throughput configs/throughput/t1.trials" ] && [ "$(table t2)" = "unknown " ]'
 t "host table: main reads main.trials" eval '[ "$(table main)" = "throughput configs/throughput/main.trials" ]'
 t "host table: options reads options.trials" eval '[ "$(table options)" = "throughput configs/throughput/options.trials" ]'
+t "host table: joined reads joined.trials" eval '[ "$(table joined)" = "throughput configs/throughput/joined.trials" ]'
 
 # ---- status: an unreadable rate counts as the registered one of the type that was launched, 0.714 ----
 printf 'RUN_ID=art2-rtput-1-1\nSTART=%s\nHOSTS=1\nHOURLY_USD=abc\nBUDGET_USD=1\nRESULTS_BUCKET=b\nAWS_REGION=r\nROUND=tput\nPHASES=1\n' $(($(date +%s)-3600)) > "$Q/st/art2-rtput-1-1.state"

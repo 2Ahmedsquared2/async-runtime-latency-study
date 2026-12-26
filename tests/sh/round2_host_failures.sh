@@ -57,7 +57,7 @@ echo "$1 $2" >> "$Q/host/runs"; n=$(wc -l < "$Q/host/runs" | tr -d ' ')
 [ "${SWAP:-}" != "$n" ] || for b in target/release-before target/release-after; do { cat $b/async-runtime-latency; echo "# swapped"; } > $b/new; chmod +x $b/new; mv -f $b/new $b/async-runtime-latency; done
 [[ -z "${FAIL_KNOBS:-}" || "${ARL_KNOBS:-}" != *"$FAIL_KNOBS"* ]] || exit 1   # every run with these settings fails; no argument names the trial (A27)
 [ "${CUT:-}" != "trial$n" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
-[ -n "${5:-}" ] || { echo "{\"trial\":\"$ARL_TRIAL\",\"built\":\"$(sed -n 's/^# built from //p' "$0")\"}"; exit; }   # a throughput run prints its record
+[ -n "${5:-}" ] || { echo "{\"trial\":\"$ARL_TRIAL\",\"valid\":true,\"lag_p99\":9,\"built\":\"$(sed -n 's/^# built from //p' "$0")\"}"; exit; }   # a throughput run prints its record
 echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
 B
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
@@ -430,6 +430,17 @@ hosto FAIL='^taskset .* smol echo64r'; done_is 6 && ran '^shutdown -h now$' && [
 hosto FAIL='^taskset .* tokio echo64r'; done_is 0 && [ "$(nruns)" = 30 ] || fail "A26: stopped for a trial that the floor does not need: $(why)"
 # The deadline in the second round: DONE says 143, the run that it ended is no failed run, and the records so far are there with their round.
 hosto CUT=trial20; done_is 143 && ! grep -q FAILED "$q/host/s3/DONE" && [ "$(reps results.tgz)" = "1:16 2:3" ] || fail "A26: cut off: $(cat "$q/host/s3/DONE") $(why)"
+
+# A28, the stage joined: the build of A26, five steps a run in one line, and the same ways to end.
+UDJ=$q/ud.joined; sed "s/ RUNS=1 / RUNS=2 /; s/ ROUND=1 WORKLOADS=spawn/ ROUND=tput TPUT_STAGE=joined WORKLOADS=echo64r/" "$q/ud.local" > "$UDJ"
+hostj() { UD=$UDJ; host SYSFS_CPU="$q/sys16" "$@"; UD=""; }
+hostj
+done_is 0 && ran '^shutdown -h now$' && [ "$(nruns)" = 80 ] && [ "$(reps phase1.tgz)" = "1:8 2:8" ] && [ "$(grep '^cargo' "$q/host/cmds")" = "cargo build --release --locked --features mini-knob,rt2,floor" ] || fail "A28: host: $(grep '^cargo' "$q/host/cmds") $(why)"
+[ "$(find "$q/host/s3" -path '*/trials/*' -name 'rep*.json' | wc -l | tr -d ' ')" = 16 ] && [ "$(find "$q/host/s3" -path '*/trials/*' -name 'rep*.json' -exec cat {} + | wc -l | tr -d ' ')" = 80 ] || fail "A28: the bucket does not have the five steps of each run"
+hostj FAIL='^cargo'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A28: a failed build: $(why)"
+hostj FAIL='^taskset .* smol-buffered echo64r'; done_is 6 && ran '^shutdown -h now$' && [ "$(nruns)" = 30 ] && grep -qx 'STOPPED after round 1: smol-buffered had no valid step at 350000 500000 650000 800000 950000 in it' "$q/host/s3/DONE" || fail "A28: went on without a floor: $(why)"
+hostj FAIL='^taskset .* tokio-joined echo64r'; done_is 0 && [ "$(nruns)" = 70 ] || fail "A28: stopped for a trial that the floor does not need: $(why)"
+hostj CUT=trial58; done_is 143 && ! grep -q FAILED "$q/host/s3/DONE" && [ "$(reps results.tgz)" = "1:8 2:3" ] || fail "A28: cut off: $(cat "$q/host/s3/DONE") $(why)"
 
 # A24: the runs of the two versions are mixed. Each repeat is a block that holds every cell once, the runs go in the order of the file, and
 # over the pairs of a host the old version comes first in 20 to 80%.
