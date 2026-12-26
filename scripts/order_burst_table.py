@@ -18,7 +18,7 @@ other reason (BURSTS RAN TOGETHER) or missing (n of 20 RUNS), each counted once 
 in any run (FEEDS BEHIND). It has none either when its valid runs lie in TWO GROUPS: sorted by their p50 from the hand-over, the widest step with at
 least 2 runs on each side is 2 times or more. A single run that far from the others is named (ONE RUN APART) and changes nothing.
 A smol row has no figure when one of smol's own threads could use a measured core in any run (HELPERS ON A MEASURED CPU). The columns on threads give
-the largest of the runs.
+the largest of the runs. They say "runtime's thread not seen" when a record does not mark the one thread that ran the runtime.
 The runs with the idle states on (part A) are in a section of their own, with the three predictions.
 A flood has a queue when in every valid run, at half of the orders or more, at least a quarter of the other feeds had unread messages as the
 marked one came. Without that the row says NO QUEUE. smol-biased and glommio-latency can read the other feeds before the marked one, so few are
@@ -125,7 +125,7 @@ def read(paths):
                 h = hosts.setdefault(host, {"folder": os.path.dirname(path), "seeds": set(), "rows": []})
                 h["seeds"].add(r["seed"])
                 h["rows"].append((r["label"], r["trial"], r["workload"], r["rep"]))
-                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"rep": r["rep"], "idle": d["order_idle"], "threads": d["order_threads"],
+                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"rep": r["rep"], "runtime": d["runtime"], "idle": d["order_idle"], "threads": d["order_threads"],
                        "together": d["order_feed_delay_max_ns"] >= PERIOD_NS - hold} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
                 cells.setdefault((host, r["workload"]), {}).setdefault(r["trial"], []).append(run)
         for label, (_, lost, seen) in parts.items():
@@ -266,10 +266,13 @@ def group_words(runs):
 
 
 def beside_the_runtime(runs):
-    """(how many threads beside the main one could use the runtime's CPU, with their CPU time; how long the main thread was ready without a CPU):
-    the largest of the runs."""
-    others = [[t for t in r["threads"] if not t["main"] and may_use(t, {PIN})] for r in runs]
-    ran, waited = [t["run_ns"] for r in others for t in r], [t["wait_ns"] for r in runs for t in r["threads"] if t["main"]]
+    """(how many threads beside the runtime's could use its CPU, with their CPU time; how long the runtime's thread was ready without a CPU):
+    the largest of the runs. glommio's main thread only waits for the one that runs glommio, so its times are never given as the runtime's."""
+    own = [[t for t in r["threads"] if t.get("runtime")] for r in runs]
+    if any(len(o) != 1 or r["runtime"] == "glommio" and o[0]["main"] for r, o in zip(runs, own)):
+        return ("runtime's thread not seen",) * 2
+    others = [[t for t in r["threads"] if not t.get("runtime") and may_use(t, {PIN})] for r in runs]
+    ran, waited = [t["run_ns"] for r in others for t in r], [t["wait_ns"] for o in own for t in o]
     time = "time not read" if None in ran else f"{max(sum(t['run_ns'] for t in r) for r in others) / 1e6:.1f} ms"
     return f"{max(map(len, others))}" + (f" ({time})" if ran else ""), "not read" if None in waited else f"{max(waited) / 1e6:.2f}"
 

@@ -116,9 +116,9 @@ fn idle_between(start: &[Idle], end: &[Idle]) -> Value {
     start.iter().zip(end).map(of).collect()
 }
 
-/// Every thread of a process, by its number. `tasks` is /proc/self/task, `main` the number of the process. A thread that ends while this reads
-/// is left out.
-fn threads(tasks: &Path, main: u32) -> Vec<Value> {
+/// Every thread of a process, by its number. `tasks` is /proc/self/task, `main` the number of the process, `runtime` the thread that ran the
+/// runtime. A thread that ends while this reads is left out.
+fn threads(tasks: &Path, main: u32, runtime: u32) -> Vec<Value> {
     let mut tids: Vec<u32> = std::fs::read_dir(tasks).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
     tids.sort_unstable();
     let one = |tid: u32| {
@@ -129,9 +129,17 @@ fn threads(tasks: &Path, main: u32) -> Vec<Value> {
         let last_cpu = read("stat").and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(39 - 3)?.parse::<usize>().ok());
         // Nanoseconds on a CPU, and nanoseconds ready without one.
         let sched: Vec<u64> = read("schedstat").unwrap_or_default().split_whitespace().map_while(|v| v.parse().ok()).collect();
-        Some(json!({"name": line("Name:"), "cpus": line("Cpus_allowed_list:"), "last_cpu": last_cpu, "run_ns": sched.first(), "wait_ns": sched.get(1), "main": tid == main}))
+        Some(json!({"name": line("Name:"), "cpus": line("Cpus_allowed_list:"), "last_cpu": last_cpu, "run_ns": sched.first(), "wait_ns": sched.get(1),
+            "main": tid == main, "runtime": tid == runtime}))
     };
     tids.into_iter().filter_map(one).collect()
+}
+
+/// The threads of this process, read on the thread that ran the runtime.
+fn threads_here() -> Vec<Value> {
+    // SAFETY: gettid takes nothing and cannot fail.
+    let here = unsafe { libc::gettid() };
+    threads(Path::new("/proc/self/task"), std::process::id(), here.cast_unsigned())
 }
 
 fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<Value, String> {
@@ -158,12 +166,12 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<Value, S
     let plan = Plan::new(shape, warm, measure);
     let marked = plan.marked();
     let (x, feeds) = Exchange::start(plan, cpus).map_err(|e| e.to_string())?;
-    setup.serve(serve::Program { feeds, marked, feeds_at: x.feeds, orders_at: x.orders })?;
+    let seen = setup.serve(serve::Program { feeds, marked, feeds_at: x.feeds, orders_at: x.orders })?;
     let r = x.finish().unwrap_or_else(|e| {
         eprintln!("order-burst: {rt} {wl}: {e}");
         std::process::exit(1)
     });
-    let threads = threads(Path::new("/proc/self/task"), std::process::id());
+    let threads = seen.unwrap_or_else(threads_here);
     let order_idle: serde_json::Map<String, Value> =
         measured.iter().zip(idle_start.iter().zip(&idle())).map(|(c, (a, b))| (c.to_string(), idle_between(a, b))).collect();
     let mut o = serde_json::to_value(async_runtime_latency::summarize(rt, wl, &r.delay)).map_err(|e| e.to_string())?;
@@ -293,10 +301,16 @@ mod tests {
         t.put("100/schedstat", "7000 80 9\n");
         // a name with a space and a bracket, and no schedstat: its times are not known, which is not 0
         thread(99, "a) helper", "0-1,5", 11);
-        assert_eq!(Value::from(threads(&t.0, 100)), json!([
-            {"name": "a) helper", "cpus": "0-1,5", "last_cpu": 11, "run_ns": null, "wait_ns": null, "main": false},
-            {"name": "order_burst", "cpus": "3", "last_cpu": 3, "run_ns": 7000, "wait_ns": 80, "main": true},
-        ]));
+        let list = |runtime: u32| {
+            json!([
+                {"name": "a) helper", "cpus": "0-1,5", "last_cpu": 11, "run_ns": null, "wait_ns": null, "main": false, "runtime": runtime == 99},
+                {"name": "order_burst", "cpus": "3", "last_cpu": 3, "run_ns": 7000, "wait_ns": 80, "main": true, "runtime": runtime == 100},
+            ])
+        };
+        // the runtime on the main thread, on another one, and on one that is gone
+        for runtime in [100, 99, 98] {
+            assert_eq!(Value::from(threads(&t.0, 100, runtime)), list(runtime));
+        }
     }
 
     #[test]

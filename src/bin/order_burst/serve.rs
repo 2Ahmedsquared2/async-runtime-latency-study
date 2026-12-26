@@ -111,17 +111,19 @@ impl Setup {
         }
     }
 
-    /// Run the program to the end of its feeds.
-    pub fn serve(&self, p: Program) -> Done {
+    /// Run the program to the end of its feeds. The threads of the process come back only from a runtime whose own thread has ended by then.
+    /// All others ran on the calling thread.
+    pub fn serve(&self, p: Program) -> Result<Option<Vec<Value>>, String> {
         match self.rt {
+            "glommio" => return self.glommio(p).map(Some),
             "tokio" => self.tokio(p),
             "smol" => self.smol(p),
-            "glommio" => self.glommio(p),
             "monoio" => self.monoio(p),
             "compio" => self.compio(p),
             "rt2" => self.rt2(p),
             other => self.plain(p, other == "plain-held"),
-        }
+        }?;
+        Ok(None)
     }
 }
 
@@ -329,7 +331,8 @@ impl Setup {
         smol::block_on(program.or(run))
     }
 
-    fn glommio(&self, p: Program) -> Done {
+    /// glommio starts a thread of its own, which is gone when this returns. So the threads are read on it, after the last message.
+    fn glommio(&self, p: Program) -> Result<Vec<Value>, String> {
         use futures_lite::{AsyncReadExt, AsyncWriteExt};
         use glommio::{Latency, LocalExecutorBuilder, Placement, Shares};
         let mut b = LocalExecutorBuilder::new(self.pin.map_or(Placement::Unbound, Placement::Fixed));
@@ -356,7 +359,8 @@ impl Setup {
             for t in tasks {
                 t.await;
             }
-            Ok(())
+            // The feeds have closed: the exchange took `cpu_ms` before that, and every order is written.
+            Ok(crate::threads_here())
         }).map_err(text)?.join().map_err(text)?
     }
 
