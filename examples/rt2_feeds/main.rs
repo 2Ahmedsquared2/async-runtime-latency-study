@@ -55,7 +55,7 @@ pub fn told(symbols: &[String], event: &Event<'_>) -> Option<String> {
         Event::Connected => "connected".into(),
         Event::Disconnected(why) => format!("disconnected: {why}"),
         Event::Gap(Gap { symbol, why }) => format!("{}: {why}; asked for a new snapshot", symbols[*symbol]),
-        Event::Refused { symbol, why } => format!("{}: refused: {why:?}; the others go on", symbols[*symbol]),
+        Event::Refused { symbol, why } => format!("{}: refused: {why:?}", symbols[*symbol]),
         Event::TradesRefused { symbol, why } => format!("{}: trades refused: {why:?}", symbols[*symbol]),
         Event::Book { .. } | Event::Trade(_) => return None,
     })
