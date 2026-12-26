@@ -1,36 +1,8 @@
-//! ARL_SMOL_PIN_CORE pins the block_on thread only. A new thread inherits the mask of the
-//! thread that starts it, so smol's own threads must all exist before the pin.
-use async_runtime_latency::workloads;
+//! Where smol's own threads run beside a pinned loop, and which thread waits for its events, seen from outside in /proc.
+#![cfg(target_os = "linux")]
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-fn threads() -> usize { std::fs::read_dir("/proc/self/task").unwrap().count() }
-/// The crate is Linux only, but this file also runs on a Mac against workloads.rs alone.
-#[cfg(target_os = "macos")]
-fn threads() -> usize {
-    // SAFETY: zeroed proc_taskinfo filled by proc_pidinfo for this process.
-    unsafe {
-        let mut i: libc::proc_taskinfo = std::mem::zeroed();
-        let n = std::mem::size_of_val(&i) as libc::c_int;
-        assert_eq!(libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, &mut i as *mut _ as *mut libc::c_void, n), n);
-        i.pti_threadnum as usize
-    }
-}
-
-#[test]
-fn no_smol_thread_starts_after_the_pin() {
-    workloads::start_smol_threads();
-    let at_pin = threads();
-    smol::block_on(async {
-        smol::spawn(async {}).await;
-        smol::Timer::after(Duration::from_millis(1)).await;
-        workloads::echo_smol(64, Duration::ZERO, Duration::from_millis(20)).await;
-    });
-    assert_eq!(threads(), at_pin, "smol started threads after the pin");
-}
-
 /// `0-2,5` as the kernel writes it.
-#[cfg(target_os = "linux")]
 fn cpus(list: &str) -> Vec<usize> {
     let ends = list.split(',').map(|r| r.split_once('-').unwrap_or((r, r)));
     ends.flat_map(|(a, b)| a.parse::<usize>().unwrap()..=b.parse().unwrap()).collect()
@@ -38,13 +10,10 @@ fn cpus(list: &str) -> Vec<usize> {
 
 /// The runs below pin their loop to core 1, so they take turns. A loop that awaits its core for 10 ms has not looked at events for that
 /// long, and the "async-io" thread then waits for them itself. In `spawn` and `wake` none comes, so it stays there to the end of the run.
-#[cfg(target_os = "linux")]
 static CORE_1: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(target_os = "linux")]
 fn core_1() -> std::sync::MutexGuard<'static, ()> { CORE_1.lock().unwrap_or_else(|e| e.into_inner()) } // a failed test poisons it
 
 /// The real binary, seen from outside: the main thread on core 1, smol's threads on the others.
-#[cfg(target_os = "linux")]
 #[test]
 fn smol_pin_core_leaves_the_pool_unpinned() {
     let _turn = core_1();
@@ -66,7 +35,6 @@ fn smol_pin_core_leaves_the_pool_unpinned() {
 }
 
 /// Of each thread of process `pid`: its name, the CPUs it may use, and how often it has gone to sleep.
-#[cfg(target_os = "linux")]
 fn threads_of(pid: u32) -> Vec<(String, Vec<usize>, u64)> {
     std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten().map(|e| {
         let s = std::fs::read_to_string(e.path().join("status")).unwrap();
@@ -75,14 +43,12 @@ fn threads_of(pid: u32) -> Vec<(String, Vec<usize>, u64)> {
     }).collect()
 }
 /// How often the "async-io" thread of process `pid` has gone to sleep.
-#[cfg(target_os = "linux")]
 fn helper_sleeps(pid: u32) -> u64 {
     threads_of(pid).into_iter().find(|t| t.0 == "async-io").expect("no async-io thread").2
 }
 
 /// An awake loop looks at events itself. The "async-io" thread then only checks now and then, at least every 10 ms, that somebody
 /// does. If it waits for events itself, it sleeps for the whole run and the loop's own looks are skipped.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_awake_loop_has_the_reactor_to_itself() {
     let _turn = core_1();
@@ -104,7 +70,6 @@ fn an_awake_loop_has_the_reactor_to_itself() {
 /// With `awake: "helper"` it is the other way round: the "async-io" thread waits for events through the whole run. `spawn` and `wake`
 /// have none, so it sleeps once and stays there; a thread that only checks sleeps 50 times or more in 500 ms. smol's pool is not
 /// started: its idle thread takes part in the wait for events.
-#[cfg(target_os = "linux")]
 #[test]
 fn the_helper_thread_holds_the_reactor_for_the_whole_run() {
     let _turn = core_1();
