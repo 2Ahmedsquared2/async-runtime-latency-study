@@ -5,7 +5,7 @@
 
 use super::book::{Book, Num, Side, Trade};
 use super::feed::Event;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -17,6 +17,8 @@ const DEPTH: usize = 25;
 const CHECKED: usize = 10;
 /// Bytes of a message. A snapshot of 25 levels has about 2,000.
 pub const LONGEST_MESSAGE: usize = 1 << 20;
+/// The `req_id` of the subscription to the trades, the only one that has any. A refusal names no channel.
+const TRADES: u64 = 1;
 /// Characters of a bad message that go into an error.
 const SHOWN: usize = 200;
 
@@ -46,7 +48,7 @@ pub struct Gap {
     pub why: String,
 }
 
-/// What came for a symbol on this connection.
+/// What came for the book of a symbol on this connection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     None,
@@ -59,6 +61,8 @@ pub struct Kraken {
     symbols: Vec<String>,
     books: Vec<Book>,
     answers: Vec<Answer>,
+    /// The trades of this symbol were refused on this connection.
+    no_trades: Vec<bool>,
     /// Decimals of price and quantity on the wire, per symbol. Numbers come with all their decimals, trailing zeros
     /// included, and the checksum needs them.
     decimals: Vec<(u32, u32)>,
@@ -71,6 +75,7 @@ impl Kraken {
             symbols: symbols.iter().map(ToString::to_string).collect(),
             books: symbols.iter().map(|_| Book::default()).collect(),
             answers: vec![Answer::None; symbols.len()],
+            no_trades: vec![false; symbols.len()],
             decimals: vec![(0, 0); symbols.len()],
         }
     }
@@ -83,7 +88,7 @@ impl Kraken {
         &self.books[symbol]
     }
 
-    /// Kraken refused this symbol on this connection, so nothing will come for it.
+    /// Kraken refused the book of this symbol on this connection, so none will come.
     pub fn refused(&self, symbol: usize) -> bool {
         self.answers[symbol] == Answer::Refused
     }
@@ -97,17 +102,21 @@ impl Kraken {
     pub fn lose_all(&mut self) {
         self.books.iter_mut().for_each(Book::lose_sync);
         self.answers.fill(Answer::None);
+        self.no_trades.fill(false);
     }
 
     /// What to send first on a new connection.
     pub fn subscribe(&self) -> [String; 2] {
         let trades = json!({"channel": "trade", "symbol": self.symbols, "snapshot": false});
-        [request("subscribe", &self.symbols), json!({"method": "subscribe", "params": trades}).to_string()]
+        let trades = json!({"method": "subscribe", "params": trades, "req_id": TRADES});
+        [request("subscribe", &self.symbols), trades.to_string()]
     }
 
-    /// What to send for a new snapshot of one book.
-    pub fn resubscribe(&self, symbol: usize) -> [String; 2] {
-        ["unsubscribe", "subscribe"].map(|method| request(method, &self.symbols[symbol..=symbol]))
+    /// What to send for new snapshots of the books with a gap. Each is named once, though it may have several gaps.
+    pub fn resubscribe(&self, gaps: &[Gap]) -> [String; 2] {
+        let lost = (0..self.symbols.len()).filter(|i| gaps.iter().any(|g| g.symbol == *i));
+        let lost: Vec<&str> = lost.map(|i| self.symbols[i].as_str()).collect();
+        ["unsubscribe", "subscribe"].map(|method| request(method, &lost))
     }
 
     /// Reads one message and reports each book it changed and each trade in it. Gives the books that need a new
@@ -128,7 +137,12 @@ impl Kraken {
         let m: Envelope = serde_json::from_str(text).map_err(bad)?;
         // An `unsubscribe` may fail without harm: the `subscribe` after it brings the snapshot.
         if m.method == "subscribe" && m.success == Some(false) {
-            self.refuse(&m.symbol.unwrap_or_default(), short(&m.error.unwrap_or_default()), on)?;
+            let (name, why) = (m.symbol.unwrap_or_default(), short(&m.error.unwrap_or_default()));
+            if m.req_id == Some(TRADES) {
+                self.refuse_trades(&name, why, on)?;
+            } else {
+                self.refuse(&name, why, on)?;
+            }
             return Ok(Vec::new());
         }
         let mut gaps = Vec::new();
@@ -155,8 +169,18 @@ impl Kraken {
         Ok(gaps)
     }
 
-    /// Reports a refused symbol, once although its book and its trades are refused one by one. An error if there is no
-    /// symbol left to follow, or if this one had a book: then a new connection finds out what is still there.
+    /// Reports a symbol whose trades are refused, once and only if its book is not refused too. The book goes on.
+    fn refuse_trades(&mut self, name: &str, why: String, on: &mut impl FnMut(Event<'_>)) -> Result<(), Error> {
+        let Some(symbol) = self.find(name) else { return Err(Error::Refused(why)) };
+        if !self.refused(symbol) && !self.no_trades[symbol] {
+            on(Event::TradesRefused { symbol, why: &why });
+        }
+        self.no_trades[symbol] = true;
+        Ok(())
+    }
+
+    /// Reports a symbol whose book is refused, once. An error if there is no symbol left to follow, or if this one had
+    /// a book: then a new connection finds out what is still there.
     fn refuse(&mut self, name: &str, why: String, on: &mut impl FnMut(Event<'_>)) -> Result<(), Error> {
         let Some(symbol) = self.find(name).filter(|s| self.answers[*s] != Answer::Snapshot) else {
             return Err(Error::Refused(why));
@@ -205,7 +229,7 @@ impl Kraken {
     }
 }
 
-fn request(method: &str, symbols: &[String]) -> String {
+fn request(method: &str, symbols: &[impl Serialize]) -> String {
     json!({"method": method, "params": {"channel": "book", "symbol": symbols, "depth": DEPTH}}).to_string()
 }
 
@@ -224,6 +248,7 @@ struct Envelope<'a> {
     success: Option<bool>,
     error: Option<String>,
     symbol: Option<String>,
+    req_id: Option<u64>,
 }
 
 #[derive(Deserialize)]

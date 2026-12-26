@@ -102,7 +102,7 @@ why() { echo "DONE='$(head -1 "$q/host/s3/DONE" 2>/dev/null)' runs=$(wc -l < "$q
 # A good PHASES=1 boot, so that the failures below are the injected ones.
 host
 done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
-tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt | grep -qx 'sha=abc' || fail "env.txt does not hold the measured commit"
+tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt > "$q/env"; grep -qx 'sha=abc' "$q/env" && grep -qx 'host_index=0' "$q/env" && grep -qx 'run_id=r' "$q/env" || fail "env.txt does not hold the measured commit, the host and its launch"
 [ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
 
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
@@ -361,6 +361,13 @@ boot2
 want="8 after $NEW $(sha after 2>/dev/null || true)
 6 before $OLD $(sha before 2>/dev/null || true)"
 done_is 0 && [ "$(nruns)" = 7 ] && ! ran '^cargo' && [ "$(kinds phase2.tgz)" = "$want" ] || fail "A24: second boot: $(kinds phase2.tgz) $(why)"
+# A27: more repeats of wake than of the other tests, in both boots, from the one line that the launcher writes above the script
+sed 's/ WORKLOADS=spawn/ WORKLOADS="spawn wake" REPS_wake=2/' "$UDM" > "$q/ud.wake"; keep=$UDM; UDM=$q/ud.wake; sysfs; hostm
+reps() { tar xzOf "$q/host/s3/$1" results/rt2-main/index.csv 2>/dev/null | awk -F, 'NR>1 {print $2, $5, $6}' | sort | uniq -c | awk '{$1=$1; print}' | tr '\n' ,; }
+one="7 aws-unpinned spawn 1,7 aws-unpinned wake 1,7 aws-unpinned wake 2,"
+[ "$(reps phase1.tgz)" = "$one" ] || fail "A27: first boot: $(reps phase1.tgz) $(why)"
+boot2; done_is 0 && [ "$(reps phase2.tgz)" = "${one//un}$one" ] || fail "A27: second boot: $(reps phase2.tgz) $(why)"
+UDM=$keep
 hostt
 rows() { tar xzOf "$q/host/s3/phase1.tgz" results/throughput/host-0.jsonl 2>/dev/null | python3 -c 'import json,sys
 for d in sorted((json.loads(l) for l in sys.stdin), key=lambda d: d["trial"]): print(d["trial"], d.get("rep"), d.get("commit"), d.get("bin_sha256"), d["built"] == d.get("commit"))'; }
@@ -387,6 +394,24 @@ for c in 'hostm rt2 s/release-after/release-before/' 'hostm rt2 s/release-before
   $h; cp "$q/keep" "$q/repo/configs/$d/main.trials"
   ended 64 1 && [ "$(nruns)" = 0 ] && ! ran '^cargo' || fail "A24: $c: $(why)"
 done
+
+# A26, the stage options: one build of the launched commit, which holds the servers of all 16 trials, and nothing of the pair of A24.
+UDO=$q/ud.options; sed "s/ ROUND=1 WORKLOADS=spawn/ ROUND=tput TPUT_STAGE=options WORKLOADS=echo64r/" "$q/ud.local" > "$UDO"
+hosto() { UD=$UDO; host SYSFS_CPU="$q/sys16" "$@"; UD=""; }
+hosto
+done_is 0 && ran '^shutdown -h now$' && [ "$(nruns)" = 16 ] && [ "$(grep '^cargo' "$q/host/cmds")" = "cargo build --release --locked --features mini-knob,rt2,floor" ] || fail "A26: host: $(grep '^cargo' "$q/host/cmds") $(why)"
+trials() { sed -n 's/^\([a-z0-9-]*\)|.*/\1/p' "$q/repo/configs/throughput/options.trials" | sort; }
+[ "$(rows | cut -d' ' -f1)" = "$(trials)" ] && [ "$(trials | wc -l | tr -d ' ')" = 16 ] || fail "A26: the host file does not hold each trial once: $(rows)"
+! grep -qF "${OLD:0:8}" "$q/host/cmds" || fail "A26: the old commit of A24 was used"
+hosto FAIL='^cargo'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A26: a failed build: $(why)"
+# Two rounds. A round without a good run of a trial that the floor needs ends the host; one without another trial does not.
+sed "s/ RUNS=1 / RUNS=2 /" "$UDO" > "$UDO.2"; UDO=$UDO.2
+reps() { tar xzOf "$q/host/s3/$1" results/throughput/host-0.jsonl | python3 -c 'import json, sys; from collections import Counter; print(*(f"{r}:{n}" for r, n in sorted(Counter(json.loads(l)["rep"] for l in sys.stdin).items())))'; }
+hosto; done_is 0 && [ "$(nruns)" = 32 ] && [ "$(reps phase1.tgz)" = "1:16 2:16" ] || fail "A26: two rounds: $(why)"
+hosto FAIL='^taskset .* smol echo64r'; done_is 6 && ran '^shutdown -h now$' && [ "$(nruns)" = 14 ] && grep -qx 'STOPPED after round 1: no good run of smol-final in it' "$q/host/s3/DONE" || fail "A26: went on without a floor: $(why)"
+hosto FAIL='^taskset .* tokio echo64r'; done_is 0 && [ "$(nruns)" = 30 ] || fail "A26: stopped for a trial that the floor does not need: $(why)"
+# The deadline in the second round: DONE says 143, the run that it ended is no failed run, and the records so far are there with their round.
+hosto CUT=trial20; done_is 143 && ! grep -q FAILED "$q/host/s3/DONE" && [ "$(reps results.tgz)" = "1:16 2:3" ] || fail "A26: cut off: $(cat "$q/host/s3/DONE") $(why)"
 
 # A24: the runs of the two versions are mixed. Each repeat is a block that holds every cell once, the runs go in the order of the file, and
 # over the pairs of a host the old version comes first in 20 to 80%.
@@ -418,6 +443,10 @@ for s in 1 2 3; do
   (cd "$M"; mix TRIALS=configs/rt2/main.trials LABEL=aws-unpinned VERSION=m$s REPS=12 SEED=$s WORKLOADS="spawn wake" scripts/knob_sweep.sh) || fail "A24: sweep with seed $s: $(tail -2 "$q/mix.log")"
   python3 "$q/mixed.py" "$M/results/m$s/order-aws-unpinned-seed$s.txt" "$M/results/m$s/index.csv" 14 12 || fail "A24: the sweep with seed $s is not mixed"
 done
+# A27: wake has blocks of its own after the others, and REPS_<workload> changes no other test
+(cd "$M"; mix TRIALS=configs/rt2/main.trials LABEL=aws-unpinned VERSION=m27 REPS=3 REPS_wake=5 REPS_t2o_burst=1 WORKLOADS="spawn wake t2o-burst" scripts/knob_sweep.sh) || fail "A27: sweep: $(tail -2 "$q/mix.log")"
+[ "$(awk -F'|' '{print $6, $5}' "$M/results/m27/order-aws-unpinned-seed1.txt" | sort | uniq -c | awk '{$1=$1; print}' | tr '\n' ,)" = "7 1 spawn,7 1 t2o-burst,7 1 wake,7 2 spawn,7 2 wake,7 3 spawn,7 3 wake,7 4 wake,7 5 wake," ] &&
+  cut -d'|' -f6 "$M/results/m27/order-aws-unpinned-seed1.txt" | sort -nc && [ "$(wc -l < "$M/results/m27/index.csv" | tr -d ' ')" = 64 ] || fail "A27: the repeats of the sweep"
 for s in 1 2; do
   (cd "$M"; mix ROUND_DIR=t$s HOST_INDEX=0 TPUT_STAGE=main WORKLOADS=echo64r RUNS=20 SEED=$s TRIALS_FILE=configs/throughput/main.trials scripts/round2_tput_run.sh) || fail "A24: throughput with seed $s: $(tail -2 "$q/mix.log")"
   python3 "$q/mixed.py" "$M/results/t$s/order-tput-seed$s.txt" "$M/results/t$s/host-0.jsonl" 4 20 || fail "A24: throughput with seed $s is not mixed"

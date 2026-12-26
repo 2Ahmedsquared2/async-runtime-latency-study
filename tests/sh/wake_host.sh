@@ -29,7 +29,7 @@ cat > "$q/fakebin" <<'B'
 #!/bin/bash
 knobs=${ARL_KNOBS:-} park=; [ -z "$knobs" ] || park=-park
 echo "$1$park $2 $3 $4 $ARL_WAKE_CPUS $ONLY $LIMIT" >> "$Q/runs"
-r=0; [[ ! $5 =~ /rep([0-9]+)\.json$ ]] || r=${BASH_REMATCH[1]}
+n=$(wc -l < "$Q/runs"); r=$(( n <= 8 ? 0 : (n - 9) / 160 + 1 ))   # 8 tries, then rounds of 160 runs
 rc=0; for b in ${BAD:-}; do IFS=: read -r name code first <<< "$b"; if [ "$name" = "$1$park" ] &&[ "$r" -ge "$first" ]; then rc=$code; fi; done
 [ "$rc" -le 1 ] || exit "$rc"
 failed=null; [ "$rc" = 0 ] || failed='"told to"'

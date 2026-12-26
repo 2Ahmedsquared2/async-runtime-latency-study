@@ -5,13 +5,14 @@
 # Time of a run at most: mst 2 s of probe, 12 steps of 3.5 s, and 2 s of drain on the 8 of them that can fail = 60 s, limit 90 s;
 # full adds 10 points of 4.5 s and 2 s of drain each = 125 s, limit 180 s. TPUT_STAGE=nagle (A20) is full with one more point, the burst at
 # the second ladder rate = 132 s. TPUT_STAGE=rounds (A23) is mst, as t0; rt2 (A22) is full, as t1.
+# TPUT_STAGE=options (A26) is as nagle, with the burst, on echo64r only. Each line of its host file also has rep, the round.
 # TPUT_STAGE=floor is mst, and then scripts/floor_run.sh takes the profiles.
 # TPUT_STAGE=main (A24) is full too, with two commits of rt2: it needs BINARIES, the list that scripts/before_after_build.sh writes. Each line of
 # the host file then also has rep, commit and bin_sha256, and a binary that is not on the list ends the host with exit 5 before the run.
 set -euo pipefail
 ladder=""; rates=""; burst=""
-case ${TPUT_STAGE:-} in t0|cal|rounds|floor) mode=mst lim=90 ;; t1|nagle|rt2|main) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor or main" >&2; exit 64 ;; esac
-case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|floor:echo64r|main:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
+case ${TPUT_STAGE:-} in t0|cal|rounds|floor) mode=mst lim=90 ;; t1|nagle|rt2|main|options) mode=full lim=180 ;; *) echo "round2: TPUT_STAGE=${TPUT_STAGE:-} is not cal, t0, t1, nagle, rounds, rt2, floor, options or main" >&2; exit 64 ;; esac
+case $TPUT_STAGE:${WORKLOADS:-} in t[01]:echo64r|t[01]:echo4kr|nagle:echo64r|nagle:echo4kr|rounds:echo64r|rounds:echo4kr|rt2:echo64r|rt2:echo4kr|floor:echo64r|main:echo64r|options:echo64r|cal:"echo64r echo4kr") ;; *) echo "round2: WORKLOADS=${WORKLOADS:-} is not what TPUT_STAGE=$TPUT_STAGE takes" >&2; exit 64 ;; esac
 [ "$TPUT_STAGE" != main ] || [ -n "${BINARIES:-}" ] || { echo "round2: TPUT_STAGE=main needs BINARIES, the list of the two binaries" >&2; exit 64; }
 eval "$(scripts/round2_pick_cpus.sh)"
 gen=""
@@ -27,7 +28,7 @@ if [ "$mode" = full ]; then
   done < configs/throughput/ladder
   [[ "$rates" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || { echo "round2: configs/throughput/ladder has no line for $WORKLOADS" >&2; exit 64; }
   ladder=$rates
-  [ "$TPUT_STAGE" != nagle ] || IFS=, read -r _ burst _ <<< "$rates"
+  case $TPUT_STAGE in nagle|options) IFS=, read -r _ burst _ <<< "$rates" ;; esac
 fi
 mkdir -p results/$ROUND_DIR
 # Every repeat runs each trial once, in an order shuffled from one seeded stream, as scripts/knob_sweep.sh does: a host
@@ -39,9 +40,14 @@ while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
   for wl in $WORKLOADS; do for r in $(seq 1 "${RUNS:-10}"); do echo "$name|$bin|$rt|$envs|$wl|$r"; done; done
 done < "$TRIALS_FILE" | awk -F'|' -v s="${SEED:-1}" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3- > "$order"
 : > "$host"   # one line a good run: the input of scripts/tput_verdict.py
+# options: without 20 good runs of each of these nothing in A26 has a result, so a round without one ends the host with exit 6, as in scripts/knob_sweep.sh
+need=""; [ "$TPUT_STAGE" != options ] || need="rt2-base rt2-twin smol-final smol-final-twin"
+good=" " last=1
 while IFS='|' read -r name bin rt envs wl r; do
+  [ "$r" = "$last" ] || { for t in $need; do
+    [[ $good = *" $t:$last "* ]] || { m="STOPPED after round $last: no good run of $t in it"; echo "$m" >> $out/status.txt; echo "$m" >&2; exit 6; }; done; last=$r; }
   d=$out/$name/$wl; mkdir -p "$d"
-  made=()
+  made=(); [ "$TPUT_STAGE" != options ] || made=("$r")   # the scorer counts whole rounds when the deadline cut a host off
   if [ -n "${BINARIES:-}" ]; then
     m=$(scripts/built_from.sh "$bin") || { echo "FAILED $name/$wl/rep$r (another binary)" >> $out/status.txt; exit 5; }
     made=("$r" $m)
@@ -53,15 +59,16 @@ while IFS='|' read -r name bin rt envs wl r; do
       [ -z "$ladder" ] || export ARL_TPUT_LADDER=$ladder
       [ -z "$burst" ] || export ARL_TPUT_BURST=$burst
       exec timeout --foreground -k 5 "$lim" taskset -c "3,$gen" "$bin" "$rt" "$wl" ) > "$d/rep$r.json" 2> "$d/rep$r.err" < /dev/null || rc=$?
+  [ "$TPUT_STAGE:$rc" != options:143 ] || exit 143   # ended from outside, by the deadline: not a run that failed
   why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
   # one bad line in the host file would stop the scorer, so only one line that is a JSON object goes in
   if [ "$rc" = 0 ] && ! python3 -c 'import json,sys
 s = open(sys.argv[1]).read().strip()
 if "\n" in s or not isinstance(json.loads(s), dict): sys.exit(1)
 if len(sys.argv) > 2:
-    s = json.dumps({**json.loads(s), "rep": int(sys.argv[2]), "commit": sys.argv[3], "bin_sha256": sys.argv[4]})
+    s = json.dumps({**json.loads(s), "rep": int(sys.argv[2]), **dict(zip(("commit", "bin_sha256"), sys.argv[3:]))})
 print(s)' "$d/rep$r.json" "${made[@]}" >> "$host" 2>/dev/null; then rc=1 why=" (not one line of json)"; fi
-  [ "$rc" = 0 ] || echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt
+  if [ "$rc" = 0 ]; then good="$good$name:$r "; else echo "FAILED $name/$wl/rep$r$why" >> $out/status.txt; fi
   # between two runs, so nothing is sent during a measurement; a failed upload never stops the runs
   [ -z "${TRIAL_HOOK:-}" ] || "$TRIAL_HOOK" "$d" "$r" < /dev/null || echo "trial hook failed for $d rep$r" >&2
 done < "$order"

@@ -5,6 +5,8 @@
 //! `loadgen` already records them.
 #[cfg(all(target_os = "linux", feature = "floor-count"))]
 pub mod calls;
+#[cfg(feature = "floor")]
+mod buffered;
 mod echo_std;
 mod echo_tpc;
 #[cfg(feature = "floor")]
@@ -131,8 +133,10 @@ pub fn start_server(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     match spec.runtime.as_str() {
         "tokio" | "smol" | "mini-knob" | "rt2" | "null" => echo_std::start(spec),
         #[cfg(feature = "floor")]
-        "null-et" | "null-batch" | "tokio-buffered" => echo_std::start(spec),
+        "null-et" | "null-batch" | "tokio-buffered" | "tokio-joined" | "rt2-buffered" | "smol-buffered" => echo_std::start(spec),
         "monoio" | "glommio" | "compio" => echo_tpc::start(spec),
+        #[cfg(feature = "floor")]
+        "monoio-buffered" | "glommio-buffered" | "compio-buffered" => echo_tpc::start(spec),
         other => Err(io_err(format!("unknown runtime {other}"))),
     }
 }

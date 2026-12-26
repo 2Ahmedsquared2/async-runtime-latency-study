@@ -348,6 +348,34 @@ fn a_handle_dropped_in_another_runtime_does_nothing() {
     });
 }
 
+/// The same with both tasks still running: a mark meant for A's task must not land on the one that B has in that slot.
+#[test]
+fn a_handle_of_a_running_task_dropped_in_another_runtime_does_not_detach_one_there() {
+    with_timeout(10, || {
+        let ra = rt();
+        let h = ra.block_on(async {
+            let h = rt2::spawn(std::future::pending::<()>());
+            rt2::yield_now().await;
+            h
+        });
+        let rb = rt();
+        rb.block_on(async {
+            let dropped = Rc::new(Cell::new(false));
+            let seen = dropped.clone();
+            let h2 = rt2::spawn(async move {
+                while !seen.get() {
+                    rt2::yield_now().await;
+                }
+                2u32
+            });
+            rt2::yield_now().await;
+            drop(h);
+            dropped.set(true);
+            assert_eq!(h2.await, 2);
+        });
+    });
+}
+
 #[test]
 fn a_handle_dropped_after_the_runtime_moved_is_safe() {
     with_timeout(10, || {

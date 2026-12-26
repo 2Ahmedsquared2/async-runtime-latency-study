@@ -33,6 +33,7 @@ fn kraken_stays_connected_and_in_sync() {
         Event::Disconnected(why) => problems.push(why.to_string()),
         Event::Gap(gap) => problems.push(format!("{}: {}", symbols[gap.symbol], gap.why)),
         Event::Refused { symbol, why } => problems.push(format!("{}: refused, {why}", symbols[symbol])),
+        Event::TradesRefused { symbol, why } => problems.push(format!("{}: trades refused, {why}", symbols[symbol])),
         Event::Trade(t) => {
             assert!(!t.price.is_zero() && !t.qty.is_zero() && t.time_ns > 1_700_000_000_000_000_000, "{t:?}");
             trades += 1;

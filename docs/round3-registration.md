@@ -1373,6 +1373,155 @@ This stage gives the rivals these settings and fixes that reading.
 5. **A change after this.** Another commit, trial, pair or rule needs a dated note here before the run. A launch that fails is started again from the same commit with all its trials; runs of two launches are not pooled.
    The three hosts of the first launch shuffle their runs with the seeds 1, 2 and 3. A later launch takes `SEED=4` or more, so that no host repeats an order; the launcher refuses a smaller one.
 
+## Amendment A26: two throughput options of rt2, beside the same two of every runtime (2026-12-25 19:32Z, written before any run of it)
+The author has not reviewed this amendment yet. No run of this round has happened.
+
+**Why.** With TCP_NODELAY on in every trial, `rt2` measured 1.04 to 1.28 times the highest rate of the tuned runtimes on `echo64r` (A22, which did not count all of these as leads). `smol-final`, which turns it off, reached about 2.5 times `smol-base` (T1, A20). This round asks what `rt2` reaches with the same setting, and with joined writes. Both are options of the test's servers, which set TCP_NODELAY unless a trial turns it off. No default of `rt2` changes.
+
+**What was known before this page**, so the round is exploratory and changes no earlier verdict: T1, A20, A22, A23, the throughput stage of A24, and the floor run (`floor-profile.md`). In A20 TCP_NODELAY off gave smol, tokio and glommio 2.0 to 2.5 times their rate on `echo64r`,
+and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `tokio-buffered` reached about 3 times `rt2-base`, and 6 of its 20 searches on one host were ended by the load generator. Nothing was known about `rt2` with either option.
+
+1. **Trials**, 16, stage `options`, one binary with the features `mini-knob,rt2,floor`:
+
+| runtime | TCP_NODELAY off | joined writes | settings of both |
+|---|---|---|---|
+| rt2 | `rt2-nagle`, `rt2-nagle-noahead` | `rt2-buffered` | `pin_core` 3; `-noahead` also `read_ahead` false |
+| smol | `smol-final`, `smol-final-twin` | `smol-buffered` | `pin_core` 3 |
+| tokio | `tokio-nagle` | `tokio-joined` | `multi_thread`, `event_interval` 255 |
+| glommio | `glommio-nagle` | `glommio-buffered` | none |
+| monoio | `monoio-nagle` | `monoio-buffered` | `driver` legacy (epoll) |
+| compio | `compio-nagle` | `compio-buffered` | `event_interval` 256, `pin_core` 3 |
+
+   With `rt2-base` and `rt2-twin` (`pin_core` 3, TCP_NODELAY on) that is 16. Joined writes: the server answers all whole messages that one read found with one write, with TCP_NODELAY on. All six such servers have the same hand-written loop. `tokio-joined` stands in place of the floor run's `tokio-buffered`, which copies each message twice.
+   Each rival has the settings of its highest rate so far (T1, A20, A23).
+2. **What is left out.** The rivals' trials with neither option, for cost. A20 measured what TCP_NODELAY off gives and costs smol, tokio and glommio; **for monoio and compio its cost is not measured**, here or there. Both options together are not tried.
+3. **Runs.** `echo64r`, 2 x c7i.4xlarge, 20 runs a trial. Search, curve, ladder and generator as in T1, and `burst-common` as in A20.
+4. **Pairs**, 30: `rt2-nagle`, `rt2-nagle-noahead` and `rt2-buffered` over each of the ten rival trials. Holm over 30 on each host; a pair that is missing still counts.
+   **Ahead** is the rule of T1: 20 usable runs a side, Holm p under 0.05, and the low end above 1.05 and above the twin floor, on both hosts. The floor is the larger one of `rt2-twin` over `rt2-base` and `smol-final-twin` over `smol-final`.
+   `rt2` takes several messages in one read and the rivals' `-nagle` servers do not, so a lead of `rt2-nagle` over any trial counts only where `rt2-nagle-noahead` has it too. A rival's lead needs no such control.
+   **A lead over smol is printed and not claimed**, by point 5 of A22: smol's connections run on its own executor thread, without a LocalExecutor. "Competitive" is no lead and may be said.
+5. **Like against like:** `rt2-nagle` over each rival's trial with TCP_NODELAY off, and `rt2-buffered` over each rival's joined writes. Ahead, behind (the same bar the other way) or level.
+6. **Best against best.** `rt2` is ahead of a rival only when one named option of `rt2` is ahead of both options of that rival on both hosts. It is behind when one option of the rival is ahead of both options of `rt2` on both hosts. Otherwise level. No "better option" is picked from the data.
+   - **Competitive with smol:** the median ratio of `rt2-nagle` over `smol-final`, or of `rt2-buffered` over `smol-buffered`, is 0.95 or more on both hosts. Each is said for its option alone, with the interval beside it.
+   - **NO RESULT, never level:** a host, a trial or the floor is missing, a trial has under 20 usable runs, or a search was capped. For a search that the generator ended, point 10 holds; the floor run shows that it can happen with joined writes.
+   - Level means that neither side cleared the bar. It does not mean equal.
+7. **What an option costs.** p50 and p99 of `rt2-nagle` and `rt2-buffered` beside `rt2-base` at `ladder1` to `ladder3` and at `burst-common`. `ladder4` is close to the peak and is left out, as in A24. An option **trades latency for rate** when a p99 is worse than that of `rt2-base` by more than the latency floor, at any of these points on either host.
+   That floor is how far `rt2-twin` and `rt2-base` are apart in the p99 at the same point on the same host, with the interval, built like the floor of the rate. A point with under 20 valid runs has no result. With requests lost the p99 is a lower bound: it can be worse, and never "no worse". The sentence stands beside every rate of that option.
+8. **What it cannot say.** Tick to order always has TCP_NODELAY on, so this round cannot say what the option costs an order. It says nothing about more than one core or other message sizes.
+   - The settings of the rivals were chosen with neither option on, so another setting may be better with joined writes. monoio's joined server exists on epoll only and its ring was not tried. `rt2` was not tuned for the options either.
+   - The cost of point 7 holds for steady loads from `ladder1` up and for that burst. A few messages close together on a quiet connection are not measured. The p99.9 at `burst-common`, in the curve of each host, shows the longest waits.
+   - The binary has the feature `floor`, which that of A22 did not have, so rates are compared inside this round only.
+   - `rt2` is the one of the commit that the run is built from. It has the cheaper `spawn` of #209 (added 2026-12-25 23:15Z, before any run of this round), which was in none of the runs named above.
+9. **Money.** The estimate is $12.00 to $12.10, the limit $14. That is 95 s a run and 8.4 hours a host. The scorer is `scripts/tput_verdict.py --options`.
+   The first version said $11.40 to $11.70, from 92 s a run. In the stored runs a full run with that burst took 86 to 96 s, and joined writes should take about 97 s. The limit leaves each host 529 minutes, which is enough up to about 98 s a run.
+10. **A search that the generator ended** (changed 2026-12-25 20:15Z, before any run of this round). The first version of this page gave NO RESULT to every pair of a trial with one such search.
+    That would probably have lost the answer on joined writes, for a limit of the generator and not of a server. Such a search still says something: the server held the rate that is recorded, so its own limit is at least that. The recorded rate now counts as the value, in one direction only:
+    - **In a trial of `rt2`** it can only understate `rt2`. "Ahead" and "competitive" stay possible; "behind", "level" and "not competitive" are NO RESULT.
+    - **In a trial of a rival** it can only understate the rival. "Behind" and "not competitive" stay possible; "ahead", "level" and "competitive" are NO RESULT.
+    - **On both sides** the pair is NO RESULT. The searches of both hosts count together, so one on each side on different hosts is also NO RESULT.
+    - Each cell gives the number of such searches, and says "at least" or "at most" for its ratio.
+
+    Checked against the statistics: with a lower value in a trial of `rt2`, its median, the ratio and both ends of the bootstrap interval can only fall or stay; with one in a rival's trial they can only rise or stay. The p does not follow the median. It tests the mean of the logarithms, two-sided, so a few very low bounds can give a small p in the wrong direction while the median still leads.
+    The stricter reading holds: when the mean points to a side that cannot lead by the list above, the p of that pair is 1. It also stands as 1 in the Holm correction, so it makes no other pair easier.
+    For a lead of `rt2-nagle`, a bound in `rt2-nagle-noahead` can only understate the control: a lead that the control has counts, and one that it does not have is NO RESULT.
+    A bound in `rt2-base`, `smol-final` or one of their twins still leaves no floor, because a floor from it could be too low, and then nothing has a result. A capped search, a dropped run and a missing run void what they voided before.
+11. **Runs that are missing** (added 2026-12-25 23:05Z, after a review of the scorer and before any run of this round).
+    - **The floor.** `rt2-base`, `smol-final` and their twins need as many usable runs as every other trial. With fewer there is no floor, and nothing has a result. Before, 5 were enough for them.
+    - **A host that its deadline cut off** (`exit=143` in its `status.txt`) is scored on the rounds that all 16 trials have finished, and there must be at least 18 of the 20. Every trial then needs a usable run in each of those rounds, where points 4, 6 and 7 say 20. What the cut round measured counts nowhere. The other host keeps its 20.
+    - Any other missing run counts as before: its trial is a run short, and its pairs have no result. A run that failed in a finished round is one of these, also on a host that was cut off.
+    - A host ends itself after a round in which one of the four floor trials had no good run, because the answer is lost then.
+    - A record without its settings or its round is refused.
+12. **Two readings of one pair.** "Behind" needs an interval wholly under 1/1.05 = 0.952 and "competitive" a ratio of 0.95 or more, so a pair between the two can be both. Then both are said.
+13. **Order of the runs.** Host 0 has seed 1 and host 1 seed 2. A repeat takes a seed of 3 or more, so that no order comes twice.
+
+## Amendment A27: the round of A24 again, for a newer `rt2` (2026-12-25, 22:55Z, written after A24 was scored and before any run of this round; changed 2026-12-26 after a review, still before any run)
+The author has not reviewed this amendment yet.
+
+**Why.** A24 was scored on 2026-12-25 at 18:34Z and allows no figure of the newer `rt2`. The author's comparisons use the newer version, so they need a round that clears it. `rt2` has changed again since, so this round times the newest version and not the one of A24.
+**Until this round is scored, no figure of the new version is published.** It changes no result of A22 or A24, and the data of A24 is not pooled with it.
+
+| version | commit | what it is |
+|---|---|---|
+| `before` | `8c8cde509d3de4ac7f505274a06b114e4f01c8b9` | tag `launch/rt2`, the version that A22 measured, as in A24 |
+| `after` | `651e47476fb3d801a3ea7bbe63f6edbe854849d1` | `main` with pull request 209, the newest version |
+
+`before` is the version of A22 and not the one before 209. So the round judges everything that changed in `rt2` between the two: pull requests 172, 178, 184, 187, 189, 190, 193, 199, 203 and 209. It does not say what 209 alone does.
+
+**What was known before this page: all of A24.** Its last line was NO RESULT.
+- Two of its 85 scored cells had no result: the p50 and the p99 of spinning `wake`, `direct`, in the quiet pass. The two copies of one binary differed by 28.7% and 19.5% there, over the limit of 5%.
+  In the p50 the second copy was the slower one in 34 of 36 pairs. That is a lasting difference and not spread, so more repeats would confirm it and not remove it.
+- **One cell was close to stopping everything:** the p50 of spinning `wake`, `epoll`, in the ordinary pass was +14.3%, slower on all three hosts and in 26 of 36 pairs. It counts in one direction only and was "not judged", because its corrected interval, 0.973 to 1.267, still held no change.
+  Called a slowdown it is over the limit of 5%, and then nothing is published. A24's pairs of this cell, drawn again 400 times and judged by the same rule, gave a slowdown over 5% in 36% of the draws with 12 repeats and in 68% with 24, and "not judged" in the others. With the difference taken out it was 0% with both.
+  So if that difference is real and stays, the likelier end of this round is that nothing is published. The cell has no second copy to compare with, and nothing below explains it.
+- Nine cells were a slowdown, all of them a p99 and all under the limit of 10%: `spawn` in both passes for all three pairs (3.7 to 9.8%), and `timer1ms` spinning (2.5 and 3.0% in the ordinary pass, 3.6% for `direct` in the quiet one).
+- Four things were changed because of A24's result: the version (point 2), the 24 repeats of `wake` (point 3), the output path (point 9) and the launch of `wake` before the others (point 10). So this is a second look at the same cells with a changed version, and not an independent repeat.
+
+**Hypothesis:** no slowdown above the limits of A24 in any scored cell, and in the p99 of `spawn` a smaller one than A24 found, or none.
+
+1. **What stays.** The rules, the scored cells, the four cells that count in one direction, the 71 and 18 cells of the correction, the limits, the table of what follows, the trials, the tests and their lengths, the hosts, the seeds and the compiler are those of A24, points 1 to 6, with its corrections. Nothing was made easier after its result was read. A24's shares of what the one-way rule finds were worked out for 36 pairs and do not hold for the 72 here.
+   The seeds are the same and the order of the runs is not: `wake` is run apart from the other tests (point 10), so other runs come before each run than in A24.
+   Where A24's table says that the cause is fixed "and this round is run again", the fixed version gets an amendment of its own. Point 5 is about data that fails its checks and about nothing else.
+   The commands are those of A24, `ROUND=rt2 RT2_STAGE=main` and `ROUND=tput TPUT_STAGE=main`, the first of them twice with other `WORKLOADS` (point 10). They now run this round and no longer that of A24.
+2. **What is new in the version.** After the `after` of A24 `rt2` got pull requests 199, 203 and 209. 199 and 203 count more calls towards the 128 that a task may make in one poll. 209 makes the drop of a task's handle cheaper, for a task that was awaited and for one that nobody waits for. Instructions of one spawn, from `scripts/spawn_counts/count.py`:
+
+   | | `before` | `after` of A24 | with 209 |
+   |---|---|---|---|
+   | a task that is awaited, as in `spawn` | 513.6 | 517.6 | 502.6 |
+   | a task whose handle is dropped at once (no registered test) | 402.0 | 402.4 | 391.4 |
+
+   These are counted and not timed. Branch misses on x86 were not measured. Any text about the new version gives both, beside the three costs of A24, point 7. Those three were counted on the `after` of A24 and not again.
+   That the 4 instructions more made the p99 of `spawn` slower was not shown.
+3. **24 repeats of `wake`, in both passes,** and 12 of the other five tests. All 24 are blocks that hold only `wake`, on hosts that run nothing else (point 10), so each run but the first follows another `wake` run. Such a block has 7 runs and one of A24 had 42, so its pairs are closer together, and the 24 blocks cover a shorter time. That is 336 runs of `wake` a host, and 840 of the other five tests on each host of theirs.
+   They narrow the interval. They do not promise that the two copies agree, because the reason for the 28.7% is not known. When a cell has no result again, nothing is published, as in A24.
+   What they can find, from the spread of A24 in the quiet pass and without the difference of the two copies ("could see"; A24, point 6, said about 7% for the p50):
+
+   | `wake`, quiet pass | 12 repeats | 24 repeats | limit |
+   |---|---|---|---|
+   | p50, `direct` | 16.0% | 11.1% | 5% |
+   | p50, `epoll` | 14.7% | 10.2% | 5% |
+   | p99, `direct` | 15.9% | 11.0% | 10% |
+   | p99, `epoll` | 12.6% | 8.8% | 10% |
+
+   So with that spread 24 repeats do not reach the limit of 5%, and a slowdown between 5% and about 11% can be missed. The report gives "could see" and "left open" for each cell from its own data.
+   All 24 count in one figure. No repeat is left out and none is added after a look at the data.
+4. **The harness.** A24 says that `src/` differs only in `src/rt2/` and in a doc test. That does not hold for this pair. Pull requests 192 and 205 also changed `src/main.rs` and `src/tput/`: code behind the features `floor` and `floor-count`, which this build does not turn on, and how the servers of monoio, glommio and compio are stopped, which no trial here runs. The source of the tests and of the `rt2` server is the same. Their machine code was not compared: each binary is optimised as a whole, so it can differ.
+   The new commit also has three more programs in `src/bin/`, which are built and not run. `Cargo.lock` gets more packages and changes the version of none that was there.
+5. **All data counts, whatever comes out.** Each of the three launches is made once. One is made again only when its data does not pass A24's checks (a host or a run is missing, for example), then as a whole, by the same command and with a dated line here, and the first data is kept and named.
+6. **Scoring.** `scripts/rt2_before_after.py --amendment A27`. It refuses the data of A24 there, and data of this round without that option. It takes the three launches by name, each with its own tests; one with other tests is refused. A24's own data gives the same report as before without it, byte for byte.
+   Four checks of the data are new, and each can only refuse: the versions must be mixed in repeats 13 to 24 of `wake` as well, by the same 20 to 80% (a fair shuffle misses that on one of the three hosts in about 0.1% of the rounds; both passes of a host run in the same order); the hosts of each launch must be of that one launch; a search of the throughput stage must have steps; and its peak must be the rate of one that passed.
+   One fault is corrected towards this page: a change of exactly 5%, 10% or 2% was counted as above that limit, by the rounding of the computer (55 over 50 gives a little more than 1.1). It now counts as at the limit, which is not above it.
+   The three launches may be of different checkouts, which differ in `docs/` only: the launcher refuses the second and the third otherwise. Which runs were scored is said beside the result.
+7. **Not done: other orders of the functions.** A comparison of `spawn` and `timer1ms` over several placements of the same code was considered as an explanation. It is left out, because it needs another linker on the hosts, which was not tried there. So a slowdown in this round can be placement, and it counts all the same. A gain can be placement too, and placement can hide a slowdown.
+8. **Money.** The limits are $2.17, $5.46 and $3.97, **$11.60 together**, for `wake`, the other latency tests and the throughput. The launcher takes no higher one. They are for one launch of each: a second one by point 5 costs up to $1.95, $4.91 or $3.57 more. The launcher's estimates of the measuring time are $1.10, $3.75 and $2.73, $7.58 together, without builds, pauses and the reboots.
+   With the builds a host is expected to need about 79, 245 and 120 minutes, and it ends itself after 109, 275 and 150. The launcher refuses a plan of this round that leaves fewer than 30 minutes, because a host that is cut off loses the launch. These are the smallest limits in whole cents that leave them. In A24 the slowest hosts took 278 and 112 minutes, and its $3.75 for the throughput left 21.
+   *Changed on 2026-12-26, before any run:* until then the limits were $7.50 and $4, $11.50 for two launches. A launch of its own for `wake` builds both versions once more and keeps its own 30 minutes, on three hosts.
+9. **One output path for every run** (added 2026-12-26, a change from A24). The program gets the path of its record as an argument. In A24 that path held the trial's name and the repeat, so its length was not the same for the two copies of one binary, nor for `before` and `after`. Now every run writes to one path, `results/rt2-main/run.out`, and the file goes to its place after a good run.
+   - **What was seen.** One binary (`651e4747`, spinning `wake`) was started with paths of different lengths on 20 shared machines of GitHub, 540 shuffled blocks. 55 against 56 bytes made no difference, and neither did 57 against 58. Between 56 and 57 there is a step. The p50 with 58 bytes over that with 55, by processor:
+
+   | processor | machines | p50, 58 / 55 bytes |
+   |---|---|---|
+   | Xeon 6975P-C | 5 | 0.895 |
+   | Xeon 8573C | 4 | 1.022 |
+   | Xeon 6973P-C | 1 | 1.021 |
+   | AMD EPYC | 10 | 1.000 |
+
+   - **What it does not show.** None of these machines is of the type of this round, and none was more than 3% slower with the longer path. In A24's quiet pass the paths of `after-direct` had 55 and 56 bytes and those of its second copy 58 and 59, and the second copy was the slower one by 28.7%. That the path caused it is not shown. The change takes away one known unlike thing between the runs and no more, so the two copies can still differ.
+   - **What is left.** The path of the program itself is one byte longer for `before` than for `after` (43 and 42 bytes). In the same trial, one file under both names had a pooled p50 ratio of 1.000 (0.978 to 1.011 by machine). Its p99 was 4.2% higher under the longer name on the three machines with an EPYC 9V74 (in 56 of 81 blocks), and nothing clear was seen on the others.
+   - **Failed runs.** A run that fails leaves no record, also not one of an earlier run at its place. The one exception is the record in which `remote_wake` itself says why it failed, which `docs/remote-wake.md` registers; this round does not run that program.
+10. **`wake` is launched first and can end the round** (added 2026-12-26, before any run, a change from A24).
+   - **Why.** One cell without a result, or one slowdown over the limit, already means that nothing is published. In draws from A24's runs `wake` alone decided the round that way in 71% if its +14.3% is real and lasts while the two copies agree again, always if the 28.7% between the copies lasts too, and in 9% if both are gone. Nearly all of it is the p50 of spinning `wake`, `epoll`, in the ordinary pass. So the rest is paid for only when `wake` has left the round open.
+
+   | launch | command | hosts |
+   |---|---|---|
+   | 1 | `ROUND=rt2 RT2_STAGE=main WORKLOADS=wake` | 3 |
+   | 2 | `ROUND=rt2 RT2_STAGE=main WORKLOADS="spawn timer1ms echo64 t2o-steady t2o-burst"` | 3 |
+   | 3 | `ROUND=tput TPUT_STAGE=main WORKLOADS=echo64r` | 2 |
+
+   - **Launch 1 is `wake` complete:** all seven trials, the second copy among them, 24 repeats, both passes with the reboot between them. It is scored before anything else is started, by `--first`, with the rules, the limits and the correction for 71 cells that the whole round has.
+   - **The round ends there** when a cell of `wake` is a slowdown over its limit, or has no result. That is then the result of the round, as the table of A24, point 5, has it. Data that does not pass the checks is point 5 here. Otherwise launches 2 and 3 are made. The launcher refuses both without the scorer's answer "go on" about a launch of `wake`.
+   - **Going on is no claim** about the version, and no figure of launch 1 is published because of it. Its records count in the final score as they are. Nothing is measured a second time, whatever they say.
+   - **What it changes.** The hosts of `wake` are not those of the other tests, and what ran before a run differs from A24. A run is only ever compared with runs of the same host and the same launch. No limit, cell or number of repeats changes.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 
