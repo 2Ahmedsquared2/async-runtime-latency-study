@@ -1291,6 +1291,67 @@ The author has not reviewed this amendment yet.
    Any text about the new version gives them as counted and says that they were not timed.
 8. **Money.** The limits are $6.25 and $3.75, **$10 for both**. The launcher's estimates of the measuring time are $4.30 and $2.73, $7.03 together, without builds, pauses and the reboot. A host ends itself after 315 minutes in the first stage and 141 in the second.
 
+## Amendment A26: two throughput options of rt2, beside the same two of every runtime (2026-12-25 19:32Z, written before any run of it)
+The author has not reviewed this amendment yet. No run of this round has happened.
+
+**Why.** With TCP_NODELAY on in every trial, `rt2` measured 1.04 to 1.28 times the highest rate of the tuned runtimes on `echo64r` (A22, which did not count all of these as leads). `smol-final`, which turns it off, reached about 2.5 times `smol-base` (T1, A20). This round asks what `rt2` reaches with the same setting, and with joined writes. Both are options of the test's servers, which set TCP_NODELAY unless a trial turns it off. No default of `rt2` changes.
+
+**What was known before this page**, so the round is exploratory and changes no earlier verdict: T1, A20, A22, A23, the throughput stage of A24, and the floor run (`floor-profile.md`). In A20 TCP_NODELAY off gave smol, tokio and glommio 2.0 to 2.5 times their rate on `echo64r`,
+and a p99 at `burst-common` of about 10 ms against about 4. In the floor run `tokio-buffered` reached about 3 times `rt2-base`, and 6 of its 20 searches on one host were ended by the load generator. Nothing was known about `rt2` with either option.
+
+1. **Trials**, 16, stage `options`, one binary with the features `mini-knob,rt2,floor`:
+
+| runtime | TCP_NODELAY off | joined writes | settings of both |
+|---|---|---|---|
+| rt2 | `rt2-nagle`, `rt2-nagle-noahead` | `rt2-buffered` | `pin_core` 3; `-noahead` also `read_ahead` false |
+| smol | `smol-final`, `smol-final-twin` | `smol-buffered` | `pin_core` 3 |
+| tokio | `tokio-nagle` | `tokio-joined` | `multi_thread`, `event_interval` 255 |
+| glommio | `glommio-nagle` | `glommio-buffered` | none |
+| monoio | `monoio-nagle` | `monoio-buffered` | `driver` legacy (epoll) |
+| compio | `compio-nagle` | `compio-buffered` | `event_interval` 256, `pin_core` 3 |
+
+   With `rt2-base` and `rt2-twin` (`pin_core` 3, TCP_NODELAY on) that is 16. Joined writes: the server answers all whole messages that one read found with one write, with TCP_NODELAY on. All six such servers have the same hand-written loop. `tokio-joined` stands in place of the floor run's `tokio-buffered`, which copies each message twice.
+   Each rival has the settings of its highest rate so far (T1, A20, A23).
+2. **What is left out.** The rivals' trials with neither option, for cost. A20 measured what TCP_NODELAY off gives and costs smol, tokio and glommio; **for monoio and compio its cost is not measured**, here or there. Both options together are not tried.
+3. **Runs.** `echo64r`, 2 x c7i.4xlarge, 20 runs a trial. Search, curve, ladder and generator as in T1, and `burst-common` as in A20.
+4. **Pairs**, 30: `rt2-nagle`, `rt2-nagle-noahead` and `rt2-buffered` over each of the ten rival trials. Holm over 30 on each host; a pair that is missing still counts.
+   **Ahead** is the rule of T1: 20 usable runs a side, Holm p under 0.05, and the low end above 1.05 and above the twin floor, on both hosts. The floor is the larger one of `rt2-twin` over `rt2-base` and `smol-final-twin` over `smol-final`.
+   `rt2` takes several messages in one read and the rivals' `-nagle` servers do not, so a lead of `rt2-nagle` over any trial counts only where `rt2-nagle-noahead` has it too. A rival's lead needs no such control.
+   **A lead over smol is printed and not claimed**, by point 5 of A22: smol's connections run on its own executor thread, without a LocalExecutor. "Competitive" is no lead and may be said.
+5. **Like against like:** `rt2-nagle` over each rival's trial with TCP_NODELAY off, and `rt2-buffered` over each rival's joined writes. Ahead, behind (the same bar the other way) or level.
+6. **Best against best.** `rt2` is ahead of a rival only when one named option of `rt2` is ahead of both options of that rival on both hosts. It is behind when one option of the rival is ahead of both options of `rt2` on both hosts. Otherwise level. No "better option" is picked from the data.
+   - **Competitive with smol:** the median ratio of `rt2-nagle` over `smol-final`, or of `rt2-buffered` over `smol-buffered`, is 0.95 or more on both hosts. Each is said for its option alone, with the interval beside it.
+   - **NO RESULT, never level:** a host, a trial or the floor is missing, a trial has under 20 usable runs, or a search was capped. For a search that the generator ended, point 10 holds; the floor run shows that it can happen with joined writes.
+   - Level means that neither side cleared the bar. It does not mean equal.
+7. **What an option costs.** p50 and p99 of `rt2-nagle` and `rt2-buffered` beside `rt2-base` at `ladder1` to `ladder3` and at `burst-common`. `ladder4` is close to the peak and is left out, as in A24. An option **trades latency for rate** when a p99 is worse than that of `rt2-base` by more than the latency floor, at any of these points on either host.
+   That floor is how far `rt2-twin` and `rt2-base` are apart in the p99 at the same point on the same host, with the interval, built like the floor of the rate. A point with under 20 valid runs has no result. With requests lost the p99 is a lower bound: it can be worse, and never "no worse". The sentence stands beside every rate of that option.
+8. **What it cannot say.** Tick to order always has TCP_NODELAY on, so this round cannot say what the option costs an order. It says nothing about more than one core or other message sizes.
+   - The settings of the rivals were chosen with neither option on, so another setting may be better with joined writes. monoio's joined server exists on epoll only and its ring was not tried. `rt2` was not tuned for the options either.
+   - The cost of point 7 holds for steady loads from `ladder1` up and for that burst. A few messages close together on a quiet connection are not measured. The p99.9 at `burst-common`, in the curve of each host, shows the longest waits.
+   - The binary has the feature `floor`, which that of A22 did not have, so rates are compared inside this round only.
+   - `rt2` is the one of the commit that the run is built from. It has the cheaper `spawn` of #209 (added 2026-12-25 23:15Z, before any run of this round), which was in none of the runs named above.
+9. **Money.** The estimate is $12.00 to $12.10, the limit $14. That is 95 s a run and 8.4 hours a host. The scorer is `scripts/tput_verdict.py --options`.
+   The first version said $11.40 to $11.70, from 92 s a run. In the stored runs a full run with that burst took 86 to 96 s, and joined writes should take about 97 s. The limit leaves each host 529 minutes, which is enough up to about 98 s a run.
+10. **A search that the generator ended** (changed 2026-12-25 20:15Z, before any run of this round). The first version of this page gave NO RESULT to every pair of a trial with one such search.
+    That would probably have lost the answer on joined writes, for a limit of the generator and not of a server. Such a search still says something: the server held the rate that is recorded, so its own limit is at least that. The recorded rate now counts as the value, in one direction only:
+    - **In a trial of `rt2`** it can only understate `rt2`. "Ahead" and "competitive" stay possible; "behind", "level" and "not competitive" are NO RESULT.
+    - **In a trial of a rival** it can only understate the rival. "Behind" and "not competitive" stay possible; "ahead", "level" and "competitive" are NO RESULT.
+    - **On both sides** the pair is NO RESULT. The searches of both hosts count together, so one on each side on different hosts is also NO RESULT.
+    - Each cell gives the number of such searches, and says "at least" or "at most" for its ratio.
+
+    Checked against the statistics: with a lower value in a trial of `rt2`, its median, the ratio and both ends of the bootstrap interval can only fall or stay; with one in a rival's trial they can only rise or stay. The p does not follow the median. It tests the mean of the logarithms, two-sided, so a few very low bounds can give a small p in the wrong direction while the median still leads.
+    The stricter reading holds: when the mean points to a side that cannot lead by the list above, the p of that pair is 1. It also stands as 1 in the Holm correction, so it makes no other pair easier.
+    For a lead of `rt2-nagle`, a bound in `rt2-nagle-noahead` can only understate the control: a lead that the control has counts, and one that it does not have is NO RESULT.
+    A bound in `rt2-base`, `smol-final` or one of their twins still leaves no floor, because a floor from it could be too low, and then nothing has a result. A capped search, a dropped run and a missing run void what they voided before.
+11. **Runs that are missing** (added 2026-12-25 23:05Z, after a review of the scorer and before any run of this round).
+    - **The floor.** `rt2-base`, `smol-final` and their twins need as many usable runs as every other trial. With fewer there is no floor, and nothing has a result. Before, 5 were enough for them.
+    - **A host that its deadline cut off** (`exit=143` in its `status.txt`) is scored on the rounds that all 16 trials have finished, and there must be at least 18 of the 20. Every trial then needs a usable run in each of those rounds, where points 4, 6 and 7 say 20. What the cut round measured counts nowhere. The other host keeps its 20.
+    - Any other missing run counts as before: its trial is a run short, and its pairs have no result. A run that failed in a finished round is one of these, also on a host that was cut off.
+    - A host ends itself after a round in which one of the four floor trials had no good run, because the answer is lost then.
+    - A record without its settings or its round is refused.
+12. **Two readings of one pair.** "Behind" needs an interval wholly under 1/1.05 = 0.952 and "competitive" a ratio of 0.95 or more, so a pair between the two can be both. Then both are said.
+13. **Order of the runs.** Host 0 has seed 1 and host 1 seed 2. A repeat takes a seed of 3 or more, so that no order comes twice.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 

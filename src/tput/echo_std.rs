@@ -4,6 +4,8 @@
 //! built, so worker, pool and reactor threads inherit the same mask. One task (or, for `null`, one
 //! epoll loop) echoes each connection: read bytes, write the same bytes. `TCP_NODELAY` is on unless
 //! the `nodelay` knob says otherwise.
+#[cfg(feature = "floor")]
+use super::buffered::{self, FLOOR_BUF};
 use super::{ServerHandle, ServerSpec, StartError};
 use crate::adapters::Knobs;
 use std::io;
@@ -25,7 +27,11 @@ pub fn start(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         #[cfg(feature = "floor")]
         "null-batch" => start_floor(spec, true),
         #[cfg(feature = "floor")]
-        "tokio-buffered" => start_tokio_buffered(spec),
+        "tokio-buffered" | "tokio-joined" => start_tokio_buffered(spec),
+        #[cfg(feature = "floor")]
+        "smol-buffered" => start_smol(spec),
+        #[cfg(feature = "floor")]
+        "rt2-buffered" => start_rt2(spec),
         other => Err(fail(format!("unknown runtime {other}"))),
     }
 }
@@ -238,6 +244,8 @@ fn start_smol(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     refuse_unknown(&spec.knobs, &["nodelay", "pin_core"])?;
     let nd = nodelay(&spec.knobs)?;
     let size = spec.msg_bytes.max(1);
+    #[cfg(feature = "floor")]
+    let joined = spec.runtime == "smol-buffered";
     let stop = Arc::new(event_listener::Event::new());
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -284,6 +292,15 @@ fn start_smol(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
                     Ev::Acc(Ok((mut s, _))) => {
                         if stopped.load(std::sync::atomic::Ordering::Acquire) {
                             break;
+                        }
+                        #[cfg(feature = "floor")]
+                        if joined {
+                            smol::spawn(async move {
+                                let _ = s.set_nodelay(nd);
+                                buffered::echo(s, size).await;
+                            })
+                            .detach();
+                            continue;
                         }
                         smol::spawn(async move {
                             use futures_lite::{AsyncReadExt, AsyncWriteExt};
@@ -407,6 +424,8 @@ fn start_rt2(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     rest.remove("nodelay");
     let cfg = rt2::config_from_knobs(&rest).map_err(fail)?;
     let size = spec.msg_bytes.max(1);
+    #[cfg(feature = "floor")]
+    let joined = spec.runtime == "rt2-buffered";
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped2 = stopped.clone();
     let (addr, thread) = spawn_server("tput-rt2", spec.core, move |ready| {
@@ -435,6 +454,14 @@ fn start_rt2(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
                     break;
                 }
                 let Ok((mut s, _)) = accepted else { continue };
+                #[cfg(feature = "floor")]
+                if joined {
+                    drop(rt2::spawn(async move {
+                        let _ = s.set_nodelay(nd);
+                        buffered::echo_rt2(s, size).await;
+                    }));
+                    continue;
+                }
                 drop(rt2::spawn(async move {
                     let _ = s.set_nodelay(nd);
                     let mut b = vec![0u8; size];
@@ -684,12 +711,14 @@ fn start_null_linux(spec: &ServerSpec, nd: bool) -> Result<ServerHandle, StartEr
 
 /// tokio with its own buffered reader and writer, and a flush when no whole message is left in the reader: what a user of
 /// tokio writes to join replies. The twin of `null-batch`. Everything else is as in `start_tokio`.
+/// `tokio-joined` is the same server with the loop of the other runtimes, `buffered.rs`, on each connection.
 #[cfg(feature = "floor")]
 fn start_tokio_buffered(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
     let nd = nodelay(&spec.knobs)?;
     let knobs = spec.knobs.clone();
     let size = spec.msg_bytes.max(1);
+    let joined = spec.runtime == "tokio-joined";
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (addr, thread) = spawn_server("tput-tokio-buf", spec.core, move |ready| {
         let rt = match tokio_runtime(&knobs) {
@@ -717,6 +746,13 @@ fn start_tokio_buffered(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
                     a = listener.accept() => a,
                 };
                 let Ok((s, _)) = accepted else { continue };
+                if joined {
+                    tokio::spawn(async move {
+                        let _ = s.set_nodelay(nd);
+                        buffered::echo_tokio(s, size).await;
+                    });
+                    continue;
+                }
                 tokio::spawn(async move {
                     let _ = s.set_nodelay(nd);
                     let (r, w) = s.into_split();
@@ -742,10 +778,6 @@ fn start_tokio_buffered(spec: &ServerSpec) -> Result<ServerHandle, StartError> {
         Some(thread),
     ))
 }
-
-/// Bytes the servers below take in one read: as much as the read-ahead of rt2.
-#[cfg(feature = "floor")]
-const FLOOR_BUF: usize = 32 * 1024;
 
 /// `null-et` and `null-batch`: the least an echo server on epoll can do, to compare the runtimes with.
 ///

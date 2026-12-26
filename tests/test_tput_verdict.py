@@ -1,5 +1,5 @@
 """Throughput scorer (scripts/tput_verdict.py): A12/A13 labels from TputRecord lines of one host."""
-import itertools, json, os, re, subprocess, sys
+import contextlib, functools, importlib.util, io, itertools, json, os, re, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SCRIPT = os.path.join(ROOT, "scripts", "tput_verdict.py")
@@ -8,7 +8,7 @@ FIX = os.path.join(ROOT, "tests", "fixtures", "tput")
 
 def run(*args):
     """The T1 fixtures hold tokio and smol only, so they get their own trials file; the other stages read the real one."""
-    if not {"--t0", "--cal", "--nagle", "--rounds", "--rt2", "--trials"} & set(args):
+    if not {"--t0", "--cal", "--nagle", "--rounds", "--rt2", "--options", "--trials"} & set(args):
         args = (*args, "--trials", fixture("t1.trials"))
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, cwd=ROOT)
 
@@ -928,7 +928,7 @@ def nagle_file(tmp_path, name, factors=NAGLE, segs=lambda trial, point: 1.4 if t
         for i in range(20):
             r = json.loads(json.dumps(base))
             wobble = 1 + 0.001 * ((i * 7 + 3 * host + len(t)) % 11 - 5)
-            r.update(trial=t, runtime=t.split("-")[0], mst1ms=100_000 * f * wobble + i / 1000 + host / 7, knobs=SETTINGS[t])
+            r.update(trial=t, runtime=t.split("-")[0], mst1ms=100_000 * f * wobble + i / 1000 + host / 7, knobs=SETTINGS.get(t))
             r["points"].append(dict(r["points"][-1], name="burst-common", p99=50_000, offered=500_000, achieved=500_000))
             for p in r["points"]:
                 p.update(echoes=1000, data_segs=round(1000 * segs(t, p["name"]) * wobble), all_segs=2500)
@@ -1356,3 +1356,535 @@ def test_rt2_ahead_on_one_host_only_is_no_win(tmp_path):
         assert "could not tell" in pair_line(o.split("# Both hosts")[1], "rt2-base", "tokio-base"), o
         ahead = pair_line(o.split("# Both hosts")[0].split("# Throughput, host file ")[h + 1], "rt2-base", "tokio-base")
         assert "| rt2-base ahead" in ahead and "not ahead" not in ahead, ahead   # on the fast host the lead counts
+
+
+# ---- A26: stage options ----
+def lines_of(stage):
+    """{trial: (server, settings)} of a trials file."""
+    rows = [ln.strip().split("|") for ln in open(os.path.join(ROOT, "configs", "throughput", f"{stage}.trials")) if ln[0] not in "#\n"]
+    return {r[0]: (r[2], settings(stage)[r[0]]) for r in rows}
+
+
+OPTIONS = lines_of("options")
+RIVALS = ("smol", "tokio", "glommio", "monoio", "compio")
+OFF = {r: "smol-final" if r == "smol" else f"{r}-nagle" for r in RIVALS}   # the rival's trial with TCP_NODELAY off
+JOINED = {r: "tokio-joined" if r == "tokio" else f"{r}-buffered" for r in RIVALS}   # and the one with joined writes
+WON = {"rt2-nagle": 1.3, "rt2-nagle-noahead": 1.3}   # a lead over every rival trial that is left at 1.0
+POINTS = ("ladder1", "ladder2", "ladder3", "burst-common")
+UNCLAIMED = "; no claim over smol, whose connections run without a LocalExecutor (A22, point 5)"   # only beside a lead of rt2
+
+
+def options_file(tmp_path, name, factors=(), change=lambda r, i: None, gone=()):
+    def as_run(r, i):
+        runtime, knobs = OPTIONS[r["trial"]]
+        r.update(runtime=runtime, knobs=knobs, rep=i + 1)   # the host adds the round to each line of this stage
+        change(r, i)
+    return nagle_file(tmp_path, name, {**{t: 1.0 for t in OPTIONS if t not in gone}, **dict(factors)}, change=as_run)
+
+
+def kept(f, key, copy=lambda x: x):
+    """f, worked out once for the same input. Its random numbers start from a seed in the input, so the answer is the same each time."""
+    known = {}
+    def call(*args):
+        k = key(*args)
+        if k not in known:
+            known[k] = f(*args)
+        return copy(known[k])
+    return call
+
+
+@functools.cache
+def scorer():
+    """The scorer in this process. A report of A26 has 60 pairs, 25 s of permutations, and most of them are the same in every test."""
+    spec = importlib.util.spec_from_file_location("tput_verdict_kept", SCRIPT)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    m.boot_ci = kept(m.boot_ci, lambda a, b, rng: (tuple(a), tuple(b), rng.getstate()))   # compare() needs its random numbers for nothing after this
+    m.compare = kept(m.compare, lambda a, b, key: (tuple(a), tuple(b), key), copy=lambda c: c and dict(c))
+    m.interval = kept(m.interval, lambda x, key: (tuple(x), key))
+    return m
+
+
+def fast(*args):
+    """As run(), through scorer()."""
+    out, err, code, argv = io.StringIO(), io.StringIO(), 0, sys.argv
+    sys.argv = [SCRIPT, *args]
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            scorer().main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+        err.write("" if isinstance(e.code, int) else str(e.code))
+    finally:
+        sys.argv = argv
+    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
+
+
+def options(tmp_path, one=(), two=None, change=lambda r, i: None, gone=()):
+    """The report over two hosts; `two` gives the second host other factors than the first."""
+    o = fast(options_file(tmp_path, "h0.jsonl", one, change, gone), options_file(tmp_path, "h1.jsonl", one if two is None else two, change, gone), "--options")
+    assert o.returncode == 0, o.stderr
+    return o.stdout
+
+
+def part(text, title):
+    """{the words of the first cell: all cells} of one table of A26, without its heading."""
+    rows = [ln for ln in text.split(f"### {title}")[1].split("###")[0].splitlines() if ln.startswith("| ")][1:]
+    return {tuple(ln.split("|")[1].split()): [c.strip() for c in ln.split("|")[1:-1]] for ln in rows}
+
+
+def like(text, a, b):
+    return part(text, "Like against like")[a, "over", b][-1]
+
+
+def best(text, rival):
+    return part(text, "Best against best")[(rival,)][-1]
+
+
+def near_smol(text, option):
+    return part(text, "Competitive with smol")[option, "over", {"rt2-nagle": "smol-final", "rt2-buffered": "smol-buffered"}[option]][-1]
+
+
+def cost(text, option):
+    return next(ln for ln in text.split("### Cost")[1].splitlines() if ln.startswith(f"- {option}: ")).removeprefix(f"- {option}: ")
+
+
+def test_options_trials_give_every_rival_what_rt2_gets():
+    assert set(OPTIONS) == {"rt2-base", "rt2-twin", "rt2-nagle", "rt2-nagle-noahead", "rt2-buffered", "smol-final-twin", *OFF.values(), *JOINED.values()}
+    assert len(OPTIONS) == 16
+    for r, off, joined in (*((r, OFF[r], JOINED[r]) for r in RIVALS), ("rt2", "rt2-nagle", "rt2-buffered")):
+        (server, a), (buffered, b) = OPTIONS[off], OPTIONS[joined]
+        assert (server, buffered) == (r, joined) and a == {**b, "nodelay": False} and "nodelay" not in b, r
+    assert OPTIONS["rt2-nagle-noahead"] == ("rt2", {**OPTIONS["rt2-nagle"][1], "read_ahead": False})
+    assert OPTIONS["rt2-twin"] == OPTIONS["rt2-base"] == ("rt2", {"pin_core": 3}) and OPTIONS["smol-final-twin"] == OPTIONS["smol-final"] == lines_of("nagle")["smol-final"]
+    # Each rival's best throughput so far: tokio and monoio from A23, compio's final of T1, glommio as in A20.
+    assert OPTIONS["tokio-joined"][1] == lines_of("rounds")["tokio-ei255"][1] and OPTIONS["monoio-buffered"][1] == lines_of("rounds")["monoio-legacy"][1]
+    assert OPTIONS["compio-buffered"][1] == {"event_interval": 256, "pin_core": 3} and OPTIONS["glommio-nagle"] == lines_of("nagle")["glommio-nagle"]
+
+
+def test_options_page_launcher_and_host_name_the_same_run():
+    """The page is read here, so a number that is changed in one place only fails."""
+    page = open(os.path.join(ROOT, "docs", "round3-registration.md")).read().split("## Amendment A26:")[1].split("\n## ")[0]
+    trials, features = re.search(r"\*\*Trials\*\*, (\d+), stage `options`, one binary with the features `([^`]+)`", page).groups()
+    workload, hosts, kind, runs = re.search(r"\*\*Runs\.\*\* `(\w+)`, (\d) x (\S+), (\d+) runs a trial", page).groups()
+    low, high, limit = re.search(r"estimate is \$([\d.]+) to \$([\d.]+), the limit \$(\d+)", page).groups()
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR")}
+    env.update(ROUND="tput", TPUT_STAGE="options", WORKLOADS=workload, AWS_ENV_FILE=os.devnull)
+    p = subprocess.run(["bash", "scripts/round2_launch.sh", "plan"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0 and not p.stderr, p.stderr
+    for text in (f" type={kind} hosts={hosts} ", f" cap=${limit} total ", f" runs/cell={runs}\n", f" trials={trials} ", f' workloads="{workload}" '):
+        assert text in p.stdout, (text, p.stdout)
+    assert float(low) <= float(re.search(r"est_cost_usd=([\d.]+)", p.stdout)[1]) <= float(high), p.stdout
+    host = open(os.path.join(ROOT, "scripts", "round2_user_data.sh")).read()
+    assert re.findall(r"= tput:options \]; then (.*)", host) == [f"cargo build --release --locked --features {features}"]
+    rows = [ln.split("|") for ln in open(os.path.join(ROOT, "configs", "throughput", "options.trials")) if ln[0] not in "#\n"]
+    assert {r[1] for r in rows} == {"target/release/async-runtime-latency"}
+
+
+def test_options_pairs_and_a_floor_from_its_two_twins(tmp_path):
+    o = options(tmp_path)
+    both = o.split("# Both hosts")[1].split("### ")[0]
+    pairs = re.findall(r"^\| (\S+) over (\S+) \|", both, re.M)
+    rivals = [*OFF.values(), *JOINED.values()]
+    assert sorted(pairs) == sorted(itertools.product(("rt2-nagle", "rt2-nagle-noahead", "rt2-buffered"), rivals)), pairs
+    assert o.count("Holm over 30 tests") == 2 and "Missing runs" not in o and "Null server" not in o
+    assert re.findall(r"Twin floor, (\S+ over \S+):", o) == ["rt2-twin over rt2-base", "smol-final-twin over smol-final"] * 2
+    assert {best(o, r) for r in RIVALS} == {"level"} and "NO RESULT" not in o, o
+    assert set(part(o, "Like against like")) == {(a, "over", b) for r in RIVALS for a, b in (("rt2-nagle", OFF[r]), ("rt2-buffered", JOINED[r]))}
+    for text in ("exploratory", "tick to order"):
+        assert text in o, text
+    # The other tests of this stage run the scorer in this process with its statistics kept. It prints what the command prints.
+    assert run(str(tmp_path / "h0.jsonl"), str(tmp_path / "h1.jsonl"), "--options").stdout == o
+
+
+def test_a_lead_of_rt2_nagle_needs_the_control_without_read_ahead(tmp_path):
+    o = options(tmp_path, WON)
+    assert all(like(o, "rt2-nagle", OFF[r]) == "ahead" + UNCLAIMED * (r == "smol") for r in RIVALS), o
+    o = options(tmp_path, {"rt2-nagle": 1.3})
+    for r in RIVALS:
+        assert like(o, "rt2-nagle", OFF[r]) == "level" and best(o, r) == "level", o
+    for text in (o.split("# Both hosts")[0], o.split("### ")[0]):   # the reason stands in the table of each host and in that of both
+        assert "not ahead: rt2-nagle-noahead does not have this lead" in pair_line(text, "rt2-nagle", "tokio-nagle"), text
+    # On one host only is not enough, and the control is asked on each host.
+    assert like(options(tmp_path, WON, {"rt2-nagle": 1.3}), "rt2-nagle", "smol-final") == "level"
+    # The control is for rt2-nagle only: joined writes read ahead on every side, and a rival's lead needs no control.
+    assert like(options(tmp_path, {"rt2-buffered": 1.3}), "rt2-buffered", "tokio-joined") == "ahead"
+    assert like(options(tmp_path, {"tokio-nagle": 1.3, "rt2-nagle-noahead": 1.3}), "rt2-nagle", "tokio-nagle") == "behind"
+
+
+def test_best_against_best_needs_one_named_option_ahead_of_both_on_both_hosts(tmp_path):
+    o = options(tmp_path, WON)
+    assert best(o, "smol") == "ahead: rt2-nagle over smol-final and smol-buffered" + UNCLAIMED and best(o, "compio") == "ahead: rt2-nagle over compio-nagle and compio-buffered", o
+    assert best(options(tmp_path, {**WON, "rt2-buffered": 1.3}), "tokio") == "ahead: rt2-nagle and rt2-buffered, each over tokio-nagle and tokio-joined"
+    # Ahead of its like alone is not ahead of both.
+    o = options(tmp_path, {**WON, "rt2-buffered": 2.0, **dict.fromkeys(JOINED.values(), 1.5), "tokio-nagle": 2.0})
+    assert like(o, "rt2-buffered", "tokio-joined") == "ahead" and best(o, "tokio") == "level", o
+    assert best(o, "glommio") == "ahead: rt2-buffered over glommio-nagle and glommio-buffered", o
+    # One option on the first host and the other on the second is not one named option.
+    assert best(options(tmp_path, WON, {"rt2-buffered": 1.3}), "smol") == "level"
+    assert best(options(tmp_path, WON, {}), "smol") == "level"
+
+
+def test_best_against_best_behind(tmp_path):
+    o = options(tmp_path, {"smol-final": 1.3, "smol-final-twin": 1.3})
+    assert best(o, "smol") == "behind: smol-final over rt2-nagle and rt2-buffered" and like(o, "rt2-nagle", "smol-final") == "behind" and best(o, "tokio") == "level", o
+    # Ahead of one option of rt2 is not ahead of both.
+    o = options(tmp_path, {"tokio-joined": 1.5, "rt2-nagle": 1.5, "rt2-nagle-noahead": 1.5})
+    assert like(o, "rt2-buffered", "tokio-joined") == "behind" and best(o, "tokio") == "level", o
+    fast = {"smol-final": 1.3, "smol-final-twin": 1.3}
+    assert best(options(tmp_path, fast, {}), "smol") == best(options(tmp_path, {}, fast), "smol") == "level"
+
+
+def test_options_bar_is_5_percent_and_the_twin_floor(tmp_path):
+    for lead, twins, says in ((1.03, {}, "level"), (1.10, {}, "ahead"), (1.10, {"rt2-twin": 1.15}, "level"), (1.10, {"smol-final-twin": 1.15}, "level")):
+        fast = {"rt2-nagle": lead, "rt2-nagle-noahead": lead, "rt2-buffered": lead}
+        o = options(tmp_path, {**fast, **twins})
+        assert like(o, "rt2-nagle", "tokio-nagle") == like(o, "rt2-buffered", "tokio-joined") == says and best(o, "tokio").startswith(says), (lead, twins, o)
+        slow = {**{t: 1 / lead for t in fast}, **twins}
+        assert best(options(tmp_path, slow), "tokio").startswith(says.replace("ahead", "behind")), (lead, twins)
+
+
+def test_a_missing_host_is_no_result(tmp_path):
+    o = fast(options_file(tmp_path, "h0.jsonl", WON), "--options")
+    assert o.returncode == 0 and "NO RESULT: A26 needs two hosts" in o.stdout and "### " not in o.stdout, o
+
+
+def test_a_missing_trial_or_floor_is_no_result_and_never_level(tmp_path):
+    for gone in OPTIONS:
+        o = options(tmp_path, WON if gone not in WON else {}, gone=(gone,))
+        for r in RIVALS:
+            mine = gone.split("-")[0] in ("rt2", r) or gone.endswith("-twin") or gone == "smol-final"   # a floor and a trial of rt2 are needed by all
+            assert best(o, r).startswith("NO RESULT") == mine, (gone, r, best(o, r))
+        assert o.count("Holm over 30 tests") == 2, gone   # a pair that is missing makes the others no easier
+    p = lambda o: pair_line(o.split("# Both hosts")[0], "rt2-nagle", "tokio-nagle").split("|")[4].strip()
+    assert p(options(tmp_path, WON, gone=("compio-nagle", "compio-buffered"))) == p(options(tmp_path, WON)) == "0.0015"   # 30 times the smallest p of 20,000 shuffles
+    assert "no records of compio-buffered" in best(options(tmp_path, gone=("compio-buffered",)), "compio")
+    assert "no twin floor" in best(options(tmp_path, gone=("rt2-twin",)), "tokio")
+    # On one host only.
+    o = fast(options_file(tmp_path, "h0.jsonl", WON), options_file(tmp_path, "h1.jsonl", WON, gone=("tokio-nagle",)), "--options").stdout
+    assert best(o, "tokio").startswith("NO RESULT (host 1: ") and best(o, "smol").startswith("ahead"), o
+
+
+def test_a_run_short_or_a_search_ended_by_the_generator_is_no_result(tmp_path):
+    for what, why in (("gen_invalid", "19 of 20 usable runs"), ("gen_limited", "generator-limited runs: tokio-joined"), ("mst_capped", "capped runs: tokio-joined")):
+        o = options(tmp_path, change=lambda r, i: r.update({what: r["trial"] == "tokio-joined" and i == 0}))
+        assert best(o, "tokio").startswith("NO RESULT") and why in best(o, "tokio") and best(o, "smol") == "level", (what, o)
+        assert like(o, "rt2-buffered", "tokio-joined").startswith("NO RESULT") and like(o, "rt2-nagle", "tokio-nagle") == "level", (what, o)
+    o = options(tmp_path, WON, change=lambda r, i: r.update(gen_invalid=i == 0))   # every trial alike
+    assert all(best(o, r).startswith("NO RESULT") for r in RIVALS), o
+
+
+def ended(*trials, runs=6, times=1.0, field="gen_limited"):
+    """The load generator ended the first searches of these trials, at `times` the rate."""
+    def change(r, i):
+        if r["trial"] in trials and i < runs:
+            r.update({field: True, "mst1ms": r["mst1ms"] * times})
+    return change
+
+
+def test_a_bound_on_the_side_of_rt2_leaves_ahead_and_competitive_only(tmp_path):
+    says = lambda f: options(tmp_path, {"rt2-buffered": f}, change=ended("rt2-buffered"))
+    o = says(1.3)
+    assert like(o, "rt2-buffered", "tokio-joined") == "ahead" and best(o, "tokio") == "ahead: rt2-buffered over tokio-nagle and tokio-joined", o
+    assert near_smol(o, "rt2-buffered") == near_smol(says(0.96), "rt2-buffered") == "competitive"
+    for f in (0.7, 0.9, 1.0):   # it would read behind, behind and level; the true rate can be higher
+        o = says(f)
+        assert like(o, "rt2-buffered", "tokio-joined") == "NO RESULT (host 0: generator-limited runs: rt2-buffered 6 of 20; host 1: generator-limited runs: rt2-buffered 6 of 20)", (f, o)
+        assert all(best(o, r).startswith("NO RESULT") for r in RIVALS), (f, o)
+        assert like(o, "rt2-nagle", "tokio-nagle") == "level", (f, o)   # a pair without a bound reads as before
+    assert near_smol(says(0.8), "rt2-buffered").startswith("NO RESULT") and near_smol(says(0.8), "rt2-nagle") == "competitive"
+    # A bound of the one option takes nothing from a lead of the other.
+    assert best(options(tmp_path, WON, change=ended("rt2-buffered")), "tokio") == "ahead: rt2-nagle over tokio-nagle and tokio-joined"
+
+
+def test_a_bound_on_the_side_of_the_rival_leaves_behind_and_not_competitive_only(tmp_path):
+    says = lambda f, trial: options(tmp_path, {trial: f}, change=ended(trial))
+    o = says(1.3, "tokio-joined")
+    assert like(o, "rt2-buffered", "tokio-joined") == "behind" and best(o, "tokio") == "behind: tokio-joined over rt2-nagle and rt2-buffered", o
+    for f in (0.7, 1.0):   # it would read ahead and level; the rival can be faster
+        o = says(f, "tokio-joined")
+        assert like(o, "rt2-buffered", "tokio-joined").startswith("NO RESULT (host 0: generator-limited runs: tokio-joined 6 of 20") and best(o, "tokio").startswith("NO RESULT"), (f, o)
+        assert like(o, "rt2-buffered", "smol-buffered") == best(o, "smol") == "level", (f, o)
+    assert near_smol(says(1.3, "smol-buffered"), "rt2-buffered") == "not competitive"
+    assert near_smol(says(1.0, "smol-buffered"), "rt2-buffered").startswith("NO RESULT") and near_smol(says(0.7, "smol-buffered"), "rt2-buffered").startswith("NO RESULT")
+
+
+def test_bounds_on_both_sides_are_no_result_whatever_the_figures_are(tmp_path):
+    for f in (0.7, 1.0, 1.4):
+        o = options(tmp_path, {"rt2-buffered": f}, change=ended("rt2-buffered", "smol-buffered"))
+        assert like(o, "rt2-buffered", "smol-buffered").startswith("NO RESULT") and near_smol(o, "rt2-buffered").startswith("NO RESULT") and best(o, "smol").startswith("NO RESULT"), (f, o)
+    # The one on the first host and the other on the second.
+    split = [options_file(tmp_path, f"h{h}.jsonl", {"rt2-buffered": 1.4}, ended(t)) for h, t in enumerate(("rt2-buffered", "smol-buffered"))]
+    o = fast(*split, "--options").stdout
+    assert like(o, "rt2-buffered", "smol-buffered").startswith("NO RESULT") and near_smol(o, "rt2-buffered").startswith("NO RESULT"), o
+
+
+def test_one_bound_on_one_host_is_enough(tmp_path):
+    for h in (0, 1):
+        for trial, f, lead in (("rt2-buffered", 1.0, 1.3), ("tokio-joined", 1.0, 0.7)):
+            says = lambda f: fast(*(options_file(tmp_path, f"h{k}.jsonl", {"rt2-buffered": f}, ended(trial, runs=int(k == h))) for k in (0, 1)), "--options").stdout
+            assert like(says(f), "rt2-buffered", "tokio-joined") == f"NO RESULT (host {h}: generator-limited runs: {trial} 1 of 20)"
+            assert like(says(lead), "rt2-buffered", "tokio-joined") == ("ahead" if lead > 1 else "behind")
+
+
+def test_a_bound_in_the_control_can_keep_a_lead_and_not_deny_it(tmp_path):
+    limited = ended("rt2-nagle-noahead")
+    assert like(options(tmp_path, WON, change=limited), "rt2-nagle", "tokio-nagle") == "ahead"
+    o = options(tmp_path, {"rt2-nagle": 1.3}, change=limited)   # without the bound: level, because the control has no lead
+    assert like(o, "rt2-nagle", "tokio-nagle").startswith("NO RESULT") and best(o, "tokio").startswith("NO RESULT"), o
+
+
+def test_a_pair_with_a_bound_on_the_wrong_side_makes_no_other_pair_easier(tmp_path):
+    p = lambda o, a, b: pair_line(o.split("# Both hosts")[0], a, b).split("|")[4].strip()
+    for f, trials in ((0.7, ("rt2-buffered",)), (1.3, ("tokio-joined",)), (1.3, ("rt2-buffered", "tokio-joined"))):
+        o = options(tmp_path, {"rt2-buffered": f}, change=ended(*trials))
+        assert p(o, "rt2-buffered", "tokio-joined") == "1", (f, trials, o)
+    assert p(options(tmp_path, {"rt2-buffered": 1.3}, change=ended("rt2-buffered")), "rt2-buffered", "tokio-joined") == "0.0015"
+    # The p tests the mean of the logarithms and the interval is of the median, so a few very low bounds can pull the two apart: ahead by the
+    # median, with a p of 0.05 because the mean is far below. Such a p is not evidence for a lead, so it is 1.
+    m = scorer()
+    rows = [json.loads(ln) for ln in open(options_file(tmp_path, "h0.jsonl", {"rt2-buffered": 1.3}, ended("rt2-buffered", runs=5, times=1e-6)))]
+    for r in rows:
+        r["a18"], r["line"] = [], 1
+    cell = m.Cell("echo64r", rows, runs=20, fixed=m.OPTIONS_PAIRS)
+    got = cell.score()["rt2-buffered", "tokio-joined"]
+    assert got["lo"] > 1.05 and got["p"] == 1 and got["ahead"] is None, got
+    # Whatever the p says, the side that a bound can only have helped does not lead.
+    clear = {**got, "holm": 0.0, "lo": 0.5, "hi": 0.6}
+    assert cell.ahead("rt2-buffered", "tokio-joined", clear) is None and cell.ahead("rt2-nagle", "tokio-nagle", clear) == "tokio-nagle"
+
+
+def test_every_cell_says_how_many_searches_the_generator_ended(tmp_path):
+    o = options(tmp_path, {"rt2-buffered": 1.3}, change=ended("rt2-buffered", "smol-buffered"))
+    ours, theirs = "rt2-buffered 6 of 20 searches ended by the generator", "smol-buffered 6 of 20 searches ended by the generator"
+    joined = lambda title, b: part(o, title)["rt2-buffered", "over", b][1:3]
+    assert all(c.endswith(f"), at least: {ours}") for c in joined("Like against like", "tokio-joined")), o
+    assert all(c.endswith(f"), not known which way: {ours}, {theirs}") for t in ("Like against like", "Competitive with smol") for c in joined(t, "smol-buffered")), o
+    assert "searches ended" not in "".join(part(o, "Like against like")["rt2-nagle", "over", "tokio-nagle"])
+    hosts, both = o.split("# Both hosts")[0], o.split("# Both hosts")[1].split("### ")[0]
+    assert ours in pair_line(hosts, "rt2-buffered", "tokio-nagle") and pair_line(both, "rt2-buffered", "tokio-nagle").count(ours) == 2
+    o = options(tmp_path, change=ended("smol-buffered"))
+    assert all(c.endswith(f"), at most: {theirs}") for c in part(o, "Like against like")["rt2-buffered", "over", "smol-buffered"][1:3]), o
+
+
+def test_what_else_voids_a_run_still_voids_it_beside_a_bound(tmp_path):
+    lead = {**WON, "rt2-buffered": 1.3}
+    for trial in ("rt2-base", "rt2-twin", "smol-final", "smol-final-twin"):   # a floor from a bound can be too low, so there is none
+        o = options(tmp_path, lead, change=ended(trial))
+        assert all("no twin floor" in best(o, r) for r in RIVALS) and near_smol(o, "rt2-nagle").startswith("NO RESULT"), (trial, o)
+    o = options(tmp_path, lead, change=ended("rt2-buffered", field="mst_capped"))
+    assert like(o, "rt2-buffered", "tokio-joined").startswith("NO RESULT (host 0: capped runs")
+    for text in (o.split("# Both hosts")[0], o.split("### ")[0]):   # nor is it a lead in the tables of the pairs
+        assert "could not tell (capped runs: rt2-buffered)" in pair_line(text, "rt2-buffered", "tokio-joined"), text
+    dropped = lambda r, i: (ended("rt2-buffered", runs=1)(r, i), ended("rt2-buffered", runs=1, field="gen_invalid")(r, i))
+    assert "19 of 20 usable runs" in like(options(tmp_path, lead, change=dropped), "rt2-buffered", "tokio-joined")
+    assert like(options(tmp_path, lead, change=ended("rt2-buffered", runs=1, times=0)), "rt2-buffered", "tokio-joined").startswith("NO RESULT")
+
+
+def test_competitive_with_smol_is_the_median_ratio_on_both_hosts(tmp_path):
+    for one, two, says in ((0.96, 0.96, "competitive"), (0.96, 0.94, "not competitive"), (0.94, 0.96, "not competitive"), (1.3, 1.3, "competitive")):
+        o = options(tmp_path, {"rt2-nagle": one, "rt2-buffered": one}, {"rt2-nagle": two, "rt2-buffered": two})
+        for option in ("rt2-nagle", "rt2-buffered"):
+            assert near_smol(o, option) == says, (one, two, o)
+            row = part(o, "Competitive with smol")[option, "over", {"rt2-nagle": "smol-final", "rt2-buffered": "smol-buffered"}[option]]
+            assert all(re.fullmatch(r"\d\.\d{3} \(\d\.\d{3} to \d\.\d{3}\)", c) for c in row[1:3]) and abs(float(row[1][:5]) - one) < 0.005, row
+    assert "without reading ahead" in part(options(tmp_path), "Competitive with smol")["rt2-nagle", "over", "smol-final"][3]
+    for gone in ("smol-final", "smol-final-twin", "rt2-nagle"):
+        assert near_smol(options(tmp_path, gone=(gone,)), "rt2-nagle").startswith("NO RESULT"), gone
+    limited = options(tmp_path, change=lambda r, i: r.update(gen_limited=r["trial"] == "smol-buffered" and i == 0))
+    assert near_smol(limited, "rt2-buffered").startswith("NO RESULT") and near_smol(limited, "rt2-nagle") == "competitive", limited
+
+
+def at(trial, point, **what):
+    """Multiply a latency, or set another field, at one point of every run of a trial."""
+    def change(r, i):
+        for p in r["points"]:
+            if r["trial"] == trial and p["name"] == point:
+                p.update({k: p[k] * v if k in ("p50", "p99") else v for k, v in what.items()})
+    return change
+
+
+def test_the_cost_of_an_option_stands_beside_rt2_base(tmp_path):
+    clean = "no p99 worse than the latency floor"
+    o = options(tmp_path)
+    assert cost(o, "rt2-nagle") == cost(o, "rt2-buffered") == clean, o
+    for option, other in (("rt2-nagle", "rt2-buffered"), ("rt2-buffered", "rt2-nagle")):
+        for point in POINTS:
+            o = options(tmp_path, change=at(option, point, p99=1.5))
+            assert cost(o, option) == f"trades latency for rate (p99 at {point}, host 0; {point}, host 1)" and cost(o, other) == clean, o
+        assert cost(options(tmp_path, change=at(option, "ladder4", p99=9)), option) == clean   # close to the peak, as in A24
+        o = options(tmp_path, change=at(option, "ladder2", p50=3))   # a p50 is shown and decides nothing
+        assert cost(o, option) == clean and "3.00" in o.split("### Cost")[1], o
+    rows = [ln.split("|")[1:4] for ln in o.split("### Cost")[1].splitlines() if ln.startswith("| rt2-")]
+    assert [[c.strip() for c in r] for r in rows] == [[t, p, q] for t in ("rt2-nagle", "rt2-buffered") for p in POINTS for q in ("p50", "p99")], rows
+
+
+def test_the_latency_floor_is_of_that_point_and_host_and_not_of_the_rate(tmp_path):
+    both = lambda *changes: lambda r, i: [c(r, i) for c in changes]
+    worse = at("rt2-nagle", "ladder2", p99=1.5)
+    says = lambda *more, **how: cost(options(tmp_path, change=both(worse, *more), **how), "rt2-nagle")
+    assert says(at("rt2-twin", "ladder2", p99=1.6)).startswith("no p99 worse")
+    assert says(at("rt2-twin", "ladder2", p99=1 / 1.6)).startswith("no p99 worse")   # the twins differ as much the other way round
+    assert says(at("rt2-twin", "ladder1", p99=1.6)).startswith("trades") and says(at("rt2-twin", "ladder2", p50=1.6)).startswith("trades")
+    assert says(one={"rt2-twin": 1.9}).startswith("trades")
+    # One host is enough for the label: it is a cost, not a win.
+    o = fast(options_file(tmp_path, "h0.jsonl"), options_file(tmp_path, "h1.jsonl", change=worse), "--options").stdout
+    assert cost(o, "rt2-nagle") == "trades latency for rate (p99 at ladder2, host 1)", o
+
+
+def test_a_cost_that_was_not_measured_is_no_result(tmp_path):
+    says = lambda *a, **k: cost(options(tmp_path, change=at(*a, **k)), "rt2-nagle")
+    for trial in ("rt2-nagle", "rt2-base", "rt2-twin"):
+        assert says(trial, "ladder1", valid=False).startswith("NO RESULT (ladder1, host 0"), trial
+    for gone in ("rt2-nagle", "rt2-twin", "rt2-base"):
+        assert cost(options(tmp_path, gone=(gone,)), "rt2-nagle").startswith("NO RESULT"), gone
+    one = lambda r, i: at("rt2-nagle", "ladder1", valid=False)(r, i) if i == 0 else None   # 19 of 20
+    assert cost(options(tmp_path, change=one), "rt2-nagle").startswith("NO RESULT")
+    # With requests lost a p99 is a lower bound: enough to call it worse, not to call it no worse. In the base or its twin it says nothing.
+    assert says("rt2-nagle", "ladder1", lost=3).startswith("NO RESULT") and says("rt2-nagle", "ladder1", lost=3, p99=1.5).startswith("trades")
+    assert says("rt2-base", "ladder1", lost=3).startswith("NO RESULT") and says("rt2-twin", "ladder1", lost=3).startswith("NO RESULT")
+    # What was found is said also when another point has no result.
+    def two(r, i):
+        at("rt2-nagle", "ladder1", valid=False)(r, i), at("rt2-nagle", "ladder3", p99=2)(r, i)
+    o = cost(options(tmp_path, change=two), "rt2-nagle")
+    assert o == "trades latency for rate (p99 at ladder3, host 0; ladder3, host 1); no result at ladder1, host 0; ladder1, host 1", o
+
+
+def test_options_takes_one_workload_and_no_runs_option(tmp_path):
+    o = run(options_file(tmp_path, "h0.jsonl"), "--options", "--runs", "10")
+    assert o.returncode == 2 and "--runs is for T1" in o.stderr
+    o = run(options_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(workload="echo4kr")), "--options")
+    assert o.returncode == 1 and "A26 is echo64r only" in o.stderr and o.stdout == "", o
+    o = run(options_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(runtime="tokio") if r["trial"] == "tokio-joined" else None), "--options")
+    assert o.returncode == 1 and "tokio-joined ran with " in o.stderr, o.stderr
+
+
+def cut_host(tmp_path, h, full=20, more=0, status="exit=143 phase=results\n", factors=WON, change=lambda r, i: None, lose=()):
+    """One host in a folder of its own: `full` whole rounds and the first `more` trials of the next one. lose: the (trial, round) without a record."""
+    d = tmp_path / f"host-{h}"
+    d.mkdir(exist_ok=True)
+    path = options_file(d, f"h{h}.jsonl", factors, change)
+    order = list(OPTIONS)
+    rows = [r for r in map(json.loads, open(path)) if r["rep"] <= full or r["rep"] == full + 1 and order.index(r["trial"]) < more]
+    with open(path, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows if (r["trial"], r["rep"]) not in lose)
+    (d / "status.txt").write_text(status)
+    return path
+
+
+def scored(*paths):
+    o = fast(*paths, "--options")
+    assert o.returncode == 0, o.stderr
+    return o.stdout
+
+
+def test_a_floor_trial_needs_as_many_usable_runs_as_every_other_trial(tmp_path):
+    for trial in ("rt2-base", "rt2-twin", "smol-final", "smol-final-twin"):
+        for left in (5, 19):
+            o = options(tmp_path, WON, change=lambda r, i: r.update(gen_invalid=r["trial"] == trial and i >= left))
+            assert all(best(o, r).startswith("NO RESULT") and f"no twin floor ({trial} {left} of 20 usable runs)" in best(o, r) for r in RIVALS), (trial, left, o)
+            assert near_smol(o, "rt2-nagle").startswith("NO RESULT") and near_smol(o, "rt2-buffered").startswith("NO RESULT"), (trial, left)
+            assert "Floor used: none" in o and " win" not in o.split("# Both hosts")[1], (trial, left)
+
+
+def test_a_host_cut_off_by_its_deadline_is_scored_on_the_rounds_that_all_trials_finished(tmp_path):
+    whole = cut_host(tmp_path, 0, status="exit=0 phase=phase1\n")
+    for full, more in ((19, 7), (18, 0), (18, 15), (19, 0)):
+        o = scored(whole, cut_host(tmp_path, 1, full, more))
+        assert best(o, "tokio") == "ahead: rt2-nagle over tokio-nagle and tokio-joined" and near_smol(o, "rt2-buffered") == "competitive", (full, more, o)
+        assert o.count(f"cut off by its deadline: rounds 1 to {full} are scored, and {more} records of round {full + 1} are left out" if more else
+                       f"cut off by its deadline: rounds 1 to {full} are scored") == 2, (full, more, o)   # in its own report and beside the reading of both
+        assert "Missing runs" not in o and cost(o, "rt2-nagle") == "no p99 worse than the latency floor", (full, more, o)
+        assert o.count("Host 1 was cut off") == 1 and "Host 0 was" not in o
+    # What a cut round measured counts nowhere: neither a rate nor a mark of it.
+    late = lambda r, i: r.update(gen_limited=True, mst_capped=True, mst1ms=1.0) if i == 19 and r["trial"] in ("rt2-base", "rt2-twin") else None
+    o = scored(whole, cut_host(tmp_path, 1, 19, 7, change=late))
+    assert best(o, "tokio").startswith("ahead") and "Capped runs" not in o, o
+
+
+def test_a_host_cut_off_too_early_or_without_the_mark_of_the_deadline_has_no_result(tmp_path):
+    whole = cut_host(tmp_path, 0, status="exit=0 phase=phase1\n")
+    o = scored(whole, cut_host(tmp_path, 1, 17, 15))
+    assert all(best(o, r).startswith("NO RESULT") for r in RIVALS) and "cut off by its deadline after 17 whole rounds, and A26 needs 18" in o, o
+    for status in ("exit=0 phase=phase1\n", "exit=6 phase=start\n", "", "FAILED exit=143\n"):
+        o = scored(whole, cut_host(tmp_path, 1, 19, 7, status))
+        assert all(best(o, r).startswith("NO RESULT") for r in RIVALS) and "cut off" not in o, (status, o)
+    # A host that was cut off after its last run, in the upload, has everything.
+    o = scored(whole, cut_host(tmp_path, 1, 20))
+    assert best(o, "tokio").startswith("ahead") and "cut off" not in o, o
+
+
+def test_the_deadline_excuses_no_other_missing_run(tmp_path):
+    whole = cut_host(tmp_path, 0, status="exit=0 phase=phase1\n")
+    says = lambda **how: scored(whole, cut_host(tmp_path, 1, **how))
+    failed = "FAILED tokio-joined/echo64r/rep{}\nexit=143 phase=results\n"
+    # A run that failed in a round that was finished, named or not: its trial is a run short of the others.
+    for rep, status in ((3, failed.format(3)), (3, "exit=143 phase=results\n"), (19, failed.format(19))):
+        o = says(full=19, more=7, status=status, lose=(("tokio-joined", rep),))
+        assert "18 of 19 usable runs" in best(o, "tokio") and best(o, "smol").startswith("ahead"), (rep, status, o)
+    # The last round is finished when its other run failed, and then that failure counts.
+    o = says(full=20, status=failed.format(20), lose=(("tokio-joined", 20),))
+    assert "19 of 20 usable runs" in best(o, "tokio") and "cut off" not in o, o
+    # The same failure in the round that the deadline cut is not scored, like the rest of that round.
+    o = says(full=19, more=7, status="FAILED smol-buffered/echo64r/rep20\nexit=143 phase=results\n")
+    assert best(o, "tokio").startswith("ahead") and "rounds 1 to 19 are scored" in o, o
+    # A dropped run in a finished round is a run short too.
+    o = says(full=19, change=lambda r, i: r.update(gen_invalid=r["trial"] == "tokio-joined" and i == 4))
+    assert "18 of 19 usable runs" in best(o, "tokio"), o
+
+
+def test_options_refuses_a_record_without_its_settings_or_its_round(tmp_path):
+    for value in (None, "absent"):
+        def bare(r, i):
+            if r["trial"] == "rt2-nagle" and i == 2:
+                r.pop("knobs") if value else r.update(knobs=None)
+        o = run(options_file(tmp_path, "h0.jsonl", change=bare), "--options")
+        assert o.returncode == 2 and o.stdout == "" and "rt2-nagle has no settings (knobs)" in o.stderr and "h0.jsonl:" in o.stderr, o
+    for rep in (None, 0, 21, 1.0, True, "1"):
+        o = fast(options_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(rep=rep) if r["trial"] == "rt2-nagle" and i == 2 else None), "--options")
+        assert o.returncode == 2 and o.stdout == "" and "rt2-nagle has no round (rep) from 1 to 20" in o.stderr, (rep, o)
+    o = fast(options_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(rep=1) if r["trial"] == "rt2-nagle" else None), "--options")
+    assert o.returncode == 2 and "rt2-nagle has two records of round 1" in o.stderr, o
+    # The other stages take such records, as before.
+    assert fast(nagle_file(tmp_path, "h0.jsonl", change=lambda r, i: r.update(knobs=None)), "--nagle").returncode == 0
+
+
+def test_a_lead_over_smol_is_marked_wherever_it_is_printed(tmp_path):
+    o = options(tmp_path, {**WON, "rt2-buffered": 1.3})
+    hosts, both = o.split("# Both hosts")[0], o.split("# Both hosts")[1].split("### ")[0]
+    for text in (hosts, both):
+        for a, b in itertools.product(("rt2-nagle", "rt2-nagle-noahead", "rt2-buffered"), (*OFF.values(), *JOINED.values())):
+            assert (UNCLAIMED in pair_line(text, a, b)) == b.startswith("smol"), (a, b, pair_line(text, a, b))
+    o = options(tmp_path, {"smol-final": 1.3, "smol-final-twin": 1.3})   # a lead of smol is a lead
+    assert UNCLAIMED not in "".join(ln for ln in o.splitlines() if ln.startswith("|")), o
+
+
+def test_the_cost_in_latency_stands_beside_every_rate_of_the_option(tmp_path):
+    o = options(tmp_path, change=at("rt2-nagle", "ladder2", p99=1.5))
+    both = o.split("# Both hosts")[1]
+    for title in ("Like against like", "Competitive with smol"):
+        for (a, *_), row in part(o, title).items():
+            assert row[-2] == ("trades latency for rate" if a == "rt2-nagle" else "no p99 worse than the latency floor"), (title, row)
+    for a, says in (("rt2-nagle", "trades latency for rate"), ("rt2-buffered", "no p99 worse than the latency floor"), ("rt2-nagle-noahead", "not judged for this trial")):
+        assert pair_line(both, a, "tokio-nagle").split("|")[-3].strip() == says, (a, pair_line(both, a, "tokio-nagle"))
+    assert o.split("# Both hosts")[0].count("On this host rt2-nagle trades latency for rate") == 2, o   # under the rates of each host
+    assert "rt2-nagle trades latency for rate; rt2-buffered: no p99 worse than the latency floor" in part(o, "Best against best")[("tokio",)][1], o
+    one = lambda r, i: at("rt2-buffered", "ladder1", valid=False)(r, i) if i == 0 else None
+    assert part(options(tmp_path, change=one), "Like against like")["rt2-buffered", "over", "tokio-joined"][-2] == "NO RESULT for the cost in latency"
+
+
+def test_a_lead_that_a_bound_in_the_control_leaves_open_is_no_result_in_every_table(tmp_path):
+    o = options(tmp_path, {"rt2-nagle": 1.3}, change=ended("rt2-nagle-noahead"))
+    hosts, both = o.split("# Both hosts")[0], o.split("# Both hosts")[1].split("### ")[0]
+    for text in (hosts, both):
+        line = pair_line(text, "rt2-nagle", "tokio-nagle")
+        assert "NO RESULT (" in line and "generator-limited runs: rt2-nagle-noahead" in line and "does not have this lead" not in line, line
+    o = options(tmp_path, {"rt2-nagle": 1.3})   # a control without a bound denies it, as before
+    assert "not ahead: rt2-nagle-noahead does not have this lead" in pair_line(o.split("# Both hosts")[1].split("### ")[0], "rt2-nagle", "tokio-nagle"), o
+
+
+def test_behind_and_competitive_can_stand_together_and_the_report_says_so(tmp_path):
+    slow = {"rt2-nagle", "rt2-nagle-noahead"}   # hardly any spread, or the interval reaches over the bar
+    o = options(tmp_path, change=lambda r, i: r.update(mst1ms=(95_050 if r["trial"] in slow else 100_000) + i / 1000))
+    assert like(o, "rt2-nagle", "smol-final") == "behind" and near_smol(o, "rt2-nagle") == "competitive", o
+    assert "can be behind and competitive at once" in o.split("### Competitive with smol")[1].split("| pair |")[0], o

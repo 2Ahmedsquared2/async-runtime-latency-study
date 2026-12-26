@@ -99,14 +99,15 @@ pub fn ask_ns() -> std::io::Result<f64> {
     Ok(t.elapsed().as_nanos() as f64 / f64::from(N))
 }
 
-/// The servers' own threads are called `tput-<runtime>`, tokio's workers `tokio-...`. Asked once a thread.
+/// The servers' own threads are called `tput-<runtime>` or `echo-tpc`, tokio's workers `tokio-...`, and smol runs its tasks on
+/// `smol-1`. Asked once a thread. What goes through an io_uring makes no call of its own and is not seen.
 fn counts() -> bool {
     thread_local!(static SERVER: Cell<Option<bool>> = const { Cell::new(None) });
     SERVER.get().unwrap_or_else(|| {
         let mut name = [0u8; 16];
         // SAFETY: PR_GET_NAME writes at most 16 bytes, the last of them 0.
         unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr()) };
-        let yes = name.starts_with(b"tput-") || name.starts_with(b"tokio-");
+        let yes = [&b"tput-"[..], b"echo-tpc", b"tokio-", b"smol-"].iter().any(|n| name.starts_with(n));
         SERVER.set(Some(yes));
         yes
     })

@@ -10,6 +10,8 @@ The claim to test: the kernel, and not `rt2`, limits the echo rate. Two reviews 
 2. **The share of the server core outside the kernel**, at one fixed rate, with `perf`. Two rates: 137,073 a second, the half load of T1's ladder, and 90% of the lower highest rate of `rt2-park` and `tokio-base`.
 3. **How many messages each read found**, at 50, 75, 90 and 100% of the trial's own highest rate, which is the median of its 20 searches on that host.
 
+The feature `floor` also builds six servers that came later and are not in `floor.trials`: `rt2-buffered`, `tokio-joined`, `smol-buffered`, `glommio-buffered`, `monoio-buffered` and `compio-buffered`. Each answers all whole messages of a read with one write, and all six have the same loop (`src/tput/buffered.rs`). Compare them with `tokio-joined` and not with `tokio-buffered`, which copies each message twice. They are for the stage `options` (amendment A26 of `round3-registration.md`), and nothing on this page was measured with them.
+
 `null` reached 0.83 and 0.81 of tokio in T1. Why is open. One repetition on a shared CI machine did not show the gap.
 
 ## How to run it

@@ -1,0 +1,22 @@
+# Throughput stage options (A26): two options of rt2, TCP_NODELAY off and joined writes, beside the same two of every runtime. name|binary|runtime|ENV=VAL;ENV2=VAL2
+# One binary, built on the host with --features mini-knob,rt2,floor. Workload echo64r. The pairs and the rule are in scripts/tput_verdict.py (--options).
+# -nagle: TCP_NODELAY off. -buffered: one write for all whole messages that a read found, TCP_NODELAY on; one loop for all six servers.
+# tokio's is tokio-joined: tokio-buffered, of the floor stage, copies each message twice.
+# Every rival has the settings of its best throughput so far (T1, A20, A23). smol-final is smol's TCP_NODELAY-off trial.
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-twin|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-nagle|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"nodelay":false}
+# The control of rt2-nagle: it reads message by message, as the servers of the rivals' -nagle trials do.
+rt2-nagle-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"nodelay":false,"read_ahead":false}
+rt2-buffered|target/release/async-runtime-latency|rt2-buffered|ARL_KNOBS={"pin_core":3}
+smol-final|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+smol-final-twin|target/release/async-runtime-latency|smol|ARL_KNOBS={"pin_core":3,"nodelay":false}
+smol-buffered|target/release/async-runtime-latency|smol-buffered|ARL_KNOBS={"pin_core":3}
+tokio-nagle|target/release/async-runtime-latency|tokio|ARL_KNOBS={"flavor":"multi_thread","event_interval":255,"nodelay":false}
+tokio-joined|target/release/async-runtime-latency|tokio-joined|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+glommio-nagle|target/release/async-runtime-latency|glommio|ARL_KNOBS={"nodelay":false}
+glommio-buffered|target/release/async-runtime-latency|glommio-buffered|ARL_KNOBS={}
+monoio-nagle|target/release/async-runtime-latency|monoio|ARL_KNOBS={"driver":"legacy","nodelay":false}
+monoio-buffered|target/release/async-runtime-latency|monoio-buffered|ARL_KNOBS={"driver":"legacy"}
+compio-nagle|target/release/async-runtime-latency|compio|ARL_KNOBS={"event_interval":256,"pin_core":3,"nodelay":false}
+compio-buffered|target/release/async-runtime-latency|compio-buffered|ARL_KNOBS={"event_interval":256,"pin_core":3}

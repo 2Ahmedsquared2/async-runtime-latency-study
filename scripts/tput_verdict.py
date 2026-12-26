@@ -6,6 +6,7 @@ Usage: tput_verdict.py HOST.jsonl [OTHER_HOST.jsonl]    T1: one report per host,
        tput_verdict.py --nagle HOST.jsonl [OTHER_HOST.jsonl]    A20: TCP_NODELAY off on three runtimes, its own trials and pairs, 20 runs
        tput_verdict.py --rounds HOST.jsonl [OTHER_HOST.jsonl]   A23: settings of the latency rounds, each over its own base, 20 runs
        tput_verdict.py --rt2 HOST.jsonl [OTHER_HOST.jsonl]      A22: rt2 over the five runtimes, 20 runs; a lead of rt2-base counts only where rt2-noahead has it too, one of rt2-park over another runtime never
+       tput_verdict.py --options HOST.jsonl OTHER_HOST.jsonl    A26: two options of rt2 over the same two of the five runtimes, and what each costs in latency, 20 runs
        tput_verdict.py --cal HOST.jsonl                 calibration (A14, point 6): PASS or FAIL, sets nothing
 
 One file is one host; hosts are never pooled. Unit: one MST1ms per run. Effect: ratio of the medians, bootstrap 95%
@@ -15,8 +16,10 @@ The twin floor is the largest one on that host and workload; with a base or twin
 registered runs (10 or 20) a side, Holm p < 0.05, and the low end above 1.05 and above the floor, on both hosts, and no capped or
 generator-limited run on either side, dropped ones included: there MST1ms is only a lower bound.
 A record that stands twice, in one file or in two, is refused: it is one run. So is a run with other settings than its line in the trials file.
-A twin trial is named -twin (configs/throughput) or -aa (older rounds)."""
-import argparse, itertools, json, os, random, re, statistics, sys
+A twin trial is named -twin (configs/throughput) or -aa (older rounds).
+With --options, status.txt beside a host file says whether the deadline cut that host off (exit=143): then only its whole rounds count, 18 at least.
+There a record without its settings or its round is refused with exit 2."""
+import argparse, itertools, json, math, os, random, re, statistics, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from round2_verdict import A22_READING, A22_RULE, ALPHA, SEED, VOUCHER, a22_not_given, boot_ci, held_back, holm, perm_p, ruled
@@ -60,6 +63,23 @@ RT2_PINNED = ("Pinning: rt2-base, rt2-noahead and rt2-park are pinned to core 3,
               "the harness does it, and their lines in the trials file do not say so.")
 RT2_NOTES = f"{A22_READING['tput']}{A22_RULE['tput']}\n\n{RT2_PINNED}\n\n{a22_not_given(('echo64r', 'echo4kr'))}\n"
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
+# A26: two options of rt2, TCP_NODELAY off and joined writes, over the same two of each runtime, all pairs.
+OPTIONS_OURS, OPTIONS_CONTROL = ("rt2-nagle", "rt2-buffered"), "rt2-nagle-noahead"
+OPTIONS_THEIRS = {"smol": ("smol-final", "smol-buffered"), "tokio": ("tokio-nagle", "tokio-joined"),
+                  **{r: (f"{r}-nagle", f"{r}-buffered") for r in ("glommio", "monoio", "compio")}}   # in the order of OPTIONS_OURS
+OPTIONS_PAIRS = tuple(itertools.product(("rt2-nagle", OPTIONS_CONTROL, "rt2-buffered"), itertools.chain(*OPTIONS_THEIRS.values())))
+OPTIONS_TWINS = {"rt2-base": "rt2-twin", "smol-final": "smol-final-twin"}
+OPTIONS_RUNS, COMPETITIVE = 20, 0.95
+OPTIONS_ROUNDS = 18   # point 11: the least number of whole rounds of a host that its deadline cut off
+OPTIONS_POINTS = (*LADDER[:3], "burst-common")   # ladder4 is close to the peak, as in A24
+OPTIONS_SMOL = "; no claim over smol, whose connections run without a LocalExecutor (A22, point 5)"   # its server uses smol::spawn here too
+OPTIONS_NOTES = """This round is exploratory (A26): the options were chosen with the results of T1, A20, A22 and the floor run known. Neither is a default of rt2.
+In tick to order TCP_NODELAY is always on, so nothing here says what an option costs an order. A lead of rt2-nagle counts only where rt2-nagle-noahead has it too.
+A lead of rt2 over a trial of smol is printed and not claimed: smol's connections run on its own executor thread, without a LocalExecutor (A22, point 5).
+A search that the load generator ended counts with the rate it reached, a lower bound ("at least"). It can only understate its own trial, so it can neither give the other side of a pair
+a lead nor make the pair level. In rt2-base, smol-final or their twins it leaves no floor and so no result.
+"""
+TRADES, NO_COST, CHEAP = "trades latency for rate", "NO RESULT for the cost in latency", "no p99 worse than the latency floor"
 NEVER = 2 ** 64 - 1   # the latency the binary writes for a point the server could not keep up with
 
 # A14, "Printed beside the numbers".
@@ -150,7 +170,7 @@ def read(path, seen):
             check_record(r)
         except ValueError as e:
             sys.exit(f"error: {path}:{n}: malformed line: {e}")
-        first = seen.setdefault(json.dumps(r, sort_keys=True), f"{path}:{n}")
+        first = seen.setdefault(json.dumps({k: v for k, v in r.items() if k != "rep"}, sort_keys=True), f"{path}:{n}")   # a copy is one under another round too
         if first != f"{path}:{n}":
             sys.exit(f"error: {path}:{n}: the same record as {first}; a run counts once, and two hosts share none")
         r["a18"], r["line"] = reread(r), n
@@ -184,6 +204,46 @@ def check_settings(path, rows, want):
             sys.exit(f"error: {path}:{r['line']}: {r['trial']} ran with {r['runtime']} {text(r.get('knobs'))}, its line in the trials file says {runtime} {text(knobs)}")
 
 
+def check_options(path, rows):
+    """A26: the setting is what is measured, and the round decides what a cut-off host counts for. A record without either ends the scorer with 2."""
+    seen = set()
+    for r in rows:
+        t, rep = r["trial"], r.get("rep")
+        if r.get("knobs") is None:
+            why = "has no settings (knobs)"
+        elif type(rep) is not int or not 1 <= rep <= OPTIONS_RUNS:
+            why = f"has no round (rep) from 1 to {OPTIONS_RUNS}"
+        elif (t, rep) in seen:
+            why = f"has two records of round {rep}"
+        else:
+            seen.add((t, rep))
+            continue
+        print(f"error: {path}:{r['line']}: {t} {why}", file=sys.stderr)
+        sys.exit(2)
+
+
+def whole_rounds(path, rows, trials):
+    """A26, point 11: (the records that count, the runs a trial needs, a note). Rounds run one after the other, so a deadline can only cut the last one.
+    In a round before that a missing run is a run short, as on a host that was not cut off."""
+    try:
+        status = open(os.path.join(os.path.dirname(path), "status.txt")).read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        status = []
+    if not any(re.fullmatch("exit=143( .*)?", ln) for ln in status):
+        return rows, OPTIONS_RUNS, ""
+    failed = {(m[1], int(m[2])) for ln in status if (m := re.match(r"FAILED ([a-z0-9-]+)/echo64r/rep(\d{1,2})\b", ln))}
+    ended = {(r["trial"], r["rep"]) for r in rows} | failed
+    last = max(rep for _, rep in ended)
+    full = last if all((t, last) in ended for t in trials) else last - 1
+    if full >= OPTIONS_RUNS:
+        return rows, OPTIONS_RUNS, ""
+    if full < OPTIONS_ROUNDS:
+        return rows, OPTIONS_RUNS, f"cut off by its deadline after {full} whole rounds, and A26 needs {OPTIONS_ROUNDS}: no result"
+    kept = [r for r in rows if r["rep"] <= full]
+    left = f", and {len(rows) - len(kept)} records of round {last} are left out" if len(kept) < len(rows) else ""
+    return kept, full, f"cut off by its deadline: rounds 1 to {full} are scored{left}"
+
+
 def not_recorded(rows, want):
     """The settings that no check compared, because the records do not hold them."""
     out = []
@@ -209,6 +269,10 @@ def compare(a, b, key):
     p = perm_p(a, b, rng)
     lo, hi = boot_ci(a, b, rng)
     return {"ratio": med(a) / med(b), "lo": lo, "hi": hi, "p": p, "n": (len(a), len(b))}
+
+
+def mean_log(m):
+    return statistics.fmean(map(math.log, m))
 
 
 def interval(m, key):
@@ -256,16 +320,20 @@ class Cell:
         self.nagle = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("nodelay") is False for r in rs)}
         self.no_ahead = {t for t, rs in self.runs.items() if any((r.get("knobs") or {}).get("read_ahead") is False for r in rs)}   # rt2 only, on by default
         self.twins = {}
-        twinned = [b for b in self.bases if fixed != RT2_PAIRS or b in RT2_TWINNED]
+        self.options = fixed == OPTIONS_PAIRS
+        twinned = [*OPTIONS_TWINS] if self.options else [b for b in self.bases if fixed != RT2_PAIRS or b in RT2_TWINNED]
         for b in twinned:
-            t = twin_of(self.trials, b)
-            if t:
+            t = OPTIONS_TWINS[b] if self.options else twin_of(self.trials, b)
+            if t in self.mst and b in self.mst:
                 self.twins[b] = (t, compare(self.mst[t], self.mst[b], f"{workload}|{t}|{b}"))
         floors = [max(c["ratio"], 1 / c["ratio"], c["hi"], 1 / c["lo"]) for _, c in self.twins.values() if c]
         # A capped or generator-limited base or twin is a lower bound, so the floor from it could be too low: then there is none.
         # The same when one of the trials file is absent: its runtime may be the noisiest.
         loose = any(t.endswith(("-base", TWINS[0])) for t in self.absent) or any(self.limits(b, t) for b, (t, _) in self.twins.items())
-        self.floor = max(floors) if floors and len(floors) == len(twinned) and not loose else None
+        # A26, point 11: a floor from fewer runs than the pairs have can be too low.
+        self.short = {t: n for t in itertools.chain(*OPTIONS_TWINS.items()) if (n := len(self.mst.get(t, ()))) < self.need} if self.options else {}
+        self.floor = max(floors) if floors and len(floors) == len(twinned) and not loose and not self.short else None
+        self.costs = {}   # of cost(), which several tables print
 
     def limits(self, *trials):
         """{"capped" or "generator-limited": those of the trials that have such runs}."""
@@ -361,7 +429,13 @@ class Cell:
         for a, b in self.pairs():
             out[a, b] = compare(self.mst.get(a, []), self.mst.get(b, []), f"{self.workload}|{a}|{b}")
         tested = [c for c in out.values() if c]
-        for c, q in zip(tested, holm([c["p"] for c in tested])):
+        if self.options:
+            for (a, b), c in out.items():
+                # perm_p tests the mean of the logarithms. With a bound on the wrong side for that direction its p can be too small.
+                if c and self.limits(a, b) and (a if mean_log(self.mst[a]) > mean_log(self.mst[b]) else b) not in self.may_lead(a, b):
+                    c["p"] = 1.0
+        gone = [1.0] * (len(out) - len(tested)) if self.options else []   # a pair that is missing makes the others no easier
+        for c, q in zip(tested, holm([c["p"] for c in tested] + gone)):
             c["holm"] = q
         for (a, b), c in out.items():
             if c:
@@ -371,7 +445,59 @@ class Cell:
                 c["ahead"] = self.ahead(a, b, c)
         if self.fixed == RT2_PAIRS:
             self.hold_back(out)
+        if self.options:
+            self.ask_control(out)
         return out
+
+    def may_lead(self, a, b):
+        """A26, point 10: the trials of a pair that can be ahead. A search that the generator ended is a lower bound, which can only understate its
+        trial, so the other one cannot lead by it. A capped run leaves none."""
+        bounds = self.limited["generator-limited"]
+        return () if "capped" in self.limits(a, b) else tuple(t for t, other in ((a, b), (b, a)) if other not in bounds)
+
+    def bound(self, a, b):
+        """What such searches make of the ratio of a over b, for its cell, or ""."""
+        hit = {t: n for t in (a, b) if (n := self.limited["generator-limited"].get(t))}
+        way = "not known which way" if len(hit) > 1 else "at least" if a in hit else "at most"
+        return f", {way}: " + ", ".join(f"{t} {n} of {len(self.runs[t]) + self.bad[t]} searches ended by the generator" for t, n in hit.items()) if hit else ""
+
+    def ask_control(self, scores):
+        """A26, point 4: a lead of rt2-nagle counts on a host only where the control, which reads message by message, has it too."""
+        for (a, b), c in scores.items():
+            other = scores[OPTIONS_CONTROL, b]
+            if c and a == "rt2-nagle" and c["ahead"] == a and not (other and other["ahead"] == OPTIONS_CONTROL):
+                n = self.limited["generator-limited"].get(OPTIONS_CONTROL)
+                why = self.undecided(OPTIONS_CONTROL, b, other) or (f"generator-limited runs: {OPTIONS_CONTROL} {n}" if n else "")   # point 10
+                c["ahead"], c["no_control"] = None, True
+                c["held"] = f"NO RESULT ({why}, so the control cannot deny this lead)" if why else f"not ahead: {OPTIONS_CONTROL} does not have this lead"
+
+    def cost(self, *what):
+        """A26, point 7: a latency of a trial over that of rt2-base at one point: (ratio, low, high), or why there is none."""
+        if what not in self.costs:
+            self.costs[what] = self.work_out_cost(*what)
+        return self.costs[what]
+
+    def work_out_cost(self, trial, point, figure):
+        a, b = (self.points(t).get(point, []) if t in self.runs else [] for t in (trial, "rt2-base"))
+        for t, ps in ((trial, a), ("rt2-base", b)):
+            if len(ps) < self.registered:
+                return f"{len(ps)} of {self.registered} valid runs of {t}"
+        if any(p["lost"] for p in b):
+            return "requests lost in rt2-base"
+        x, y = [p[figure] for p in a], [p[figure] for p in b]
+        if min(x + y) <= 0:
+            return "a latency of 0"
+        return (med(x) / med(y), *boot_ci(x, y, random.Random(f"{SEED}|{self.workload}|{trial}|{point}|{figure}")))
+
+    def latency_floor(self, point):
+        """How far the p99 of rt2-twin and rt2-base are apart at that point, built as the floor of MST1ms, or why there is none."""
+        c = self.cost("rt2-twin", point, "p99")
+        if isinstance(c, str):
+            return c
+        if any(p["lost"] for p in self.points("rt2-twin")[point]):
+            return "requests lost in rt2-twin"
+        ratio, lo, hi = c
+        return max(ratio, 1 / ratio, hi, 1 / lo)
 
     def hold_back(self, scores):
         """A22, point 5: rt2-base is ahead of another runtime only where rt2-noahead is too, rt2-park never, and no trial of rt2 over a trial that was not
@@ -389,7 +515,8 @@ class Cell:
         """Why the pair could not be ahead whatever its figures are, or ""."""
         if not c:
             return self.untested(a, b)
-        return say(c["limits"]) or ("" if min(c["n"]) >= self.need else f"{min(c['n'])} of {self.need} usable runs")
+        void = {kind: ts for kind, ts in c["limits"].items() if not self.options or kind == "capped"}   # A26: a bound of the generator is read by may_lead()
+        return say(void) or ("" if min(c["n"]) >= self.need else f"{min(c['n'])} of {self.need} usable runs")
 
     def note(self, a, b):
         """A17: the kernel may merge the echoes of a trial with TCP_NODELAY off, so its pairs with other trials say so."""
@@ -400,10 +527,11 @@ class Cell:
 
     def ahead(self, a, b, c):
         """The trial that clears the bar on this host, or None."""
-        if c["limits"] or self.floor is None or min(c["n"]) < self.need or c["holm"] >= ALPHA:
+        if (c["limits"] and not self.options) or self.floor is None or min(c["n"]) < self.need or c["holm"] >= ALPHA:
             return None
         bar = max(BAR, self.floor)
-        return a if c["lo"] > bar else b if 1 / c["hi"] > bar else None
+        who = a if c["lo"] > bar else b if 1 / c["hi"] > bar else None
+        return who if not self.options or who in self.may_lead(a, b) else None
 
 
 def unsure(rs, untested=()):
@@ -586,7 +714,7 @@ def print_merging(c0, c1):
 
 
 def print_pairs(c, scores):
-    m = sum(1 for r in scores.values() if r)
+    m = len(scores) if c.options else sum(1 for r in scores.values() if r)
     print(f"\nPairs, Holm over {m} tests on this host and workload. This is one host; a win needs two.\n")
     print(f"| pair | factor | 95% interval | Holm p | server CPU ms at {c.cpu_at} | generator CPU ms at {c.cpu_at} | ops per server CPU s at {c.cpu_at} | this host |")
     print("|---|---|---|---|---|---|---|---|")
@@ -599,9 +727,11 @@ def print_pairs(c, scores):
         if r["ahead"] and scaling(r):
             says += ", scaling"
         says += c.note(a, b)
+        if c.options and r["ahead"] == a and b.startswith("smol-"):
+            says += OPTIONS_SMOL
         if c.nodelay and r["ahead"]:
             says += "; " + c.burst_p99(r["ahead"], b if r["ahead"] == a else a)
-        print(f"| {a} over {b} | {r['ratio']:.2f}x | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
+        print(f"| {a} over {b} | {r['ratio']:.2f}x{c.bound(a, b) if c.options else ''} | {r['lo']:.3f} to {r['hi']:.3f} | {r['holm']:.2g} | {cpu} | {says} |")
 
 
 def from_run(path):
@@ -610,16 +740,22 @@ def from_run(path):
     return m[1] if m else os.path.basename(path)
 
 
-def report_host(path, rows, want, runs, fixed=()):
+def report_host(path, rows, want, runs, fixed=(), cut=""):
     print(f"# Throughput, host file {from_run(path)}\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
     if fixed == RT2_PAIRS:
         print(RT2_NOTES)
+    if fixed == OPTIONS_PAIRS:
+        print(OPTIONS_NOTES)
+    if cut:
+        print(f"This host was {cut}.\n")
     out = {}
     if unknown := not_recorded(rows, want):
         print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want, runs, fixed).items():
         print(f"## {w}\n")
         print_runs(c, runs)
+        if c.options:
+            print(f"On this host {say_cost(find_cost([c]))} (A26, point 7).")
         print()
         print_floor(c)
         if not c.fixed:   # A20, A22 and A23 have no null server
@@ -634,10 +770,15 @@ def report_host(path, rows, want, runs, fixed=()):
     return out
 
 
-def report_both(one, two):
+def report_both(one, two, cuts=()):
     print("# Both hosts\n")
     if any(c.fixed == RT2_PAIRS for c, _ in one.values()):
         print(RT2_NOTES)
+    if any(c.options for c, _ in one.values()):
+        print(OPTIONS_NOTES)
+    for i, cut in enumerate(cuts):
+        if cut:
+            print(f"Host {i} was {cut}.\n")
     for w in dict.fromkeys([*one, *two]):
         print(f"## {w}\n")
         if w not in one or w not in two:
@@ -645,20 +786,144 @@ def report_both(one, two):
             continue
         (c0, x), (c1, y) = one[w], two[w]
         print(f"CPU figures at {c0.cpu_at}: the first trial / the second on host 0; then on host 1.\n")
-        print("| pair | host 0 | host 1 | server CPU ms | generator CPU ms | ops per server CPU s | reading |\n|---|---|---|---|---|---|---|")
+        found = find_cost((c0, c1)) if c0.options else {}
+        print(f"| pair | host 0 | host 1 | server CPU ms | generator CPU ms | ops per server CPU s |{' cost in latency of the first trial |' if found else ''} reading |\n"
+              f"|---|---|---|---|---|---|---|{'---|' if found else ''}")
         for pair in dict.fromkeys([*x, *y]):
             rs = [x.get(pair), y.get(pair)]
-            cols = ["-" if not r else f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" for r in rs]
+            cols = ["-" if not r else f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" + (c.bound(*pair) if c.options else "") for c, r in zip((c0, c1), rs)]
             cpu = " | ".join("; ".join(sides(r["c90"][k]) if r else "-" for r in rs) for k in range(len(CPU)))
             untested = [f"host {i}: {c.untested(*pair)}" for i, (c, r) in enumerate(zip((c0, c1), rs)) if not r]
-            says = reading(pair, rs, untested, (c0.floor, c1.floor)) + (c0.note(*pair) or c1.note(*pair))
+            says = reading(pair, rs, untested, (c0.floor, c1.floor))
+            if found and says in [r.get("held") for r in rs if r] and (why := stand((one[w], two[w]), pair[:1], pair[1:])[2]):
+                says = f"NO RESULT ({why})"   # as in the tables below
+            says += c0.note(*pair) or c1.note(*pair)
+            if found and winner(rs) == pair[0] and pair[1].startswith("smol-"):
+                says += OPTIONS_SMOL
             if c0.nodelay and (who := winner(rs)):
                 other = pair[1] if who == pair[0] else pair[0]
                 says += "".join(f"; host {i}: {c.burst_p99(who, other)}" for i, c in enumerate((c0, c1)))
-            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} | {says} |")
+            price = f" {cost_word(found[pair[0]]) if pair[0] in found else 'not judged for this trial'} |" if found else ""
+            print(f"| {pair[0]} over {pair[1]} | {cols[0]} | {cols[1]} | {cpu} |{price} {says} |")
         print()
         if c0.nodelay:
             print_merging(c0, c1)
+        if c0.options:
+            print_options((one[w], two[w]))
+
+
+def stand(hosts, ours, theirs, bounds=True):
+    """A26, points 5 and 6: (word, the options that lead, why there is no result). Ahead is one of ours over all of theirs on both hosts, behind the reverse.
+    With a search that the generator ended in any of these trials there is no "level" (bounds=False: the caller reads them)."""
+    why = {}
+    for i, (c, s) in enumerate(hosts):
+        if c.floor is None:
+            few = ", ".join(f"{t} {n} of {c.need} usable runs" for t, n in c.short.items())
+            why[f"host {i}: no twin floor" + (f" ({few})" if few else "")] = 1
+        for a, b in itertools.product((*ours, *((OPTIONS_CONTROL,) if "rt2-nagle" in ours else ())), theirs):
+            if text := c.undecided(a, b, s[a, b]):
+                why[f"host {i}: {text}"] = 1
+    if why:
+        return "NO RESULT", [], "; ".join(why)
+    leads = lambda who, pairs: all(s[p]["ahead"] == who for _, s in hosts for p in pairs)
+    if up := [a for a in ours if leads(a, [(a, b) for b in theirs])]:
+        return "ahead", up, ""
+    if down := [b for b in theirs if leads(b, [(a, b) for a in ours])]:
+        return "behind", down, ""
+    bounds = bounds and ended(hosts, (*ours, *((OPTIONS_CONTROL,) if "rt2-nagle" in ours else ()), *theirs))
+    return ("NO RESULT", [], bounds) if bounds else ("level", [], "")
+
+
+def ended(hosts, trials):
+    """The searches of these trials that the generator ended, as text, or ""."""
+    hit = [(i, ", ".join(f"{t} {n} of {len(c.runs[t]) + c.bad[t]}" for t in trials if (n := c.limited["generator-limited"].get(t)))) for i, (c, _) in enumerate(hosts)]
+    return "; ".join(f"host {i}: generator-limited runs: {names}" for i, names in hit if names)
+
+
+def competitive(hosts, a, b):
+    """A26, points 6 and 10: (reading, why there is no result). A bound in a leaves "competitive" only, one in b "not competitive" only."""
+    word, _, why = stand(hosts, (a,), (b,), bounds=False)
+    if word == "NO RESULT":
+        return word, why
+    near = all(s[a, b]["ratio"] >= COMPETITIVE for _, s in hosts)
+    if why := ended(hosts, (b if near else a,)):
+        return "NO RESULT", why
+    return "competitive" if near else "not competitive", ""
+
+
+def print_options(hosts):
+    """The readings of A26 over both hosts."""
+    figure = lambda r: f"{r['ratio']:.3f} ({r['lo']:.3f} to {r['hi']:.3f})" if r else "-"
+    ratios = lambda pair: " | ".join(figure(s[pair]) + c.bound(*pair) for c, s in hosts)
+    says = lambda word, why, text="": f"NO RESULT ({why})" if why else text or word
+    unclaimed = lambda word, rival: OPTIONS_SMOL if word == "ahead" and rival == "smol" else ""
+    found = find_cost([c for c, _ in hosts])
+    print("Level: neither side clears the bar on both hosts. It does not mean equal.\n")
+    print("### Like against like\n\n| pair | host 0 | host 1 | cost in latency | reading |\n|---|---|---|---|---|")
+    for rival, theirs in OPTIONS_THEIRS.items():
+        for a, b in zip(OPTIONS_OURS, theirs):
+            word, _, why = stand(hosts, (a,), (b,))
+            print(f"| {a} over {b} | {ratios((a, b))} | {cost_word(found[a])} | {says(word, why)}{unclaimed(word, rival)} |")
+    print("\n### Best against best\n\nAhead: one option of rt2 is ahead of both options of the rival on both hosts. Behind: the reverse.\n\n| rival | cost in latency | reading |\n|---|---|---|")
+    for rival, theirs in OPTIONS_THEIRS.items():
+        word, who, why = stand(hosts, OPTIONS_OURS, theirs)
+        beaten = theirs if word == "ahead" else OPTIONS_OURS
+        text = f"{word}: {' and '.join(who)}{', each' if len(who) > 1 else ''} over {' and '.join(beaten)}" if who else ""
+        print(f"| {rival} | {say_cost(found)} | {says(word, why, text)}{unclaimed(word, rival)} |")
+    print(f"\n### Competitive with smol\n\nThe median ratio is {COMPETITIVE} or more on both hosts. The interval is information. \"Behind\" needs an interval wholly under {1 / BAR:.3f},\n"
+          f"so with a ratio between {COMPETITIVE} and that a pair can be behind and competitive at once.\n")
+    print("| pair | host 0 | host 1 | control | cost in latency | reading |\n|---|---|---|---|---|---|")
+    for a, b in zip(OPTIONS_OURS, OPTIONS_THEIRS["smol"]):
+        control = "without reading ahead " + "; ".join(figure(s[OPTIONS_CONTROL, b]) + c.bound(OPTIONS_CONTROL, b) for c, s in hosts) if a == "rt2-nagle" else "-"
+        print(f"| {a} over {b} | {ratios((a, b))} | {control} | {cost_word(found[a])} | {says(*competitive(hosts, a, b))} |")
+    print_cost([c for c, _ in hosts], found)
+
+
+def find_cost(cells):
+    """{option: (the points where its p99 is worse than the latency floor allows, those without a result)}."""
+    found = {t: ([], []) for t in OPTIONS_OURS}
+    for t, point, (i, c) in itertools.product(OPTIONS_OURS, OPTIONS_POINTS, enumerate(cells)):
+        r, floor = c.cost(t, point, "p99"), c.latency_floor(point)
+        known = not isinstance(r, str) and not isinstance(floor, str)
+        if known and r[0] > floor:
+            found[t][0].append(f"{point}, host {i}")
+        elif not known or any(p["lost"] for p in c.points(t)[point]):   # with requests lost the p99 is a lower bound: it can be worse, and not "no worse"
+            found[t][1].append(f"{point}, host {i}")
+    return found
+
+
+def cost_word(found):
+    worse, gone = found
+    return TRADES if worse else NO_COST if gone else CHEAP
+
+
+def say_cost(found):
+    return "; ".join(f"{t}{'' if points[0] else ':'} {cost_word(points)}" for t, points in found.items())
+
+
+def print_cost(cells, found):
+    print("\n### Cost of each option beside rt2-base\n\nLatency in us, option / rt2-base, then the ratio with its interval. Floor: rt2-twin over rt2-base at that point. Only a p99 is judged, "
+          "and one host is enough.\nladder4 is close to the peak and is left out; it stands in the curve of each host.\n")
+    print("| option | point | figure | host 0 | host 1 |\n|---|---|---|---|---|")
+    for t, point, k in itertools.product(OPTIONS_OURS, OPTIONS_POINTS, ("p50", "p99")):
+        cols = []
+        for c in cells:
+            r, floor = c.cost(t, point, k), c.latency_floor(point) if k == "p99" else None
+            if isinstance(r, str) or isinstance(floor, str):
+                cols.append(f"no result: {r if isinstance(r, str) else floor}")
+            else:
+                ours, base = c.points(t)[point], c.points("rt2-base")[point]
+                lost = any(p["lost"] for p in ours)
+                cols.append(f"{latency(ours, k)} / {latency(base, k)}, {'>= ' * lost}{r[0]:.2f} ({r[1]:.2f} to {r[2]:.2f})" + (f", floor {floor:.2f}" if floor else ""))
+        print(f"| {t} | {point} | {k} | {' | '.join(cols)} |")
+    print()
+    for t, (worse, gone) in found.items():
+        if worse:
+            text = f"{TRADES} (p99 at {'; '.join(worse)})" + (f"; no result at {'; '.join(gone)}" if gone else "")
+        else:
+            text = f"NO RESULT ({'; '.join(gone)})" if gone else CHEAP
+        print(f"- {t}: {text}")
+    print()
 
 
 def winner(rs):
@@ -671,6 +936,8 @@ def reading(pair, rs, untested, floors):
     if not who:
         if all(r and r.get("led") for r in rs):   # A22: ahead on both hosts, but for the rule of point 5
             return held_back(*pair, rs[0]["led"], False, [f"host {i}: {r['undecided']}" for i, r in enumerate(rs) if r["undecided"]])
+        if any(r and r.get("no_control") for r in rs) and all(r and (r["ahead"] == pair[0] or r.get("no_control")) for r in rs):   # A26, point 4
+            return next(r["held"] for r in rs if r.get("no_control"))
         return unsure(rs, untested)
     fwd = who == pair[0]
     factors = [r["ratio"] if fwd else 1 / r["ratio"] for r in rs]
@@ -758,10 +1025,11 @@ def main():
     mode.add_argument("--nagle", action="store_true")
     mode.add_argument("--rounds", action="store_true")
     mode.add_argument("--rt2", action="store_true")
-    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, with --nagle nagle.trials, with --rounds rounds.trials, with --rt2 rt2.trials)")
+    mode.add_argument("--options", action="store_true")
+    ap.add_argument("--trials", help="the trials every host file must hold (default: configs/throughput/t1.trials, with --t0 t0.trials, and so on for --nagle, --rounds, --rt2 and --options)")
     ap.add_argument("--runs", type=int, choices=(10, 20), help="T1 only: the registered runs of a trial (default: 10)")
     a = ap.parse_args()
-    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds or a.rt2):
+    if a.runs and (a.t0 or a.cal or a.nagle or a.rounds or a.rt2 or a.options):
         ap.error("--runs is for T1")
     if a.cal and len(a.hosts) > 1:
         ap.error("the calibration is one host file")
@@ -770,7 +1038,7 @@ def main():
     if len({os.path.realpath(p) for p in a.hosts}) != len(a.hosts):
         ap.error("the host files are the same file")
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "throughput")
-    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "rt2.trials" if a.rt2 else "t1.trials"))
+    want = {} if a.cal else expected(a.trials or os.path.join(root, "t0.trials" if a.t0 else "nagle.trials" if a.nagle else "rounds.trials" if a.rounds else "rt2.trials" if a.rt2 else "options.trials" if a.options else "t1.trials"))
     seen = {}
     hosts = [(p, read(p, seen)) for p in a.hosts]
     for path, rows in hosts:
@@ -782,10 +1050,19 @@ def main():
         for path, rows in hosts:
             report_t0(path, rows, want)
         return
-    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (RT2_RUNS, RT2_PAIRS) if a.rt2 else (a.runs or RUNS["t1"], ())
-    done = [report_host(path, rows, want, runs, fixed) for path, rows in hosts]
+    runs, fixed = (NAGLE_RUNS, NAGLE_PAIRS) if a.nagle else (ROUNDS_RUNS, ROUNDS_PAIRS) if a.rounds else (RT2_RUNS, RT2_PAIRS) if a.rt2 else (OPTIONS_RUNS, OPTIONS_PAIRS) if a.options else (a.runs or RUNS["t1"], ())
+    if a.options and any(r["workload"] != "echo64r" for _, rows in hosts for r in rows):
+        sys.exit("error: A26 is echo64r only")
+    ready = [(path, rows, runs, "") for path, rows in hosts]
+    if a.options:
+        for path, rows in hosts:
+            check_options(path, rows)
+        ready = [(path, *whole_rounds(path, rows, want)) for path, rows in hosts]
+    done = [report_host(path, rows, want, n, fixed, cut) for path, rows, n, cut in ready]
     if len(done) == 2:
-        report_both(*done)
+        report_both(*done, [cut for *_, cut in ready])
+    elif a.options:
+        print("NO RESULT: A26 needs two hosts, and this is one.")
 
 
 if __name__ == "__main__":
