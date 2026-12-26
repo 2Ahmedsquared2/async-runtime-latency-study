@@ -5,7 +5,7 @@ use std::process::Command;
 
 const TESTS: [&str; 4] = ["spawn", "wake", "timer1ms", "echo64"];
 /// Trials whose way to stay awake this binary does not have yet. They must be refused, so this test fails as soon as it is there: empty the list then.
-const NOT_YET: [&str; 1] = ["smol-spin-helper"];
+const NOT_YET: [&str; 0] = [];
 
 struct Trial { name: String, rt: String, env: Vec<(String, String)>, only: Option<String> }
 
@@ -66,6 +66,6 @@ fn every_trial_runs_where_it_is_meant_to_and_nowhere_else() {
             ran += 1;
         }
     }
-    // tokio and smol need no ring, so at least their seven and three trials that are here ran in all four tests, and the four with a timerfd in one.
-    assert!(ran >= 10 * 4 + 4, "only {ran} runs");
+    // tokio and smol need no ring, so at least their seven and four trials ran in all four tests, and the four with a timerfd in one.
+    assert!(ran >= 11 * 4 + 4, "only {ran} runs");
 }

@@ -1302,6 +1302,13 @@ No run of this stage has happened when this is written. Ahmed asked whether `rt2
 - **The scorer holds the 27 names itself** (point 3). Before, a trial taken out of the trials file would not have been missed.
 - The rule for the four outcomes is unchanged.
 
+**Added on 2026-12-26, before any run of the stage.** No rule below is changed by it.
+- **The version of `rt2`** is the one of the commit that the run is built from. It has the cheaper `spawn` of #209, which was in none of the runs named below.
+- **smol's helper threads start early, and that makes smol faster in `spawn` and `wake`.** We start them before the measured thread is pinned, so that they stay off its core. In the sleeping trials this changes who waits for events in `spawn` and `wake`: `async-io` did for over 99% of the run in 67 of 70 runs with the early start and in 32 of 70 without.
+  In trials on five shared machines it moved the median p50 by -1 to -21% in `spawn` and -15 to +4% in `wake`, and p99 by -20 to +1% and -16 to +1%. Its p50 was slower in one case, `wake` on one machine (+4%). In `timer1ms` and `echo64` the holder is the same and p50 moved by about 2% at most. The early start stays, for `smol-pin` and `smol-local` too: a rival gets what helps it.
+- **What a run is given.** Every run writes to one output path, as in A27, point 9, so the trial's name and the repeat are in no argument. Two things still differ in length from trial to trial: the name of the runtime, and the settings in `ARL_KNOBS` and `ARL_SMOL_PIN_CORE`, which are what makes the trial.
+  A27 shows that the length of an argument alone can move `wake` on some processors. The two copies of a trial have the same settings, so the noise floor does not show such an effect, and it is not measured here.
+
 **Why.** A22 cannot answer that. In `timer1ms` every trial of tokio had a timer that rounds to a whole millisecond, smol had no LocalExecutor in `spawn` and `echo64`, and no trial had tokio's `current_thread` flavor. `rt2` was pinned to core 3 and `tokio-awake` was not. A22 gives no reading over both passes either.
 This stage gives the rivals these settings and fixes that reading.
 

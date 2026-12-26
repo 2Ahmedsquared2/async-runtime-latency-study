@@ -35,7 +35,7 @@ plan INSTANCE_TYPE=c7i.4xlarge; t "plan: another machine type is refused" refuse
 # the three hosts of the first launch have the seeds 1, 2 and 3
 for s in 0 1 2 3; do plan SEED=$s; t "plan: SEED=$s, with an order that a host of the first launch had, is refused" refused "SEED=$s gives a host an order"; done
 plan SEED=4; t "plan: SEED=4 is taken and is no deviation" eval '[ $rc = 0 ] && [ ! -s "$Q/err" ]'
-for s in latency t2o main; do plan RT2_STAGE=$s SEED=1; t "plan $s: as before, with no such line and no such refusal" eval '[ $rc = 0 ] && ! grep -q "expected_min=888" "$Q/out"'; done
+for s in latency t2o main; do w=(); [ $s != main ] || w=(WORKLOADS=wake); plan RT2_STAGE=$s SEED=1 ${w[@]+"${w[@]}"}; t "plan $s: as before, with no such line and no such refusal" eval '[ $rc = 0 ] && ! grep -q "expected_min=888" "$Q/out"'; done
 t "the committed trials files are what scripts/rt2_trials.py writes" python3 scripts/rt2_trials.py check rivals
 t "host table: the stage has its folder and its trials file" eval '
   [ "$(ROUND=rt2 RT2_STAGE=rivals bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "rt2-rivals configs/rt2/rivals.trials" ]'
