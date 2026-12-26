@@ -126,8 +126,7 @@ else
   [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
   shutdown -h +"$left"
 fi
-# A25: the sweep ends itself 300 s before the deadline (knob_sweep.sh, exit 8). At the deadline the last upload would race the shutdown.
-# A run that hangs is stopped after 15 s more than planned, not 60.
+# A25: the sweep ends itself 300 s before the deadline (exit 8), so that no upload races the shutdown. A hung run gets 15 s, not 60.
 if [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15; fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
