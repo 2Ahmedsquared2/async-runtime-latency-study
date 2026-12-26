@@ -342,7 +342,12 @@ piece_python() {
   need_tools python3 git
   python_env
   keep_results
-  run python3 -m pytest -q tests
+  # Most of the time is permutations in the scorers, in one thread each: one process per core. A file stays mostly in one
+  # process (worksteal), because test_tput_verdict.py keeps finished permutations in memory for its next test.
+  # The test left out measures time, against a limit of 0.8 s, so it runs after the others, alone.
+  local timed=tests/py/publish_results_test.py::LinearTime::test_a_long_line_takes_well_under_a_second
+  run python3 -m pytest -q -n auto --dist worksteal --deselect "$timed" tests
+  run python3 -m pytest -q "$timed"
   results_unchanged
 }
 

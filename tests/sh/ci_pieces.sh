@@ -309,6 +309,10 @@ for x in shell python; do
     g checkout -q -- results; rm -f "$t/r/results/new"
   done
 done
+# python: one call for all tests, and what it leaves out runs in a second call, so that no test is lost
+out="$(bash "$p" --show python | grep '^+ python3 -m pytest ' || true)"
+left="$(sed -n '1s/.* --deselect \([^ ]*\) tests$/\1/p' <<<"$out")"
+{ [ -n "$left" ] && [ "$(wc -l <<<"$out")" -eq 2 ] && [ "$(grep -o -- --deselect <<<"$out" | wc -l)" -eq 1 ] && [ "$(sed -n 2p <<<"$out")" = "+ python3 -m pytest -q $left" ]; } || fail "piece python does not run every test once: $out"
 # a shell test calls `python3 -m pytest`: the piece brings it, and stops before the tests when it could not
 DIRT="" fake "" 0 shell || fail "piece shell does not bring pytest: $(cat "$t/out")"
 [ "$(wc -l < "$t/calls")" -eq 4 ] || fail "piece shell did not ask for cargo and run its three tests: $(cat "$t/calls")"
