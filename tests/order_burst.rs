@@ -330,14 +330,20 @@ fn median_p50(rt: &str, wl: &str) -> u64 {
 }
 
 /// The planted case. Medians, and far apart, so that a busy host does not decide it.
+/// plain-held keeps an order for one turn over its feeds that finds nothing. With 8 silent feeds that is short; with 64 it took over 100 us, so there
+/// its flood must be far above its control, and the control is not set beside plain's.
 #[test]
 fn an_order_held_behind_the_feeds_is_slower_and_one_sent_at_once_is_not() {
+    for control in ["order-alone-10", "order-alone-200"] {
+        let (now, held) = (median_p50("plain", control), median_p50("plain-held", control));
+        assert!(held < 3 * now, "{control}: no flood, so nothing holds the order: {held} against {now} ns");
+    }
     for (wl, _, control, _) in FLOODS {
         let (now_alone, held_alone) = (median_p50("plain", control), median_p50("plain-held", control));
-        assert!(held_alone < 3 * now_alone, "{control}: no flood, so nothing holds the order: {held_alone} against {now_alone} ns");
         let (now, held) = (median_p50("plain", wl), median_p50("plain-held", wl));
         eprintln!("{wl}: at once {now} ns, held {held} ns; {control}: {now_alone} and {held_alone} ns");
         assert!(held > 2 * now, "{wl}: held {held} ns, at once {now} ns");
+        assert!(held > 2 * held_alone, "{wl}: held {held} ns, against {held_alone} ns in {control}: the flood holds the order, not the open feeds");
         assert!(now < 3 * now_alone, "{wl}: sent at once, {now} ns, against {now_alone} ns with one feed");
     }
 }

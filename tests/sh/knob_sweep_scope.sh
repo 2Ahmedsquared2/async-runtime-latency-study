@@ -85,9 +85,12 @@ t "stage rivals: 27 trials, 46890 s a host" eval '[ "$out" = "27 46890" ] || { e
 echo "stage rivals: $(awk '{printf "%d trials, %.2f h a host, %.2f dollars for three hosts", $1, $2/3600, 3*$2/3600*.357}' <<<"$out")"
 sed "s@target/release/async-runtime-latency@$Q/bin@" configs/rt2/rivals.trials > "$Q/rivals"
 sweep "$Q/rivals" "$ALL" 1; t "stage rivals: the sweep runs 22 trials in four workloads and 5 in timer1ms" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 93 ] && [ "$(grep -c /timer1ms/ "$Q/cells")" -eq 27 ]'
+# part A of the order burst has workloads of its own: two trials in both (1 + 5 and 1 + 10 s a run), five in order-calm alone, 30 runs: 2 x 510 + 5 x 180 s
+est configs/order-burst/idle-on.trials "order-calm order-alone-10"
+t "part A of the order burst: 7 trials, 1920 s" eval '[ "$out" = "7 1920" ] || { echo "$out" >&2; false; }'
 # every file of the stages that have been measured: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
-  case $f in configs/rt2/rivals.trials) continue ;; esac
+  case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials) continue ;; esac
   est "$f"; t "estimate takes $f" [ "$rc" = 0 ]
 done
 exit $bad
