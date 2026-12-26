@@ -1313,6 +1313,14 @@ No run of this stage has happened when this is written. Ahmed asked whether `rt2
   *An end before the deadline.* 300 s before its deadline a host has to be done: a run starts only if it is over by then even when it hangs. The first run without that time ends the sweep with exit code 8, and the host sends what it has and shuts down. Such a host is not a finished one, as a host that is cut off was not one before, so the scorer gets no report from it.
   At the expected pace of 887 minutes that leaves about 38 of the 45 minutes to spare.
 
+**Added later on 2026-12-26, after a review of the code and before any run of the stage.** The rule for the four outcomes, the trials, the pairs and the number of runs stay as they are.
+- **A run that hangs is stopped 15 s after its planned end**, and no longer after 60; 5 s more if it ignores the signal. This holds for this stage only. The 38 minutes to spare then cover about 150 runs that hang on a host, where they covered about 38.
+- **The summary names what is thin.** A row now says which of its trials have fewer good runs than planned, on which host and in which pass. No outcome changes by it.
+- **Two binaries on one host** stop the scorer with exit code 2 and no decision. Point 1 asks for one binary; until now the scorer compared the commit only.
+- **A third launch takes `SEED=7` or more.** Each launch uses three seeds, so the second one takes 4, 5 and 6. The launcher refuses 0 to 3 only and does not know of an earlier second launch, so whoever starts a third one has to see to it.
+- **`rt2-park` in `timer1ms`.** The trial of tokio with a fine timer that `rt2-park` meets there, `tokio-worker-tfd`, is not pinned, and `rt2-park` is. So a lead of `rt2-park` over tokio in `timer1ms` is not claimed as one over tokio's best setting. No trial is added for it.
+- **What the early start of smol's threads was compared with.** The figures above, -1 to -21% in `spawn` for example, are for the same program with and without that step. They are no gain over the code before this work: that started the threads before the pin too, but did not keep them off the pinned core.
+
 **Why.** A22 cannot answer that. In `timer1ms` every trial of tokio had a timer that rounds to a whole millisecond, smol had no LocalExecutor in `spawn` and `echo64`, and no trial had tokio's `current_thread` flavor. `rt2` was pinned to core 3 and `tokio-awake` was not. A22 gives no reading over both passes either.
 This stage gives the rivals these settings and fixes that reading.
 
