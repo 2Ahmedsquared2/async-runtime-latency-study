@@ -21,12 +21,14 @@ A mock exchange inside the process sends 64-byte feed messages on 8, 32 or 64 co
 | `order-calm` | 8 | one message at a time, evenly spread, so nothing ever waits | 2,000 | 1,250 |
 | `order-alone-10` | 8 | bursts of 10 on the marked feed; the others are open and silent | 625 | 687 |
 | `order-alone-200` | 8 | the same with bursts of 200 | 12,500 | 687 |
+| `order-alone-64x10` | 64 | bursts of 10 on the marked feed; the others are open and silent | 625 | 687 |
+| `order-alone-32x200` | 32 | the same with bursts of 200 | 12,500 | 687 |
 | `order-burst-8x10` | 8 | a burst of 10 for every feed at the same moment | 5,000 | 687 |
 | `order-burst-32x10` | 32 | the same | 20,000 | 687 |
 | `order-burst-64x10` | 64 | the same | 40,000 | 687 |
 | `order-burst-32x200` | 32 | a burst of 200 for every feed at the same moment | 400,000 | 687 |
 
-The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same burst size.** The 10 is a guess at an ordinary burst, not taken from recorded data. 200 is there because it is more than the 128 calls.
+The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same feeds and the same burst size**: `order-alone-10` for 8x10, `order-alone-64x10`, `order-alone-32x200`. Until the repeat it was the one with 8 feeds for every flood; see [the repeat](#the-repeat-idle-states-off-and-a-control-for-each-flood). The 10 is a guess at an ordinary burst, not taken from recorded data. 200 is there because it is more than the 128 calls.
 
 In every flood and in both controls a burst comes every 16 ms, and the measured part is 11 s. So a flood differs from its control in the other feeds and not in how long the program has waited, and the messages a second grow with the feeds. In `order-calm` an order is asked for every 4 ms, for 5 s. Until the first trials the time between bursts was not the same everywhere: see [what changed](#the-time-between-bursts-changed-after-the-first-trials).
 
@@ -34,7 +36,7 @@ The schedule follows from a fixed seed, is the same for every runtime, and does 
 
 **How a flood is held back.** One thread cannot write to 64 connections at one moment. So it starts early, 25 us per feed, and writes the whole burst to the kernel. The program may already see the first message, but the check that every message goes through holds it there until the burst is out. Then all feeds are free at once. The hold is 200 us with 8 feeds and 1.6 ms with 64. It has two effects on every trial:
 
-- a runtime that sleeps is already awake when the burst is released, so waking up is not in these delays;
+- a runtime that sleeps is already awake when the burst is released, so waking up is not in these delays. This holds for a flood and its matched control, which are held equally long. A control with 8 feeds is held for 200 us and a flood of 64 for 1.6 ms, so a program that wakes slowly can be late in that control and awake in the flood;
 - the time it is held is in `cpu_ms`.
 
 All programs get the release at the same moment, but not with the same work behind them. This follows from the source and was not measured:
@@ -104,7 +106,7 @@ The table refuses to print anything when the files do not belong together. With 
 
 Its first line says whether the run counts:
 
-- **`RESULT: valid`**
+- **`RESULT: valid for plain, plain-held, rt2-base and rt2-biased on 2 hosts`**, followed by the rows that carry a note or have no figure. It says that the run can tell a delay from none. It says nothing about any other row.
 - **`NO RESULT`**: not two hosts, or `plain`, `plain-held`, `rt2-base` or `rt2-biased` has no figure in a flood or a control.
 - **`NONE`**: the run cannot tell a delay from no delay, whatever `rt2` shows. One of those four had no queue in a flood, or `plain` or `plain-held` did not come out as it must. `plain` has no runtime and asks the marked feed first, and must be `none` in every flood on both hosts. `plain-held` is the same loop with a planted fault, it keeps the order until no feed has anything left, and must be `delay` in all of them.
 
@@ -125,7 +127,7 @@ A valid run needs `plain` within its limit, so each host runs `plain` and `plain
 
 ## The time between bursts changed after the first trials
 
-No run on a measured host has been made yet. The interval changed after trials on shared CI machines had put `plain` above its limit, and the change makes a stop less likely. **The 1.5 did not move**, neither for `plain` nor for the others.
+When this section was written no run on a measured host had been made. The interval changed after trials on shared CI machines had put `plain` above its limit, and the change makes a stop less likely. **The 1.5 did not move**, neither for `plain` nor for the others.
 
 Before, the messages a second were kept equal, so the bursts came less often with more feeds, and the control did not follow:
 
@@ -209,7 +211,7 @@ Each runtime runs once as a plain program, and once more with each tool it ships
 
 Asking the marked feed first helps less than it sounds. Where a runtime has no share of calls (smol, monoio), one poll of the other feeds goes on until they have nothing left, and only then is the marked one asked again.
 
-`tokio-base` is tokio as it comes, with a thread per CPU, but not on the exchange's two cores. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. The sibling of CPU 3, expected to be CPU 11 on the measured host, is not reserved: a helper thread that a runtime starts and does not pin, such as smol's own, may run there and share the core. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2-aa` is `rt2-base` again and shows the noise.
+`tokio-base` is tokio as it comes, with a thread per CPU, but not on the exchange's two cores. All others have one thread on CPU 3, so `tokio-base` has more CPUs than they do. smol's own threads are started from a thread that may not use CPU 3, so they never run there; the sibling of CPU 3 is not reserved and they may run on it. Each record lists every thread with the CPUs it may use. `rt2` never sleeps by default and the others do; `rt2-park` sleeps as they do. `rt2-aa` is `rt2-base` again and shows the noise.
 
 `rt2` also reads all that waits on a socket with one call, the others one message per call. `rt2-noahead` is without that, and `tokio-buffered` is tokio with it: each feed is read through tokio's `BufReader` of 32 KiB, as much as `rt2` reads ahead. There is no buffered `tokio-biased`, because no further trial fits into the time of the run. So `rt2-biased` against `tokio-biased` is not an even comparison: one reads ahead and the other does not.
 
@@ -231,6 +233,81 @@ Both stages, and then the table:
 The first stage has 52 minutes of warm-up and measuring, and all 20 trials have 8 hours and 40 minutes. Starting the runs comes on top: with an assumed 2.1 s each, about 5 minutes and 1 hour 40. With the index of one host the first line is `NO RESULT: 1 of 2 hosts`, or `NONE` if `plain` was over its limit; the tables below it are printed either way.
 
 `ROUND=order scripts/round2_launch.sh plan` prints the plan for the same on two c7i.4xlarge hosts, with the cost of the whole and of the first stage. It takes no other numbers.
+
+## The repeat: idle states off, and a control for each flood
+
+The first run on measured hosts (commit 521024eb) left three things open.
+
+- **`order-calm` came out in two groups.** For every trial that sleeps, some of the 20 runs had a p50 near 20 us and the others near 140 us, with few between. A median over such runs shows how many fell on each side and not the runtime. The hosts ran as they come: the idle states of the CPUs were on, and no record says which state a CPU was in. That they are the cause is likely and was not shown.
+- **The control was not the flood without the other feeds.** It had 8 connections and was held for 200 us; floods of 32 and 64 feeds are held for 800 us and 1.6 ms.
+- **smol's own threads could use the runtime's CPU**, and no record says where they ran.
+
+The repeat is one more launch on two hosts of the same type. It is exploratory like the first: nothing is registered and nobody is ranked. Its rules and three predictions are in this section, committed before the launch. The two runs are never pooled, the table refuses records of two commits, and the figures of the first run stay as its own table printed them. Another launch would need a section of its own.
+
+### What changes
+
+| | first run | repeat |
+|---|---|---|
+| idle states of the three measured CPUs | as the host comes | every state but polling is turned off, after part A |
+| smol's own threads | could use the runtime's CPU | cannot |
+| control of a flood | 8 feeds | the feeds of the flood; the control with 8 feeds is still run |
+| trials | 20 | 17: without `tokio-base`, `rt2-aa`, `rt2-noahead` |
+| floods | four | three: without 32x10 |
+
+`tokio-base` uses twelve CPUs. Turning the idle states off on all of them would make the sibling of the runtime's CPU poll, which changes every other trial. Nothing else on the host is tuned: no CPU is isolated and nothing is moved. The siblings of the three CPUs keep their idle states.
+
+The time between bursts, the schedule, the lengths, the 20 runs in shuffled blocks, and the limits (1.5, 50 us, 99%, 2 of 20) are those of the first run.
+
+### Three parts on each host
+
+| part | idle states | what runs |
+|---|---|---|
+| A | on | `order-calm` for `tokio-one`, `smol-one`, `glommio-one`, `monoio-one`, `compio-one`, `rt2-park` and `plain`; `order-alone-10` for `tokio-one` and `smol-one` |
+| B | off | `plain` and `plain-held`, all eight workloads; the host stops here if `plain` is not within its limit |
+| C | off | the other 15 trials |
+
+Part A is there to show the cause and not to suppose it. Its records are kept apart and are in no other table.
+
+### What the records say now
+
+| file or field | meaning |
+|---|---|
+| `order-state-before.txt`, `-after.txt`, `-end.txt` | the idle states of the measured CPUs and their siblings before part A, after the tuning and after the last run |
+| `order-tune.txt` | the states read back after they were turned off |
+| `order_idle` | per run, for the two CPUs of the exchange and the runtime's: each idle state, whether it was off at the start and at the end, how often the CPU entered it and for how long |
+| `order_threads` | per run, every thread of the process at the end: its name, the CPUs it may use, the CPU it ran on last, its CPU time, and how long it was ready without a CPU |
+| `order_feed_delay_max_ns` | the largest delay of a feed's burst in the measured part |
+
+The idle states and the threads are read before the first message and after the last, not in the measured part.
+
+### Rules, written before the run
+
+- **Idle states.** A host counts only if its states were read back as off, and if no record of parts B and C shows a state above polling that was on, or that a measured CPU entered. Otherwise the first line is `NO RESULT` for that host. A host that shows no idle states stops before it measures anything.
+- **Order of runs.** The table compares the runs of each part with the order that was written before its first run, and the parts with A, B, C. A difference is `NO RESULT`.
+- **A burst is read before the next one comes.** A run in which a feed's largest delay reaches 16 ms less the hold is left out and counted with the late and the missing runs. More than 2 of 20: `BURSTS RAN TOGETHER`, and the row has no figure.
+- **Two groups.** The runs of a cell are sorted by their p50 from the hand-over. If the widest step between two neighbours is a factor of 2 or more, with at least 2 runs on each side, the row says `TWO GROUPS` and gives the runs and the medians of each group. It has no single median, and no ratio is made with it. One run apart is named and changes nothing.
+- **Control.** `delay`, `none` and `open` are against the control with the feeds of the flood. The ratio against the control with 8 feeds is printed beside it and has no verdict.
+- **smol.** A smol row has a figure only if none of smol's own threads could use the runtime's CPU or a core of the exchange in any run. Every row of every trial says how many other threads could use the runtime's CPU and how much CPU time they had, and how long the runtime's thread was ready without its CPU.
+- **Two hosts.** A verdict that differs between the hosts is listed as such and is not a verdict of the run.
+- **`valid`** names the four trials it covers and the rows that carry a note.
+
+The 2 times and the 2 runs of the two-groups rule were chosen on the records of the first run: there the rule marks every sleeping trial in `order-calm` on both hosts and none of the six that never sleep.
+
+### Three predictions
+
+- **P1.** In part A the six trials that sleep are `TWO GROUPS` in `order-calm` on both hosts, at least five of six on each, and `plain` is not.
+- **P2.** In parts B and C no trial is `TWO GROUPS` in `order-calm`, on either host.
+- **P3.** In part A, the runs of the slower group entered an idle state deeper than the first one on the runtime's CPU at least ten times as often (median of `entered`) as the runs of the faster group.
+
+P1 and P2 together: the two groups go with the idle states, on these hosts. P3 names the state. If P1 fails, the groups did not come back and nothing is shown about their cause. If P2 fails, the idle states are not the cause, or not the only one, and `order-calm` stays unquoted.
+
+### What the repeat does not show
+
+- Part A runs first and parts B and C after it, so idle states on and off are also two times of day. P3 is the part of the evidence that lies within one part.
+- smol differs from the first run in two things, its threads and the idle states. The repeat does not separate them.
+- Time that a helper thread spent on the sibling of the runtime's CPU is not measured. Its whole CPU time is, and bounds it.
+- A CPU that polls and never sleeps may run at another clock speed. Do not set an absolute figure of the repeat beside one of the first run.
+- `tokio-base`, `rt2-aa`, `rt2-noahead` and the flood 32x10 were not run again.
 
 ## What it does not show
 
