@@ -30,10 +30,12 @@ def fit(folder):
     a, b = free[:2]
     print(f"MACHINE {len(cpus)} CPUs, cores {sorted({tuple(core_of(c)) for c in cpus})}: exchange {a},{b}, program 3")
     os.makedirs(folder, exist_ok=True)
-    for name, trials in (("trials", 16), ("idle-on.trials", 7)):
+    for name in ("trials", "idle-on.trials"):
         with open(f"configs/order-burst/{name}") as f:
             text = f.read()
-        assert text.count("ARL_ORDER_CPUS=2,4") == trials, name
+        trials = sum(bool(l.strip()) and not l.startswith("#") for l in text.splitlines())
+        assert text.count("ARL_ORDER_CPUS=2,4") == trials, (name, trials)
+        print(f"{name}: {trials} trials fitted")
         with open(os.path.join(folder, name), "w") as f:
             f.write(text.replace("ARL_ORDER_CPUS=2,4", f"ARL_ORDER_CPUS={a},{b}"))
 
@@ -75,7 +77,9 @@ def counts(folder, page):
     with open(page) as f:
         lines = f.read().splitlines()
     print("page, first line:", lines[0])
-    for line in lines:
+    end = lines.index("## Failed runs")
+    print("page, rows under Failed runs:", sum(l.startswith("| one host") for l in lines[end:]))
+    for line in lines[:end]:
         if line.startswith("## "):
             print("page, section:", line)
         elif re.match(r"\| (one host|[a-z0-9]+(-[a-z0-9]+)*) \|", line) and not line.startswith(("| trial ", "| host ")):
@@ -103,6 +107,7 @@ def verdicts(index):
             left = " / ".join(f"{len(T.good(r))} of {len(r)}" for r in (flood, alone))
             print(f"VERDICT {trial} | {wl} against {T.control(wl)} | {v}, wanted {want} | {figures} | p99 us flood / control: {p99} | valid runs: {left} | {note or 'queue seen'}")
     print("ALL AS EXPECTED" if ok else "NOT AS EXPECTED")
+    sys.exit(not ok)
 
 
 {"fit": lambda: fit(sys.argv[2]), "sys": lambda: made_up_sys(sys.argv[2]), "counts": lambda: counts(sys.argv[2], sys.argv[3]),

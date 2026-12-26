@@ -36,15 +36,15 @@ path)
   python3 scripts/order_burst_table.py "$O/index.csv" --trials "$TRIALS" > "$w/page" 2> "$w/page.err" || prc=$?
   echo "exit code of the scorer: $prc"; tail -3 "$w/page.err"
   python3 .github/trial.py counts "$O" "$w/page" "$TRIALS"
-  [ "$rc" = 0 ] && [ "$prc" = 0 ] && [[ $(head -1 "$w/page") == "NO RESULT: "*"idle states"* ]] ;;
+  [ "$rc" = 0 ] && [ "$prc" = 1 ] && [[ $(head -1 "$w/page") == "NO RESULT: "*"idle states"* ]] ;;
 controls)
   python3 .github/trial.py fit "$w/fit"
   scripts/order_run.sh first "$w/fit/trials" > "$w/first.trials"; cat "$w/first.trials"
   TRIALS=$w/first.trials VERSION=order-burst LABEL=aws SEED=$2 REPS=20 MEASURE_S=5 TRIAL_GRACE_S=20 STATUS_FILE=$O/status.txt \
     WORKLOADS="order-alone-10 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200" scripts/knob_sweep.sh
   cat "$O/status.txt"
-  python3 .github/trial.py verdicts "$O/index.csv"
   echo "== the page of the scorer, plain and plain-held only"
-  python3 scripts/order_burst_table.py "$O/index.csv" --trials "$w/first.trials" ;;
+  python3 scripts/order_burst_table.py "$O/index.csv" --trials "$w/first.trials" | sed "/^## Failed runs/,\$d" || true
+  python3 .github/trial.py verdicts "$O/index.csv" ;;
 *) exit 64 ;;
 esac

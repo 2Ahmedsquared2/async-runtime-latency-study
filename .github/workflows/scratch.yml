@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
-      - run: lscpu | grep -E 'Model name|Thread|Core|^CPU\(s\)'; cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list; uname -r
+      - run: lscpu | grep -E 'Model name|Thread|Core|^CPU\(s\)'; cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list; uname -r; bash scripts/cpu_state.sh 0 1 2 3
       - run: cargo --version
       - run: cargo build --release --locked --features mini-knob,rt2 --bin order_burst
       - name: the real host script stops before part A
