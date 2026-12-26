@@ -149,7 +149,9 @@ def test_a_sound_run_ahead_at_every_rate_and_a_lead_over_smol_is_not_claimed(tmp
             assert ("no claim over smol" in reading(o, rate, rival)) == (rival == "smol-buffered"), (rate, rival)
             assert reading(o, rate, rival) == "ahead" or rival == "smol-buffered"
     # Said on the page: the measure was chosen after records were read. And the hosts have a report each.
-    assert "exploratory" in o and "chosen after" in o and o.count("# Host file") == 2
+    assert "exploratory" in o and "The five rates and the measure were chosen after that" in o and o.count("# Host file") == 2
+    # Not one rate alone was read, and the direction was known at both ends of the range.
+    assert "from about 300,000 requests a second to over 1,000,000" in o and "the lower p99 at the lower rates and the higher one at the higher rates" in o
 
 
 def test_behind_is_the_same_bar_the_other_way(tmp_path):
@@ -175,6 +177,56 @@ def test_the_bar_is_5_percent_and_the_twin_floor(tmp_path):
     assert all(reading(o, rate, r) == "level" for rate in RATES for r in RIVALS), o   # 30% is inside the floor of 50%
     o = report(tmp_path, factors={**SLOW, "rt2-buffered-twin": 1 / 1.5})   # a faster twin is as far from its base
     assert all(reading(o, rate, r) == "level" for rate in RATES for r in RIVALS), o
+
+
+def spread(factors):
+    """A change that gives a trial three speeds: 8 runs times the first number, 4 times the second, 8 times the third. The median run is the second, and a
+    bootstrap of 20 runs often has its median at the first or the third, so the 95% interval reaches both."""
+    def change(s, rep):
+        if s["trial"] in factors:
+            s["p99"] = round(s["p99"] * factors[s["trial"]][0 if rep <= 8 else 1 if rep <= 12 else 2])
+    return change
+
+
+def figures(cell):
+    """ratio, low end, high end and p of a cell of the pair table."""
+    ratio, rest = cell.split(" (", 1)
+    ends, p = rest.split("), p ")
+    return (float(ratio), *map(float, ends.split(" to ")), float(p.split(";")[0]))
+
+
+@pytest.mark.parametrize("rates_of_rival, side", (((1.02, 1.10, 1.20), "ahead"), ((1 / 1.02, 1 / 1.10, 1 / 1.20), "behind")), ids=("ahead", "behind"))
+def test_the_whole_interval_must_be_beyond_the_bar_and_not_only_the_median(tmp_path, rates_of_rival, side):
+    # tokio-joined has no twin, so its wide noise leaves the floor alone and the bar at 5%.
+    wide = spread({"tokio-joined": rates_of_rival})
+    o = score(*(host(tmp_path, h, factors={}, change=wide) for h in (0, 1))).stdout
+    for rate in RATES:
+        for cell in row(o, rate, "tokio-joined")[2:4]:
+            ratio, lo, hi, p = figures(cell)
+            assert p < 0.05 and (ratio < 1 / 1.05 < hi if side == "ahead" else lo < 1.05 < ratio), cell   # what the records are made for
+        assert reading(o, rate, "tokio-joined") == "level", (rate, row(o, rate, "tokio-joined"))
+
+
+@pytest.mark.parametrize("base", ("rt2-buffered", "smol-buffered"))
+@pytest.mark.parametrize("speeds", ((1.0, 1.0, 1.25), (1 / 1.25, 1.0, 1.0)), ids=("slower", "faster"))
+def test_the_interval_of_a_twin_alone_lifts_the_floor_over_a_pair(tmp_path, base, speeds):
+    # The median of the twin is that of its base. Only one end of its interval is far off, 25%, and the two pairs are 15% apart.
+    factors = {"tokio-joined": 1.15, "monoio-buffered": 1 / 1.15}
+    o = score(*(host(tmp_path, h, factors=factors) for h in (0, 1))).stdout
+    assert all((reading(o, rate, "tokio-joined"), reading(o, rate, "monoio-buffered")) == ("ahead", "behind") for rate in RATES), o   # with a quiet twin
+    o = score(*(host(tmp_path, h, factors=factors, change=spread({base + "-twin": speeds})) for h in (0, 1))).stdout
+    for rate in RATES:
+        assert (reading(o, rate, "tokio-joined"), reading(o, rate, "monoio-buffered")) == ("level", "level"), (rate, o)
+
+
+def test_a_side_is_decided_by_the_p_after_holm():
+    m = scorer()
+    h = object.__new__(m.Host)
+    h.floor = lambda rate: 1.0
+    for ends, word in (({"ratio": 0.8, "lo": 0.78, "hi": 0.82}, "ahead"), ({"ratio": 1.25, "lo": 1.22, "hi": 1.28}, "behind")):
+        for p, after_holm, says in ((0.004, 0.049, word), (0.004, 0.05, "level"), (0.004, 0.1, "level")):
+            h.scores = {("tokio-joined", 650_000): {**ends, "p": p, "holm": after_holm}}
+            assert h.side("tokio-joined", 650_000) == says, (p, after_holm, word)
 
 
 def test_the_floor_is_of_its_own_rate_and_host(tmp_path):

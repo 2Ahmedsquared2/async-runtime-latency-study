@@ -27,8 +27,10 @@ GAP, GROUP = 0.10, 3   # two groups: a gap over this share of the median, with t
 STEP_MS = 4500   # half a second of warm-up and 4 s measured
 STEP = ("kind", "runtime", "workload", "trial", "offered", "achieved", "lost", "p99", "valid", "wall_ms")
 MISSING, LATE = "missing", "late"
-NOTES = f"""This round is exploratory: the records of the A26 search were read at 650,000 requests a second before its rules were written, and the measure was chosen after that.
-It says nothing about the highest rate of a server, nor about rates under 350,000.
+NOTES = f"""This round is exploratory: the records of the A26 search were read before its rules were written, at rates from about 300,000 requests a second to over 1,000,000.
+At 650,000 all five pairs were read, on the line between two steps. Against {SMOL}, {OURS} had the lower p99 at the lower rates and the higher one at the higher rates.
+The five rates and the measure were chosen after that. That reading is no result.
+The round says nothing about the highest rate of a server, nor about rates under 350,000.
 Ratio: the median p99 of {OURS} over that of the rival, with its 95% interval and p after Holm over {PAIRS}. Under 1 {OURS} answers faster.
 A run that does not hold the rate counts as worse than any p99.
 """
