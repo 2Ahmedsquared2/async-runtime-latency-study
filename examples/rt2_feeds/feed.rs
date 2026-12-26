@@ -43,8 +43,9 @@ pub struct Limits {
     /// The wait after the first failure. It doubles up to `longest_wait`.
     pub first_wait: Duration,
     pub longest_wait: Duration,
-    /// More wrong checksums than this within a minute: a new connection. Books that only stand still do not count.
+    /// More wrong checksums than this within `gap_window`: a new connection. Books that only stand still do not count.
     pub max_gaps: usize,
+    pub gap_window: Duration,
     pub longest_message: usize,
     pub longest_frame: usize,
     /// What waits to be written while the server does not read. More than zero.
@@ -63,6 +64,7 @@ impl Default for Limits {
             // Kraken allows about 150 connections in ten minutes. Waits are at least half as long as their step.
             longest_wait: Duration::from_secs(30),
             max_gaps: 5,
+            gap_window: Duration::from_secs(60),
             longest_message: LONGEST_MESSAGE,
             longest_frame: LONGEST_MESSAGE,
             write_buffer: 1 << 20,
@@ -76,8 +78,14 @@ pub enum Event<'a> {
     Disconnected(&'a str),
     /// One book is empty until its new snapshot comes.
     Gap(&'a Gap),
-    /// Kraken does not take this symbol. Its book stays empty until the next connection asks again; the others go on.
+    /// Kraken does not send the book of this symbol. It stays empty until the next connection asks again. The
+    /// other books go on.
     Refused {
+        symbol: usize,
+        why: &'a str,
+    },
+    /// Kraken does not send the trades of this symbol. Its book goes on.
+    TradesRefused {
         symbol: usize,
         why: &'a str,
     },
@@ -89,8 +97,6 @@ pub enum Event<'a> {
 }
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
-
-const MINUTE: Duration = Duration::from_secs(60);
 
 /// Follows the books and trades of `kraken` until `stop`, and tells `on` what happens.
 pub async fn run(setup: &Setup, kraken: &mut Kraken, stop: &Shutdown, mut on: impl FnMut(Event<'_>)) {
@@ -152,7 +158,7 @@ async fn follow(
     on: &mut impl FnMut(Event<'_>),
 ) -> Result<(), String> {
     let mut last = Instant::now();
-    // When a checksum was wrong, for the last minute.
+    // When a checksum was wrong, for the last `gap_window`.
     let mut gaps = Vec::new();
     // One timer for all limits. A message only moves a limit further away, so the timer is set anew when it fires and
     // not for every message.
@@ -175,9 +181,10 @@ async fn follow(
                         let wrong = kraken.read(&text, on).map_err(|e| e.to_string())?;
                         if let Some(gap) = wrong.last() {
                             gaps.extend(wrong.iter().map(|_| last));
-                            gaps.retain(|at| last - *at <= MINUTE);
+                            gaps.retain(|at| last - *at <= limits.gap_window);
                             if gaps.len() > limits.max_gaps {
-                                return Err(format!("{} gaps within a minute, the last: {}", gaps.len(), gap.why));
+                                let (n, window) = (gaps.len(), limits.gap_window);
+                                return Err(format!("{n} gaps within {window:?}, the last: {}", gap.why));
                             }
                         }
                         wrong
@@ -187,10 +194,11 @@ async fn follow(
                 }
             }
         };
-        for gap in new_gaps {
-            on(Event::Gap(&gap));
+        if !new_gaps.is_empty() {
+            new_gaps.iter().for_each(|gap| on(Event::Gap(gap)));
+            // While this sends, nothing is read. So it is one send with one limit, however many books there are.
             let send = async {
-                for text in kraken.resubscribe(gap.symbol) {
+                for text in kraken.resubscribe(&new_gaps) {
                     ws.send(Message::text(text)).await?;
                 }
                 Ok::<_, async_tungstenite::tungstenite::Error>(())

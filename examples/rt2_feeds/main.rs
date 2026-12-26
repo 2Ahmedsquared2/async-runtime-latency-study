@@ -11,7 +11,7 @@
 //! The table goes to stdout, what happens to the connection to stderr. Ctrl-C ends it early, in order.
 //!
 //! A symbol that Kraken refuses is named on stderr and its row stays empty, while the others go on. The next connection
-//! asks for it again.
+//! asks for it again. If only the trades of a symbol are refused, its book goes on without them.
 
 pub mod book;
 pub mod feed;
@@ -49,19 +49,28 @@ pub fn setup() -> std::io::Result<Setup> {
     })
 }
 
+/// The line for stderr, if the event is about the connection. What the exchange wrote in it is escaped.
+pub fn told(symbols: &[String], event: &Event<'_>) -> Option<String> {
+    Some(match event {
+        Event::Connected => "connected".into(),
+        Event::Disconnected(why) => format!("disconnected: {why}"),
+        Event::Gap(Gap { symbol, why }) => format!("{}: {why}; asked for a new snapshot", symbols[*symbol]),
+        Event::Refused { symbol, why } => format!("{}: refused: {why:?}", symbols[*symbol]),
+        Event::TradesRefused { symbol, why } => format!("{}: trades refused: {why:?}", symbols[*symbol]),
+        Event::Book { .. } | Event::Trade(_) => return None,
+    })
+}
+
 fn note(rows: &mut [Row], symbols: &[String], event: &Event<'_>) {
+    if let Some(line) = told(symbols, event) {
+        eprintln!("{line}");
+    }
     match event {
-        Event::Connected => eprintln!("connected"),
-        Event::Disconnected(why) => {
-            eprintln!("disconnected: {why}");
-            // No old price stays in the table.
-            rows.iter_mut().for_each(|r| (r.bid, r.ask) = (None, None));
-        }
-        Event::Gap(Gap { symbol, why }) => {
-            eprintln!("{}: {why}; asked for a new snapshot", symbols[*symbol]);
-            (rows[*symbol].bid, rows[*symbol].ask) = (None, None);
-        }
-        Event::Refused { symbol, why } => eprintln!("{}: refused: {why:?}; the others go on", symbols[*symbol]),
+        // No old price stays in the table.
+        Event::Disconnected(_) => rows.iter_mut().for_each(|r| (r.bid, r.ask) = (None, None)),
+        Event::Gap(Gap { symbol, .. }) => (rows[*symbol].bid, rows[*symbol].ask) = (None, None),
+        // A refused book has no row to empty: it had no snapshot on this connection.
+        Event::Connected | Event::Refused { .. } | Event::TradesRefused { .. } => {}
         Event::Book { symbol, book } => {
             let row = &mut rows[*symbol];
             (row.bid, row.ask) = (book.best_bid(), book.best_ask());
