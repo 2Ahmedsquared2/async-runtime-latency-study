@@ -21,7 +21,7 @@ case $ROUND in
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
   wake) ROUND_DIR=remote-wake TRIALS_FILE=configs/remote-wake/trials ;;
-  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|joined|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
 # A24, two commits on one host: the runners check every binary against this list, in both boots.
@@ -146,7 +146,7 @@ if [ ! -f "$MARK" ]; then
   # tput, rt2 and order: one build for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
   if [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
   elif [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
-  elif [ "$ROUND:${TPUT_STAGE:-}" = tput:options ]; then cargo build --release --locked --features mini-knob,rt2,floor
+  elif [ "$ROUND:${TPUT_STAGE:-}" = tput:joined ] || [ "$ROUND:${TPUT_STAGE:-}" = tput:options ]; then cargo build --release --locked --features mini-knob,rt2,floor
   elif [ "$ROUND" = timers ] || [ "$ROUND" = wake ]; then scripts/${ROUND}_run.sh build
   elif [ "$ROUND" = tput ] || [ "$ROUND" = order ] || [ "$ROUND" = rt2 ]; then cargo build --release --locked --features mini-knob,rt2
   else

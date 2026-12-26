@@ -1,0 +1,11 @@
+# Throughput stage joined (A28): the servers with joined writes at five fixed rates, without a search. name|binary|runtime|ENV=VAL;ENV2=VAL2
+# One binary, built on the host with --features mini-knob,rt2,floor. Workload echo64r. The rates are in scripts/round2_tput_run.sh.
+# Every line is the one of options.trials (A26). The two twins are the same server again: they give the floor.
+rt2-buffered|target/release/async-runtime-latency|rt2-buffered|ARL_KNOBS={"pin_core":3}
+rt2-buffered-twin|target/release/async-runtime-latency|rt2-buffered|ARL_KNOBS={"pin_core":3}
+smol-buffered|target/release/async-runtime-latency|smol-buffered|ARL_KNOBS={"pin_core":3}
+smol-buffered-twin|target/release/async-runtime-latency|smol-buffered|ARL_KNOBS={"pin_core":3}
+tokio-joined|target/release/async-runtime-latency|tokio-joined|ARL_KNOBS={"flavor":"multi_thread","event_interval":255}
+glommio-buffered|target/release/async-runtime-latency|glommio-buffered|ARL_KNOBS={}
+monoio-buffered|target/release/async-runtime-latency|monoio-buffered|ARL_KNOBS={"driver":"legacy"}
+compio-buffered|target/release/async-runtime-latency|compio-buffered|ARL_KNOBS={"event_interval":256,"pin_core":3}

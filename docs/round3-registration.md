@@ -1558,6 +1558,27 @@ The author has not reviewed this amendment yet.
    - **Going on is no claim** about the version, and no figure of launch 1 is published because of it. Its records count in the final score as they are. Nothing is measured a second time, whatever they say.
    - **What it changes.** The hosts of `wake` are not those of the other tests, and what ran before a run differs from A24. A run is only ever compared with runs of the same host and the same launch. No limit, cell or number of repeats changes.
 
+## Amendment A28: joined writes at five fixed rates (2026-12-26, written after the run of A26 was read, before any run of this round)
+The author has not reviewed this amendment yet. No run of this round has happened.
+
+**Why.** In A26 all five pairs with joined writes had no result. On one host three rivals' searches ended at the top of the range or by late senders; on the other so did those of `rt2-buffered` and `tokio-joined`. With joined writes no server came to the limit of its core at a rate the generator can send. The search found only where a nearly flat p99 curve meets 1 ms. This round measures the p99 at five rates that are the same for every trial, and has no search.
+
+**What was known before this page**, so the round is exploratory and changes no earlier verdict: everything A26 names, and the records of A26. These were read at 650,000 requests a second, by interpolation between two steps of each search, before the rules below were written, and the measure was chosen after that reading. There was no twin with joined writes, so no floor, and the reading is no result. The scorer's mode for stored records (`--stored`) prints it.
+
+1. **Trials**, 8, stage `joined`, the binary and the settings of A26: `rt2-buffered`, `rt2-buffered-twin`, `smol-buffered`, `smol-buffered-twin`, `tokio-joined`, `glommio-buffered`, `monoio-buffered`, `compio-buffered`. The trials with TCP_NODELAY off and the base trials are left out: A26 has their result.
+2. **Runs.** `echo64r`, 2 x c7i.4xlarge, 20 rounds, each trial once a round in a shuffled order, seeds 3 and 4. In each run five steps, each with a fresh server: 350,000, 500,000, 650,000, 800,000 and 950,000 requests a second, half a second of warm-up and 4 s measured. Generator, connections and CPUs as in T1.
+3. **A valid step:** sender lag p99 at most 50 us. A valid step with a lost request, or with under 99% of the offered rate achieved, counts as "does not hold this rate" and is worse than any p99.
+4. **Floor**, for each rate and host: the larger one of `rt2-buffered-twin` over `rt2-buffered` and `smol-buffered-twin` over `smol-buffered` in the p99, with the interval, built as in A26.
+5. **Pairs**, 25 on each host: `rt2-buffered` against each of the five rivals at each rate, on the p99. Holm over 25 on each host; a pair that is missing still counts.
+   - **Ahead** (a lower p99): 20 valid runs a side, Holm p under 0.05, and the whole interval of the ratio under 1/1.05 and beyond the floor, on both hosts. **Behind** is the same bar the other way. Otherwise **level**, which does not mean equal.
+   - **Competitive with smol** at a rate: the median p99 of `rt2-buffered` is at most 1/0.95 = 1.053 times that of `smol-buffered` on both hosts. It is said for each rate, with the interval beside it. "Over the joined range" needs all five rates.
+   - **NO RESULT, never level:** a host, a twin or the floor is missing, or a side has under 20 valid runs at that rate.
+   - **A lead over smol is printed and not claimed**, by point 5 of A22.
+6. **Two groups.** For each trial and rate the 20 values are printed in order. When the largest gap between two neighbours is over 10% of the median and at least three runs lie on each side, the trial "ran in two groups" at that rate. That is said beside each of its ratios, and the ratio is quoted by the end of its interval that is worse for `rt2`.
+7. **What it cannot say.** It gives no highest rate of any server: with three senders the generator ends at about 1.1 to 1.2 million requests a second, and that was under the limit of most of these servers. It says nothing about tick to order, more than one core, other message sizes or other numbers of connections. The limits of A26 point 8 hold. Below 350,000 a second the order can be another one: there `rt2-buffered` still answers message by message.
+8. **Runs that are missing.** A host ends itself after a round once no rate is left at which each of the four floor trials had a valid step in every round so far. A rate that lost a floor trial's step has NO RESULT on that host, and the other rates go on; the status file names each rate when it is lost. A host cut off by its deadline is scored on its whole rounds, and needs 18 of them, as in A26 point 11.
+9. **Money.** The estimate is $2.30, the limit $4: 28 s a run and 75 minutes a host; the launcher ends a host after 151 minutes. The scorer is `scripts/tput_fixed_verdict.py`. Before the launch it is run with `--stored` on the records of A26 at 650,000 a second, and must print the reading named above.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 
