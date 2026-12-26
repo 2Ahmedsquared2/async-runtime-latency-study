@@ -73,7 +73,7 @@ t "env.txt names the CPU and the state of the five" eval 'grep -qx "cpu_model=So
 t "every row of the index has the commit and the seed" eval '[ "$(tail -n +2 "$O/index.csv" | grep -c ",a\{40\},.*,1\$")" = 320 ]'
 t "what there is goes up once a round, not after each run" eval '[ "$(cat "$q/put")" = "partial.tgz
 partial.tgz" ] && [ "$(tar tzf "$q/last.tgz" | grep -c "/rep[0-9]*.json\$")" = 320 ]'
-paid_runs | head -160 > "$q/order-0"
+paid_runs | sed -n 1,160p > "$q/order-0"   # not head, see order-1 in timers_host.sh
 host 2 1; cp -R "$O" "$q/scored/host-1" || true
 t "two hosts have two orders" eval '[ "$(count)" = 320 ] && ! cmp -s "$q/order-0" <(paid_runs | head -160)'
 # Two rounds are too few for a decision, and that is all the scorer may say. tests/remote_wake_table_test.py has the decisions.
