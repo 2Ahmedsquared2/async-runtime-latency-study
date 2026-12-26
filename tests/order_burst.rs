@@ -5,21 +5,23 @@
 //! - `plain-held`, the same loop with the order kept until no feed has anything left, comes out slower, and only in a flood;
 //! - in a flood, other feeds have unread messages when the marked message is taken, and the record says how many;
 //! - no thread of the program runs on a core of the exchange;
+//! - the record names every thread at the end with the CPUs it may use, and the idle states of the three measured CPUs;
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a core with.
 use std::process::{Command, Output};
 
-/// (workload, feeds, messages per feed in a burst): both numbers are in the name.
-const FLOODS: [(&str, u64, u64); 4] = [("order-burst-8x10", 8, 10), ("order-burst-32x10", 32, 10), ("order-burst-64x10", 64, 10), ("order-burst-32x200", 32, 200)];
+/// (workload, its feeds, its control, the feeds of that). In a control the marked feed gets the same bursts, and the other feeds are silent.
+/// It has as many feeds as its flood. Only 32x10 has none of its own: it is not in the repeat, and is held against the one with 8 feeds.
+const FLOODS: [(&str, u64, &str, u64); 4] = [
+    ("order-burst-8x10", 8, "order-alone-10", 8),
+    ("order-burst-32x10", 32, "order-alone-10", 8),
+    ("order-burst-64x10", 64, "order-alone-64x10", 64),
+    ("order-burst-32x200", 32, "order-alone-32x200", 32),
+];
 
 /// Trials that can read the other feeds to their end before they take the marked message. By name, so that no other trial gets the exception.
 /// smol-biased asks the marked feed again only when the others have nothing left. In glommio-latency a feed makes way once 100 us are over
 /// (`Latency::Matters`), and a small flood is read in less than that.
 const READ_THE_OTHERS_FIRST: [&str; 2] = ["smol-biased", "glommio-latency"];
-
-/// The marked feed gets the same bursts, and the other feeds are silent.
-fn alone(burst: u64) -> String {
-    format!("order-alone-{burst}")
-}
 
 /// One run at a time: each has two threads that never sleep, and cargo starts the tests of a file side by side.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -72,9 +74,11 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
     for (name, rt, knobs) in all {
         for (wl, feeds, orders, messages) in [
             ("order-calm", 8, 100, 800),
-            // One burst each 16 ms, in every flood and in both controls.
+            // One burst each 16 ms, in every flood and in every control.
             ("order-alone-10", 8, 25, 250),
             ("order-alone-200", 8, 25, 5_000),
+            ("order-alone-64x10", 64, 25, 250),
+            ("order-alone-32x200", 32, 25, 5_000),
             ("order-burst-8x10", 8, 25, 2_000),
             ("order-burst-32x10", 32, 25, 8_000),
             ("order-burst-64x10", 64, 25, 16_000),
@@ -85,7 +89,8 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
             assert_eq!(j["order_feeds"], feeds, "{name} {wl}");
             assert_eq!(j["order_feed_messages"], messages, "{name} {wl}");
             assert!(j["order_feed_kept_up_pct"].as_f64().unwrap() > 0.0, "{name} {wl}");
-            assert!(j["order_feed_delay_p99_ns"].as_u64().unwrap() > 0, "{name} {wl}");
+            let (p99, max) = (j["order_feed_delay_p99_ns"].as_u64().unwrap(), j["order_feed_delay_max_ns"].as_u64().unwrap());
+            assert!(p99 > 0 && max >= p99, "{name} {wl}: p99 {p99} ns, at most {max} ns");
             let from_sent = j["order_from_sent_p50_ns"].as_u64().unwrap();
             assert!(from_sent > 0 && j["p50"].as_u64().unwrap() >= from_sent, "{name} {wl}: a message is never sent before its time");
         }
@@ -108,9 +113,9 @@ fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
             assert!(!wl.starts_with("order-alone") || orders[0] == orders.iter().sum::<u64>(), "{name} {wl}: the other feeds are silent");
             Some((half, delay))
         };
-        for (wl, feeds, burst) in FLOODS {
+        for (wl, feeds, control, control_feeds) in FLOODS {
             // 50 orders with one feed, 100 in the flood.
-            let (Some((_, one_feed)), Some((half, delay))) = (queue(&alone(burst), 8, "0.8"), queue(wl, feeds, "1.6")) else { continue };
+            let (Some((_, one_feed)), Some((half, delay))) = (queue(control, control_feeds, "0.8"), queue(wl, feeds, "1.6")) else { continue };
             // With several threads the other feeds can be read at the same time.
             if knobs.contains("multi_thread") {
                 continue;
@@ -168,7 +173,7 @@ fn core(cpu: usize) -> String {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).unwrap()
 }
 
-/// The CPUs next to the exchange's, on the same cores, are nobody's: `tokio-base` would otherwise be the only one to run there.
+/// The CPUs next to the exchange's, on the same cores, are nobody's: a runtime with a thread per CPU would otherwise be the only one to run there.
 #[test]
 fn no_thread_of_the_program_shares_a_core_with_the_exchange() {
     let n = std::thread::available_parallelism().unwrap().get();
@@ -204,16 +209,72 @@ fn a_pin_on_a_core_of_the_exchange_is_refused_and_one_beside_it_runs() {
     assert_eq!(ran_on, Some(vec![beside]), "exchange on {exchange}: {err}");
 }
 
+/// The two CPUs of the exchange, every CPU on their cores, and one for the runtime with at least one more beside it.
+fn layout() -> Option<([usize; 2], Vec<usize>, usize)> {
+    let mut cpus: Vec<usize> = (0..std::thread::available_parallelism().unwrap().get()).collect();
+    cpus.sort_by_key(|&c| (core(c), c));
+    let [a, b, ..] = cpus[..] else { return None };
+    let (taken, free): (Vec<usize>, Vec<usize>) = cpus.iter().partition(|&&c| [a, b].iter().any(|&x| core(x) == core(c)));
+    let [pin, _, ..] = free[..] else { return None };
+    Some(([a, b], taken, pin))
+}
+
+/// The record names the threads that were there after the last message, so a reader sees where smol's own could run. It has the idle states of
+/// the three measured CPUs too; a machine that shows none has three empty lists.
+#[test]
+fn the_record_lists_the_threads_and_the_idle_states_of_the_measured_cpus() {
+    let Some(([a, b], taken, pin)) = layout() else { return eprintln!("NOT RUN here: it needs two CPUs beside the exchange") };
+    // rt2 needs its feature; every runtime is looked at, so that the log says which threads each one leaves
+    let mut all = vec!["plain", "tokio", "smol", "glommio", "monoio", "compio"];
+    if cfg!(feature = "rt2") {
+        all.push("rt2");
+    }
+    for rt in all {
+        let out = std::env::temp_dir().join(format!("order-threads-{rt}-{}.json", std::process::id()));
+        let o = {
+            let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
+            Command::new(env!("CARGO_BIN_EXE_order_burst"))
+                .args([rt, "order-calm", "0.1", "0.5", out.to_str().unwrap()])
+                .envs([("ARL_ORDER_CPUS", format!("{a},{b}")), ("ARL_KNOBS", format!(r#"{{"pin_core":{pin}}}"#))])
+                .output()
+                .unwrap()
+        };
+        if o.status.code() == Some(3) {
+            eprintln!("NOT RUN here: {rt}");
+            continue;
+        }
+        assert!(o.status.success(), "{rt}: {}", String::from_utf8_lossy(&o.stderr));
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let (threads, idle) = (j["order_threads"].as_array().unwrap(), j["order_idle"].as_object().unwrap());
+        eprintln!("RECORD {rt}, runtime on {pin}, exchange on {a},{b}: {threads:?} {idle:?}");
+        let mut measured = [a, b, pin].map(|c| c.to_string());
+        measured.sort_unstable();
+        let mut of: Vec<_> = idle.keys().cloned().collect();
+        of.sort_unstable();
+        assert_eq!(of, measured, "{rt}: idle states");
+        assert!(idle.values().all(serde_json::Value::is_array), "{rt}: {idle:?}");
+        let main: Vec<_> = threads.iter().filter(|t| t["main"] == true).collect();
+        assert_eq!(main.len(), 1, "{rt}: {threads:?}");
+        assert!(threads.iter().all(|t| t["last_cpu"].is_u64() && t["run_ns"].is_u64() && t["wait_ns"].is_u64()), "{rt}: {threads:?}");
+        assert!(main[0]["run_ns"].as_u64().unwrap() > 0, "{rt}: {threads:?}");
+        if rt == "smol" {
+            for helper in ["smol-", "async-io"] {
+                let on: Vec<_> =
+                    threads.iter().filter(|t| t["name"].as_str().unwrap().starts_with(helper)).map(|t| kernel_list(t["cpus"].as_str().unwrap())).collect();
+                assert!(!on.is_empty(), "no thread {helper}: {threads:?}");
+                assert!(on.iter().flatten().all(|c| *c != pin && !taken.contains(c)), "{helper} may run on {on:?}: {threads:?}");
+            }
+        }
+    }
+}
+
 /// The time of a helper thread on the runtime's CPU would count as delay of its orders, and on the exchange's as delay of the exchange.
 /// Here smol's threads are seen from outside while messages run.
 #[test]
 fn the_helper_threads_of_smol_stay_off_the_cpus_of_the_runtime_and_the_exchange() {
+    let Some(([a, b], taken, pin)) = layout() else { return eprintln!("NOT RUN here: it needs two CPUs beside the exchange") };
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
-    let mut cpus: Vec<usize> = (0..std::thread::available_parallelism().unwrap().get()).collect();
-    cpus.sort_by_key(|&c| (core(c), c));
-    let [a, b, ..] = cpus[..] else { return eprintln!("NOT RUN here: one CPU") };
-    let (taken, free): (Vec<usize>, Vec<usize>) = cpus.iter().partition(|&&c| [a, b].iter().any(|&x| core(x) == core(c)));
-    let [pin, _, ..] = free[..] else { return eprintln!("NOT RUN here: it needs two CPUs beside the exchange") };
     for urgent in ["", r#","urgent":"priority""#, r#","urgent":"biased""#] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_order_burst"))
             .args(["smol", "order-calm", "0.1", "600", "/dev/null"])
@@ -271,15 +332,13 @@ fn median_p50(rt: &str, wl: &str) -> u64 {
 /// The planted case. Medians, and far apart, so that a busy host does not decide it.
 #[test]
 fn an_order_held_behind_the_feeds_is_slower_and_one_sent_at_once_is_not() {
-    for burst in [10, 200] {
-        let (now_alone, held_alone) = (median_p50("plain", &alone(burst)), median_p50("plain-held", &alone(burst)));
-        assert!(held_alone < 3 * now_alone, "{burst} messages, no flood, so nothing holds the order: {held_alone} against {now_alone} ns");
-        for (wl, ..) in FLOODS.iter().filter(|f| f.2 == burst) {
-            let (now, held) = (median_p50("plain", wl), median_p50("plain-held", wl));
-            eprintln!("{wl}: at once {now} ns, held {held} ns; one feed: {now_alone} and {held_alone} ns");
-            assert!(held > 2 * now, "{wl}: held {held} ns, at once {now} ns");
-            assert!(now < 3 * now_alone, "{wl}: sent at once, {now} ns, against {now_alone} ns with one feed");
-        }
+    for (wl, _, control, _) in FLOODS {
+        let (now_alone, held_alone) = (median_p50("plain", control), median_p50("plain-held", control));
+        assert!(held_alone < 3 * now_alone, "{control}: no flood, so nothing holds the order: {held_alone} against {now_alone} ns");
+        let (now, held) = (median_p50("plain", wl), median_p50("plain-held", wl));
+        eprintln!("{wl}: at once {now} ns, held {held} ns; {control}: {now_alone} and {held_alone} ns");
+        assert!(held > 2 * now, "{wl}: held {held} ns, at once {now} ns");
+        assert!(now < 3 * now_alone, "{wl}: sent at once, {now} ns, against {now_alone} ns with one feed");
     }
 }
 
@@ -301,7 +360,7 @@ fn what_a_runtime_does_not_have_is_refused() {
         assert_eq!(o.status.code(), Some(2), "{rt} {knobs}: {err}");
         assert!(j.is_none() && err.contains(says), "{rt} {knobs}: {err}");
     }
-    for wl in ["order-burst-9x10", "order-burst-32", "order-burst-8x200", "order-alone"] {
+    for wl in ["order-burst-9x10", "order-burst-32", "order-burst-8x200", "order-alone", "order-alone-32x10"] {
         assert_eq!(run("plain", wl, "0.1", "{}").0.status.code(), Some(2), "{wl}");
     }
 }
