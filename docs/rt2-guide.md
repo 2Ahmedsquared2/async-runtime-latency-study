@@ -197,6 +197,13 @@ The descriptor is for options only:
 - Read through the stream. It may have read up to 32 KB ahead, so a `recv` on the descriptor gets later bytes first, without an error.
 - A duplicate of the descriptor (`try_clone_to_owned`) keeps the connection open after the stream is dropped, and its events can still wake a runtime that sleeps. Drop the duplicate too.
 
+## More messages a second, or each one sooner
+
+A program with small messages can give up some latency for a higher rate, in two ways. A new stream already has the first one: TCP_NODELAY is off until the program turns it on. The second one the program writes itself. No speed is given here, because neither has been measured on `rt2` yet. The test is amendment A26 of `docs/round3-registration.md`. The test program turns TCP_NODELAY on and joins no writes unless a trial asks for it.
+
+- **TCP_NODELAY off.** `rt2` never sets this option, so a new stream has it off, as in tokio. Then the kernel holds a small write back while earlier bytes are not acknowledged yet, and sends what has gathered as one segment. The cost: a message can wait until the peer sends its next message or its delayed acknowledgement. On other runtimes, over loopback, the p99.9 of a burst went from about 4 ms to about 48 ms (A20). Where every message has to leave at once, an order for example, call `set_nodelay(true)` right after `connect` or `accept`.
+- **Joined writes.** Read into a large buffer, answer all whole messages in it with one `write_all`, and keep a part of a message for the next read. This works with TCP_NODELAY on, which the program has to turn on; with it off, a joined write smaller than a full segment can wait too. The cost: the first answer leaves only when the last one of that read is ready, so slow work on one message holds up those before it. It gains nothing when each read finds one message. Every connection also needs its own buffer, and the program has to know where a message ends. `src/tput/buffered.rs` has the loop that the test uses.
+
 ## Time limits, the first of two, and both
 
 `rt2::timeout(d, f)` gives `Ok` with the result of `f`, or `Err(Elapsed)` when `d` has passed. The clock starts when you call `timeout`, not when you await it. `rt2::select(a, b)` gives `Either::Left` or `Either::Right`, whichever is ready first. `rt2::join(a, b)` waits for both.

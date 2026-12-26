@@ -38,6 +38,12 @@ mod linux {
             "monoio" => start_monoio(spec),
             "glommio" => start_glommio(spec),
             "compio" => start_compio(spec),
+            #[cfg(feature = "floor")]
+            "monoio-buffered" => start_monoio(spec),
+            #[cfg(feature = "floor")]
+            "glommio-buffered" => start_glommio(spec),
+            #[cfg(feature = "floor")]
+            "compio-buffered" => start_compio(spec),
             other => Err(io_msg(format!("unknown runtime {other}"))),
         }
     }
@@ -187,7 +193,18 @@ mod linux {
             .and_then(Value::as_str)
             .unwrap_or("uring")
             .to_string();
+        #[cfg(feature = "floor")]
+        let joined = spec.runtime == "monoio-buffered";
+        // The server with a buffer runs on epoll only, where monoio reached its best throughput.
+        #[cfg(feature = "floor")]
+        let driver = match (joined, k.contains_key("driver")) {
+            (true, true) if driver != "legacy" => return Err(io_msg(format!("monoio-buffered has no driver {driver}, only legacy"))),
+            (true, _) => "legacy".to_string(),
+            (false, _) => driver,
+        };
         spawn_server(move |stop, ready| {
+            #[cfg(feature = "floor")]
+            crate::tput::buffered::JOINED.set(joined);
             if let Err(e) = pin_thread(core) {
                 let _ = ready.send(Err(std::io::Error::other(e.to_string())));
                 return;
@@ -386,6 +403,11 @@ mod linux {
                 break;
             }
             let _ = stream.set_nodelay(nd);
+            #[cfg(feature = "floor")]
+            if crate::tput::buffered::JOINED.get() {
+                drop(monoio::spawn(crate::tput::buffered::echo_monoio(stream, msg_bytes)));
+                continue;
+            }
             drop(monoio::spawn(async move {
                 let mut buf = vec![0u8; msg_bytes];
                 loop {
@@ -455,7 +477,11 @@ mod linux {
         let nd = nodelay(&k);
         let core = spec.core;
         let msg_bytes = spec.msg_bytes;
+        #[cfg(feature = "floor")]
+        let joined = spec.runtime == "glommio-buffered";
         spawn_server(move |stop, ready| {
+            #[cfg(feature = "floor")]
+            crate::tput::buffered::JOINED.set(joined);
             if let Err(e) = pin_thread(core) {
                 let _ = ready.send(Err(std::io::Error::other(e.to_string())));
                 return;
@@ -519,6 +545,11 @@ mod linux {
                 break;
             }
             let _ = stream.set_nodelay(nd);
+            #[cfg(feature = "floor")]
+            if crate::tput::buffered::JOINED.get() {
+                glommio::spawn_local(crate::tput::buffered::echo(stream, msg_bytes)).detach();
+                continue;
+            }
             glommio::spawn_local(async move {
                 let mut buf = vec![0u8; msg_bytes];
                 while stream.read_exact(&mut buf).await.is_ok() {
@@ -573,7 +604,11 @@ mod linux {
         let nd = nodelay(&k);
         let core = spec.core;
         let msg_bytes = spec.msg_bytes;
+        #[cfg(feature = "floor")]
+        let joined = spec.runtime == "compio-buffered";
         spawn_server(move |stop, ready| {
+            #[cfg(feature = "floor")]
+            crate::tput::buffered::JOINED.set(joined);
             if let Err(e) = pin_thread(core) {
                 let _ = ready.send(Err(std::io::Error::other(e.to_string())));
                 return;
@@ -637,6 +672,11 @@ mod linux {
                 break;
             }
             let _ = set_nodelay_fd(&stream, nd);
+            #[cfg(feature = "floor")]
+            if crate::tput::buffered::JOINED.get() {
+                compio::runtime::spawn(crate::tput::buffered::echo_compio(stream, msg_bytes)).detach();
+                continue;
+            }
             compio::runtime::spawn(async move {
                 let mut buf = vec![0u8; msg_bytes];
                 loop {
