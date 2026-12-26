@@ -6,12 +6,18 @@
 #                                 the first stage; the rest only if plain is within its limit
 # Env of run: TRIALS, VERSION; REPS, SEED, WORKLOADS, STATUS_FILE and TRIAL_HOOK as in knob_sweep.sh; STAGE_HOOK (optional) is called with the file that
 # holds the answer of the first stage, up to three times until it works. A run that stops there is a finished one, status 0. A first stage that cannot be judged ends it with its status.
-# A host whose idle states cannot be seen or do not go off ends with status 1 and a line NO RESULT in the status file. SYSFS (default /sys) is for tests.
+# A host whose idle states cannot be seen or do not go off ends with status 1 and a line NO RESULT in the status file, and sends that as its answer. SYSFS (default /sys) is for tests.
 set -euo pipefail
 sys=${SYSFS:-/sys}
 # The CPUs in the trials files: 2 and 4 of the exchange, 3 of the program. 10, 11 and 12 share their cores on a c7i.4xlarge, and are only looked at.
 state() { SYSFS_CPU=$sys/devices/system/cpu scripts/cpu_state.sh 2 3 4 10 11 12; }
-no_result() { echo "NO RESULT: idle states: $1" | tee -a "$status" >&2; exit 1; }
+# The run needs both hosts, so the answer goes out here too: the launcher can then end the other one.
+no_result() {
+  echo "NO RESULT: idle states: $1" | tee -a "$status" >&2
+  echo "stop: NO RESULT: idle states: $1" > "$d/first-stage.txt"
+  if [ -n "${STAGE_HOOK:-}" ]; then send; fi
+  exit 1
+}
 case ${1:-}:$# in
 first:2) grep -E '^plain(-held)?\|' "$2" ;;
 rest:2) grep -vE '^(plain(-held)?\||#|$)' "$2" ;;
@@ -52,6 +58,8 @@ run:1)
   if ! grep -qx tune_exit=0 "$tune" 2> /dev/null || ! [[ $off =~ ^([1-9][0-9]*)\ of\ ([0-9]+)\  && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]]; then
     no_result "not all are off after the tuning: ${off:-no record}, $(grep -m1 '^tune_exit=' "$tune" 2> /dev/null || echo tune_exit=unknown)"
   fi
+  # Linux counts an idle state when the CPU leaves it, and turning it off wakes no CPU. One that still sleeps from before is woken here, not in the first run.
+  for c in 2 3 4; do taskset -c "$c" true || no_result "CPU $c could not be used after the tuning"; done
   trap 'state > "$d/order-state-end.txt" || true' EXIT
   stage first
   python3 scripts/order_burst_table.py "$d/index.csv" --first-stage > "$d/first-stage.txt"

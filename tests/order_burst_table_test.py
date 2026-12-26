@@ -606,7 +606,7 @@ def test_a_needed_trial_in_two_groups_is_no_result_in_a_flood_and_in_its_control
 
 def test_a_smol_row_has_a_figure_only_if_its_threads_stay_off_the_measured_cores(tmp_path):
     k = ("smol-one", "order-burst-8x10")
-    for name, cpus, helper in (("runtime", "0-1,3,5-9", "async-io"), ("all", "0-15", "smol-1"), ("exchange", "2", "smol-1"), ("sibling", "0-1,12-15", "async-io"), ("sibling-2", "10", "smol-2")):
+    for name, cpus, helper in (("runtime", "0-1,3,5-9", "async-io"), ("all", "0-15", "smol-1"), ("exchange", "2", "smol-1"), ("sibling", "0-1,12-15", "async-io"), ("sibling-2", "10", "smol-2"), ("unread", None, "smol-1")):
         (tmp_path / name).mkdir()
         # in one run
         r = report(tmp_path / name, extra={k: lambda r: {"order_threads": threads("smol-one", (helper, cpus, 1))} if r == 13 else {}}, only=(*FEW, "smol-one"))

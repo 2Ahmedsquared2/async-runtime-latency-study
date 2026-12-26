@@ -79,6 +79,7 @@ done
 run launch "${L[@]}"
 t "launch: two hosts that end when they shut down, each with its own seed" eval '[ $rc = 0 ] && [ "$(grep -c "run-instances .*--instance-type c7i.4xlarge .*shutdown-behavior terminate" "$Q/aws.log")" = 2 ] &&
   sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=730 .*ROUND=order PHASES=1.*SEED=.3." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.4."'
+t "launch: the commit is printed" [ "$(grep '^commit ' "$Q/out")" = "commit $(git rev-parse HEAD)" ]
 t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
 t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
@@ -94,7 +95,7 @@ printf '#!/bin/sh\necho "$(grep -v "^#" "$TRIALS" | cut -d"|" -f1 | tr "\\n" " "
 printf 'import os, sys\nassert sys.argv[1:] == ["results/order-burst/index.csv", "--first-stage"], sys.argv\nprint(os.environ["PLAIN"])\nsys.exit(int(os.environ.get("TABLE_RC", "0")))\n' > "$Q/h/scripts/order_burst_table.py"
 # The upload fails the first PUT_FAILS times. Each try and each sleep is written down, and the sleeps take no time.
 printf '#!/bin/sh\necho "$2" >> "$Q/h/tries"\n[ "$(wc -l < "$Q/h/tries")" -gt "${PUT_FAILS:-0}" ] || exit 1\necho "sent $2: $(cat "$1")"\n' > "$Q/h/put"
-printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; chmod +x "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
+printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$Q/bin/taskset"; chmod +x "$Q/bin/taskset" "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
 tries() { [ "$(grep -c '^STAGE1$' "$Q/h/tries")" = "$1" ] && [ "$(tr '\n' ' ' < "$Q/h/sleeps")" = "$2" ]; }
 host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
 HOSTPART=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' "$PWD/scripts/round2_user_data.sh")
@@ -129,6 +130,8 @@ go on: x
 $rest
 0 phase1" ]'
 t "host: an answer that cannot be sent is tried three times" tries 3 "5 5 "
+t "host: a host without idle states sends that as its answer, at the third try too" eval '[ "$(host SYSFS="$Q/none" PUT_FAILS=2)" = "sent STAGE1: stop: NO RESULT: idle states: CPU 2 shows none but polling
+1" ] && tries 3 "5 5 "'
 t "host: a sweep that fails is no finished phase" eval '[ "$(host PLAIN="go on: x" SWEEP_RC=7 | tail -1 | tr -d " ")" = 7 ]'
 
 # ---- status: one stopped host ends the run ----

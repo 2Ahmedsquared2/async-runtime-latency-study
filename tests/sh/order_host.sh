@@ -3,6 +3,8 @@
 # scripts/order_run.sh, knob_sweep.sh, cpu_state.sh and round2_host_tune.sh, a made-up /sys, a fake order_burst and a fake table. What must hold:
 #   - part A runs with the idle states on, then they go off, and every other run has them off;
 #   - a host that shows no idle states on a measured CPU measures nothing, and one where a state stays on measures nothing after part A;
+#   - each of the three CPUs is used once between the switch-off and the first run of part B;
+#   - a host that ends because of its idle states sends that as its answer, once;
 #   - part A has its own label, order file and status file, and the small archive holds every order-*.txt.
 # The answers of the first stage and the launcher's side are in order_launch.sh.
 set -euo pipefail
@@ -23,8 +25,12 @@ case ${0##*/} in
   sha256sum) printf '1%.0s' {1..64}; echo "  $1" ;;
   nproc) echo 16 ;;
   timeout) [ "$1" != --foreground ] || shift; [ "$1" = -k ] || exit 99; shift 3; exec "$@" ;;
+  # which states were off, the CPU, and how many runs came before
+  taskset) [ "$1" = -c ] || exit 99; echo "$(cat "$SYSFS"/devices/system/cpu/cpu[234]/cpuidle/state[1-9]*/disable | tr -d '\n') $2 $(wc -l < "$Q/steps" | tr -d ' ')" >> "$Q/used"
+    [ "$2" != "${BAD_CPU:-}" ] || exit 1; shift 2; exec "$@" ;;
 esac
 S
+printf '#!/bin/bash\necho "$2 $(cat "$1")" >> "$Q/sent"\n' > "$q/put"
 # order_burst: writes down what it got and which idle states of CPUs 2, 3 and 4 are off at that moment. FAIL is a runtime that ends with 1.
 cat > "$q/repo/target/release/order_burst" <<'B'
 #!/bin/bash
@@ -34,20 +40,21 @@ echo "$off $2 $3 $4 $ARL_ORDER_CPUS $1" >> "$Q/steps"
 echo '{"p50":1,"p99":2,"p999":3,"count":4}' > "$5"
 B
 printf 'import os\nopen(os.environ["Q"] + "/steps", "a").write("table\\n")\nprint(os.environ["PLAIN"])\n' > "$q/repo/scripts/order_burst_table.py"
-chmod +x "$q/bin/stub" "$q/repo/target/release/order_burst"; for c in git sha256sum nproc timeout; do ln -s stub "$q/bin/$c"; done
+chmod +x "$q/put" "$q/bin/stub" "$q/repo/target/release/order_burst"; for c in git sha256sum nproc timeout taskset; do ln -s stub "$q/bin/$c"; done
 cp scripts/round2_host_tune.sh "$q/tune.real"
 
 line=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' scripts/round2_user_data.sh)
 pack=$(sed -n 's/^cd \/opt\/b && tar czf \/tmp\/partial.tgz \(\$(ls .*)\) &&.*/tar czf "$Q\/partial.tgz" \1/p' scripts/round2_user_data.sh)
 O=$q/repo/results/order-burst
 host() { # [VAR=value...]
-  rc=0; rm -rf "$q/repo/results"; : > "$q/steps"; mkdir -p "$O"
+  rc=0; rm -rf "$q/repo/results"; : > "$q/steps"; : > "$q/used"; : > "$q/sent"; mkdir -p "$O"
   (cd "$q/repo"; env Q="$q" PATH="$q/bin:$PATH" SYSFS="$q/sys" CPUINFO=/dev/null ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=1 SEED=4 \
-    WORKLOADS="order-calm order-alone-64x10" STATUS_FILE="$O/status.txt" PUT=true PLAIN="stop: NONE: x" "$@" \
+    WORKLOADS="order-calm order-alone-64x10" STATUS_FILE="$O/status.txt" PUT="$q/put" PLAIN="stop: NONE: x" "$@" \
     bash -c "set -eu; $line; exit 97") > "$q/log" 2>&1 < /dev/null || rc=$?; }
 on=000000000 off=111111111
 runs() { grep -c "^$1 " "$q/steps" || true; }                       # with these idle states
 rows() { grep -c "^order-burst,$1," "$O/index.csv" || true; }       # with this label
+sent() { [ "$(cat "$q/sent")" = "STAGE1 stop: NO RESULT: idle states: $1" ]; }   # this answer, and no other
 files() { (cd "$O"; echo order-*.txt); }
 all="order-aws-idle-on-seed4-idle-on.txt order-aws-seed4-first.txt order-aws-seed4-rest.txt order-state-after.txt order-state-before.txt order-state-end.txt order-status-idle-on.txt order-tune.txt"
 
@@ -60,6 +67,7 @@ t "part A: these nine cells, with every idle state on, before all the rest" eval
 t "parts B and C: every run with the states off, and the table between them" eval '[ "$(runs $off)" = 68 ] && [ "$(wc -l < "$q/steps" | tr -d " ")" = 87 ] &&
   [ "$(grep -n ^table "$q/steps")" = 27:table ] && [ "$(sed -n 19,26p "$q/steps" | cut -d" " -f6 | sort -u | tr "\n" " ")" = "plain plain-held " ] &&
   [ "$(tail -60 "$q/steps" | grep -c " plain")" = 0 ]'
+t "each measured CPU is used once with the states off, after part A and before the first run of part B" [ "$(tr '\n' ';' < "$q/used")" = "$off 2 18;$off 3 18;$off 4 18;" ]
 t "part A has a label of its own" eval '[ "$(rows aws-idle-on)" = 18 ] && [ "$(rows aws)" = 68 ]'
 t "all three parts have the same lengths" eval '[ "$(grep -v ^table "$q/steps" | cut -d" " -f2-5 | sort -u | tr "\n" ";")" = "order-alone-10 1 11 2,4;order-alone-64x10 1 11 2,4;order-calm 1 5 2,4;" ]'
 t "the files of the host are there, and no other order-*.txt" [ "$(files)" = "$all" ]
@@ -82,12 +90,20 @@ t "a failed run of part A is in the status file of part A only" eval '[ $rc = 0 
 for c in 2 3 4; do
   sys; rm -rf "$cpu/cpu$c"/cpuidle/state[1-9]; host
   t "CPU $c shows no state but polling: the host ends before it measures" eval '[ $rc = 1 ] && [ ! -s "$q/steps" ] && grep -q "^NO RESULT: idle states: CPU $c " "$O/status.txt" && [ -s "$O/order-state-before.txt" ]'
+  t "CPU $c shows no state but polling: that is sent as the answer, once" sent "CPU $c shows none but polling"
 done
+host PUT=
+t "without a place to send it the host ends the same way" eval '[ $rc = 1 ] && [ ! -s "$q/steps" ] && [ ! -s "$q/sent" ] && grep -q "^NO RESULT: idle states: CPU 4 " "$O/status.txt"'
 ended() { [ "$rc" = 1 ] && [ "$(runs $on)" = 9 ] && [ "$(wc -l < "$q/steps" | tr -d ' ')" = 9 ] && grep -q '^NO RESULT: idle states: ' "$O/status.txt" && [ -s "$O/order-state-after.txt" ]; }
 # a file that takes the 1 and does not keep it
 sys; ln -sf /dev/null "$cpu/cpu3/cpuidle/state2/disable"; on=00000000; host
 t "a state that stays on ends the host after part A" eval 'ended && grep -qx tune_exit=0 "$O/order-tune.txt" && grep -q ": 8 of 9 on the pinned CPUs" "$O/status.txt"'
+t "a state that stays on: that is sent as the answer, once" sent "not all are off after the tuning: 8 of 9 on the pinned CPUs, tune_exit=0"
 on=000000000
+for c in 2 3 4; do
+  sys; host BAD_CPU=$c
+  t "CPU $c cannot be used after the tuning: the host ends after part A and says so" eval 'ended && sent "CPU $c could not be used after the tuning"'
+done
 # what the tuning may leave behind when it goes wrong
 tune() { printf '#!/bin/bash\n%s\n' "$1" > "$q/repo/scripts/round2_host_tune.sh"; sys; host; }
 tune 'printf "tune_exit=1\nidle_states_off=9 of 9 on the pinned CPUs\n" > "$TUNE_FILE"; exit 1'; t "a tuning that failed ends the host after part A" ended

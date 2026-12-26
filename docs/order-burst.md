@@ -288,6 +288,8 @@ The time between bursts, the schedule, the lengths, the 20 runs in shuffled bloc
 
 Part A is there to show the cause and not to suppose it. Its records are kept apart and are in no other table.
 
+Between A and B, once the states are off, a command that does nothing runs once on each of the three CPUs. Linux counts an idle state when the CPU leaves it, and turning the state off does not wake a CPU that is in it. Without this step a sleep from before the switch-off could be counted in the first run of part B, and a good host would be refused. A host on which the command fails is `NO RESULT` and stops.
+
 ### What the records say now
 
 | file or field | meaning |
@@ -304,9 +306,9 @@ For every runtime but glommio the thread marked `runtime` is the main one, and t
 
 ### Rules, written before the run
 
-- **Idle states.** A host counts only if its states were read back as off, and if no record of parts B and C shows a state above polling that was on, or that a measured CPU entered. Otherwise the first line is `NO RESULT` for that host. A host that shows no idle states stops before it measures anything.
+- **Idle states.** A host counts only if its states were read back as off, and if no record of parts B and C shows a state above polling that was on, or that a measured CPU entered. Otherwise the first line is `NO RESULT` for that host. A host that shows no idle states stops before it measures anything. A host that stops because of its idle states sends that as its answer, as it does after part B, so that the other host can be ended: one host alone gives no result.
 - **Order of runs.** The runs of each part must stand in the order that was written before its first run, and the parts in the order A, B, C. A run out of that order, or one that was not planned, is `NO RESULT`. A planned run that is not there is no fault of the order. It counts as a missing run.
-- **A burst is read before the next one comes.** A run in which a feed's largest delay reaches 16 ms less the hold is left out and counted with the late and the missing runs. More than 2 of 20: `BURSTS RAN TOGETHER`, and the row has no figure.
+- **A burst is read before the next one comes.** A run in which a feed's largest delay reaches 16 ms less the hold is left out and counted with the late and the missing runs. More than 2 of 20: `BURSTS RAN TOGETHER`, and the row has no figure. In the trial on shared machines `plain` had 3 such runs of 20 in one cell, one more than the rule allows; on a measured host that would end the run after its first stage.
 - **Two groups.** The runs of a cell are sorted by their p50 from the hand-over. The widest step between two neighbours is looked for only where at least 2 runs lie on each side, so that one far run cannot hide a split of the others. If it is a factor of 2 or more, the row says `TWO GROUPS` and gives the runs and the medians of each group. It has no single median, and no ratio is made with it. One run apart is named and changes nothing.
 - **Control.** `delay`, `none` and `open` are against the control with the feeds of the flood. The ratio against the control with 8 feeds is printed beside it and has no verdict.
 - **smol.** A smol row has a figure only if none of smol's own threads could use the runtime's CPU or a core of the exchange in any run. Every row of every trial says how many other threads could use the runtime's CPU and how much CPU time they had, and how long the runtime's thread was ready without a CPU. Both say `runtime's thread not seen` when a run of the row does not mark exactly one thread as the runtime's, or marks the main one for glommio. That changes no delay and no verdict.
