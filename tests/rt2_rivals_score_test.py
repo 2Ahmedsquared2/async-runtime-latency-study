@@ -255,6 +255,24 @@ def test_the_read_ahead_twin_is_named_where_its_runs_count(tmp_path):
     assert "fewer good runs" not in cells(o, "rt2-base", "wake", "smol")[1] + cells(o, "rt2-park", "echo64", "smol")[1]
 
 
+def test_the_p50_of_every_smol_spin_run_in_spawn_is_listed_by_host_pass_and_round(tmp_path):
+    row = lambda lb, t, w, rep, p50: ["v1", lb, t, "r", w, rep, "", p50, 9, 9, 1, "h", "c", "f"]
+    f = write(str(tmp_path), "index.csv", [row(ORD, "smol-spin", "spawn", 10, 130), row(ORD, "smol-spin", "spawn", 2, 2245), row(QUIET, "smol-spin", "spawn", 1, 2405),
+                                           row(ORD, "smol-spin", "wake", 1, 777), row(ORD, "smol-spin-helper", "spawn", 1, 888)])
+    said = v.a25_spin_p50({f: "host-1"})
+    assert [l for l in said if l.startswith("- ")] == ["- host-1, ordinary pass: 2245 (round 2), 130 (round 10)", "- host-1, quiet pass: 2405 (round 1)"]
+    assert "777" not in "".join(said) and "888" not in "".join(said)
+    assert v.a25_spin_p50({write(str(tmp_path), "none.csv", [row(ORD, "smol-pin", "spawn", 1, 5)]): "host-1"}) == []
+
+
+def test_the_p50_list_of_smol_spin_is_in_the_report_and_changes_no_outcome(tmp_path):
+    o = ok(host_run(tmp_path, ("spawn",), trials=(*SMALL, "smol-spin")))
+    listed = o.split("\n## Both passes")[1].split("\n## host-0")[0].split("### smol-spin in spawn")[1]
+    assert listed.count("- host-") == 6 and "- host-2, quiet pass: 1 (round 0), 1 (round 1)" in listed
+    assert "### smol-spin in spawn" not in ok(host_run(tmp_path, ("wake",), trials=(*SMALL, "smol-spin")))
+    assert len(summary_rows(o)) == 2 * (6 + 1)
+
+
 @pytest.mark.parametrize("says", ["ranked BETTER", "ranked WORSE", "tie", "no rank", None])
 def test_naming_the_runs_that_are_missing_changes_no_outcome(a25, says):
     ext = scored({(ORD, "rt2-base", "tokio-ct", "wake"): says, (QUIET, "rt2-park", "smol-pin", "echo64"): says})

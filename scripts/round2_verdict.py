@@ -225,7 +225,7 @@ def main(a):
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
     ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent, only_in) if {"--a7", "--a22", "--a25"} & set(a) else {}
-    both = a25_summary(ext, lines, wls, n, a25_short(host, by_host)) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
+    both = a25_summary(ext, lines, wls, n, a25_short(host, by_host)) + a25_spin_p50(host) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines)
@@ -386,6 +386,18 @@ def a25_short(files, by_host):
             for (t, w), n in want.items():
                 if (got := len(by_host.get(h, {}).get((lb, t, w), []))) < n: out.setdefault((t, w), []).append(f"{got} of {n} ({h}, {name} pass)")
     return out
+
+def a25_spin_p50(files):
+    """The p50 of every run of smol-spin in spawn, a line for each host and pass, or [] when there is none. It is for the reader and changes no outcome."""
+    seen = {}
+    for f, h in files.items():
+        with open(f, newline="") as fh:
+            for r in csv.DictReader(fh):
+                if (r["trial"], r["workload"]) == ("smol-spin", "spawn"): seen.setdefault((h, r["label"]), []).append((int(r["rep"]), float(r["p50_ns"])))
+    if not seen: return []
+    return ["### smol-spin in spawn: the p50 of every run, in ns", "",
+            "When the measured core stands still for some 10 ms, smol's helper thread can take over the events until the end of the run. The p50 is then far lower than in the other runs. No outcome uses this list.", "",
+            *(f"- {h or 'this host'}, {name} pass: " + ", ".join(f"{p50:g} (round {rep})" for rep, p50 in sorted(seen[h, lb])) for h in host_order({h for h, _ in seen}) for lb, name in PASSES if (h, lb) in seen), ""]
 
 PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
