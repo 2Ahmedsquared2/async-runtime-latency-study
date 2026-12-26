@@ -3,12 +3,20 @@ import json, os, shutil, subprocess, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TRIALS = os.path.join(ROOT, "configs/order-burst/trials")
-FLOODS = ("order-burst-8x10", "order-burst-32x10", "order-burst-64x10", "order-burst-32x200")
-CONTROLS = ("order-alone-10", "order-alone-200")
+FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
+CONTROLS = ("order-alone-10", "order-alone-64x10", "order-alone-32x200")   # each with the feeds and the burst of its flood
+WORKLOADS = ("order-calm", "order-alone-10", "order-alone-200", *CONTROLS[1:], *FLOODS)
+SLEEP = ("tokio-one", "smol-one", "glommio-one", "monoio-one", "compio-one", "rt2-park")
+# Part A, with the idle states on: configs/order-burst/idle-on.trials.
+IDLE_ON = [(t, "order-calm") for t in (*SLEEP, "plain")] + [(t, "order-alone-10") for t in ("tokio-one", "smol-one")]
 HEAD = "version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file,measure_s,bin_sha256,tail_ok,block,seed"
 
 
-FEW = ("compio-one", "rt2-base", "rt2-aa", "rt2-park", "rt2-biased", "plain", "plain-held")
+FEW = ("tokio-one", "compio-one", "rt2-base", "rt2-park", "rt2-biased", "plain", "plain-held")
+
+
+# What scripts/round2_host_tune.sh writes with TUNE_ONLY=idle.
+TUNED = "tune_exit=0\ntune_only=idle\nisolated_cpus=2,3,4\npinned_cpus=2,3,4\nidle_states_off=9 of 9 on the pinned CPUs\n"
 
 
 def trial_lines():
@@ -17,13 +25,33 @@ def trial_lines():
 
 
 def feeds(wl):
-    return int(wl.rsplit("-", 1)[1].split("x")[0]) if wl in FLOODS else 8
+    return int(wl.rsplit("-", 1)[1].split("x")[0]) if "x" in wl else 8
 
 
-def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop=(), only=FEW, cwd=None, failed={}):
+def idle(off=True, **entered):
+    """order_idle of a record: what each measured CPU can sleep in, all of it off or on. entered: {state: times that the runtime's CPU was in it}."""
+    state = lambda cpu, n: {"name": n, "off_start": off, "off_end": off, "entered": entered.get(n, 0) if cpu == "3" else 0, "us": 0}
+    return {cpu: [{"name": "POLL", "off_start": False, "off_end": False, "entered": 9, "us": 40}, *(state(cpu, n) for n in ("C1", "C1E", "C6"))] for cpu in "234"}
+
+
+def threads(trial, *more, wait=20000):
+    """order_threads of a record: the runtime's own thread, smol's helpers where the program puts them, and any others as (name, CPUs, CPU time)."""
+    helpers = [(n, "0-1,5-9,11,13-15", 700000) for n in ("async-io", "smol-1")] if trial.startswith("smol") else []
+    return [{"name": "order_burst", "cpus": "3", "last_cpu": 3, "run_ns": 9000000000, "wait_ns": wait, "main": True}] + [
+        {"name": n, "cpus": c, "last_cpu": 11, "run_ns": ns, "wait_ns": 0, "main": False} for n, c, ns in (*helpers, *more)]
+
+
+def in_two_groups(r):
+    """A sleeping trial in part A: every other run wakes slowly, and in those the runtime's CPU was in a deep state."""
+    return {"order_from_sent_p50_ns": 140000 if r % 2 else 20000, "order_idle": idle(False, C1=900, C6=800 if r % 2 else 4)}
+
+
+def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop=(), only=FEW, cwd=None, failed={}, idle_on=None, files={}, order=lambda h, rows: rows):
     """p99: {(trial, workload): us} over 100 us everywhere. extra: {(trial, workload): fields of the raw record}.
     failed: {(host, trial, workload, run): (what status.txt adds to the line, what the program said)}, in place of the run's record.
     only: the trials, of those in the real file; a few by default, because each one costs a bootstrap per workload and host.
+    idle_on: {(host, trial, workload) or (trial, workload): fields} of part A, or None: planned like the rest, and none of its runs is there.
+    files: {(host, name): text, or None to take it away} beside the index. order: (host, rows) -> the rows as the index has them.
     The files are where a host's archive has them: beside the index, which names them from the folder that the sweep ran in."""
     lines = [l for l in trial_lines() if only is None or l.split("|")[0] in only]
     names = [l.split("|")[0] for l in lines]
@@ -34,29 +62,40 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
     for seed, h in enumerate(hosts, 1):   # as the launcher gives them
         d = tmp_path / h / "results/order-burst"
         d.mkdir(parents=True)
-        rows, status = [HEAD], []
-        for t in names:
-            for wl in ("order-calm", *CONTROLS, *FLOODS):
-                (d / "aws" / t / wl).mkdir(parents=True)
-                for r in range(1, reps + 1):
-                    if (h, t, wl, r) in failed:
-                        why, said = failed[h, t, wl, r]
-                        status.append(f"FAILED {t}/{wl}/rep{r}{why}\n")
-                        (d / "aws" / t / wl / f"rep{r}.err").write_text(said)
-                        continue
-                    if (h, t) in drop or (h, t, wl) in drop or (h, t, wl, r) in drop:
-                        continue
-                    us = p99.get((h, t, wl), p99.get((t, wl), 900 if t == "plain-held" and wl in FLOODS else 100)) * (1 + r / 1000)
-                    more = extra.get((h, t, wl), extra.get((t, wl), {}))
-                    raw = {"runtime": "x", "workload": wl, "p99": int(us * 1000), "cpu_ms": 5000, "order_from_sent_p99_ns": int(us * 990),
-                           "order_from_sent_p50_ns": int(us * 495), "order_send_lag_p99_ns": 2000, "order_feed_kept_up_pct": 100.0,
-                           "order_feed_read_per_s": 400000, "order_feed_delay_p99_ns": 500000, "order_feeds": feeds(wl),
-                           "order_waiting_feeds_p50": feeds(wl) // 2 if wl in FLOODS else 0, **(more(r) if callable(more) else more)}
-                    f = f"aws/{t}/{wl}/rep{r}.json"
-                    (d / f).write_text(json.dumps(raw))
-                    rows.append(f'v,aws,{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},{seed}')
-        (d / "index.csv").write_text("\n".join(rows) + "\n")
-        (d / "status.txt").write_text("".join(status))
+        rows, status = [], {"aws": [], "aws-idle-on": []}
+        first = [(t, wl) for t in names if t in ("plain", "plain-held") for wl in WORKLOADS]
+        rest = [(t, wl) for t in names if t not in ("plain", "plain-held") for wl in WORKLOADS]
+        for label, part, runs in (("aws-idle-on", "idle-on", IDLE_ON), ("aws", "first", first), ("aws", "rest", rest)):
+            planned = [(t, wl, r) for r in range(1, reps + 1) for t, wl in runs]   # in blocks, as the sweep has them
+            (d / f"order-{label}-seed{seed}-{part}.txt").write_text("".join(f"{t}|bin|x|A=1;B=2|{wl}|{r}\n" for t, wl, r in planned))
+            for t, wl, r in planned:
+                k, a = (h, t, wl, r), label == "aws"
+                to = d / label / t / wl
+                to.mkdir(parents=True, exist_ok=True)
+                if a and k in failed or (label, *k) in failed:
+                    why, said = failed[k if a else (label, *k)]
+                    status[label].append(f"FAILED {t}/{wl}/rep{r}{why}\n")
+                    (to / f"rep{r}.err").write_text(said)
+                    continue
+                if any(x in drop for x in ((h, t), (h, t, wl), k)) if a else idle_on is None or (label, *k) in drop:
+                    continue
+                us = (p99.get((h, t, wl), p99.get((t, wl), 900 if t == "plain-held" and wl in FLOODS else 100)) if a else 100) * (1 + r / 1000)
+                by = extra if a else idle_on
+                more = by.get((h, t, wl), by.get((t, wl), in_two_groups if not a and wl == "order-calm" and t in SLEEP else {}))
+                raw = {"runtime": "x", "workload": wl, "p99": int(us * 1000), "cpu_ms": 5000, "order_from_sent_p99_ns": int(us * 990),
+                       "order_from_sent_p50_ns": int(us * 495), "order_send_lag_p99_ns": 2000, "order_feed_kept_up_pct": 100.0,
+                       "order_feed_read_per_s": 400000, "order_feed_delay_p99_ns": 500000, "order_feed_delay_max_ns": 3000000, "order_feeds": feeds(wl),
+                       "order_waiting_feeds_p50": feeds(wl) // 2 if wl in FLOODS else 0, "order_idle": idle(a), "order_threads": threads(t),
+                       **(more(r) if callable(more) else more)}
+                f = f"{label}/{t}/{wl}/rep{r}.json"
+                (d / f).write_text(json.dumps({n: v for n, v in raw.items() if v is not None}))
+                rows.append(f'v,{label},{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},{seed}')
+        (d / "index.csv").write_text("\n".join([HEAD, *order(h, rows)]) + "\n")
+        (d / "status.txt").write_text("".join(status["aws"]))
+        (d / "order-status-idle-on.txt").write_text("".join(status["aws-idle-on"]))
+        (d / "order-tune.txt").write_text(TUNED)
+        for (_, name), text in ((k, v) for k, v in files.items() if k[0] == h):
+            (d / name).unlink() if text is None else (d / name).write_text(text)
         indexes.append(str(d / "index.csv"))
     return table(indexes, trials, cwd)
 
@@ -73,26 +112,30 @@ def result(r):
     return got
 
 
+def valid(r):
+    return result(r).startswith("RESULT: valid")
+
+
 def ratio(r, trial, wl, host="host-0"):
     return next(l for l in r.stdout.split(f"## {host}: each flood")[1].splitlines() if l.startswith(f"| {trial} | {wl} |"))
 
 
 def test_a_run_with_all_its_parts_is_valid_whatever_it_shows(tmp_path):
     r = report(tmp_path, only=None)
-    assert result(r) == "RESULT: valid"
+    assert valid(r)
     assert "EXPLORATORY" in r.stdout and "NOT RUN" not in r.stdout and "no result" not in r.stdout
-    assert all(r.stdout.count(f"\n| {l.split('|')[0]} | order-burst-") == 8 for l in trial_lines())
+    assert all(r.stdout.count(f"\n| {l.split('|')[0]} | order-burst-") >= 6 for l in trial_lines())
 
 
 def test_a_slow_rt2_is_a_valid_result_and_the_table_decides_nothing_about_building(tmp_path):
     r = report(tmp_path, {("rt2-base", "order-burst-64x10"): 300, ("host-0", "rt2-base", "order-burst-8x10"): 300})
-    assert result(r) == "RESULT: valid" and "| rt2-base | order-burst-64x10 | 3.00 |" in r.stdout
+    assert valid(r) and "| rt2-base | order-burst-64x10 | 3.00 |" in r.stdout
     assert not any(w in r.stdout for w in ("GO ON", "STOP", "DECISION", "OPEN"))
 
 
-def test_each_flood_is_against_the_control_with_its_own_burst_size(tmp_path):
-    r = report(tmp_path, {("rt2-base", "order-alone-200"): 50, ("rt2-base", "order-alone-10"): 25})
-    assert [ratio(r, "rt2-base", wl).split(" | ")[2] for wl in FLOODS] == ["4.00", "4.00", "4.00", "2.00"]
+def test_each_flood_is_against_the_control_with_its_own_feeds_and_burst(tmp_path):
+    r = report(tmp_path, {("rt2-base", "order-alone-10"): 25, ("rt2-base", "order-alone-64x10"): 50, ("rt2-base", "order-alone-32x200"): 20, ("rt2-base", "order-alone-200"): 10})
+    assert [ratio(r, "rt2-base", wl).split(" | ")[2] for wl in FLOODS] == ["4.00", "2.00", "5.00"]
 
 
 def test_a_run_in_which_the_planted_fault_does_not_show_says_nothing(tmp_path):
@@ -109,17 +152,17 @@ def test_a_run_in_which_plain_is_slow_says_nothing(tmp_path):
 
 def test_the_page_says_how_much_later_rt2_base_is_than_rt2_biased_for_each_workload_and_host(tmp_path):
     # From the hand-over: 0.99 of 300 and of 100 us, times 1.0105 for the median of 20 runs. 300.1 - 100.0 = 200.1.
-    r = report(tmp_path, {("rt2-base", "order-burst-32x10"): 300, ("host-1", "rt2-base", "order-burst-32x10"): 100, ("rt2-base", "order-calm"): 80})
-    assert result(r) == "RESULT: valid"
-    assert row(r, "rt2-base", "order-burst-32x10")[-2] == "200.1" and row(r, "rt2-base", "order-burst-32x10", "host-1")[-2] == "0.0"
+    r = report(tmp_path, {("rt2-base", "order-burst-64x10"): 300, ("host-1", "rt2-base", "order-burst-64x10"): 100, ("rt2-base", "order-calm"): 80})
+    assert valid(r)
+    assert row(r, "rt2-base", "order-burst-64x10")[-2] == "200.1" and row(r, "rt2-base", "order-burst-64x10", "host-1")[-2] == "0.0"
     assert row(r, "rt2-base", "order-calm")[-2] == "-20.0", "every workload has one, and it can be below 0"
-    assert row(r, "rt2-biased", "order-burst-32x10")[-2] == row(r, "plain", "order-burst-32x10")[-2] == "-"
+    assert row(r, "rt2-biased", "order-burst-64x10")[-2] == row(r, "plain", "order-burst-64x10")[-2] == "-"
 
 
 def test_the_saving_comes_from_the_valid_runs_and_needs_both_trials(tmp_path):
     late = lambda r: {"order_send_lag_p99_ns": 60000, "order_from_sent_p99_ns": 9000000} if r <= 2 else {}
     r = report(tmp_path, {("rt2-base", "order-burst-8x10"): 300}, {("rt2-base", "order-burst-8x10"): late, ("rt2-biased", "order-calm"): {"order_send_lag_p99_ns": 60000}})
-    assert result(r) == "RESULT: valid"
+    assert valid(r)
     assert 199 < float(row(r, "rt2-base", "order-burst-8x10")[-2]) < 202
     assert row(r, "rt2-base", "order-calm")[-2] == "no result"
 
@@ -127,9 +170,9 @@ def test_the_saving_comes_from_the_valid_runs_and_needs_both_trials(tmp_path):
 # ---- a queue: without other feeds that wait, nothing can hold an order back ----
 
 def test_no_result_counts_without_other_feeds_waiting_when_the_marked_message_came(tmp_path):
-    r = report(tmp_path, extra={("host-1", "rt2-base", "order-burst-32x10"): {"order_waiting_feeds_p50": 0}})
-    assert result(r).startswith("NONE: rt2-base had no queue on host-1, order-burst-32x10")
-    assert "NO QUEUE" in ratio(r, "rt2-base", "order-burst-32x10", "host-1") and "NO QUEUE" not in ratio(r, "rt2-base", "order-burst-32x10")
+    r = report(tmp_path, extra={("host-1", "rt2-base", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}})
+    assert result(r).startswith("NONE: rt2-base had no queue on host-1, order-burst-64x10")
+    assert "NO QUEUE" in ratio(r, "rt2-base", "order-burst-64x10", "host-1") and "NO QUEUE" not in ratio(r, "rt2-base", "order-burst-64x10")
 
 
 def test_a_control_without_a_queue_says_nothing(tmp_path):
@@ -148,23 +191,23 @@ def test_a_queue_is_a_quarter_of_the_other_feeds_in_half_of_the_orders_of_every_
 
 def test_a_trial_that_does_not_decide_is_marked_too_and_the_result_stays_valid(tmp_path):
     r = report(tmp_path, extra={("compio-one", "order-burst-8x10"): {"order_waiting_feeds_p50": 1}})
-    assert result(r) == "RESULT: valid" and "NO QUEUE" in ratio(r, "compio-one", "order-burst-8x10")
+    assert valid(r) and "NO QUEUE" in ratio(r, "compio-one", "order-burst-8x10")
 
 
 def test_two_named_trials_read_the_queue_first_and_have_a_note_of_their_own(tmp_path):
     # They find few feeds waiting because they have read them, and the order paid for it: over twice the p50 with one feed.
     few, two = {"order_waiting_feeds_p50": 1}, ("smol-biased", "glommio-latency")
-    r = report(tmp_path, {(t, "order-burst-32x10"): 210 for t in (*two, "compio-one")} | {(t, "order-burst-32x200"): 199 for t in two},
-               {(t, w): few for w in FLOODS for t in two} | {("compio-one", "order-burst-32x10"): few}, only=(*FEW, *two))
-    assert result(r) == "RESULT: valid"
+    r = report(tmp_path, {(t, "order-burst-8x10"): 210 for t in (*two, "compio-one")} | {(t, "order-burst-32x200"): 199 for t in two},
+               {(t, w): few for w in FLOODS for t in two} | {("compio-one", "order-burst-8x10"): few}, only=(*FEW, *two))
+    assert valid(r)
     for t in two:
-        line = ratio(r, t, "order-burst-32x10")
+        line = ratio(r, t, "order-burst-8x10")
         assert "FEEDS READ FIRST" in line and "NO QUEUE" not in line
         # just under twice is not enough, and an order that did not wait had no queue
         for wl in ("order-burst-32x200", "order-burst-64x10"):
             assert "NO QUEUE" in ratio(r, t, wl) and "FEEDS READ FIRST" not in ratio(r, t, wl)
     # no other trial gets the note, however long its order waited
-    line = ratio(r, "compio-one", "order-burst-32x10")
+    line = ratio(r, "compio-one", "order-burst-8x10")
     assert "NO QUEUE" in line and "FEEDS READ FIRST" not in line
 
 
@@ -214,7 +257,7 @@ def test_a_run_above_the_twentieth_is_an_error(tmp_path):
 
 def test_a_runtime_that_did_not_keep_up_with_the_feeds_has_no_result(tmp_path):
     r = report(tmp_path, {("compio-one", "order-burst-64x10"): 10}, {("compio-one", "order-burst-64x10"): {"order_feed_kept_up_pct": 90.0}})
-    assert result(r) == "RESULT: valid"
+    assert valid(r)
     line = next(l for l in r.stdout.split("## host-0, order-burst-64x10")[1].splitlines() if l.startswith("| compio-one"))
     assert "FEEDS BEHIND" in line and "90.0" in line
     assert "| compio-one | order-burst-64x10 | no result: FEEDS BEHIND |" in r.stdout
@@ -234,7 +277,8 @@ def test_both_reasons_are_given(tmp_path):
 def test_a_control_without_a_result_leaves_no_ratio(tmp_path):
     r = report(tmp_path, extra={("rt2-base", "order-alone-10"): {"order_send_lag_p99_ns": 60000}})
     assert result(r) == "NO RESULT: rt2-base on host-0, order-alone-10: SENT LATE"
-    assert "| rt2-base | order-burst-64x10 | no result: SENT LATE |" in r.stdout and "no result" not in ratio(r, "rt2-base", "order-burst-32x200")
+    assert "| rt2-base | order-burst-8x10 | no result: SENT LATE |" in r.stdout
+    assert all("no result" not in ratio(r, "rt2-base", wl) for wl in FLOODS[1:]), "each has a control of its own"
 
 
 def row(r, trial, wl, host="host-0"):
@@ -243,10 +287,10 @@ def row(r, trial, wl, host="host-0"):
 
 def test_the_headline_counts_from_the_due_time_and_the_ratio_from_the_hand_over(tmp_path):
     # Due time: 400 us over 100 us. From the hand-over: 110 over 99 us, which is no delay of the runtime.
-    r = report(tmp_path, {("rt2-base", "order-burst-32x10"): 400}, {("rt2-base", "order-burst-32x10"): {"order_from_sent_p99_ns": 110000}})
-    assert result(r) == "RESULT: valid"
-    assert row(r, "rt2-base", "order-burst-32x10")[6:8] == ["404.2", "110.0"]
-    assert "| rt2-base | order-burst-32x10 | 1.10 |" in r.stdout
+    r = report(tmp_path, {("rt2-base", "order-burst-64x10"): 400}, {("rt2-base", "order-burst-64x10"): {"order_from_sent_p99_ns": 110000}})
+    assert valid(r)
+    assert row(r, "rt2-base", "order-burst-64x10")[6:8] == ["404.2", "110.0"]
+    assert "| rt2-base | order-burst-64x10 | 1.10 |" in r.stdout
 
 
 def test_a_late_run_is_left_out_and_counted_and_more_than_a_tenth_leave_no_result(tmp_path):
@@ -254,7 +298,7 @@ def test_a_late_run_is_left_out_and_counted_and_more_than_a_tenth_leave_no_resul
         return lambda r: {"order_send_lag_p99_ns": 60000, "order_from_sent_p99_ns": 590000} if r <= n else {}
     (tmp_path / "two").mkdir()
     r = report(tmp_path, extra={("rt2-base", "order-burst-8x10"): late_until(2)}, reps=20)
-    assert result(r) == "RESULT: valid" and row(r, "rt2-base", "order-burst-8x10")[1:5] == ["20", "0", "0", "2"]
+    assert valid(r) and row(r, "rt2-base", "order-burst-8x10")[1:5] == ["20", "0", "0", "2"]
     assert row(r, "rt2-base", "order-burst-8x10")[7] == "100.1"
     r = report(tmp_path / "two", extra={("rt2-base", "order-burst-8x10"): late_until(3)}, reps=20)
     assert result(r).startswith("NO RESULT") and "| rt2-base | order-burst-8x10 | no result: SENT LATE |" in r.stdout
@@ -264,7 +308,7 @@ def test_late_and_missing_runs_count_together(tmp_path):
     late = {("rt2-base", "order-burst-8x10"): lambda r: {"order_send_lag_p99_ns": 60000} if r == 20 else {}}
     for n, want in ((1, "RESULT: valid"), (2, "NO RESULT: rt2-base on host-0, order-burst-8x10: SENT LATE, 18 of 20 RUNS")):
         (tmp_path / str(n)).mkdir()
-        assert result(report(tmp_path / str(n), extra=late, drop={("host-0", "rt2-base", "order-burst-8x10", r) for r in range(1, n + 1)})) == want
+        assert result(report(tmp_path / str(n), extra=late, drop={("host-0", "rt2-base", "order-burst-8x10", r) for r in range(1, n + 1)})).startswith(want)
 
 
 def test_the_limit_for_late_sending_is_one_number_whatever_the_delay_was(tmp_path):
@@ -278,7 +322,7 @@ def test_the_limit_for_late_sending_is_one_number_whatever_the_delay_was(tmp_pat
 
 def test_an_interval_across_the_limit_is_open(tmp_path):
     r = report(tmp_path, extra={("rt2-base", "order-burst-8x10"): lambda r: {"order_from_sent_p99_ns": 100000 if r % 2 else 200000}})
-    assert result(r) == "RESULT: valid" and ratio(r, "rt2-base", "order-burst-8x10").endswith("| open |")
+    assert valid(r) and ratio(r, "rt2-base", "order-burst-8x10").endswith("| open |")
 
 
 def test_a_run_that_is_there_twice_is_an_error(tmp_path):
@@ -294,7 +338,7 @@ def test_started_inside_one_hosts_folder_every_host_still_reads_its_own_files(tm
     slow = {("host-1", "rt2-base", "order-burst-64x10"): 300}
     want = report(tmp_path, slow).stdout
     r = table([str(tmp_path / h / "results/order-burst/index.csv") for h in ("host-0", "host-1")], tmp_path / "trials", tmp_path / "host-0")
-    assert r.stdout == want and result(r) == "RESULT: valid"
+    assert r.stdout == want and valid(r)
     assert [ratio(r, "rt2-base", "order-burst-64x10", h).split(" | ")[2] for h in ("host-0", "host-1")] == ["1.00", "3.00"]
 
 
@@ -352,7 +396,112 @@ def test_more_than_one_binary_within_a_host_is_refused_and_another_one_on_the_ot
         (tmp_path / name).mkdir()
     refused(after(tmp_path / "run", lambda s: s.replace(",10,b,0,", ",10,x,0,", 1)), "host-1", "more than one binary")
     # Nobody has shown that two hosts build the same bytes from one commit.
-    assert result(after(tmp_path / "host", lambda s: s.replace(",10,b,0,", ",10,x,0,"))) == "RESULT: valid"
+    assert valid(after(tmp_path / "host", lambda s: s.replace(",10,b,0,", ",10,x,0,")))
+
+
+# ---- the repeat: labels, and what refuses a host ----
+
+def test_the_runs_with_the_idle_states_on_are_in_no_other_figure_and_another_label_is_an_error(tmp_path):
+    slow = lambda r: {"order_from_sent_p99_ns": 9000000, "order_idle": idle(False)}
+    (tmp_path / "with").mkdir(), (tmp_path / "without").mkdir()
+    r = report(tmp_path / "with", idle_on={k: slow for k in IDLE_ON})
+    without = report(tmp_path / "without")
+    assert valid(r) and row(r, "tokio-one", "order-calm") == row(without, "tokio-one", "order-calm")
+    assert ratio(r, "tokio-one", "order-burst-8x10") == ratio(without, "tokio-one", "order-burst-8x10")
+    (tmp_path / "other").mkdir()
+    refused(after(tmp_path / "other", lambda s: s.replace("v,aws,", "v,gha,", 1)), "host-1", "the label gha")
+
+
+def test_a_failed_run_of_part_a_is_not_one_of_the_same_trial_with_the_idle_states_off(tmp_path):
+    r = report(tmp_path, idle_on={}, failed={("aws-idle-on", "host-0", "tokio-one", "order-calm", 3): HUNG})
+    assert valid(r) and row(r, "tokio-one", "order-calm")[1:4] == ["20", "0", "0"]
+
+
+def test_a_record_of_the_first_run_is_an_error(tmp_path):
+    for field in ("order_idle", "order_threads", "order_feed_delay_max_ns"):
+        (tmp_path / field).mkdir()
+        refused(report(tmp_path / field, extra={("rt2-base", "order-calm"): lambda r: {field: None} if r == 4 else {}}), "rep4.json", field)
+
+
+def test_a_host_counts_only_if_its_idle_states_were_read_back_as_off(tmp_path):
+    for name, text in (("part", TUNED.replace("9 of 9", "6 of 9")), ("none", TUNED.replace("9 of 9", "0 of 0")), ("exit", TUNED.replace("exit=0", "exit=1")), ("empty", ""), ("gone", None)):
+        (tmp_path / name).mkdir()
+        got = result(report(tmp_path / name, files={("host-1", "order-tune.txt"): text}))
+        assert got.startswith("NO RESULT: host-1: idle states: order-tune.txt "), got
+
+
+def test_a_host_counts_only_if_no_run_with_the_idle_states_off_shows_one_on_or_entered(tmp_path):
+    def with_state(cpu, at, **new):
+        states = idle()
+        states[cpu][at] |= new
+        return states
+    faults = {"entered": idle(C6=3), "on at the end": with_state("2", 1, off_end=False), "on at the start": with_state("4", 3, off_start=False), "not read": with_state("4", 2, entered=None),
+              "no list": idle() | {"3": []}, "only polling": idle() | {"3": idle()["3"][:1]}, "no CPU": {c: s for c, s in idle().items() if c != "3"}}
+    for name, states in faults.items():
+        (tmp_path / name).mkdir()
+        # in one run of a trial that decides nothing
+        got = result(report(tmp_path / name, extra={("host-1", "compio-one", "order-alone-200"): lambda r: {"order_idle": states} if r == 11 else {}}))
+        assert got.startswith("NO RESULT: host-1: idle states: compio-one, order-alone-200, run 11: "), got
+
+
+def test_polling_may_be_on_and_entered(tmp_path):
+    states = idle()
+    states["3"][0]["entered"] = 5000
+    assert valid(report(tmp_path, extra={("rt2-base", "order-calm"): {"order_idle": states}}))
+
+
+def swapped(at, by):
+    def order(host, rows):
+        rows = list(rows)
+        rows[at], rows[at + by] = rows[at + by], rows[at]
+        return rows
+    return order
+
+
+def test_a_run_out_of_its_planned_order_is_no_result(tmp_path):
+    assert result(report(tmp_path, order=swapped(400, 1))).startswith("NO RESULT: host-0: order of runs: ")
+
+
+def test_a_run_of_part_c_before_one_of_part_b_is_no_result(tmp_path):
+    first = 20 * 2 * len(WORKLOADS)
+    r = report(tmp_path, order=lambda h, rows: rows if h == "host-0" else rows[:first - 1] + [rows[first], rows[first - 1]] + rows[first + 1:])
+    assert result(r).startswith("NO RESULT: host-1: order of runs: ")
+    # and a part A that ran last
+    (tmp_path / "a").mkdir()
+    r = report(tmp_path / "a", idle_on={}, order=lambda h, rows: rows[180:] + rows[:180])
+    assert result(r).startswith("NO RESULT: host-0: order of runs: ")
+
+
+def test_every_part_needs_the_order_that_was_written_before_it(tmp_path):
+    for name in ("aws-idle-on-seed2-idle-on", "aws-seed2-first", "aws-seed2-rest"):
+        (tmp_path / name).mkdir()
+        assert result(report(tmp_path / name, files={("host-1", f"order-{name}.txt"): None})).startswith("NO RESULT: host-1: order of runs: ")
+
+
+def test_a_run_that_nobody_planned_is_no_result(tmp_path):
+    r = report(tmp_path, files={("host-0", "order-aws-seed1-rest.txt"): "rt2-base|bin|x||order-calm|1\n"})
+    assert result(r).startswith("NO RESULT: host-0: order of runs: ") and "is in no order file" in result(r)
+
+
+def test_a_planned_run_that_is_not_there_is_a_missing_run_and_no_fault_of_the_order(tmp_path):
+    k = ("host-0", "rt2-base", "order-burst-8x10")
+    assert valid(report(tmp_path, drop={(*k, 7)}, failed={(*k, 9): HUNG}))
+    (tmp_path / "three").mkdir()
+    assert result(report(tmp_path / "three", drop={(*k, 7), (*k, 8)}, failed={(*k, 9): HUNG})) == "NO RESULT: rt2-base on host-0, order-burst-8x10: 17 of 20 RUNS"
+
+
+def test_a_host_that_stopped_after_its_first_stage_has_no_order_of_the_last_part(tmp_path):
+    r = report(tmp_path, {("plain", "order-burst-8x10"): 400}, only=FIRST, files={(h, f"order-aws-seed{n}-rest.txt"): None for n, h in enumerate(("host-0", "host-1"), 1)})
+    assert result(r).startswith("NONE: plain")
+
+
+def test_a_refused_host_is_named_before_a_slow_plain_and_stops_at_the_first_stage(tmp_path):
+    slow, on = {("plain", "order-burst-8x10"): 400}, {("plain", "order-calm"): {"order_idle": idle(False)}}
+    assert result(report(tmp_path, slow, on)).startswith("NO RESULT: host-0: idle states: plain, order-calm, run 1: ")
+    (tmp_path / "s").mkdir()
+    assert stage(tmp_path / "s", extra=on).startswith("stop: NO RESULT: one host: idle states: ")
+    (tmp_path / "o").mkdir()
+    assert stage(tmp_path / "o", order=swapped(3, 5)).startswith("stop: NO RESULT: one host: order of runs: ")
 
 
 def test_p999_is_said_to_be_undecided(tmp_path):
@@ -371,7 +520,7 @@ def test_a_run_that_hangs_is_counted_in_the_table_and_named_with_its_reason(tmp_
         ("host-1", "glommio-latency", wl, 9): (" (stopped after 66s)", ""),
         ("host-0", "glommio-latency", "order-alone-10", 4): ("", "order-burst: glommio order-alone-10: the program did not read its feeds to the end\n"),
         ("host-0", "compio-one", "order-calm", 5): ("", "order-burst: feed 3: message 7 is not the one that was sent\n")})
-    assert result(r) == "RESULT: valid"
+    assert valid(r)
     assert r.stdout.splitlines()[2] == "Failed runs: 4, of these hung: 3. Each one is named at the end of this page."
     assert row(r, "glommio-latency", wl, "host-1")[1:4] == ["18", "2", "2"] and row(r, "glommio-latency", wl)[1:4] == ["20", "0", "0"]
     assert row(r, "compio-one", "order-calm")[1:4] == ["19", "1", "0"], "a failed run that did not hang"
@@ -395,7 +544,7 @@ def test_without_a_failed_run_the_page_says_that_too(tmp_path):
 
 def test_more_than_two_hung_runs_leave_the_trial_without_a_figure_and_say_so(tmp_path):
     r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={("host-0", "glommio-latency", "order-burst-64x10", n): HUNG for n in (1, 2, 3)})
-    assert result(r) == "RESULT: valid"
+    assert valid(r)
     assert "| glommio-latency | order-burst-64x10 | no result: 17 of 20 RUNS |" in r.stdout
 
 
@@ -405,17 +554,17 @@ def test_a_trial_of_which_every_run_hung_still_has_its_count(tmp_path):
 
 
 def test_the_ratio_says_which_runs_it_does_not_have(tmp_path):
-    wl, wrong = "order-burst-32x10", ("", "order-burst: feed 3: message 7 is not the one that was sent\n")
+    wl, wrong = "order-burst-8x10", ("", "order-burst: feed 3: message 7 is not the one that was sent\n")
     r = report(tmp_path, only=(*FEW, "glommio-latency"), failed={
-        **{("host-0", "glommio-latency", wl, n): HUNG for n in (1, 2)}, ("host-0", "glommio-latency", "order-alone-200", 3): wrong,
+        **{("host-0", "glommio-latency", wl, n): HUNG for n in (1, 2)}, ("host-0", "glommio-latency", "order-alone-32x200", 3): wrong,
         ("host-0", "compio-one", wl, 4): wrong, ("host-0", "compio-one", "order-alone-10", 5): HUNG,
-        **{("host-0", "rt2-park", wl, n): HUNG for n in (6, 7, 8)}}, drop={("host-0", "compio-one", wl, 9), ("host-0", "rt2-aa", "order-alone-10", 1)})
-    assert result(r) == "RESULT: valid"
+        **{("host-0", "rt2-park", wl, n): HUNG for n in (6, 7, 8)}}, drop={("host-0", "compio-one", wl, 9), ("host-0", "tokio-one", "order-alone-10", 1)})
+    assert valid(r)
     last = lambda t, w, h="host-0": ratio(r, t, w, h).split(" | ")[-1]
     assert last("glommio-latency", wl) == "none, 2 hung |"
     assert last("glommio-latency", "order-burst-32x200") == "none, 1 failed in the control |"
     assert last("compio-one", wl) == "none, 1 failed, 1 missing, 1 hung in the control |"
-    assert last("rt2-aa", "order-burst-8x10") == "none, 1 missing in the control |"
+    assert last("tokio-one", wl) == "none, 1 missing in the control |"
     assert last("rt2-park", wl) == "3 hung |", "a trial without a figure too"
     # nothing lost there: another workload, and the other host
     assert last("glommio-latency", "order-burst-64x10") == last("glommio-latency", wl, "host-1") == "none |"
@@ -466,7 +615,7 @@ def test_just_under_the_limit_goes_on(tmp_path):
 
 def test_a_plain_without_a_figure_has_not_kept_its_limit(tmp_path):
     for name, k, why in (("late", {"extra": {("plain", "order-burst-64x10"): {"order_send_lag_p99_ns": 60000}}}, "order-burst-64x10: SENT LATE"),
-                         ("few", {"drop": {("b", "plain", "order-alone-200", r) for r in (1, 2, 3)}}, "order-alone-200: 17 of 20 RUNS"),
+                         ("few", {"drop": {("b", "plain", "order-alone-64x10", r) for r in (1, 2, 3)}}, "order-alone-64x10: 17 of 20 RUNS"),
                          ("none", {"drop": {("b", "plain")}}, "order-alone-10: 0 of 20 RUNS")):
         (tmp_path / name).mkdir()
         got = stage(tmp_path / name, **k)

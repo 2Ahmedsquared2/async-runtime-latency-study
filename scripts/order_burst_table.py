@@ -26,30 +26,37 @@ import csv, functools, glob, json, os, random, re, statistics, sys
 from round2_verdict import SEED, _eff, boot_ci
 
 HOSTS, RUNS, MAX_LOST, LATE_NS, LIMIT = 2, 20, 2, 50_000, 1.5
-CONTROLS = ("order-alone-10", "order-alone-200")
-FLOODS = ("order-burst-8x10", "order-burst-32x10", "order-burst-64x10", "order-burst-32x200")
+CONTROLS = ("order-alone-10", "order-alone-64x10", "order-alone-32x200")
+FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
+# The runs with the idle states off (parts B and C) and those with them on (part A), and where the sweep of each names its failed runs.
+OFF, ON = "aws", "aws-idle-on"
+STATUS = {OFF: "status*.txt", ON: "order-status-idle-on.txt"}
+# Each part's label and the name of its order file, as they run on a host.
+PARTS = ((ON, "idle-on"), (OFF, "first"), (OFF, "rest"))
+MEASURED = ("2", "3", "4")   # the exchange's two CPUs, and between them the runtime's
 NEEDED = ("plain", "plain-held", "rt2-base", "rt2-biased")
 FIELDS = {"sent99": "order_from_sent_p99_ns", "sent50": "order_from_sent_p50_ns", "late": "order_send_lag_p99_ns", "kept": "order_feed_kept_up_pct",
           "rate": "order_feed_read_per_s", "feed99": "order_feed_delay_p99_ns", "cpu": "cpu_ms", "feeds": "order_feeds", "waiting": "order_waiting_feeds_p50"}
-READ_THE_OTHERS_FIRST = ("smol-biased", "glommio-latency")   # the same two as in tests/order_burst.rs
+NEW_FIELDS = ("order_idle", "order_threads", "order_feed_delay_max_ns")   # a record without them is of the first run, which had other rules
+READ_THE_OTHERS_FIRST =("smol-biased", "glommio-latency")   # the same two as in tests/order_burst.rs
 HUNG = re.compile(r"orders did not arrive|did not read its feeds to the end|^stopped after |^killed: over ")
 COLUMNS = ("trial", "runs", "failed", "of these hung", "sent late", "p50, us", "p99, us", "p99 from the hand-over, us", "sent late p99, us", "feed messages/s", "read in time, lowest %",
            "feed delay p99, us", "cores", "other feeds waiting, p50", "rt2-base minus rt2-biased, p99 from the hand-over, us", "")
 
 
 def control(flood):
-    """The control with the same number of messages per burst."""
-    return "order-alone-" + flood.rsplit("x", 1)[1]
+    """The control with the feeds and the burst of the flood. The one of 8x10 has the name that it had in the first run."""
+    return "order-alone-10" if flood == "order-burst-8x10" else flood.replace("burst", "alone")
 
 
-def failures(folder):
+def failures(folder, label):
     """{(trial, workload, run): (whether it hung, why it failed)}, from the FAILED lines of knob_sweep.sh and what the program itself said."""
     lost = {}
-    for path in glob.glob(os.path.join(glob.escape(folder), "status*.txt")):
+    for path in glob.glob(os.path.join(glob.escape(folder), STATUS[label])):
         with open(path) as f:
             for m in filter(None, (re.fullmatch(r"FAILED ([^/\s]+)/([^/\s]+)/rep(\d+)(?: \((.*)\))?", l.rstrip("\n")) for l in f)):
                 said = []
-                for err in glob.glob(os.path.join(glob.escape(folder), "*", m[1], m[2], f"rep{m[3]}.err")):
+                for err in glob.glob(os.path.join(glob.escape(folder), label, m[1], m[2], f"rep{m[3]}.err")):
                     with open(err, errors="replace") as g:
                         said += [re.sub(r"^order-burst: (\S+ order-\S+: )?", "", l.strip()) for l in g if l.strip()]
                 why = m[4] or (said[-1] if said else "no reason given")
@@ -58,10 +65,11 @@ def failures(folder):
 
 
 def read(paths):
-    """{(host, workload): {trial: [run]}}, {(host, workload, trial, run): (hung, why)} of the failed runs, and the runs that are there.
+    """({label: ({(host, workload): {trial: [run]}}, {(host, workload, trial, run): (hung, why)} of the failed runs, and the runs that are there)},
+    {host: its folder, its seeds, and its runs in the order of the index}). Runs of two labels never meet in one figure.
     A run's file is the one beside its own index, never one found from the current folder: every host has the same names.
     All runs are of one commit. Two hosts have two seeds, as the launcher gives them; the same seed twice is one host under two names."""
-    cells, seen, lost, commits, seeds, binaries = {}, set(), {}, set(), {}, {}
+    parts, hosts, commits, seeds, binaries = {label: ({}, {}, set()) for label in STATUS}, {}, set(), {}, {}
     for path in paths:
         path = os.path.abspath(path)
         host = re.search(r"/(host-\d+)/", path)
@@ -71,6 +79,9 @@ def read(paths):
         with open(path, newline="") as f:
             for r in csv.DictReader(f):
                 k = (host, r["workload"], r["trial"], r["rep"])
+                if r["label"] not in parts:
+                    sys.exit(f"error: {path}: run {k}: the label {r['label']} is none of {', '.join(parts)}")
+                cells, _, seen = parts[r["label"]]
                 commits.add(r["commit"])
                 if len(commits) > 1:
                     sys.exit(f"error: {path}: run {k}: more than one commit: {', '.join(sorted(commits))}")
@@ -91,13 +102,86 @@ def read(paths):
                     sys.exit(f"error: {raw}: {e}")
                 if (d["runtime"], d["workload"], float(d["p99"])) != (r["runtime"], r["workload"], float(r["p99_ns"])):
                     sys.exit(f"error: {raw} is not the run in {path}: another runtime, workload or p99")
-                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
+                if gone := [x for x in NEW_FIELDS if x not in d]:
+                    sys.exit(f"error: {raw} has no {', '.join(gone)}: a record of an earlier program is not scored here")
+                h = hosts.setdefault(host, {"folder": os.path.dirname(path), "seeds": set(), "rows": []})
+                h["seeds"].add(r["seed"])
+                h["rows"].append((r["label"], r["trial"], r["workload"], r["rep"]))
+                run = {n: float(d[x]) for n, x in FIELDS.items()} | {"rep": r["rep"], "idle": d["order_idle"], "threads": d["order_threads"]} | {"p50": float(r["p50_ns"]), "p99": float(r["p99_ns"]), "s": float(r["measure_s"])}
                 cells.setdefault((host, r["workload"]), {}).setdefault(r["trial"], []).append(run)
-        for (trial, wl, rep), why in failures(os.path.dirname(path)).items():
-            if (host, wl, trial, rep) in seen:
-                sys.exit(f"error: {path}: run {rep} of {trial}, {wl} failed and is there too: no run may be repeated")
-            lost[host, wl, trial, rep] = why
-    return cells, lost, seen
+        for label, (_, lost, seen) in parts.items():
+            for (trial, wl, rep), why in failures(os.path.dirname(path), label).items():
+                if (host, wl, trial, rep) in seen:
+                    sys.exit(f"error: {path}: run {rep} of {trial}, {wl} failed and is there too: no run may be repeated")
+                lost[host, wl, trial, rep] = why
+    return parts, hosts
+
+
+def not_off(run):
+    """What a record shows of a measured CPU that could sleep, or an empty string. A CPU without a state above polling is not shown to be awake."""
+    for cpu in MEASURED:
+        above = (run["idle"].get(cpu) or [])[1:]
+        if not above:
+            return f"CPU {cpu} lists no state above polling"
+        for s in above:
+            if s["off_start"] is not True or s["off_end"] is not True:
+                return f"{s['name']} of CPU {cpu} was not off at the start and at the end"
+            if s["entered"] != 0:
+                return f"CPU {cpu} entered {s['name']}, times: {s['entered']}"
+    return ""
+
+
+def idle_fault(host, cells, of):
+    """Why the idle states of this host are not shown to be off in parts B and C, or an empty string."""
+    try:
+        with open(os.path.join(of["folder"], "order-tune.txt")) as f:
+            tune = f.read()
+    except OSError:
+        return "order-tune.txt is missing"
+    ended, off = re.findall(r"^tune_exit=(.*)$", tune, re.M), re.findall(r"^idle_states_off=(\d+) of (\d+)\b", tune, re.M)
+    if ended != ["0"] or len(off) != 1 or off[0][0] != off[0][1] or int(off[0][0]) == 0:
+        return f"order-tune.txt has tune_exit={','.join(ended)} and {', '.join(' of '.join(x) for x in off) or 'none'} off"
+    return next((f"{t}, {wl}, run {r['rep']}: {why}" for (h, wl), trials in cells.items() if h == host for t, runs in trials.items() for r in runs if (why := not_off(r))), "")
+
+
+def order_fault(of):
+    """Where the runs of a host leave the order that was written before them, or an empty string. A planned run without a row is a missing run and
+    no fault of the order. The file of the last part may be missing when no run of it is there: the host stopped after its first stage."""
+    if len(of["seeds"]) != 1:
+        return f"more than one seed: {', '.join(sorted(of['seeds']))}"
+    planned = []
+    for label, part in PARTS:
+        name = f"order-{label}-seed{min(of['seeds'])}-{part}.txt"
+        try:
+            with open(os.path.join(of["folder"], name)) as f:
+                for line in f:
+                    trial, *_, wl, rep = line.rstrip("\n").split("|")
+                    planned.append((label, trial, wl, rep))
+        except OSError:
+            if part != "rest":
+                return f"{name} is missing"
+        except ValueError:
+            return f"{name} has a line that names no run"
+    at = {k: i for i, k in enumerate(planned)}
+    if len(at) != len(planned):
+        return "a run is planned twice"
+    last = -1
+    for k in of["rows"]:
+        if k not in at:
+            return f"run {k[3]} of {k[1]}, {k[2]} ({k[0]}) is in no order file"
+        if at[k] < last:
+            return f"run {k[3]} of {k[1]}, {k[2]} ({k[0]}) came after a run that was planned behind it"
+        last = at[k]
+    return ""
+
+
+def refused(parts, hosts):
+    """Why a host does not count at all, or an empty string."""
+    for says, fault in (("idle states", lambda h: idle_fault(h, parts[OFF][0], hosts[h])), ("order of runs", lambda h: order_fault(hosts[h]))):
+        for h in sorted(hosts):
+            if why := fault(h):
+                return f"NO RESULT: {h}: {says}: {why}"
+    return ""
 
 
 def med(runs, name):
@@ -172,8 +256,11 @@ def slow_plain(seen, hosts):
 
 def first_stage(paths):
     """Whether the other trials are worth their cost. Only plain decides: they run when it is shown to be within its limit in every flood."""
-    cells, _, _ = read(paths)
-    host = next((h for h, _ in cells), "one host")
+    parts, hosts = read(paths)
+    # What refuses the host at the end is known now, before the other trials are paid for.
+    if why := refused(parts, hosts):
+        return f"stop: {why}"
+    cells, host = parts[OFF][0], next(iter(hosts), "one host")
     seen = {(host, "plain", wl): against_control(cells, host, "plain", wl) for wl in FLOODS}
     if why := slow_plain(seen, [host]):
         return f"stop: {why}"
@@ -183,8 +270,10 @@ def first_stage(paths):
     return f"go on: plain is at or below {LIMIT} times its control: " + ", ".join(f"{wl} {x[1]:.2f} ({x[2]:.2f} to {x[3]:.2f})" for (_, _, wl), x in seen.items())
 
 
-def verdict(cells, seen, hosts):
+def verdict(cells, seen, hosts, refusal):
     """The first line of the page."""
+    if refusal:
+        return refusal
     # Before anything that is missing: a run that stopped after its first stage has no other trial.
     if why := slow_plain(seen, hosts):
         return why
@@ -216,11 +305,12 @@ def main(a):
     i = a.index("--trials")
     with open(a[i + 1]) as f:
         names = [l.split("|")[0] for l in f if l.strip() and not l.startswith("#")]
-    cells, lost, there = read(a[:i] + a[i + 2:])
-    hosts = sorted({h for h, _ in cells})
+    parts, of = read(a[:i] + a[i + 2:])
+    cells, lost, there = parts[OFF]
+    hosts = sorted(of)
     # The needed trials are judged even if the trials file does not name them.
     seen = {(h, t, wl): against_control(cells, h, t, wl) for h in hosts for t in dict.fromkeys((*names, *NEEDED)) for wl in FLOODS}
-    first = verdict(cells, seen, hosts)
+    first = verdict(cells, seen, hosts, refused(parts, of))
     # A cell without any run or failure has NOT RUN in its row, and is not listed run by run.
     begun = {k[:3] for k in there | set(lost)}
     gone = [(*c, str(r)) for c in sorted(begun) for r in range(1, RUNS + 1) if (*c, str(r)) not in there and (*c, str(r)) not in lost]
