@@ -348,6 +348,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us", "awake"])?;
     refuse_timer_here(k, "compio-knob")?;
     let awake = crate::w2::parse_awake(k, wl)?;
+    if awake == Some(crate::w2::Awake::Helper) { return Err("awake=helper is a smol setting".into()); }
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
@@ -364,6 +365,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     match awake {
         Some(crate::w2::Awake::Turn) => crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}),
         Some(crate::w2::Awake::Op) => crate::awake::compio_op(&rt, compio_body(&wl, w, m, nd), || {}),
+        Some(crate::w2::Awake::Helper) => unreachable!("refused above"),
         None => rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await }),
     }
 }

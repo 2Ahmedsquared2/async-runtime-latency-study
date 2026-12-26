@@ -155,16 +155,18 @@ pub fn refuse_tokio_missing_flavor(k: &Map<String, Value>) -> Result<(), String>
     }
 }
 
-/// The two values of `awake`.
+/// The values of `awake`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Awake { Turn, Op }
+pub enum Awake { Turn, Op, Helper }
 
-/// `awake` on smol (`"turn"`) and compio (both): the thread never sleeps and looks at events on every turn (`crate::awake`).
+/// `awake` on smol (`"turn"` and `"helper"`) and compio (`"turn"` and `"op"`): the thread never sleeps (`crate::awake`).
+/// The caller refuses the value that is not its own.
 pub fn parse_awake(k: &Map<String, Value>, wl: &str) -> Result<Option<Awake>, String> {
     let way = match k.get("awake") {
         None => return Ok(None),
         Some(Value::String(s)) if s == "turn" => Awake::Turn,
         Some(Value::String(s)) if s == "op" => Awake::Op,
+        Some(Value::String(s)) if s == "helper" => Awake::Helper,
         Some(v) => return Err(format!("unsupported value awake={v}")),
     };
     if let Some(other) = ["spinner_us", "sqpoll_idle_ms"].into_iter().find(|o| k.contains_key(*o)) {

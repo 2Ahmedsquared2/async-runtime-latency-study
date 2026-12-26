@@ -1,4 +1,5 @@
 //! `awake` on smol (`"turn"`) and compio (`"turn"` and `"op"`): how many turns pass between an event being ready and the task having it.
+//! `"helper"` on smol takes no events itself, so there the question is which thread brings them.
 //! Expected: a few, whatever the turn the event falls on. With an always-ready task beside the body (`spinner_us`) smol looks at
 //! events once in 200 turns and compio once in `event_interval`, so the same counts reach 200 there.
 #![cfg(target_os = "linux")]
@@ -59,6 +60,12 @@ fn on_smol<'a, T: 'a>(turns: &Turns, body: impl std::future::Future<Output = T> 
     let (ex, t) = (smol::LocalExecutor::new(), turns.clone());
     let task = ex.spawn(body);
     alone(|| awake::smol(&ex, task, move || t.turn()))
+}
+/// The same with `"helper"`: this thread never looks at events, so what wakes `body` has to come from the "async-io" thread.
+fn on_smol_helper<'a, T: 'a>(turns: &Turns, body: impl std::future::Future<Output = T> + 'a) -> T {
+    let (ex, t) = (smol::LocalExecutor::new(), turns.clone());
+    let task = ex.spawn(body);
+    alone(|| awake::smol_helper(&ex, task, move || t.turn()))
 }
 /// The two ways that keep compio awake: `"turn"`, a loop that never waits, and `"op"`, an operation that is always done.
 #[derive(Clone, Copy)]
@@ -151,6 +158,63 @@ fn compio_timer(way: Way, what: &str) {
     t.check(what);
 }
 
+/// Passes wakes on, and notes the names of the threads that they come from.
+#[derive(Default)]
+struct Wakers { from: std::sync::Mutex<Vec<String>>, to: std::sync::Mutex<Option<std::task::Waker>> }
+impl std::task::Wake for Wakers {
+    fn wake(self: Arc<Self>) {
+        self.from.lock().unwrap().push(std::thread::current().name().unwrap_or("no name").to_string());
+        let to = self.to.lock().unwrap().clone();
+        if let Some(w) = to { w.wake(); }
+    }
+}
+impl Wakers {
+    async fn watch<T>(self: &Arc<Self>, f: impl std::future::Future<Output = T>) -> T {
+        let (mut f, w) = (std::pin::pin!(f), std::task::Waker::from(self.clone()));
+        std::future::poll_fn(|cx| {
+            *self.to.lock().unwrap() = Some(cx.waker().clone());
+            f.as_mut().poll(&mut std::task::Context::from_waker(&w))
+        }).await
+    }
+    /// Every sample waited, so each had at least one wake.
+    fn check(&self, what: &str) {
+        let from = self.from.lock().unwrap();
+        let others: Vec<_> = from.iter().filter(|n| *n != "async-io").collect();
+        println!("{what}: {} wakes, {} not from the async-io thread", from.len(), others.len());
+        assert!(from.len() as u64 >= SAMPLES && others.is_empty(), "{what}: {} wakes, not from the async-io thread: {others:?}", from.len());
+    }
+}
+
+#[test]
+fn smol_helper_brings_every_socket_event() {
+    let (t, w) = (Turns::default(), Arc::new(Wakers::default()));
+    on_smol_helper(&t, async {
+        use futures_lite::AsyncReadExt;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        peer.set_nodelay(true).unwrap();
+        let (peer, mut s) = (Rc::new(peer), smol::net::TcpStream::try_from(l.accept().unwrap().0).unwrap());
+        for i in 0..SAMPLES {
+            write_later(&t, &peer, i);
+            w.watch(s.read_exact(&mut [0])).await.unwrap();
+        }
+    });
+    w.check("smol helper socket");
+}
+
+#[test]
+fn smol_helper_brings_every_timer() {
+    let w = Arc::new(Wakers::default());
+    on_smol_helper(&Turns::default(), async {
+        for i in 0..SAMPLES {
+            let due = Instant::now() + wait_of(i);
+            w.watch(smol::Timer::at(due)).await;
+            assert!(Instant::now() >= due, "too early");
+        }
+    });
+    w.check("smol helper timer");
+}
+
 /// A thread that wakes `event` a while after each request, and counts the wakes that are done.
 struct Waker { event: Arc<event_listener::Event>, done: Arc<AtomicU64>, ask: std::sync::mpsc::Sender<Duration> }
 impl Waker {
@@ -175,6 +239,13 @@ fn smol_takes_a_wake_from_another_thread_within_a_few_turns() {
     on_smol(&t, async { for i in 0..SAMPLES { w.sample(&t, i).await; } });
     t.check("smol wake");
 }
+/// Such a wake goes straight to the task, the reactor has no part in it.
+#[test]
+fn smol_helper_takes_a_wake_from_another_thread_within_a_few_turns() {
+    let (t, w) = (Turns::default(), Waker::new());
+    on_smol_helper(&t, async { for i in 0..SAMPLES { w.sample(&t, i).await; } });
+    t.check("smol helper wake");
+}
 
 /// compio's own loop takes such a wake between any two tasks, so this one is good with the always-ready task too.
 #[test]
@@ -194,13 +265,16 @@ impl Drop for Dropped { fn drop(&mut self) { self.0.store(true, SeqCst); } }
 
 /// One task never ends and is always ready, one never ends and always waits: neither may hold back the others or the end.
 #[test]
-fn smol_runs_spawned_tasks_and_ends_cleanly() {
+fn smol_runs_spawned_tasks_and_ends_cleanly() { smol_ends(false); }
+#[test]
+fn smol_helper_runs_spawned_tasks_and_ends_cleanly() { smol_ends(true); }
+fn smol_ends(helper: bool) {
     let (ends, flags) = (Turns::default(), [(); 2].map(|()| Arc::new(AtomicBool::new(false))));
     let ex = smol::LocalExecutor::new();
     let [busy, idle] = flags.clone().map(Dropped);
     let e = &ex;
     let t = ends.clone();
-    let sum = alone(|| awake::smol(&ex, async {
+    let body = async {
         e.spawn(async move { let _held = busy; loop { futures_lite::future::yield_now().await } }).detach();
         e.spawn(async move { let _held = idle; std::future::pending::<()>().await }).detach();
         let tasks: Vec<_> = (0..1000u64).map(|i| e.spawn(async move {
@@ -211,7 +285,8 @@ fn smol_runs_spawned_tasks_and_ends_cleanly() {
         let mut sum = 0;
         for t in tasks { sum += t.await; }
         sum
-    }, move || t.turn()));
+    };
+    let sum = alone(|| if helper { awake::smol_helper(&ex, body, move || t.turn()) } else { awake::smol(&ex, body, move || t.turn()) });
     assert_eq!(sum, 499_500);
     drop(ex);
     assert!(flags.iter().all(|f| f.load(SeqCst)), "a task outlived its executor");
@@ -247,8 +322,9 @@ fn compio_ends(way: Way) {
 #[test]
 fn a_panic_in_the_body_reaches_the_caller() {
     let said = |r: std::thread::Result<()>| r.unwrap_err().downcast_ref::<&str>().map(|s| s.to_string());
-    let all: [fn(); 3] = [
+    let all: [fn(); 4] = [
         || on_smol(&Turns::default(), async { panic!("from the body") }),
+        || on_smol_helper(&Turns::default(), async { panic!("from the body") }),
         || on_compio(Way::Turn, &Turns::default(), async { panic!("from the body") }),
         || on_compio(Way::Op, &Turns::default(), async { panic!("from the body") }),
     ];

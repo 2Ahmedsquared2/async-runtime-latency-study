@@ -81,6 +81,12 @@ pub fn start_smol_threads() {
     });
 }
 
+/// Start the `async-io` thread alone, for `awake::smol_helper`: with the pool beside it, it would not have the reactor to itself.
+/// The timer fires on that thread, so when this returns it is at work.
+pub fn start_smol_reactor() {
+    smol::future::block_on(smol::Timer::after(Duration::from_millis(1)));
+}
+
 /// Deterministic xorshift32; returns values in `[1_000, 5_000_000]` ns (1 µs .. 5 ms).
 fn next_burst_ns(state: &mut u32) -> u64 {
     let mut x = *state;

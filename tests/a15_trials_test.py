@@ -73,7 +73,7 @@ def test_no_cell_is_refused_and_no_pair_is_listed_as_incompatible():
     for n, (_, rt, env) in trials("tokio-r4").items():
         for w in WORKLOADS.split(): assert cell_refusal(rt, w, knobs(dict([env.split("=", 1)])), {}) is None, (n, w)
     main = open(os.path.join(NEXT, "..", "..", "src", "main.rs")).read()
-    env = main[main.index("fn smol_env()"):]; env = env[:env.index("\n}\n")]
+    env = main[main.index("fn smol_env("):]; env = env[:env.index("\n}\n")]
     for n, f in trials("smol-r4").items():
         for k in parts("smol", f[2]): assert f'"{k}"' in env, (n, k)
 

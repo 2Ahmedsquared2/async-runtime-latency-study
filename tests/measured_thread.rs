@@ -167,12 +167,12 @@ fn awake_on_every_turn_does_not_sleep() {
     let sleeps = |v: &Value| (v["measured_thread_vcsw"].as_u64().unwrap(), v["count"].as_u64().unwrap());
     for (rt, way, asleep, awake) in [
         ("smol", "turn", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"turn"}"#.to_string()),
+        ("smol", "helper", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"helper"}"#.to_string()),
         ("compio-knob", "turn", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"turn"}}"#)),
         ("compio-knob", "op", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"op"}}"#)),
     ] {
         let (s, n) = sleeps(&record(rt, "timer1ms", &asleep));
         assert!(s >= n / 2, "{rt}: without the setting it sleeps for each timer: {s} of {n}");
-        let mut slept = Vec::new();
         // `wake`: the notifier can hold the event's lock when this thread wants it, as in `current_thread_kept_awake_does_not_sleep`.
         for (wl, one_in) in [("spawn", 10), ("wake", 2), ("timer1ms", 10), ("timer100us", 10), ("echo64", 10), ("echo4k", 10)] {
             let (t, v) = watch(rt, wl, &[("ARL_SMOL_PIN_CORE", &core.to_string()), ("ARL_KNOBS", &awake)]);
@@ -180,9 +180,9 @@ fn awake_on_every_turn_does_not_sleep() {
             assert_eq!(v["knobs"]["awake"], way, "{v}");
             let (s, n) = sleeps(&v);
             println!("{rt}/{wl} {way}: slept {s} times in {n} samples, p50 {} ns, p99 {} ns", v["p50"], v["p99"]);
-            if n <= 100 || s >= n / one_in { slept.push(format!("{wl}: {s} times in {n} samples")); }
+            // Asked after each workload: a loop that sleeps can miss the wake of a spawned task, and then echo64 never ends.
+            assert!(n > 100 && s < n / one_in, "{rt}/{wl} {way}: slept {s} times in {n} samples");
         }
-        assert!(slept.is_empty(), "{rt} {way} slept: {slept:?}");
     }
 }
 
@@ -196,14 +196,21 @@ fn awake_is_refused_where_it_does_not_work() {
     refused("smol", "wake", r#"{"awake":"turn","local_executor":false}"#, &["awake", "needs local_executor"]);
     refused("smol", "wake", r#"{"awake":"turn","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
     refused("smol", "wake", r#"{"local_executor":true,"awake":"op"}"#, &["awake=op", "compio-knob"]);
+    refused("smol", "wake", r#"{"awake":"helper"}"#, &["awake", "needs local_executor"]);
+    refused("smol", "wake", r#"{"awake":"helper","spinner_us":"forever"}"#, &["awake beside spinner_us"]);
+    refused("smol", "fanout64", r#"{"local_executor":true,"awake":"helper"}"#, &["fanout64"]);
+    refused("compio-knob", "wake", r#"{"awake":"helper"}"#, &["awake=helper", "smol"]);
     for way in ["turn", "op"] {
         refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","spinner_us":"forever"}}"#), &["awake beside spinner_us"]);
         refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","sqpoll_idle_ms":1}}"#), &["awake beside sqpoll_idle_ms"]);
         refused("compio-knob", "t2o-steady", &format!(r#"{{"awake":"{way}"}}"#), &["awake", "t2o-steady"]);
     }
-    for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["unsupported setting awake"]); }
-    refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"turn"}}"#), &["unsupported", "awake"]);
-    for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", r#"{"awake":"turn"}"#, &["awake", rt]); }
+    for way in ["turn", "helper"] {
+        let k = format!(r#"{{"awake":"{way}"}}"#);
+        for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", &k, &["unsupported setting awake"]); }
+        refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"{way}"}}"#), &["unsupported", "awake"]);
+        for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", &k, &["awake", rt]); }
+    }
 }
 
 #[test]
