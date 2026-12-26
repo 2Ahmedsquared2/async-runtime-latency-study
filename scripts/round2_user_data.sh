@@ -127,7 +127,8 @@ else
   shutdown -h +"$left"
 fi
 # A25: the sweep ends itself 300 s before the deadline (knob_sweep.sh, exit 8). At the deadline the last upload would race the shutdown.
-if [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY; fi
+# A run that hangs is stopped after 15 s more than planned, not 60.
+if [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15; fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
