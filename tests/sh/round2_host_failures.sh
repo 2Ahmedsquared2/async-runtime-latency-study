@@ -340,7 +340,7 @@ for l in 's/^run_id=.*//' 's/^host_index=0$/host_index=1/'; do
 done
 # The sweep ends itself 300 s before the deadline, in either boot: exit 8, and what was measured until then is in the bucket. Each run may take 1 + 10 + 15 + 5 s here
 # (the grace of 15 s is that of this stage) and takes 10, so from 491 s before the deadline the 17th run is the last one that may start, and it has not a second to spare.
-late="NOW=9999999508RUN_TAKES=10 MEASURE_S=10 MEASURE_S_timer1ms=10"
+late="NOW=9999999508 RUN_TAKES=10 MEASURE_S=10 MEASURE_S_timer1ms=10"
 early_end() { # <pass> <runs of it> <rows in all>
   done_is 8 && ran '^shutdown -h now$' && ! ran '^reboot' && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = "$2" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && grep -q '^STOPPED before .*: it may take 26s and 5s more' "$q/host/s3/DONE" || fail "A25: the end before the deadline, $1: $(why)"
   local a; for a in results partial; do [ "$(tar xzOf "$q/host/s3/$a.tgz" results/rt2-rivals/index.csv | tail -n +2 | wc -l | tr -d ' ')" = "$3" ] || fail "A25: the end before the deadline, $1: $a.tgz does not have the $3 rows"; done
