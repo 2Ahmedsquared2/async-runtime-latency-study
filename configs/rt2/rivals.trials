@@ -1,0 +1,122 @@
+# Amendment A25, stage rivals: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
+# The current_thread trials of tokio (tokio-ct, tokio-ct-awake, tokio-ct-awake-tfd) are pinned to core 3, because a rival gets every setting that rt2 gets.
+# Five trials run in timer1ms alone: the harness refuses a timerfd for tokio, and its spinner for monoio, in the other tests.
+# TCP_NODELAY is on in every trial. smol-pin is smol's tuned setup without the part that turns it off.
+# awake: tokio-base|never: sleeps when it has nothing to do
+# awake: tokio-aa|never: sleeps when it has nothing to do
+# awake: tokio-worker|never: sleeps when it has nothing to do
+# awake: tokio-awake|always: a task of the harness that never lets the thread sleep
+# awake: tokio-awake-pin|always: a task of the harness that never lets the thread sleep
+# awake: tokio-ct|never: sleeps when it has nothing to do
+# awake: tokio-ct-awake|always: a task of the harness that never lets the thread sleep
+# awake: smol-pin|never: sleeps when it has nothing to do
+# awake: smol-local|never: sleeps when it has nothing to do
+# awake: smol-spin|always: the harness's loop around the runtime, which never sleeps and takes events on every turn
+# awake: smol-spin-helper|always: the harness's loop around the runtime, which never sleeps, while smol's helper thread takes the events
+# awake: glommio-final|at times: the runtime itself, 7 us before it sleeps
+# awake: glommio-awake|always: the runtime itself, a setting (it spins for 1 s before it sleeps)
+# awake: monoio-final|never: sleeps when it has nothing to do
+# awake: compio-final|never: sleeps when it has nothing to do
+# awake: compio-spin|always: the harness's loop around the runtime, which never sleeps and takes events on every turn
+# awake: compio-spin-op|always: the runtime's own loop, which never sleeps because an operation of the harness is always done, and takes events on every turn
+# awake: rt2-base|always: the runtime itself, its default
+# awake: rt2-aa|always: the runtime itself, its default
+# awake: rt2-noahead|always: the runtime itself, its default
+# awake: rt2-park|never: sleeps when it has nothing to do
+# awake: rt2-park-noahead|never: sleeps when it has nothing to do
+# awake: tokio-worker-tfd|never: sleeps when it has nothing to do
+# awake: tokio-awake-tfd|always: a task of the harness that never lets the thread sleep
+# awake: tokio-awake-pin-tfd|always: a task of the harness that never lets the thread sleep
+# awake: tokio-ct-awake-tfd|always: a task of the harness that never lets the thread sleep
+# awake: monoio-awake|always: a task of the harness that keeps the thread awake for 1 ms after each wake, as long as a tick
+# only: tokio-worker-tfd|timer1ms
+# only: tokio-awake-tfd|timer1ms
+# only: tokio-awake-pin-tfd|timer1ms
+# only: tokio-ct-awake-tfd|timer1ms
+# only: monoio-awake|timer1ms
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-worker|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true}
+tokio-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever"}
+tokio-awake-pin|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","pin_core":3}
+tokio-ct|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3}
+tokio-ct-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3,"spinner_us":"forever"}
+smol-pin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3
+smol-local|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true}
+smol-spin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"turn"}
+smol-spin-helper|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"helper"}
+glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-awake|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}
+monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}
+compio-spin|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"turn"}
+compio-spin-op|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"op"}
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
+rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
+rt2-park-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}
+tokio-worker-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"timer":"timerfd"}
+tokio-awake-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","timer":"timerfd"}
+tokio-awake-pin-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","pin_core":3,"timer":"timerfd"}
+tokio-ct-awake-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3,"spinner_us":"forever","timer":"timerfd"}
+monoio-awake|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"spinner_us":1000}
+# contrast: rt2-base|tokio-base
+# contrast: rt2-base|tokio-worker
+# contrast: rt2-base|tokio-awake
+# contrast: rt2-base|tokio-awake-pin
+# contrast: rt2-base|tokio-ct
+# contrast: rt2-base|tokio-ct-awake
+# contrast: rt2-base|smol-pin
+# contrast: rt2-base|smol-local
+# contrast: rt2-base|smol-spin
+# contrast: rt2-base|smol-spin-helper
+# contrast: rt2-base|glommio-final
+# contrast: rt2-base|glommio-awake
+# contrast: rt2-base|monoio-final
+# contrast: rt2-base|compio-final
+# contrast: rt2-base|compio-spin
+# contrast: rt2-base|compio-spin-op
+# contrast: rt2-base|tokio-worker-tfd
+# contrast: rt2-base|tokio-awake-tfd
+# contrast: rt2-base|tokio-awake-pin-tfd
+# contrast: rt2-base|tokio-ct-awake-tfd
+# contrast: rt2-base|monoio-awake
+# contrast: rt2-park|tokio-worker
+# contrast: rt2-park|tokio-ct
+# contrast: rt2-park|smol-pin
+# contrast: rt2-park|smol-local
+# contrast: rt2-park|glommio-final
+# contrast: rt2-park|monoio-final
+# contrast: rt2-park|compio-final
+# contrast: rt2-park|tokio-worker-tfd
+# contrast: rt2-park|rt2-base
+# contrast: rt2-noahead|tokio-base
+# contrast: rt2-noahead|tokio-worker
+# contrast: rt2-noahead|tokio-awake
+# contrast: rt2-noahead|tokio-awake-pin
+# contrast: rt2-noahead|tokio-ct
+# contrast: rt2-noahead|tokio-ct-awake
+# contrast: rt2-noahead|smol-pin
+# contrast: rt2-noahead|smol-local
+# contrast: rt2-noahead|smol-spin
+# contrast: rt2-noahead|smol-spin-helper
+# contrast: rt2-noahead|glommio-final
+# contrast: rt2-noahead|glommio-awake
+# contrast: rt2-noahead|monoio-final
+# contrast: rt2-noahead|compio-final
+# contrast: rt2-noahead|compio-spin
+# contrast: rt2-noahead|compio-spin-op
+# contrast: rt2-noahead|tokio-worker-tfd
+# contrast: rt2-noahead|tokio-awake-tfd
+# contrast: rt2-noahead|tokio-awake-pin-tfd
+# contrast: rt2-noahead|tokio-ct-awake-tfd
+# contrast: rt2-noahead|monoio-awake
+# contrast: rt2-park-noahead|tokio-worker
+# contrast: rt2-park-noahead|tokio-ct
+# contrast: rt2-park-noahead|smol-pin
+# contrast: rt2-park-noahead|smol-local
+# contrast: rt2-park-noahead|glommio-final
+# contrast: rt2-park-noahead|monoio-final
+# contrast: rt2-park-noahead|compio-final
+# contrast: rt2-park-noahead|tokio-worker-tfd

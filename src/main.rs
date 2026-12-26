@@ -165,11 +165,12 @@ fn main() {
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
     let mut cens: Option<hdrhistogram::Histogram<u64>> = None;
-    if rt == "smol" { smol_env(); }
+    // With ARL_KNOBS the arm below does it, once it has read which of smol's threads the settings want.
+    if rt == "smol" && std::env::var_os("ARL_KNOBS").is_none() { smol_env(wl_lib::start_smol_threads); }
     let h = match (rt, wl) {
         ("tokio-mt" | "tokio-ct" | "tokio-tuned" | "ours" | "mini" | "busypoll" | "uring-fixed" | "floor", _)
             if w2_knob_present() => {
-            eprintln!("timer, spinner_us and driven are not {rt} settings");
+            eprintln!("timer, spinner_us, driven and awake are not {rt} settings");
             std::process::exit(2);
         }
         ("tokio-mt" | "tokio-ct", "fanout64") => {
@@ -256,7 +257,8 @@ fn main() {
             let timerfd = async_runtime_latency::w2::parse_timer(&settings, rt, wl).unwrap_or_else(|e| knob_exit(&e));
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&settings).unwrap_or_else(|e| knob_exit(&e));
             let driven = tokio_driven(&settings).unwrap_or_else(|e| knob_exit(&e));
-            async_runtime_latency::w2::refuse_tokio_spinner_without_driven(spinner_us, driven).unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::refuse_tokio_spinner_without_driven(spinner_us, driven, &settings).unwrap_or_else(|e| knob_exit(&e));
+            async_runtime_latency::w2::refuse_tokio_pin_core(&settings, driven).unwrap_or_else(|e| knob_exit(&e));
             async_runtime_latency::w2::refuse_tokio_spinner_workers(spinner_us, &settings).unwrap_or_else(|e| knob_exit(&e));
             let r = async_runtime_latency::tuned_rt::tokio_runtime(&c, n).unwrap_or_else(|e| knob_exit(&e));
             if let Some(nd) = settings.get("nodelay").and_then(serde_json::Value::as_bool) { wl_lib::NODELAY.store(nd, std::sync::atomic::Ordering::Relaxed); }
@@ -297,9 +299,20 @@ fn main() {
             smol_knobs_ok(&k).unwrap_or_else(|e| knob_exit(&e));
             let timerfd = async_runtime_latency::w2::parse_timer(&k, "smol", wl).unwrap_or_else(|e| knob_exit(&e));
             let spinner_us = async_runtime_latency::w2::parse_spinner_us(&k).unwrap_or_else(|e| knob_exit(&e));
+            let local = async_runtime_latency::w2::parse_local_executor(&k, wl).unwrap_or_else(|e| knob_exit(&e));
+            let awake = async_runtime_latency::w2::parse_awake(&k, wl).unwrap_or_else(|e| knob_exit(&e));
+            if awake == Some(async_runtime_latency::w2::Awake::Op) { knob_exit("awake=op is a compio-knob setting"); }
+            if awake.is_some() && !local { knob_exit("awake on smol needs local_executor=true: smol's own executor threads sleep"); }
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
-            smol_env();
-            if wl == "uneven" {
+            let helper = awake == Some(async_runtime_latency::w2::Awake::Helper);
+            smol_env(if helper { wl_lib::start_smol_reactor } else { wl_lib::start_smol_threads });
+            if awake.is_some() {
+                let ex = smol::LocalExecutor::new();
+                let body = smol_local_body(&ex, wl, w, m);
+                if helper { async_runtime_latency::awake::smol_helper(&ex, body, || {}) } else { async_runtime_latency::awake::smol(&ex, body, || {}) }
+            } else if local {
+                smol::block_on(smol_local(wl, w, m))
+            } else if wl == "uneven" {
                 let u = smol::block_on(smol_with_spinner(spinner_us, async {
                     let _ = wl_lib::uneven_smol(w).await;
                     wl_lib::uneven_smol(m).await
@@ -428,7 +441,7 @@ fn knob_exit(e: &str) -> ! {
 fn w2_knob_present() -> bool {
     let Ok(raw) = std::env::var("ARL_KNOBS") else { return false; };
     let Ok(k) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else { return false; };
-    k.contains_key("timer") || k.contains_key("spinner_us") || k.contains_key("driven")
+    k.contains_key("timer") || k.contains_key("spinner_us") || k.contains_key("driven") || k.contains_key("awake")
 }
 
 fn tokio_driven(settings: &serde_json::Map<String, serde_json::Value>) -> Result<bool, String> {
@@ -449,7 +462,7 @@ fn tokio_driven(settings: &serde_json::Map<String, serde_json::Value>) -> Result
 
 fn smol_knobs_ok(k: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     for key in k.keys() {
-        if key != "timer" && key != "spinner_us" { return Err(format!("unsupported setting {key}")); }
+        if !["timer", "spinner_us", "local_executor", "awake"].contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
     }
     Ok(())
 }
@@ -474,6 +487,19 @@ async fn smol_with_spinner<T>(us: u64, body: impl std::future::Future<Output = T
     let v = ex.run(body).await;
     async_runtime_latency::w2::deactivate_spinner();
     v
+}
+
+/// `local_executor`: the body and the tasks it spawns share one `LocalExecutor` on the `block_on` thread.
+async fn smol_local(wl: &str, w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    let ex = smol::LocalExecutor::new();
+    ex.run(smol_local_body(&ex, wl, w, m)).await
+}
+async fn smol_local_body(ex: &smol::LocalExecutor<'_>, wl: &str, w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
+    match wl {
+        "spawn" => async_runtime_latency::adapters::smol_local_spawn(ex, w, m).await,
+        "echo64" | "echo4k" => async_runtime_latency::adapters::smol_local_echo(ex, wl, w, m).await,
+        _ => smol_workloads(wl, w, m).await, // the others spawn nothing
+    }
 }
 
 async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64> {
@@ -543,13 +569,14 @@ fn refuse_unknown_env() {
 }
 
 /// smol has no builder, so its Round 1 knobs come from env vars:
-/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin),
+/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin and stay off that core),
 /// ARL_SMOL_NODELAY=0 turns Nagle on for both ends of the echo,
 /// ARL_SMOL_RCVBUF / SNDBUF / BUSY_POLL_US / QUICKACK set echo client socket options.
-fn smol_env() {
+/// `start_threads` starts the threads of smol that the run uses.
+fn smol_env(start_threads: fn()) {
     if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
         let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
-        wl_lib::start_smol_threads();
+        async_runtime_latency::placement::start_off_cpu(id, start_threads).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         if !core_affinity::set_for_current(core_affinity::CoreId { id }) { eprintln!("could not pin to core {id}"); std::process::exit(2) }
     }
     match std::env::var("ARL_SMOL_NODELAY").as_deref() {

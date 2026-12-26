@@ -289,7 +289,12 @@ impl Setup {
 
     fn smol(&self, p: Program) -> Done {
         use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
-        async_runtime_latency::workloads::start_smol_threads();
+        use async_runtime_latency::{placement::start_off_cpu, workloads::start_smol_threads};
+        // smol's own threads keep the CPUs of the thread that starts them: those of the program, without the runtime's.
+        match self.pin {
+            Some(cpu) => start_off_cpu(cpu, start_smol_threads)?,
+            None => start_smol_threads(),
+        }
         self.pin_here()?;
         let urgent = self.urgent;
         // One thread, as for the others: the executor runs where `block_on` is.

@@ -18,7 +18,7 @@ fn check(k: &Knobs, allowed: &[&str]) -> Result<(), String> {
         if !allowed.contains(&key.as_str()) { return Err(format!("unsupported setting {key}")); }
         // A value of the wrong type would be read as "not set" below and measure the baseline.
         let ok = match key.as_str() {
-            "driver" | "timer" => v.is_string(),
+            "driver" | "timer" | "awake" => v.is_string(),
             "nodelay" | "coop_taskrun" | "defer_taskrun" | "single_issuer" => v.is_boolean(),
             "spinner_us" => v.is_u64() || v.as_str() == Some("forever"),
             _ => v.is_u64(),
@@ -68,6 +68,38 @@ impl Notifier {
     fn lag(&self) -> u64 { (self.base.elapsed().as_nanos() as u64).saturating_sub(self.stamp.load(Acquire)) }
 }
 impl Drop for Notifier { fn drop(&mut self) { self.tx.take(); if let Some(t) = self.th.take() { let _ = t.join(); } } }
+
+/// smol's `spawn` with the child task on `ex`, which the caller runs on the measured thread.
+pub async fn smol_local_spawn(ex: &smol::LocalExecutor<'_>, w: Duration, m: Duration) -> Histogram<u64> {
+    lp!(w, m, { let t = Instant::now(); ex.spawn(async {}).await; t.elapsed().as_nanos() as u64 })
+}
+
+/// `workloads::echo_smol` with the server on `ex`: the same loop and the same socket options.
+pub async fn smol_local_echo(ex: &smol::LocalExecutor<'_>, wl: &str, w: Duration, m: Duration) -> Histogram<u64> {
+    use crate::workloads::{smol_quickack, smol_sockopts, NODELAY, SMOL_QUICKACK};
+    use futures_lite::{AsyncReadExt, AsyncWriteExt};
+    let (size, nd) = (echo_size(wl), NODELAY.load(Relaxed));
+    let l = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    ex.spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.set_nodelay(nd);
+        let mut b = vec![0u8; size];
+        while s.read_exact(&mut b).await.is_ok() { if s.write_all(&b).await.is_err() { break; } }
+    }).detach();
+    let mut c = smol::net::TcpStream::connect(addr).await.unwrap();
+    let _ = c.set_nodelay(nd);
+    smol_sockopts(&c);
+    let quickack = SMOL_QUICKACK.load(Relaxed);
+    let mut b = vec![1u8; size];
+    lp!(w, m, {
+        let t = Instant::now();
+        c.write_all(&b).await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        if quickack { smol_quickack(&c); }
+        t.elapsed().as_nanos() as u64
+    })
+}
 
 pub fn glommio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
     check(k, &["pin_core", "spin_before_park_us", "nodelay", "ring_depth", "io_memory_kb", "preempt_timer_us", "spinner_us"])?;
@@ -313,8 +345,10 @@ fn spin_write(s: &mut std::net::TcpStream, b: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us"])?;
+    check(k, &["pin_core", "event_interval", "nodelay", "sqpoll_idle_ms", "entries", "thread_pool_limit", "spinner_us", "awake"])?;
     refuse_timer_here(k, "compio-knob")?;
+    let awake = crate::w2::parse_awake(k, wl)?;
+    if awake == Some(crate::w2::Awake::Helper) { return Err("awake=helper is a smol setting".into()); }
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
@@ -328,7 +362,12 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     let rt = b.build().map_err(not_run)?;
     let nd = nodelay(k);
     let wl = wl.to_string();
-    rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await })
+    match awake {
+        Some(crate::w2::Awake::Turn) => crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}),
+        Some(crate::w2::Awake::Op) => crate::awake::compio_op(&rt, compio_body(&wl, w, m, nd), || {}),
+        Some(crate::w2::Awake::Helper) => unreachable!("refused above"),
+        None => rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await }),
+    }
 }
 async fn with_spinner_compio<F: std::future::Future<Output = Result<Histogram<u64>, String>>>(us: u64, body: F) -> Result<Histogram<u64>, String> {
     let spin = crate::w2::activate_spinner(us);

@@ -17,7 +17,7 @@ frozen text, so that output is marked exploratory, also when only some host-<i> 
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
 say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
 hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen."""
-import csv, glob, itertools, json, math, os, random, re, statistics, sys
+import collections, csv, glob, itertools, json, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
 def holm(ps):
@@ -38,6 +38,20 @@ def explicit(lines):
         if m[1] == m[2]: sys.exit(f"error: {l}: a trial against itself")
         if m.groups() in out: sys.exit(f"error: {l}: given twice")
         out.append(m.groups())
+    return out
+
+def scope(lines):
+    """{trial: workload} of the lines "# only: <trial>|<workload>" (A25): the trial runs in that workload alone and is in no pair elsewhere. Empty when the file has none.
+    A workload that this study does not have is refused, because its trial would drop out of every table."""
+    on = {l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")}; out = {}
+    for l in map(str.strip, lines):
+        if not re.match(r"#\s*only\s*:", l, re.I): continue
+        m = re.fullmatch(r"# only: ([^|\s]+)\|([^|\s]+)", l)
+        if not m: sys.exit(f"error: not of the form '# only: trial|workload': {l}")
+        if m[1] not in on: sys.exit(f"error: {l}: {m[1]} is not an active trial of this file")
+        if m[1] in out: sys.exit(f"error: {l}: {m[1]} has such a line already")
+        if m[2] not in ("spawn", "wake", "timer1ms", *RULED): sys.exit(f"error: {l}: there is no workload {m[2]}")
+        out[m[1]] = m[2]
     return out
 
 def contrasts(lines):
@@ -171,8 +185,9 @@ def main(a):
     tf = opt(a, "--trials", "configs/round2/trials"); out = opt(a, "--out", None)
     wls = opt(a, "--workloads", "spawn wake timer1ms echo64").split()
     only = opt(a, "--only-labels", None); only = set(only.split()) if only else None   # ROUND=next: one pass's label, its own trials file
-    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits", "--a7", "--a22"}
-    if "--a22" in a: A7_TWIN.update(one="rt2", two="tokio")   # A22: the same columns, floors from its own two twins
+    VAL = {"--trials", "--workloads", "--out", "--labels", "--only-labels"}; FLAG = {"--allow-mixed-commits", "--a7", "--a22", "--a25"}
+    if "--a25" in a: use_a25()
+    if {"--a22", "--a25"} & set(a): A7_TWIN.update(one="rt2", two="tokio")   # A22: the same columns, floors from its own two twins
     bad = [x for x in a if x.startswith("--") and x not in VAL | FLAG]
     if bad: sys.exit(f"error: unknown option(s) {' '.join(bad)}")
     skip = {a[i + 1] for i, x in enumerate(a) if x in VAL and i + 1 < len(a)}
@@ -198,31 +213,39 @@ def main(a):
             if "--a22" in a and r["workload"].startswith("t2o-"): sent.setdefault(host[f], {}).setdefault(k[:3], []).append(number(raw(f, r), LAG))
     mixed = {lb: c for lb, c in commits.items() if len(c) > 1}
     if mixed and "--allow-mixed-commits" not in a: sys.exit(f"error: more than one commit inside a label: {mixed} (pass --allow-mixed-commits)")
-    lines = open(tf).read().splitlines(); act, nr = contrasts(lines); pairs = bool(explicit(lines)); name = round_name(tf, pairs)
+    if "--a25" in a and len(every := set().union(*commits.values())) > 1: sys.exit(f"error: A25 has all trials and both passes from one commit, got {', '.join(sorted(every))}")
+    lines = open(tf).read().splitlines(); only_in = scope(lines); act, nr = contrasts(lines); pairs = bool(explicit(lines)); name = round_name(tf, pairs)
+    if "--a25" in a: a25_registered(lines, act, only_in, host)
+    if only_in and "--a22" in a: sys.exit(f"error: {tf} has trials with a scope, which are trials of A25: give --a25")
+    if out_of := sorted({k[1:3] for runs, _ in by_host.values() for k in runs if only_in.get(k[1], k[2]) != k[2]}): sys.exit(f"error: {out_of[0][0]} has runs in {out_of[0][1]}, and the trials file has it in {only_in[out_of[0][0]]} only")
     by_host = {h: by_host[h][0] for h in host_order(by_host)} or {"": {}}; found = {k[0] for runs in by_host.values() for k in runs}
     want = opt(a, "--labels", None); labels = sorted(set(want.split()) | found) if want else (sorted(found) or ["(none)"])
     for h, runs in by_host.items():
         for lb in labels:
             if want and not any(k[0] == lb for k in runs): print(f"warning: {h + ': ' if len(by_host) > 1 else ''}expected label {lb} has zero rows", file=sys.stderr)
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
-    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent) if {"--a7", "--a22"} & set(a) else {}
+    ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent, only_in) if {"--a7", "--a22", "--a25"} & set(a) else {}
+    both = a25_summary(ext, lines, wls, n, a25_short(host, by_host)) + a25_spin_p50(host) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
         L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines)
         if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
         elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
         if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
-        t = "\n".join(L) + "\n"
+        t = "\n".join(L + ([""] + both if both else [])) + "\n"
     else:
         t =(f"# {name} verdicts per host: {n} hosts, exploratory{gone}\n\n{ADDED}\n{EXPLICIT.capitalize() + '.' + chr(10) if pairs else ''}The error rate adds up: one label over {n} hosts is {n} families of {ALPHA}: up to {min(1, n * ALPHA):.2f}; "
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
+        if both: t += "\n" + "\n".join(both)
         for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h), lines)[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
 
-def family(runs, labels, act, wls): return {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls}
+def family(runs, labels, act, wls, only={}):
+    """only: scope(); a pair is in the family only where both its trials run."""
+    return {(lb, kn, bs, w): (runs.get((lb, kn, w), []), runs.get((lb, bs, w), [])) for lb in labels for kn, bs in act for w in wls if only.get(kn, w) == w == only.get(bs, w)}
 
 # --- Amendment A7 (docs/round3-registration.md): the noise floor, ties and host agreement. Only with --a7; without it nothing here runs. ---
 A7_TWIN = {"one": "compio", "two": "smol"}                      # the A/A twin of each group: first in the alphabet (A7, "A/A twins")
@@ -280,12 +303,158 @@ _CT = (" A lead of rt2 over tokio in {0} is a lead over tokio's multi-thread sch
 def not_given(a, b, workload):
     """Why a lead of a, a trial of rt2, over b in that workload cannot be claimed: the first row of NOT_GIVEN that names b there. "" when none does."""
     if not a.startswith("rt2-") or b.startswith("rt2-"): return ""
-    for wls, who, what in NOT_GIVEN:
+    for wls, who, what in RULES["rows"]:
         if workload in wls and (b.startswith(who) if who.endswith("-") else b == who): return f"{NOT_AHEAD}the lead over {b} cannot be claimed, because {b} was not given {what}"
     return ""
 
+# --- Amendment A25: every rival at its best known setting, read over both passes. Only with --a25: all of --a22, with the lists below in place of its own. ---
+# (workloads, trial, what it was not given): as NOT_GIVEN, a lead of rt2 over it cannot be claimed. The page has the same rows as these two lists, and tests/rt2_rivals_score_test.py compares them.
+A25_NOT_GIVEN = ()   # none since the note of 2026-12-25 in A25: smol and compio have ways to stay awake that take events on every turn
+# (workloads, runtime, why no trial of it stays awake there): no bar, but there rt2-base, which never sleeps, stands over sleeping trials only.
+A25_ASLEEP = ((("spawn", "wake", "echo64"), "monoio", "it has no setting for it, and the harness's task runs on it for a timer workload only"),)
+# The registered trials (A25, point 2), held here and not read from the trials file: a trial that is taken out of that file would otherwise go unmissed, and the others would read AHEAD without it.
+A25_EVERYWHERE = ("tokio-base", "tokio-aa", "tokio-worker", "tokio-awake", "tokio-awake-pin", "tokio-ct", "tokio-ct-awake", "smol-pin", "smol-local", "smol-spin", "smol-spin-helper",
+                  "glommio-final", "glommio-awake", "monoio-final", "compio-final", "compio-spin", "compio-spin-op", "rt2-base", "rt2-aa", "rt2-noahead", "rt2-park", "rt2-park-noahead")
+A25_TIMER = ("tokio-worker-tfd", "tokio-awake-tfd", "tokio-awake-pin-tfd", "tokio-ct-awake-tfd", "monoio-awake")   # timer1ms only
+A25_TWINS = ("tokio-base", "tokio-aa", "rt2-base", "rt2-aa")   # the A/A file, which gets no summary
+A25_RUNS = 15   # of each trial in a test, a pass and a host
+A25_HEAD = "Scored by amendment A25 (docs/round3-registration.md), which keeps the test, the floors and the read-ahead rule of A22 and has its own trials and lists. "
+RULES = {"rows": NOT_GIVEN, "head": A22_HEAD, "a25": False}
+
+def use_a25():
+    RULES.update(rows=A25_NOT_GIVEN, head=A25_HEAD + A22_HEAD, a25=True)
+    A22_READING["latency"] = _READING.format("tokio, smol, glommio, monoio and compio") + ", and rt2-park-noahead is rt2-park without it."   # no plain loop in this stage
+
+def a25_not_given(wls):
+    """The line over the tables: what cannot be claimed, and which runtimes have no trial that stays awake."""
+    here = lambda ws: [w for w in ws if w in wls]
+    bars = [f"{who} in {', '.join(here(ws))}: {what}" for ws, who, what in RULES["rows"] if here(ws)]
+    rest = [f"{who} in {', '.join(here(ws))} ({why})" for ws, who, why in A25_ASLEEP if here(ws)]
+    out = [f"a lead of rt2 over this trial cannot be claimed, {'; '.join(bars)}"] if bars else []
+    if rest: out.append(f"no trial that stays awake, {'; '.join(rest)}. There rt2-base, which never sleeps, stands over sleeping trials only")
+    return f"Not given: {'. Also: '.join(out)} (A25, point 4)." if out else ""
+
+def a25_one_launch(files):
+    """Exit 2 unless all files are of one launch (A25, point 5) and each is in the folder of its own host. files: {index.csv: host-<i>}. The host writes env.txt beside index.csv before its first run."""
+    wrong, launches = [], set()
+    for f, h in files.items():
+        p = os.path.join(os.path.dirname(os.path.abspath(f)), "env.txt")
+        if not os.path.exists(p): wrong.append(f"{h or f}: no env.txt beside its index.csv"); continue
+        with open(p) as fh: env = dict(l.rstrip("\n").split("=", 1) for l in fh if "=" in l)
+        if env.get("run_id"): launches.add(env["run_id"])
+        else: wrong.append(f"{h or f}: its env.txt does not name its launch")
+        if f"host-{env.get('host_index')}" != h: wrong.append(f"{h or f}: its env.txt has " + (f"host_index={env['host_index']}" if "host_index" in env else "no host_index"))
+    if len(launches) > 1: wrong.append(f"the hosts are of {len(launches)} launches: {', '.join(sorted(launches))}")
+    if wrong: print(f"error: {'; '.join(wrong)} (A25, point 5). No decision", file=sys.stderr); sys.exit(2)
+
+def a25_registered(lines, act, only, files):
+    """Exit 2, before any figure, unless the trials file and the records of every pass on every host have exactly the registered trials. The records of a pass are its rows and
+    the order file that the sweep writes beside them before its first run: so a trial that was planned and has no good run is a failure (NO RESULT), and one that was never planned is refused."""
+    def same(where, got, want):
+        wrong = [f"{what} {', '.join(ts)}" for what, ts in (("without", sorted(set(want) - set(got))), ("not registered:", sorted(set(got) - set(want))), ("twice:", sorted({t for t in got if got.count(t) > 1}))) if ts]
+        if wrong: print(f"error: {where} does not have the {len(want)} registered trials of A25 (point 2): {'; '.join(wrong)}. No decision", file=sys.stderr); sys.exit(2)
+    every = (*A25_EVERYWHERE, *A25_TIMER); aa = bool(act) and all(x.endswith("-aa") for x, _ in act)
+    same("the trials file", [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")], A25_TWINS if aa else every)
+    if not aa and (off := sorted(set(only.items()) ^ {(t, "timer1ms") for t in A25_TIMER})):
+        print(f"error: the '# only:' lines of the trials file are not those of A25 (point 2): {', '.join(sorted({t for t, _ in off}))}. No decision", file=sys.stderr); sys.exit(2)
+    a25_one_launch(files); built = {}
+    for f, h in files.items():
+        had = {}
+        with open(f, newline="") as fh:
+            for r in csv.DictReader(fh): had.setdefault(r["label"], set()).add(r["trial"]); built.setdefault(h, set()).add(r.get("bin_sha256") or "")
+        for lb, planned in a25_planned(f).items(): had.setdefault(lb, set()).update(t for t, _, _ in planned)
+        for lb, names in sorted(had.items()): same(f"{f}, {lb},", sorted(names), every)
+    if two := [f"{h} has records of {len(b)} binaries (bin_sha256 {', '.join(sorted(x[:12] or 'not given' for x in b))})" for h, b in built.items() if len(b) > 1]:
+        print(f"error: A25 has all trials and both passes from one binary: {'; '.join(two)} (A25, point 1). No decision", file=sys.stderr); sys.exit(2)
+
+def a25_planned(f):
+    """{label: {(trial, workload, rep)}} from the lists of planned runs that the sweep wrote beside this index.csv."""
+    out = {}
+    for p in glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(f))), "order-*-seed*.txt")):
+        with open(p) as fh: runs = [l.strip().split("|") for l in fh if l.strip()]
+        out.setdefault(re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))[1], set()).update((r[0], r[-2], r[-1]) for r in runs)
+    return out
+
+def a25_short(files, by_host):
+    """{(trial, workload): ["5 of 15 (host-1, quiet pass)", ...]}: every cell with fewer good runs than planned. A pass without its list of planned runs has the registered number."""
+    out = {}
+    for f, h in sorted(files.items(), key=lambda x: x[1]):
+        lists = a25_planned(f)
+        for lb, name in PASSES:
+            if lb in lists: want = collections.Counter((t, w) for t, w, _ in lists[lb])
+            else: want = {(t, w): A25_RUNS for x, t, w in by_host.get(h, {}) if x == lb}
+            for (t, w), n in want.items():
+                if (got := len(by_host.get(h, {}).get((lb, t, w), []))) < n: out.setdefault((t, w), []).append(f"{got} of {n} ({h}, {name} pass)")
+    return out
+
+def a25_spin_p50(files):
+    """The p50 of every run of smol-spin in spawn, a line for each host and pass, or [] when there is none. It is for the reader and changes no outcome."""
+    seen = {}
+    for f, h in files.items():
+        with open(f, newline="") as fh:
+            for r in csv.DictReader(fh):
+                if (r["trial"], r["workload"]) == ("smol-spin", "spawn"): seen.setdefault((h, r["label"]), []).append((int(r["rep"]), float(r["p50_ns"])))
+    if not seen: return []
+    return ["### smol-spin in spawn: the p50 of every run, in ns", "",
+            "When the measured core stands still for some 10 ms, smol's helper thread can take over the events until the end of the run. The p50 is then far lower than in the other runs. No outcome uses this list.", "",
+            *(f"- {h or 'this host'}, {name} pass: " + ", ".join(f"{p50:g} (round {rep})" for rep, p50 in sorted(seen[h, lb])) for h in host_order({h for h, _ in seen}) for lb, name in PASSES if (h, lb) in seen), ""]
+
+PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
+RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
+OUTCOMES = ("BEHIND", "NO RESULT", "LEVEL", "AHEAD")   # over several passes, trials or runtimes the first one that occurs is the outcome
+
+def worst(states): return min(states, key=OUTCOMES.index)
+
+def a25_pass(ext, key, nhosts):
+    """(outcome, reading in words) of one pair in one pass. ext: a7_prepare. A figure that is missing anywhere is NO RESULT, whatever the reading over the hosts says."""
+    says = next(iter(ext.values()))["hosts"].get(key) if ext else None
+    if says is None: return "NO RESULT", "the pair is not in the report"
+    if gone := [f"{h or 'this host'} {r['verdict']}" for h, e in ext.items() for r in e["res"] if r["key"] == key and (r["ratio"] is None or r["p_holm"] is None)]: return "NO RESULT", ", ".join(gone)
+    if none := [h or "this host" for h, e in ext.items() if e["cells"][key][2] == "no rank"]: return "NO RESULT", f"no floor or a failed A/A pair on {', '.join(none)}"
+    if nhosts != 3 or says in ("no rank", "incomplete run", "fewer than 3 hosts"): return "NO RESULT", says if nhosts == 3 else f"{nhosts} host(s) and not 3"
+    if says in ("ranked BETTER", "ranked WORSE"): return ("AHEAD" if says == "ranked BETTER" else "BEHIND"), says
+    if says.startswith(NOT_AHEAD):
+        lb, a, b, w = key; open_ = not_given(a, b, w) or a25_pass(ext, (lb, VOUCHER[RULED[w]][a], b, w), nhosts)[0] == "NO RESULT"
+        return ("NO RESULT" if open_ else "LEVEL"), says[len(NOT_AHEAD):]
+    return "LEVEL", says
+
+def a25_summary(ext, lines, wls, nhosts, short={}):
+    """The lines of the summary over both passes. The trials it asks for are those of the trials file, so a pair that was left out is NO RESULT and does not go unseen.
+    short: a25_short. A row names the trials with too few runs that its outcome depends on: its own two sides, the read-ahead twin and the twins of the noise floor. It changes no outcome."""
+    names = [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")]; only = scope(lines)
+    awake = {t: who.startswith("always") for t, _, who in (l.strip()[len("# awake: "):].partition("|") for l in lines if l.startswith("# awake: "))}
+    if silent := [t for t in names if t not in awake]: sys.exit(f"error: no awake line for {', '.join(silent)}")
+    L = ["## Both passes: rt2 against each runtime (A25, point 3)", "",
+         "AHEAD = ranked BETTER on all three hosts in both passes over every trial of the runtime in that test. BEHIND = ranked WORSE over one of them in at least one pass. "
+         "NO RESULT = a host, pass, cell, pair or floor is missing, or a lead cannot be claimed. LEVEL = all the rest. BEHIND comes before NO RESULT, and that before LEVEL. "
+         "rt2-base is asked against every trial, rt2-park against the tuned ones that may sleep (it is in no pair with tokio's default, as in A22). The ratios are those of the p99 over the hosts, lowest to highest."]
+    for ours in ("rt2-base", "rt2-park"):
+        L += ["", f"### {ours}", "", "| test | runtime | outcome | why |", "|---|---|---|---|"]
+        for w in wls:
+            by, thin = {}, ""
+            for rt in RIVALS:
+                rivals = [t for t in names if t.startswith(rt + "-") and not t.endswith("-aa") and only.get(t, w) == w and (ours == "rt2-base" or not (awake[t] or t.endswith("-base")))]
+                states, held, top = [], [], (0, "")
+                for t in rivals:
+                    each = []
+                    for lb, name in PASSES:
+                        k = (lb, ours, t, w); state, says = a25_pass(ext, k, nhosts); each.append((state, name, says))
+                        x = [r["ratio"] for e in ext.values() for r in e["res"] if r["key"] == k and r["ratio"] is not None]
+                        if x: each[-1] += (f"{min(x):.3f} to {max(x):.3f}, ",); top = max(top, (max(x), t))
+                    states.append(worst(e[0] for e in each))
+                    if states[-1] != "AHEAD": held.append(f"{t}: " + ", ".join(f"{name} pass {state} ({''.join(x)}{says})" for state, name, says, *x in each))
+                by[rt] = worst(states) if states else "NO RESULT"
+                why = "; ".join(held) if held else f"ahead of {', '.join(rivals)}; the highest ratio is {top[0]:.3f} ({top[1]})" if states else "it has no trial here"
+                if by[rt] == "AHEAD" and ours == "rt2-base" and not any(awake[t] for t in rivals): why += "; no trial of it stays awake, so this lead costs a core that they do not spend"
+                used = dict.fromkeys((ours, *rivals, VOUCHER[RULED[w]].get(ours) if w in RULED else "", *A25_TWINS))
+                if few := [f"{t} {_and(short[t, w])}" for t in used if (t, w) in short]: why += f"; fewer good runs than planned: {', '.join(few)}"; thin = "; some of their trials have fewer good runs than planned, see the rows above"
+                L.append(f"| {w} | {rt} | {by[rt]} | {why} |")
+            every = worst(by.values()); L.append(f"| {w} | all five | {every} | {'ahead of each of them' if every == 'AHEAD' else ', '.join(f'{rt} {s}' for rt, s in by.items() if s != 'AHEAD')}{thin} |")
+    return L + [""]
+
 def a22_not_given(wls):
     """The line over the tables of these workloads, "" when no row of NOT_GIVEN names one of them. In echo64 it ends with the sentence on tokio's current_thread."""
+    if RULES["a25"]: return a25_not_given(wls)
     rows = [f"{'every trial of ' + who[:-1] if who.endswith('-') else who} in {', '.join(here)}: {what}" for ws, who, what in NOT_GIVEN if (here := [w for w in ws if w in wls])]
     return ("Not given: a lead of rt2 over one of these trials cannot be claimed, because the trial was not given something that rt2 has: "
             + "; ".join(rows) + " (A22, point 5)." + "".join(_CT.format(w, CURRENT_THREAD[w]) for w in wls if w in CURRENT_THREAD)) if rows else ""
@@ -388,13 +557,13 @@ def a7_hosts(parts, whole, nhosts):
     if any(2 <= kind.count(v) < n for v in ("BETTER", "WORSE")): return "hosts disagree"
     return "not separated"
 
-def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts, sent):
+def a7_prepare(by_host, labels, act, wls, grp, whole, nhosts, sent, only={}):
     """{host: {"res": verdicts, "cells": {key: (floor, beyond, tie)}, "hosts": {key: reading over all hosts}}}, each host scored once.
     sent: {host: {(label, trial, workload): [lateness per run]}}, tick to order only. A pair without a result stays in the Holm family (A22 point 5: over all pairs)."""
     out = {}
     for h, runs in by_host.items():
         late = {k: why for k, v in sent.get(h, {}).items() if (why := no_result(v))}
-        res = verdicts(family(runs, labels, act, wls)); fl = a7_floors(runs, labels, wls, late)
+        res = verdicts(family(runs, labels, act, wls, only)); fl = a7_floors(runs, labels, wls, late)
         for r in res:
             lb, kn, bs, w = r["key"]
             if why := [f"{t}, {late[lb, t, w]}" for t in (kn, bs) if (lb, t, w) in late]: r.update(ratio=None, ci=None, p=None, p_holm=None, verdict="NO RESULT: " + "; ".join(why))
@@ -420,13 +589,13 @@ def a22_hold_back(out, reading):
 
 def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
     """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None. lines: the trials file, for the line about the pin (A22)."""
-    fam = family(runs, labels, act, wls)
+    fam = family(runs, labels, act, wls, scope(lines or ()))
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
          "| label | knob | base | workload | n knob/base | p99 ratio [95% CI] | p | Holm p (m) | verdict |" + (" floor | beyond | tie | hosts |" if a7 else ""),
          "|---|---|---|---|---|---|---|---|---|" + ("---|---|---|---|" if a7 else "")]
     if a7:
-        L[4:4] = [A22_HEAD + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
+        L[4:4] = [RULES["head"] + (A22_LATE if any(w.startswith("t2o-") for w in wls) else "") if A7_TWIN["one"] == "rt2" else A7_HEAD, ""]
         if A7_TWIN["one"] == "rt2":
             st = a22_stage(wls); notes = (A22_READING[st] + A22_RULE[st] if st else "", a22_pinned(act, lines or ()), a22_not_given(wls))
             L[6:6] = [x for note in notes if note for x in (note, "")]

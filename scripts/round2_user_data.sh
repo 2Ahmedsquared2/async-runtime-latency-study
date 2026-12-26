@@ -16,7 +16,7 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
-  rt2) case ${RT2_STAGE:-} in latency|t2o|main) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
@@ -126,6 +126,8 @@ else
   [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
   shutdown -h +"$left"
 fi
+# A25: the sweep ends itself 300 s before the deadline (exit 8), so that no upload races the shutdown. A hung run gets 15 s, not 60.
+if [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15; fi
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
@@ -157,9 +159,7 @@ if [ ! -f "$MARK" ]; then
   [ -z "${BINARIES:-}" ] || cat "$BINARIES" >> results/$ROUND_DIR/env.txt
   # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
   # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
-  # The rule for a line is the same one as read_passes in scripts/round2_launch.sh, and the whole file is checked before the first pass: a line that breaks it ends the host with exit 64.
-  # Blank only when empty, a comment only when its first character is #; label aws-[a-z0-9-]+; trials file configs/screening-next/[a-z0-9-]+.trials; WORKLOADS words of
-  # spawn wake timer1ms echo64; settings words of TRIAL_GRACE_S=<1 to 4 digits> and TUNE_ONLY=idle.
+  # The rule for a line is the one written above read_passes in scripts/round2_launch.sh. The whole file is checked before the first pass: a line that breaks it ends the host with exit 64.
   check_passes() {
     local line label tf wl settings word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' n=0 labels=" "
     while IFS= read -r line || [ -n "$line" ]; do

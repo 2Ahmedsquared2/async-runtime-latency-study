@@ -6,7 +6,7 @@
 # both its tables there, PERCENTILES.md and VERDICTS.md, from its own trials file; so do rounds 3 and 4 and the comparison
 # (results/comparison/<run>), with both labels; the comparison also gets <run>/report-aa, the verdicts of its A/A contrasts
 # (configs/comparison/aa.trials), kept apart from the main ones. A22 (results/rt2-latency/<run>, results/rt2-t2o/<run>) gets the same and RT2.md:
-# who keeps a core awake in each trial and the CPU time it took. Round 2: then the verdicts:
+# who keeps a core awake in each trial and the CPU time it took. A25 (results/rt2-rivals/<run>): the same, and in VERDICTS.md the outcome over both passes. Round 2: then the verdicts:
 #   python3 scripts/round2_verdict.py results/round2/<run>/unpacked/host-*/phase*/results/round2/index.csv --labels "aws-unpinned aws-pinned"
 set -euo pipefail; cd "$(dirname "$0")/.."
 d=${1:-results/round2}; shopt -s nullglob
@@ -36,16 +36,22 @@ if [ ${#tgz[@]} -gt 0 ]; then
     comparison) t=configs/comparison/trials; reps=30 ;;
     rt2-latency) t=configs/rt2/latency.trials; reps=15 ;;
     rt2-t2o) t=configs/rt2/t2o.trials; reps=20 ;;
+    rt2-rivals) t=configs/rt2/rivals.trials; reps=15
+      # A25: the scorer reads the sweep's list of planned runs beside index.csv, and without it cannot tell a trial that failed as a whole from one that was never planned
+      for i in "${f[@]}"; do p=${i#"$d/unpacked/"}; h=${p%%/*}; p=${p#*/}; p=${p%%/*}; want=aws-unpinned; [ "$p" = phase1 ] || want=$labels
+        for l in $want; do o=("$(dirname "$i")/order-$l-seed"*.txt); [ ${#o[@]} -gt 0 ] || { echo "error: $h: $p.tgz has no order-$l-seed*.txt beside its index.csv" >&2; bad=1; }; done; done
+      [ $bad = 0 ] || exit 1 ;;
     *) echo "error: $d holds results of an unknown round: $r" >&2; exit 1 ;;
   esac
   if [ -n "$t" ]; then
     t=(--trials "$t" --out "$d/report")
     if [[ $r == rt2-* ]]; then   # A22: the floors come from the twins of tokio and rt2, and each stage has its own workloads
+      how=--a22; [ "$r" != rt2-rivals ] || how=--a25; a25=${how#--a22}
       wls="spawn wake timer1ms echo64"; [ "$r" != rt2-t2o ] || wls="t2o-steady t2o-burst"
       python3 scripts/round2_analysis.py "${f[@]}" --reps "${RUNS:-$reps}" --workloads "$wls" "${t[@]}"
-      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" --a22 "${t[@]}"
-      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" --a22 --trials "${t[1]%.trials}-aa.trials" --out "$d/report-aa"
-      python3 scripts/rt2_table.py "${f[@]}" --trials "${t[1]}" > "$d/report/RT2.md"
+      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" $how "${t[@]}"
+      python3 scripts/round2_verdict.py "${f[@]}" --labels "$labels" --workloads "$wls" $how --trials "${t[1]%.trials}-aa.trials" --out "$d/report-aa"
+      python3 scripts/rt2_table.py "${f[@]}" --trials "${t[1]}" $a25 > "$d/report/RT2.md"
       exit
     fi
     python3 scripts/round2_analysis.py "${f[@]}" --reps "${RUNS:-$reps}" "${t[@]}"

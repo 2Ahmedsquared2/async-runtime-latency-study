@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-change-per-test knob sweep (docs/knob-sweep-plan.md).
-# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional).
+# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional). A line "# only: <trial>|<workload>" keeps a trial to one workload.
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
 # A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
@@ -16,7 +16,8 @@ set -euo pipefail
 RESULTS="${RESULTS:-results}"; VERSION="${VERSION:-v1}"; REPS="${REPS:-5}"; SEED="${SEED:-1}"
 WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}"; MEASURE_S="${MEASURE_S:-3}"
 # A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
-TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"
+TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"; KILL_S=5   # KILL_S: a trial that ignores the first signal is killed this much later
+[[ "${END_BY:-0}" =~ ^[0-9]+$ ]] || { echo "END_BY='$END_BY' is not a number of seconds" >&2; exit 2; }
 # Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
 # A line that begins with white space or holds a carriage return is refused, also a comment or an empty one, as scripts/round3_trials.py does.
 # Both loops also read a last line that has no line end.
@@ -26,6 +27,24 @@ while IFS='|' read -r name bin rest || [ -n "$name" ]; do
   [[ "$name" != [[:space:]]* ]] || { echo "$TRIALS: a line that begins with a space: $name" >&2; missing=1; continue; }
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
   [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
+done < "$TRIALS"
+# "# only: <trial>|<workload>" (A25): that trial runs in that workload alone; one line a trial. A line that is nearly one is refused, because read as
+# a comment it would run the trial everywhere. estimate() in scripts/round2_launch.sh has the same rule: change both.
+declare -A only=() names=()
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in ''|'#'*|'|'*) ;; *) names["${line%%|*}"]=1 ;; esac
+done < "$TRIALS"
+while IFS= read -r line || [ -n "$line" ]; do
+  [[ "${line,,}" =~ ^#+[[:space:]]*only([^a-z]|$) ]] || continue
+  why=""
+  if [[ ! "$line" =~ ^'# only: '([^|[:space:]]+)'|'([^|[:space:]]+)$ ]]; then why="not of the form '# only: trial|workload'"
+  else name=${BASH_REMATCH[1]} wl=${BASH_REMATCH[2]}
+    if [ -z "${names["$name"]:-}" ]; then why="$name is not a trial of this file"
+    elif [ -n "${only["$name"]:-}" ]; then why="$name has such a line already"
+    elif [[ " $WORKLOADS " != *" $wl "* ]]; then why="$wl is not one of the workloads of this run ($WORKLOADS)"
+    else only["$name"]=$wl; fi
+  fi
+  [ -z "$why" ] || { echo "$TRIALS: $line: $why" >&2; missing=1; }
 done < "$TRIALS"
 [ "$missing" = 0 ] || exit 2
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
@@ -47,6 +66,7 @@ while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
   for wl in $WORKLOADS; do
     # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
     if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
+    [ "${only["$name"]:-$wl}" = "$wl" ] || continue
     rv="REPS_${wl//-/_}"
     for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"
@@ -62,21 +82,26 @@ trap 'rm -f "$run" || true' EXIT
 clear_run() { rm -f "$run" "$1" || { echo "STOPPED: cannot remove $run or $1, which the next run would leave in its place" | tee -a "$STATUS_FILE" >&2; exit 7; }; }
 # The one record that a failed run leaves: remote_wake ends with 1 and writes the reason in `failed`, and docs/remote-wake.md has it kept and printed.
 keep_reason() { [ "$rc" = 1 ] && python3 -c "import json,sys;d=json.load(open(sys.argv[1]));w=isinstance(d,dict) and d.get('failed');sys.exit(not (w and isinstance(w,str)))" "$run" 2>/dev/null && mv "$run" "$1" || true; }
+# A25: END_BY (optional, a time in seconds since 1970): a run starts only when it is over by then even if it hangs, and the first one that has no time left ends the
+# sweep with exit 8. So a host ends itself, with time to send what it has, and is not cut off by its deadline in the middle of that.
+in_time() { awk -v now="$(date +%s)" -v lim="$1" -v kill="$KILL_S" -v end="$END_BY" 'BEGIN{exit (now + lim + kill > end)}'; }
 last=1
 for c in "${order[@]}"; do
   IFS='|' read -r name bin rt envs wl r <<< "$c"
   [ "$r" = "$last" ] || { whole_round "$last"; last=$r; }
-  d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
   mv="MEASURE_S_${wl//-/_}"; ms="${!mv:-$MEASURE_S}"
+  lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"
+  [ -z "${END_BY:-}" ] || in_time "$lim" || { m="STOPPED before $name/$wl/rep$r: it may take ${lim}s and ${KILL_S}s more, and the sweep has to end by second $END_BY"; echo "$m" >> "$STATUS_FILE"; echo "$m" >&2; exit 8; }
+  d="$RESULTS/$VERSION/$LABEL/$name/$wl"; mkdir -p "$d"; f="$d/rep$r.json"
   if [ -n "${BINARIES:-}" ]; then
     made="$(scripts/built_from.sh "$bin")" || { echo "FAILED $name/$wl/rep$r (another binary)" >> "$STATUS_FILE"; exit 5; }
     read -r commit bsha <<< "$made"
   else bsha="$(sha256sum "$bin" | cut -d' ' -f1)"; fi
   clear_run "$f"
   pin=(); [ -z "${PIN_CPUS:-}" ] || pin=(taskset -c "$PIN_CPUS")
-  lim="$(awk -v w="$WARMUP_S" -v m="$ms" -v g="$TRIAL_GRACE_S" 'BEGIN{print w+m+g}')"; rc=0
+  rc=0
   ( IFS=';'; for kv in $envs; do [ -n "$kv" ] && export "$kv"; done
-    timeout --foreground -k 5 "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$run" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
+    timeout --foreground -k "$KILL_S" "$lim" "${pin[@]}" "$bin" "$rt" "$wl" "$WARMUP_S" "$ms" "$run" ) >/dev/null 2>"$d/rep$r.err" || rc=$?
   if [ "$rc" != 0 ]; then
     why=""; case $rc in 124) why=" (stopped after ${lim}s)" ;; 137) why=" (killed: over ${lim}s, or out of memory)" ;; esac
     echo "trial $name/$wl/rep$r failed$why" >&2; echo "FAILED $name/$wl/rep$r$why" >> "$STATUS_FILE"; keep_reason "$f"; hook "$d" "$r"; continue
