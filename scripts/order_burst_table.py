@@ -7,20 +7,28 @@ Usage: order_burst_table.py INDEX_CSV... --trials configs/order-burst/trials
 EXPLORATORY: nothing here is registered, and this page decides nothing: it is the measurement before a change. Medians over the valid runs of the
 runs' own figures; hosts are never pooled. The headline is the delay from the time the marked message was due. The ratio and the saving use the
 delay from its hand-over to the kernel, so that a late exchange is not charged to a runtime. p99.9 is not decided.
-The control of a flood is order-alone with the same number of messages per burst: the marked feed gets the same bursts, and the other feeds are
-silent. Ratio: median p99 in the flood over median p99 in the control, with a 95% bootstrap interval. "delay": the whole interval is above 1.5.
-"none": the whole interval is at or below 1.5. Otherwise "open".
+The control of a flood is order-alone with the same feeds and the same number of messages per burst: the marked feed gets the same bursts, and the
+other feeds are silent. Ratio: median p99 in the flood over median p99 in the control, with a 95% bootstrap interval. "delay": the whole interval is
+above 1.5. "none": the whole interval is at or below 1.5. Otherwise "open". The ratio against the control with 8 feeds is beside it, without a verdict.
+A verdict that differs between the hosts is no verdict of the run ("hosts differ").
 Saving: p99 from the hand-over of rt2-base minus that of rt2-biased. It can be below 0.
-A run is left out when the p99 of the exchange's own lateness is over 50 us. A trial is without a figure in a workload when more than 2 of its 20
-runs are late (SENT LATE) or missing (n of 20 RUNS), counted together, or when it read under 99% of the feed messages in time in any run (FEEDS BEHIND).
+A run is left out when the p99 of the exchange's own lateness is over 50 us, or when the largest delay of a feed's burst reaches 16 ms less the time
+that a burst is held, 25 us a feed. A trial is without a figure in a workload when more than 2 of its 20 runs are late (SENT LATE), left out for the
+other reason (BURSTS RAN TOGETHER) or missing (n of 20 RUNS), each counted once and together, or when it read under 99% of the feed messages in time
+in any run (FEEDS BEHIND). It has none either when its valid runs lie in TWO GROUPS: sorted by their p50 from the hand-over, the widest step with at
+least 2 runs on each side is 2 times or more. A single run that far from the others is named (ONE RUN APART) and changes nothing.
+A smol row has no figure when one of smol's own threads could use a measured core in any run (HELPERS ON A MEASURED CPU). The columns on threads give
+the largest of the runs.
+The runs with the idle states on (part A) are in a section of their own, with the three predictions.
 A flood has a queue when in every valid run, at half of the orders or more, at least a quarter of the other feeds had unread messages as the
 marked one came. Without that the row says NO QUEUE. smol-biased and glommio-latency can read the other feeds before the marked one, so few are
 left waiting: their rows say FEEDS READ FIRST when their median p50 from the hand-over is over twice the one of their control.
 A run hung when orders or feed messages were still missing 10 s after its end, or when it had to be stopped. Hung runs are among the failed ones.
 No failed run is repeated. Each is counted in its row and named at the end. A ratio names the runs that it does not have, of the flood and of its control.
-First line: NO RESULT (a host or a needed trial is incomplete), NONE (a needed trial had no queue, plain is slow, or plain-held is not), or valid.
-The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls. plain and plain-held run first. A host on which
-plain is not "none" in every flood stops there, and the first line is NONE, or NO RESULT when plain has no figure."""
+First line: NO RESULT (the idle states of a host are not shown to be off in parts B and C, its runs left their planned order, or a host or a needed
+trial is incomplete), NONE (a needed trial had no queue, plain is slow, or plain-held is not), or valid for the four needed trials, with the rows that
+carry a note or have no figure. The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls. plain and
+plain-held run first. A host on which plain is not "none" in every flood stops there, and the first line is NONE, or NO RESULT when plain has no figure."""
 import csv, functools, glob, json, os, random, re, statistics, sys
 
 from round2_verdict import SEED, _eff, boot_ci
@@ -28,6 +36,8 @@ from round2_verdict import SEED, _eff, boot_ci
 HOSTS, RUNS, MAX_LOST, LATE_NS, LIMIT = 2, 20, 2, 50_000, 1.5
 CONTROLS = ("order-alone-10", "order-alone-64x10", "order-alone-32x200")
 FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
+WORKLOADS = ("order-calm", "order-alone-10", "order-alone-200", *CONTROLS[1:], *FLOODS)
+SLEEP = ("tokio-one", "smol-one", "glommio-one", "monoio-one", "compio-one", "rt2-park")   # the trials of part A that sleep; plain does not
 # The runs with the idle states off (parts B and C) and those with them on (part A), and where the sweep of each names its failed runs.
 OFF, ON = "aws", "aws-idle-on"
 STATUS = {OFF: "status*.txt", ON: "order-status-idle-on.txt"}
@@ -287,6 +297,93 @@ def against_control(cells, host, trial, wl):
     return "delay" if lo > LIMIT else "none" if hi <= LIMIT else "open", _eff(a, b), lo, hi, "", note
 
 
+def against_8_feeds(cells, host, trial, wl):
+    """The ratio against the control that has the burst of the flood and 8 feeds, held for less time than the flood. It has no verdict."""
+    small = "order-alone-" + wl.rsplit("x", 1)[1]
+    if small == control(wl):
+        return "the same"
+    flood, alone = (cells.get((host, w), {}).get(trial, []) for w in (wl, small))
+    if why := why_not(flood) or why_not(alone):
+        return f"no result: {why}"
+    return f"{_eff(*([r['sent99'] for r in good(x)] for x in (flood, alone))):.2f}"
+
+
+def hosts_differ(seen, hosts, trial, wl):
+    """The verdicts of the hosts, in words, when they are not the same. A host without a figure has no verdict that could differ."""
+    got = {h: seen[h, trial, wl][0] for h in hosts}
+    if "no result" in got.values() or len(set(got.values())) < 2:
+        return ""
+    return "hosts differ: " + ", ".join(f"{v} on {h}" for h, v in got.items())
+
+
+def marked(cells, seen, hosts, names):
+    """The rows that carry a note or have no figure, as "trial workload host"."""
+    rows = []
+    for t in names:
+        for wl in WORKLOADS:
+            for h in hosts:
+                runs, noted = cells.get((h, wl), {}).get(t, []), False
+                if wl in FLOODS:
+                    v, *_, note = seen[h, t, wl]
+                    noted = v == "no result" or note or hosts_differ(seen, hosts, t, wl)
+                if noted or why_not(runs) or apart(runs):
+                    rows.append(f"{t} {wl} {h}")
+    return ", ".join(rows) or "none"
+
+
+def not_on(run):
+    """What a record of part A shows of a measured CPU that could not sleep, or an empty string."""
+    for cpu in MEASURED:
+        above = (run["idle"].get(cpu) or [])[1:]
+        if not above or any(s["off_start"] is not False or s["off_end"] is not False for s in above):
+            return f"CPU {cpu} is not shown with its idle states on"
+    return ""
+
+
+def unfit(runs):
+    """Why these runs cannot say whether they lie in two groups, or an empty string."""
+    return ", ".join(w for w in why_not(runs).split(", ") if w not in ("", "TWO GROUPS"))
+
+
+def deeper(runs):
+    """(whether the slower group was in a state deeper than the first one at least ten times as often as the faster one, on the runtime's CPU and by
+    the median, the states in words), or (None, why that is not known)."""
+    states = [r["idle"][str(PIN)] for r in runs]
+    names = [s["name"] for s in states[0]][2:]
+    if not names or any([s["name"] for s in x][2:] != names or any(s["entered"] is None for s in x) for x in states):
+        return None, "no deeper state was read in every run"
+    fast, slow = ([statistics.median(r["idle"][str(PIN)][i]["entered"] for r in g) for i in range(2, 2 + len(names))] for g in two_groups(runs))
+    return any(b >= 10 * a and b > 0 for a, b in zip(fast, slow)), ", ".join(f"{n} {b:g} against {a:g}" for n, a, b in zip(names, fast, slow))
+
+
+def predictions(parts, of, names, refusal):
+    """The three predictions of the page as (name, what it says, held or not held or NOT SHOWN, why)."""
+    hosts, on, off = sorted(of), parts[ON][0], parts[OFF][0]
+    calm = {(h, t): on.get((h, "order-calm"), {}).get(t, []) for h in hosts for t in (*SLEEP, "plain")}
+    # What part A cannot show: whether its states were on, or that it ran before the tuning.
+    unknown = [f"{len(hosts)} of {HOSTS} hosts"] * (len(hosts) != HOSTS) + [f"{h}: order of runs: {why}" for h in hosts if (why := order_fault(of[h]))]
+    unknown += [f"{h}: {t}, {wl}, run {r['rep']}: {why}" for (h, wl), trials in on.items() for t, runs in trials.items() for r in runs if (why := not_on(r))]
+    few = [f"{t} on {h}: {why}" for (h, t), runs in calm.items() if (why := unfit(runs))]
+    split = {h: [t for t in (*SLEEP, "plain") if two_groups(calm[h, t])] for h in hosts}
+    count = "; ".join(f"{h}: {sum(t in SLEEP for t in split[h])} of {len(SLEEP)}, plain {'too' if 'plain' in split[h] else 'not'}" for h in hosts)
+    p1 = ("NOT SHOWN", (unknown + few)[0]) if unknown + few else ("held" if all(sum(t in SLEEP for t in x) >= 5 and "plain" not in x for x in split.values()) else "not held", count)
+
+    quiet = {(h, t): off.get((h, "order-calm"), {}).get(t, []) for h in hosts for t in dict.fromkeys((*names, *off.get((h, "order-calm"), {})))}
+    back = [f"{t} on {h}" for (h, t), runs in quiet.items() if two_groups(runs)]
+    gap = [refusal] if refusal else [] if back else [f"{len(hosts)} of {HOSTS} hosts"] * (len(hosts) != HOSTS) + [f"{t} on {h}: {why}" for (h, t), runs in quiet.items() if (why := unfit(runs))]
+    p2 = ("NOT SHOWN", gap[0]) if gap else ("not held", f"two groups: {', '.join(back)}") if back else ("held", f"{len(quiet)} rows, none in two groups")
+
+    cells = {k: runs for k, runs in calm.items() if two_groups(runs) and not unfit(runs)}
+    none = [f"no trial in two groups on {h}" for h in hosts if not any(k[0] == h for k in cells)]
+    found = {k: (None, "") for k in cells} if unknown else {k: deeper(runs) for k, runs in cells.items()}
+    unread = [f"{t} on {h}: {why}" for (h, t), (ok, why) in found.items() if ok is None]
+    p3 = ("NOT SHOWN", (unknown + none + unread)[0]) if unknown + none + unread else (
+        "held" if all(ok for ok, _ in found.values()) else "not held", "; ".join(f"{t} on {h}: {'' if ok else 'NOT, '}{why}" for (h, t), (ok, why) in found.items()))
+    return (("P1", "idle states on: at least five of the six trials that sleep are in two groups in order-calm on each host, and plain is not", *p1),
+            ("P2", "idle states off: no trial is in two groups in order-calm on either host", *p2),
+            ("P3", "idle states on: the slower group entered a state deeper than the first one at least ten times as often, by the median, on the runtime's CPU", *p3))
+
+
 def saving(cell):
     """How much later the order of rt2-base leaves than that of rt2-biased, at p99 from the hand-over, in us."""
     base, biased = (cell.get(t, []) for t in ("rt2-base", "rt2-biased"))
@@ -331,7 +428,7 @@ def first_stage(paths):
     return f"go on: plain is at or below {LIMIT} times its control: " + ", ".join(f"{wl} {x[1]:.2f} ({x[2]:.2f} to {x[3]:.2f})" for (_, _, wl), x in seen.items())
 
 
-def verdict(cells, seen, hosts, refusal):
+def verdict(cells, seen, hosts, names, refusal):
     """The first line of the page."""
     if refusal:
         return refusal
@@ -355,7 +452,7 @@ def verdict(cells, seen, hosts, refusal):
             for trial, want in (("plain", "none"), ("plain-held", "delay")):
                 if why := not_as_wanted(seen, host, wl, trial, want):
                     return why
-    return "RESULT: valid"
+    return f"RESULT: valid for {', '.join(NEEDED[:-1])} and {NEEDED[-1]} on {HOSTS} hosts. Rows with a note or without a figure: {marked(cells, seen, hosts, names)}"
 
 
 def main(a):
@@ -371,11 +468,14 @@ def main(a):
     hosts = sorted(of)
     # The needed trials are judged even if the trials file does not name them.
     seen = {(h, t, wl): against_control(cells, h, t, wl) for h in hosts for t in dict.fromkeys((*names, *NEEDED)) for wl in FLOODS}
-    first = verdict(cells, seen, hosts, refused(parts, of))
+    refusal = refused(parts, of)
+    first = verdict(cells, seen, hosts, names, refusal)
+    on, on_lost, _ = parts[ON]
     # A cell without any run or failure has NOT RUN in its row, and is not listed run by run.
     begun = {k[:3] for k in there | set(lost)}
     gone = [(*c, str(r)) for c in sorted(begun) for r in range(1, RUNS + 1) if (*c, str(r)) not in there and (*c, str(r)) not in lost]
     print(f"{first}\n\nFailed runs: {len(lost)}, of these hung: {sum(h for h, _ in lost.values())}. " + (f"Missing without a word: {len(gone)}. " if gone else "")
+          + (f"With the idle states on, failed: {len(on_lost)}. " if on_lost else "")
           + "Each one is named at the end of this page.\n\n# Order burst\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
     for host, wl in sorted({k[:2] for k in begun}):
         print(f"## {host}, {wl}\n\n| {' | '.join(COLUMNS)} |\n" + "|---" * len(COLUMNS) + "|")
@@ -397,15 +497,34 @@ def main(a):
                 print(f"| {t} | 0 | {failed} |" + " - |" * (len(COLUMNS) - 5) + (" EVERY RUN FAILED |" if hung else " NOT RUN |"))
         print()
     for host in hosts:
-        print(f"## {host}: each flood against its control, p99 from the hand-over\n\n| trial | workload | ratio | 95% interval | |\n|---|---|---|---|---|")
+        print(f"## {host}: each flood against its control, p99 from the hand-over\n\n| trial | workload | ratio | 95% interval | ratio against 8 feeds, no verdict | |\n|---|---|---|---|---|---|")
         for t in names:
             for wl in FLOODS:
                 v, x, lo, hi, why, note = seen[host, t, wl]
                 left_out = lost_runs(there, lost, host, wl, t) + [f"{x} in the control" for x in lost_runs(there, lost, host, control(wl), t)]
                 last = ", ".join(filter(None, ("" if why else v, note, *left_out))) or "-"
-                print(f"| {t} | {wl} | " + (f"no result: {why} | -" if why else f"{x:.2f} | {lo:.2f} to {hi:.2f}") + f" | {last} |")
+                print(f"| {t} | {wl} | " + (f"no result: {why} | -" if why else f"{x:.2f} | {lo:.2f} to {hi:.2f}") + f" | {against_8_feeds(cells, host, t, wl)} | {last} |")
         print()
-    print("## Failed runs\n\n| host | trial | workload | run | | why |\n|---|---|---|---|---|---|")
+    if len(hosts) == HOSTS:
+        print(f"## Both hosts: the verdict of each flood\n\n| trial | workload | {' | '.join(hosts)} | |\n|---|---|---|---|---|")
+        for t in names:
+            for wl in FLOODS:
+                got = [seen[h, t, wl][0] for h in hosts]
+                both = hosts_differ(seen, hosts, t, wl) or ("no verdict" if "no result" in got else got[0])
+                print(f"| {t} | {wl} | {' | '.join(', '.join(filter(None, (seen[h, t, wl][0], seen[h, t, wl][5]))) for h in hosts)} | {both} |")
+        print()
+    print("## Idle states on: part A, in no other table\n\n| host | trial | workload | runs | failed | p50 from the hand-over, us | p99 from the hand-over, us | |\n|---|---|---|---|---|---|---|---|")
+    for h, wl, t in sorted({k[:3] for k in on_lost} | {(h, wl, t) for (h, wl), trials in on.items() for t in trials}):
+        runs = on.get((h, wl), {}).get(t, [])
+        why, valid = why_not(runs), good(runs)
+        us = ["-" if not valid or any(b in why for b in BLANK) else f"{med(valid, n) / 1e3:.1f}" for n in ("sent50", "sent99")]
+        print(f"| {h} | {t} | {wl} | {len(runs)} | {sum(k[:3] == (h, wl, t) for k in on_lost)} | {us[0]} | {us[1]} | {', '.join(filter(None, (why, group_words(runs), apart(runs))))} |")
+    print("\nThe three predictions of docs/order-burst.md:\n")
+    for name, says, held, why in predictions(parts, of, names, refusal):
+        print(f"- {name} ({says}): **{held}**. {why}")
+    for (h, wl, t, r), (hung, why) in sorted(on_lost.items()):
+        print(f"- {'hung' if hung else 'failed'}: {t}, {wl}, run {r} on {h}: {why}")
+    print("\n## Failed runs\n\n| host | trial | workload | run | | why |\n|---|---|---|---|---|---|")
     for (host, wl, t, r), (h, why) in sorted(lost.items()):
         print(f"| {host} | {t} | {wl} | {r} | {'hung' if h else 'failed'} | {why} |")
     for host, wl, t, r in gone:

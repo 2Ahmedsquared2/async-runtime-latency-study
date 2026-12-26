@@ -104,6 +104,9 @@ def table(indexes, trials=TRIALS, cwd=None):
     return subprocess.run([sys.executable, os.path.join(ROOT, "scripts/order_burst_table.py"), *indexes, "--trials", str(trials)], capture_output=True, text=True, cwd=cwd)
 
 
+VALID = "RESULT: valid for plain, plain-held, rt2-base and rt2-biased on 2 hosts. Rows with a note or without a figure: "
+
+
 def result(r):
     """The first line, which says whether the run counts. Only a run without a result has exit code 1."""
     got = r.stdout.splitlines()[0] if r.stdout else r.stderr
@@ -113,7 +116,12 @@ def result(r):
 
 
 def valid(r):
-    return result(r).startswith("RESULT: valid")
+    return result(r).startswith(VALID)
+
+
+def named(r):
+    """The rows that the first line names."""
+    return result(r).removeprefix(VALID).split(", ")
 
 
 def ratio(r, trial, wl, host="host-0"):
@@ -122,7 +130,7 @@ def ratio(r, trial, wl, host="host-0"):
 
 def test_a_run_with_all_its_parts_is_valid_whatever_it_shows(tmp_path):
     r = report(tmp_path, only=None)
-    assert valid(r)
+    assert named(r) == ["none"]
     assert "EXPLORATORY" in r.stdout and "NOT RUN" not in r.stdout and "no result" not in r.stdout
     assert all(r.stdout.count(f"\n| {l.split('|')[0]} | order-burst-") >= 6 for l in trial_lines())
 
@@ -278,7 +286,8 @@ def test_a_control_without_a_result_leaves_no_ratio(tmp_path):
     r = report(tmp_path, extra={("rt2-base", "order-alone-10"): {"order_send_lag_p99_ns": 60000}})
     assert result(r) == "NO RESULT: rt2-base on host-0, order-alone-10: SENT LATE"
     assert "| rt2-base | order-burst-8x10 | no result: SENT LATE |" in r.stdout
-    assert all("no result" not in ratio(r, "rt2-base", wl) for wl in FLOODS[1:]), "each has a control of its own"
+    assert [ratio(r, "rt2-base", wl).split(" | ")[2] for wl in FLOODS[1:]] == ["1.00", "1.00"], "each has a control of its own"
+    assert ratio(r, "rt2-base", "order-burst-64x10").split(" | ")[4:] == ["no result: SENT LATE", "none |"], "the one with 8 feeds is beside the verdict"
 
 
 def row(r, trial, wl, host="host-0"):
@@ -597,7 +606,7 @@ def test_a_smol_row_has_a_figure_only_if_its_threads_stay_off_the_measured_cores
         r = report(tmp_path / name, extra={k: lambda r: {"order_threads": threads("smol-one", (helper, cpus, 1))} if r == 13 else {}}, only=(*FEW, "smol-one"))
         assert valid(r) and row(r, *k)[-1].startswith("HELPERS ON A MEASURED CPU") and row(r, *k)[5:9] == ["-"] * 4, name
         assert "no result: HELPERS ON A MEASURED CPU" in ratio(r, *k)
-        assert row(r, "smol-one", "order-calm")[-1] == "|" or "HELPERS" not in row(r, "smol-one", "order-calm")[-1]
+        assert "HELPERS" not in row(r, "smol-one", "order-calm")[-1]
 
 
 def test_smol_may_use_the_sibling_of_the_runtime_and_its_runtime_thread_the_runtimes_cpu(tmp_path):
@@ -616,6 +625,110 @@ def test_every_row_says_which_other_threads_could_use_the_runtimes_cpu(tmp_path)
 
 def test_a_record_without_a_main_thread_is_an_error(tmp_path):
     refused(report(tmp_path, extra={("rt2-base", "order-calm"): {"order_threads": []}}), "main thread")
+
+
+# ---- the first line names what it does not cover, and the hosts are set side by side ----
+
+def test_the_first_line_names_every_row_with_a_note_or_without_a_figure(tmp_path):
+    r = report(tmp_path, only=(*FEW, "smol-one"), failed={("host-0", "tokio-one", "order-calm", n): HUNG for n in (1, 2, 3)}, extra={
+        ("host-1", "smol-one", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}, ("host-0", "compio-one", "order-alone-10"): at_us((10, 20), (10, 140)),
+        ("host-1", "rt2-park", "order-alone-200"): at_us((19, 20), (1, 140))})
+    # a flood whose control has no figure has no ratio
+    assert named(r) == ["tokio-one order-calm host-0", "smol-one order-burst-64x10 host-1", "compio-one order-alone-10 host-0", "compio-one order-burst-8x10 host-0", "rt2-park order-alone-200 host-1"]
+
+
+def test_a_trial_that_never_ran_is_named_in_the_first_line(tmp_path):
+    r = report(tmp_path, drop={("host-1", "compio-one")})
+    assert named(r) == [f"compio-one {wl} host-1" for wl in WORKLOADS]
+
+
+def both(r, trial, wl):
+    return next(l for l in r.stdout.split("## Both hosts")[1].splitlines() if l.startswith(f"| {trial} | {wl} |")).split(" | ")[2:]
+
+
+def test_a_verdict_that_differs_between_the_hosts_is_listed_as_such(tmp_path):
+    r = report(tmp_path, {("host-0", "compio-one", "order-burst-64x10"): 300, ("compio-one", "order-burst-8x10"): 300},
+               drop={("host-1", "tokio-one", "order-burst-8x10")}, extra={("host-1", "rt2-base", "order-burst-32x200"): {"order_from_sent_p99_ns": 300000}})
+    assert both(r, "compio-one", "order-burst-64x10") == ["delay", "none", "hosts differ: delay on host-0, none on host-1 |"]
+    assert both(r, "rt2-base", "order-burst-32x200")[2] == "hosts differ: none on host-0, delay on host-1 |"
+    assert both(r, "compio-one", "order-burst-8x10") == ["delay", "delay", "delay |"] and both(r, "plain", "order-burst-8x10") == ["none", "none", "none |"]
+    assert both(r, "tokio-one", "order-burst-8x10") == ["none", "no result", "no verdict |"]
+    assert {f"{t} {wl} host-{h}" for t, wl in (("compio-one", "order-burst-64x10"), ("rt2-base", "order-burst-32x200")) for h in (0, 1)} < set(named(r))
+    assert not any(n.startswith("compio-one order-burst-8x10") for n in named(r))
+
+
+def test_the_ratio_against_8_feeds_stands_beside_the_verdict_and_changes_nothing(tmp_path):
+    k = "rt2-base"
+    r = report(tmp_path, {(k, "order-alone-10"): 25, (k, "order-burst-8x10"): 25}, {(k, "order-alone-200"): at_us((10, 20), (10, 140))})
+    assert ratio(r, k, "order-burst-64x10").split(" | ")[4:] == ["4.00", "none |"]
+    assert ratio(r, k, "order-burst-8x10").split(" | ")[4] == "the same" and ratio(r, k, "order-burst-32x200").split(" | ")[4:] == ["no result: TWO GROUPS", "none |"]
+
+
+# ---- part A and the three predictions ----
+
+def held(r):
+    return {l[2:4]: l.split("): **")[1].split("**")[0] for l in r.stdout.splitlines() if l.startswith(("- P1 (", "- P2 (", "- P3 ("))}
+
+
+def test_the_three_predictions_hold_on_a_run_as_they_say_it(tmp_path):
+    r = report(tmp_path, only=(*FEW, "smol-one"), idle_on={})
+    assert valid(r) and held(r) == {"P1": "held", "P2": "held", "P3": "held"}
+    part = r.stdout.split("## Idle states on")[1]
+    assert "| host-1 | rt2-park | order-calm | 20 | 0 | - | - | TWO GROUPS, 10 runs with p50 20.0 " in part and "| host-0 | plain | order-calm | 20 | 0 | 50.0 | 100.0 |  |" in part
+    assert "tokio-one on host-0: C1E 0 against 0, C6 800 against 4" in part
+
+
+def test_without_part_a_two_predictions_are_not_shown_and_the_rest_is_judged(tmp_path):
+    r = report(tmp_path)
+    assert valid(r) and held(r) == {"P1": "NOT SHOWN", "P2": "held", "P3": "NOT SHOWN"}
+
+
+ONE = {"order_idle": idle(False)}   # one group
+
+
+def test_p1_needs_five_of_the_six_on_each_host_and_plain_in_one_group(tmp_path):
+    calm = lambda *trials, host="host-1": {(host, t, "order-calm"): ONE for t in trials}
+    for name, on, want in (("five", calm("tokio-one"), "held"), ("four", calm("tokio-one", "rt2-park"), "not held"), ("plain", {("plain", "order-calm"): in_two_groups}, "not held")):
+        (tmp_path / name).mkdir()
+        assert held(report(tmp_path / name, idle_on=on))["P1"] == want, name
+
+
+def test_p1_and_p3_are_not_shown_when_part_a_did_not_have_its_idle_states_on(tmp_path):
+    states = {"off": idle(), "one off": idle(False) | {"2": idle()["2"]}, "none": {c: [] for c in "234"}, "not read": idle(False) | {"4": [s | {"off_end": None} for s in idle(False)["4"]]}}
+    for name, s in states.items():
+        (tmp_path / name).mkdir()
+        r = report(tmp_path / name, idle_on={("host-1", "smol-one", "order-alone-10"): lambda r: {"order_idle": s if r == 9 else idle(False)}})
+        assert valid(r) and held(r) == {"P1": "NOT SHOWN", "P2": "held", "P3": "NOT SHOWN"}, name
+
+
+def test_p1_is_not_shown_when_a_cell_has_too_few_runs(tmp_path):
+    lost = {("aws-idle-on", "host-0", "glommio-one", "order-calm", n): HUNG for n in (1, 2, 3)}
+    r = report(tmp_path, idle_on={}, failed=lost)
+    assert valid(r) and held(r)["P1"] == "NOT SHOWN" and "glommio-one on host-0: 17 of 20 RUNS" in r.stdout
+    assert "With the idle states on, failed: 3." in r.stdout and "- hung: glommio-one, order-calm, run 2 on host-0: 7 orders did not arrive" in r.stdout
+
+
+def test_p2_does_not_hold_as_soon_as_one_trial_is_in_two_groups(tmp_path):
+    k = ("host-1", "compio-one", "order-calm")
+    r = report(tmp_path, extra={k: at_us((18, 20), (2, 140))}, drop={("host-0", "tokio-one", "order-calm")})
+    assert valid(r) and held(r)["P2"] == "not held"
+    (tmp_path / "few").mkdir()
+    assert held(report(tmp_path / "few", drop={k}))["P2"] == "NOT SHOWN"
+    (tmp_path / "on").mkdir()
+    r = report(tmp_path / "on", extra={k: at_us((10, 20), (10, 140))}, files={("host-0", "order-tune.txt"): None}, idle_on={})
+    assert held(r) == {"P1": "held", "P2": "NOT SHOWN", "P3": "held"}, "nobody knows that the states were off"
+
+
+def test_p3_needs_a_deeper_state_ten_times_as_often_in_the_slower_group_of_every_trial(tmp_path):
+    def entered(fast, slow, name="C6"):
+        return lambda r: in_two_groups(r) | {"order_idle": idle(False, **{"C1": 5000 if r % 2 else 1, name: slow if r % 2 else fast})}
+    for name, fields, want in (("ten", entered(4, 40), "held"), ("nine", entered(4, 39), "not held"), ("from none", entered(0, 1), "held"), ("none", entered(0, 0), "not held"),
+                               ("C1E", entered(3, 30, "C1E"), "held"), ("faster", entered(40, 4), "not held")):
+        (tmp_path / name).mkdir()
+        r = report(tmp_path / name, idle_on={("host-1", "monoio-one", "order-calm"): fields})
+        assert held(r) == {"P1": "held", "P2": "held", "P3": want}, name
+    (tmp_path / "one group").mkdir()
+    assert held(report(tmp_path / "one group", idle_on={("host-1", t, "order-calm"): ONE for t in SLEEP})) == {"P1": "not held", "P2": "held", "P3": "NOT SHOWN"}
 
 
 def test_p999_is_said_to_be_undecided(tmp_path):
