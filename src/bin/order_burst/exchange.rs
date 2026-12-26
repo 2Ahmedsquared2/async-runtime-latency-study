@@ -60,6 +60,9 @@ pub fn shape(wl: &str) -> Option<Shape> {
         "order-calm" => Shape { feeds: 8, group: 1, period_ns: QUIET_PERIOD_NS, slot_ns: QUIET_PERIOD_NS / 8, lead_ns: 0, all: true },
         "order-alone-10" => Shape { all: false, ..flood(8, 10) },
         "order-alone-200" => Shape { all: false, ..flood(8, 200) },
+        // The matched control of a flood: as many open feeds, the same hold, and only the marked one sends.
+        "order-alone-64x10" => Shape { all: false, ..flood(64, 10) },
+        "order-alone-32x200" => Shape { all: false, ..flood(32, 200) },
         "order-burst-8x10" => flood(8, 10),
         "order-burst-32x10" => flood(32, 10),
         "order-burst-64x10" => flood(64, 10),
@@ -618,11 +621,11 @@ mod tests {
     /// burst to the next is the same in all of them: a program that has waited longer is colder, and that must not look like a delay.
     #[test]
     fn the_name_of_a_flood_holds_its_feeds_and_its_messages_per_feed() {
-        for (wl, feeds, burst, per_s) in [
-            ("order-burst-8x10", 8, 10, 5_000),
-            ("order-burst-32x10", 32, 10, 20_000),
-            ("order-burst-64x10", 64, 10, 40_000),
-            ("order-burst-32x200", 32, 200, 400_000),
+        for (wl, feeds, burst, per_s, control) in [
+            ("order-burst-8x10", 8, 10, 5_000, Some("order-alone-10")),
+            ("order-burst-32x10", 32, 10, 20_000, None),
+            ("order-burst-64x10", 64, 10, 40_000, Some("order-alone-64x10")),
+            ("order-burst-32x200", 32, 200, 400_000, Some("order-alone-32x200")),
         ] {
             let s = shape(wl).unwrap();
             assert_eq!((s.feeds, s.group, s.all), (feeds, burst, true), "{wl}");
@@ -631,6 +634,12 @@ mod tests {
             let alone = shape(&format!("order-alone-{burst}")).unwrap();
             assert_eq!((alone.feeds, alone.group, alone.all), (8, burst, false), "{wl}");
             assert_eq!((s.period_ns, alone.period_ns), (16_000_000, 16_000_000), "{wl} and its control: time between bursts");
+            // The matched control differs from its flood in one thing: who sends.
+            let Some(control) = control else { continue };
+            let c = shape(control).unwrap();
+            assert_eq!((c.feeds, c.group, c.period_ns, c.slot_ns, c.lead_ns), (s.feeds, s.group, s.period_ns, s.slot_ns, s.lead_ns), "{control}");
+            let p = Plan::new(c, Duration::ZERO, 16 * MS);
+            assert_eq!((0..feeds).filter(|&f| p.sends(f)).collect::<Vec<_>>(), [p.marked()], "{control}: only the marked feed sends");
         }
     }
 

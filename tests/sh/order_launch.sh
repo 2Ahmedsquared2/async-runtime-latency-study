@@ -36,33 +36,50 @@ chmod +x "$Q/bin/aws" "$Q/bin/git"; export PATH="$Q/bin:$PATH" CHANGED=nothing
 run() { local verb=$1; shift; rc=0; : > "$Q/aws.log"; env STATE_DIR="$Q/state" ROUND=order "$@" bash scripts/round2_launch.sh "$verb" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 
-# 20 trials x 20 runs x (6 calm + 6 x 12 for the floods and their controls) s = 31200 s, on 2 hosts at $0.714 an hour = $12.38; 2 of the trials: 3120 s, $1.24
+# By hand: 17 trials x 20 runs x (6 calm + 7 x 12 for the floods and their controls) s = 30600 s, and part A 7 x 20 x 6 + 2 x 20 x 12 = 1320 s: 31920 s,
+# on 2 hosts at $0.714 an hour = $12.66. Part A and 2 of the trials: 1320 + 3600 = 4920 s, $1.95. Runs: 180 + 17 x 20 x 8 = 2900. With 2.1 s more for
+# each and 30 minutes of build: (31920 + 6090 + 1800) / 60 = 663.5 minutes.
+all="order-calm order-alone-10 order-alone-200 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
 run plan
-t "plan: 2 hosts, 20 runs, one phase, \$18, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/err" ] &&
-  grep -Eq "^PLAN run_id=art2-rorder-[0-9]+-[0-9]+ type=c7i.4xlarge hosts=2 rate=.0.714/.* cap=.18 total .* runs/cell=20\$" "$Q/out" &&
-  grep -qx "STAGES first: trials=2 est_s_per_host=3120 est_cost_usd=1.24; the other 18 trials run only if plain is within 1.5 times its control" "$Q/out" &&
-  grep -q "trials=20 workloads=\"order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200\" reps=20 phases=1 est_s_per_host=31200 est_cost_usd=12.38 .* max_run_min=680\$" "$Q/out"'
-# 65 of 350 runs of glommio-latency hung in the worst trial so far (docs/order-burst.md), and a host has 140 of them. Each is stopped at the grace, and
+t "plan: 2 hosts, 20 runs, one phase, \$20, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/err" ] &&
+  grep -Eq "^PLAN run_id=art2-rorder-[0-9]+-[0-9]+ type=c7i.4xlarge hosts=2 rate=.0.714/.* cap=.20 total .* runs/cell=20\$" "$Q/out" &&
+  grep -qx "STAGES idle states on, then first: trials=2 est_s_per_host=4920 est_cost_usd=1.95; the other 15 trials run only if plain is within 1.5 times its control" "$Q/out" &&
+  grep -q "trials=17 workloads=\"$all\" reps=20 phases=1 est_s_per_host=31920 est_cost_usd=12.66 .* max_run_min=730\$" "$Q/out"'
+t "plan: 2,900 runs a host, and the minutes they need" grep -qx "RUNS a host: 2900, of these 180 with the idle states on; expected_min=664 with the build, max_run_min=730" "$Q/out"
+# 65 of 350 runs of glommio-latency hung in the worst trial so far (docs/order-burst.md), and a host has 160 of them. Each is stopped at the grace, and
 # killed 5 s later when it does not end then. Without a grace in order_run.sh it is the 60 s of knob_sweep.sh.
 est=$(sed -n 's/^ESTIMATE .* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out"); grace=$(sed -n 's/^[^#]*TRIAL_GRACE_S=\([0-9]*\).*/\1/p' scripts/order_run.sh); grace=${grace:-60}
-t "plan: with 2.1 s more for each of the 2,800 runs and 26 hung ones, half an hour is left for the build" eval '[ $((${est:-99999} + 2800 * 21 / 10 + 26 * (grace + 5) + 1800)) -lt $((680 * 60)) ]'
-t "both hosts for the whole limit cost under 18 dollars" awk 'BEGIN { exit !(680 / 60 * 2 * 0.714 < 18) }'
-for v in RUNS=10 HOSTS=3 BUDGET_USD=19 PHASES=2 MEASURE_S=5 MEASURE_S=10 WARMUP_S=2 SEED=2 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8; do
+t "plan: with 2.1 s more for each of the 2,900 runs and 30 hung ones, half an hour is left for the build" eval '[ $((${est:-99999} + 2900 * 21 / 10 + 30 * (grace + 5) + 1800)) -lt $((730 * 60)) ]'
+t "both hosts for the whole limit cost under 17.50 dollars" awk 'BEGIN { exit !(730 / 60 * 2 * 0.714 < 17.5) }'
+# The seeds 1 and 2 are those of the first run.
+for v in RUNS=10 HOSTS=3 BUDGET_USD=18 BUDGET_USD=21 PHASES=2 MEASURE_S=5 MEASURE_S=10 WARMUP_S=2 SEED=1 SEED=2 SEED=4 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8 \
+  "WORKLOADS=order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200"; do
   run plan "$v"; t "plan: $v is refused" refused "takes no other numbers"
 done
-# 540 minutes pass the check of the time and leave 100 s for the build; the toolchain is the one that the page and the tests know
-for v in MAX_RUN_MIN=540 MAX_RUN_MIN=679 MAX_RUN_MIN=681 RUST_VERSION=1.89.0; do run plan "$v"; t "plan: $v is refused" refused "${v%%=*} is fixed"; done
-for v in MAX_RUN_MIN=680 RUST_VERSION=1.88.0; do run plan "$v"; t "plan: $v, the number itself, is taken" [ "$rc" = 0 ]; done
-for v in order_calm order_alone_10 order_alone_200 order_burst_8x10 order_burst_32x10 order_burst_64x10 order_burst_32x200 timer1ms timer100us; do
+# 600 minutes pass the check of the time and leave too little for the build, and 756 is what the budget alone would give; the toolchain is the one that the page and the tests know
+for v in MAX_RUN_MIN=600 MAX_RUN_MIN=729 MAX_RUN_MIN=731 MAX_RUN_MIN=756 RUST_VERSION=1.89.0; do run plan "$v"; t "plan: $v is refused" refused "${v%%=*} is fixed"; done
+for v in SEED=3 BUDGET_USD=20 MAX_RUN_MIN=730 RUST_VERSION=1.88.0; do run plan "$v"; t "plan: $v, the number itself, is taken" [ "$rc" = 0 ]; done
+for v in ${all//-/_} timer1ms timer100us; do
   run plan "MEASURE_S_$v=7"; t "plan: another length for $v is refused" refused "MEASURE_S_$v is fixed"
+done
+# A "# only:" line of part A that is wrong: the plan, in a copy, ends there and prints no price. Each is added after the good lines.
+mkdir "$Q/copy"; cp -R scripts configs "$Q/copy/"; here=$(git rev-parse --absolute-git-dir)
+in_copy() { cp configs/order-burst/idle-on.trials "$Q/copy/configs/order-burst/"; [ -z "$1" ] || echo "$1" >> "$Q/copy/configs/order-burst/idle-on.trials"
+  cd "$Q/copy"; run plan GIT_DIR="$here"; cd "$OLDPWD"; }
+in_copy ""; t "plan: the copy is planned as it is" eval '[ $rc = 0 ] && grep -q "est_s_per_host=31920 " "$Q/out"'
+for v in "# only: tokio-one order-calm=not of the form" "# only: gone|order-calm=gone is not a trial of this file" "# only: tokio-one|order-burst-8x10=order-burst-8x10 is not one of the workloads" \
+  "# only: plain|order-calm=plain has such a line already"; do
+  in_copy "${v%%=*}"; t "plan: part A with the line \"${v%%=*}\" is refused" eval 'refused "REFUSED: ${v%%=*}: ${v#*=}" && ! grep -q "^PLAN\|^ESTIMATE" "$Q/out"'
 done
 
 L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
-run launch "${L[@]}" CHANGED=:configs/order-burst/trials
-t "launch: a trials file that is not the one of the commit is refused" refused "configs/order-burst/trials is not the one in"
+for f in configs/order-burst/trials configs/order-burst/idle-on.trials scripts/order_run.sh scripts/round2_host_tune.sh scripts/cpu_state.sh; do
+  run launch "${L[@]}" CHANGED=":$f"; t "launch: $f is not the one of the commit: refused" refused "$f is not the one in"
+done
 run launch "${L[@]}"
 t "launch: two hosts that end when they shut down, each with its own seed" eval '[ $rc = 0 ] && [ "$(grep -c "run-instances .*--instance-type c7i.4xlarge .*shutdown-behavior terminate" "$Q/aws.log")" = 2 ] &&
-  sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=680 .*ROUND=order PHASES=1.*SEED=.1." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.2."'
+  sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=730 .*ROUND=order PHASES=1.*SEED=.3." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.4."'
+t "launch: the commit is printed" [ "$(grep '^commit ' "$Q/out")" = "commit $(git rev-parse HEAD)" ]
 t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
 t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
@@ -70,27 +87,32 @@ t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -
 t "host table: the same folder and trials file" eval '[ "$(ROUND=order bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "order-burst configs/order-burst/trials" ]'
 t "host: order_burst is built with rt2" eval 'grep "ROUND. = order \]" scripts/round2_user_data.sh | grep -q "then cargo build --release --locked --features mini-knob,rt2"'
 mkdir -p "$Q/h/scripts" "$Q/h/configs/order-burst"
-cp scripts/order_run.sh "$Q/h/scripts/"; cp configs/order-burst/trials "$Q/h/configs/order-burst/"
+cp scripts/order_run.sh scripts/cpu_state.sh scripts/round2_host_tune.sh "$Q/h/scripts/"; cp configs/order-burst/{trials,idle-on.trials} "$Q/h/configs/order-burst/"
+# One idle state beside polling on each measured CPU. What a host does with others is in order_host.sh.
+for c in 2 3 4; do mkdir -p "$Q/sys/devices/system/cpu/cpu$c/cpuidle/state1"; echo 0 > "$Q/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"; done
 # The sweep and the table are stubs: which trials they get, and with what. PLAIN is the answer of the first stage, TABLE_RC the status of the table.
-printf '#!/bin/sh\necho "$(cut -d"|" -f1 "$TRIALS" | tr "\\n" " ")$LABEL $VERSION $REPS $MEASURE_S calm $MEASURE_S_order_calm grace $TRIAL_GRACE_S $WORKLOADS"\n: > "results/$VERSION/order-aws-seed${SEED:-1}.txt"\nexit "${SWEEP_RC:-0}"\n' > "$Q/h/scripts/knob_sweep.sh"
+printf '#!/bin/sh\necho "$(grep -v "^#" "$TRIALS" | cut -d"|" -f1 | tr "\\n" " ")$LABEL $VERSION $REPS $MEASURE_S calm $MEASURE_S_order_calm grace $TRIAL_GRACE_S $WORKLOADS"\n: > "results/$VERSION/order-$LABEL-seed${SEED:-1}.txt"\nexit "${SWEEP_RC:-0}"\n' > "$Q/h/scripts/knob_sweep.sh"
 printf 'import os, sys\nassert sys.argv[1:] == ["results/order-burst/index.csv", "--first-stage"], sys.argv\nprint(os.environ["PLAIN"])\nsys.exit(int(os.environ.get("TABLE_RC", "0")))\n' > "$Q/h/scripts/order_burst_table.py"
 # The upload fails the first PUT_FAILS times. Each try and each sleep is written down, and the sleeps take no time.
 printf '#!/bin/sh\necho "$2" >> "$Q/h/tries"\n[ "$(wc -l < "$Q/h/tries")" -gt "${PUT_FAILS:-0}" ] || exit 1\necho "sent $2: $(cat "$1")"\n' > "$Q/h/put"
-printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; chmod +x "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
+printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$Q/bin/taskset"; chmod +x "$Q/bin/taskset" "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
 tries() { [ "$(grep -c '^STAGE1$' "$Q/h/tries")" = "$1" ] && [ "$(tr '\n' ' ' < "$Q/h/sleeps")" = "$2" ]; }
-host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
+host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
 HOSTPART=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' "$PWD/scripts/round2_user_data.sh")
 with="aws order-burst 20 11 calm 5 grace 20 w"
-first="plain plain-held $with"
+idle_on="tokio-one smol-one glommio-one monoio-one compio-one rt2-park plain aws-idle-on order-burst 20 11 calm 5 grace 20 order-calm order-alone-10"
+first="$idle_on
+plain plain-held $with"
 rest="$(grep -vE '^(#|$|plain)' configs/order-burst/trials | cut -d'|' -f1 | tr '\n' ' ')$with"
 t "stages: together they are the whole trials file, each trial once" eval '[ "$( (scripts/order_run.sh first configs/order-burst/trials; scripts/order_run.sh rest configs/order-burst/trials) | sort)" = "$(grep -vE "^(#|\$)" configs/order-burst/trials | sort)" ]'
-t "host: plain and plain-held, and then the rest when plain is within its limit" eval '[ "$(host PLAIN="go on: x")" = "$first
+t "part A: seven lines of the trials file" eval '[ "$(grep -vE "^(#|\$)" configs/order-burst/idle-on.trials | grep -cxFf configs/order-burst/trials)" = 7 ] && [ "$(grep -vcE "^(#|\$)" configs/order-burst/idle-on.trials)" = 7 ]'
+t "host: part A, plain and plain-held, and then the rest when plain is within its limit" eval '[ "$(host PLAIN="go on: x")" = "$first
 go on: x
 sent STAGE1: go on: x
 $rest
 0 phase1" ]'
 t "host: an answer that is sent at the first try is sent once" tries 1 ""
-t "host: the order of each stage is kept" eval '[ "$(ls "$Q/h/results/order-burst" | grep ^order- | tr "\n" " ")" = "order-aws-seed2-first.txt order-aws-seed2-rest.txt " ]'
+t "host: the order of each stage is kept" eval '[ "$(ls "$Q/h/results/order-burst" | grep ^order- | tr "\n" " ")" = "order-aws-idle-on-seed2-idle-on.txt order-aws-seed2-first.txt order-aws-seed2-rest.txt order-state-after.txt order-state-before.txt order-state-end.txt order-tune.txt " ]'
 t "host: a plain that is above its limit ends the host as a finished one, and nothing more is run" eval '[ "$(host PLAIN="stop: NONE: x")" = "$first
 stop: NONE: x
 sent STAGE1: stop: NONE: x
@@ -108,6 +130,8 @@ go on: x
 $rest
 0 phase1" ]'
 t "host: an answer that cannot be sent is tried three times" tries 3 "5 5 "
+t "host: a host without idle states sends that as its answer, at the third try too" eval '[ "$(host SYSFS="$Q/none" PUT_FAILS=2)" = "sent STAGE1: stop: NO RESULT: idle states: CPU 2 shows none but polling
+1" ] && tries 3 "5 5 "'
 t "host: a sweep that fails is no finished phase" eval '[ "$(host PLAIN="go on: x" SWEEP_RC=7 | tail -1 | tr -d " ")" = 7 ]'
 
 # ---- status: one stopped host ends the run ----
@@ -125,7 +149,7 @@ case "$1 $2" in
 esac
 A
 mkdir -p "$Q/state"
-printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=18\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
+printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=20\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
 status() { run status RUN_ID=art2-rorder-1-1 H0="$1" H1="$2"; ended=$(grep -c terminate-instances "$Q/aws.log" || true); }
 for x in "sd g" "g sd" "sd d" "sd sd"; do
   # shellcheck disable=SC2086

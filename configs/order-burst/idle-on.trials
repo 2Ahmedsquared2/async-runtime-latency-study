@@ -1,0 +1,13 @@
+# EXPLORATORY, not registered. Part A of the order-burst repeat (docs/order-burst.md): the CPUs' idle states are still on. The same lines as in `trials`.
+# only: glommio-one|order-calm
+# only: monoio-one|order-calm
+# only: compio-one|order-calm
+# only: rt2-park|order-calm
+# only: plain|order-calm
+tokio-one|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+smol-one|target/release/order_burst|smol|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+glommio-one|target/release/order_burst|glommio|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+monoio-one|target/release/order_burst|monoio|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+compio-one|target/release/order_burst|compio|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-park|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"idle":"park"};ARL_ORDER_CPUS=2,4
+plain|target/release/order_burst|plain|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
