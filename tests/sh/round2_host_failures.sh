@@ -29,7 +29,7 @@ case $me in
     if [ "$3" = --recursive ]; then cp -R "$H/s3/." "$5"; exit; fi
     k=${4#s3://b/r/host-0/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k"; [[ "$*" == *--only-show-errors* ]] || echo "upload: $3 to $4" ;;
   curl) echo : ;;
-  date) [ "$1" = -d ] && echo "${NEXT_DEADLINE:-9999999999}" || echo "${NOW:-9999990000}" ;;
+  date) [ "$1" = -d ] && echo "${NEXT_DEADLINE:-9999999999}" || echo $(( ${NOW:-9999990000} + ${RUN_TAKES:-0} * $(wc -l < "$H/runs") )) ;;   # RUN_TAKES: seconds of each run of this boot
   taskset) shift 2; exec "$@" ;;
   nproc) echo "${NPROC:-1}" ;;
   tee) cat ;;
@@ -55,7 +55,7 @@ cat > "$q/fakebin" <<'B'
 echo "$1 $2" >> "$Q/host/runs"; n=$(wc -l < "$Q/host/runs" | tr -d ' ')
 # SWAP=<n>: during run n both binaries of the pair become others
 [ "${SWAP:-}" != "$n" ] || for b in target/release-before target/release-after; do { cat $b/async-runtime-latency; echo "# swapped"; } > $b/new; chmod +x $b/new; mv -f $b/new $b/async-runtime-latency; done
-[[ -z "${FAIL_TRIAL:-}" || "${5:-}" != */"$FAIL_TRIAL"/* ]] || exit 1   # every run of this trial fails
+[[ -z "${FAIL_KNOBS:-}" || "${ARL_KNOBS:-}" != *"$FAIL_KNOBS"* ]] || exit 1   # every run with these settings fails; no argument names the trial (A27)
 [ "${CUT:-}" != "trial$n" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
 [ -n "${5:-}" ] || { echo "{\"trial\":\"$ARL_TRIAL\",\"built\":\"$(sed -n 's/^# built from //p' "$0")\"}"; exit; }   # a throughput run prints its record
 echo '{"p50":1,"p99":2,"p999":3,"count":9}' > "$5"
@@ -329,9 +329,27 @@ for l in unpinned pinned; do
   ! again && [ ! -e "$RV/report/VERDICTS.md" ] && grep -q "^error: host-0: phase2.tgz has no order-aws-$l-seed\*.txt beside its index.csv" "$q/col/log" || fail "A25: a report without the list of the $l pass: $(tail -2 "$q/col/log")"
 done
 # a trial of which every run failed is still in the lists: the report is made, and its runtime has no result
-hostr FAIL_TRIAL=smol-spin-helper; boot2 FAIL_TRIAL=smol-spin-helper
-done_is 0 && ! tar xzOf "$q/host/s3/phase2.tgz" results/rt2-rivals/index.csv | grep -q ',smol-spin-helper,' || fail "A25: the failed trial has rows: $(why)"
+hostr FAIL_KNOBS='"awake":"helper"'; boot2 FAIL_KNOBS='"awake":"helper"'; tar xzOf "$q/host/s3/phase2.tgz" results/rt2-rivals/index.csv > "$q/rows" || true
+done_is 0 && [ "$(grep -c '^rt2-rivals,' "$q/rows")" = 178 ] && ! grep -q ',smol-spin-helper,' "$q/rows" && [ "$(grep -c '^FAILED smol-spin-helper/' "$q/host/s3/DONE")" = 8 ] || fail "A25: the failed trial has rows: $(why)"
 report1 && [ "$(sed -n '/^### rt2-base/,/^### rt2-park/p' "$RV/report/VERDICTS.md" | grep -cE '^\| (spawn|wake|timer1ms|echo64) \| smol \| NO RESULT \|.*smol-spin-helper')" = 4 ] || fail "A25: a trial that failed as a whole: $(tail -2 "$q/col/log")"
+# Hosts of two launches, or a host in the folder of another one, get no verdict: the scorer reads the env.txt that came back.
+for l in 's/^run_id=.*//' 's/^host_index=0$/host_index=1/'; do
+  report1 || true; rm -rf "$q/cut" "$RV/report"; mkdir "$q/cut"; tar xzf "$RV/host-0/phase2.tgz" -C "$q/cut"; e=$q/cut/results/rt2-rivals/env.txt
+  sed "$l" "$e" > "$q/env"; ! cmp -s "$q/env" "$e" || fail "A25: env.txt has no line for $l"; cp "$q/env" "$e"; tar czf "$RV/host-0/phase2.tgz" -C "$q/cut" results
+  ! again && [ ! -e "$RV/report/VERDICTS.md" ] && grep -q '^error: host-0: its env.txt .*No decision' "$q/col/log" || fail "A25: a report with env.txt changed by $l: $(tail -2 "$q/col/log")"
+done
+# The sweep ends itself 300 s before the deadline, in either boot: exit 8, and what was measured until then is in the bucket. Each run may take 1 + 10 + 60 + 5 s here
+# and takes 10, so from 499 s before the deadline the 13th run is the last one that may start.
+late="NOW=9999999500 RUN_TAKES=10 MEASURE_S=10 MEASURE_S_timer1ms=10"
+early_end() { # <pass> <runs of it> <rows in all>
+  done_is 8 && ran '^shutdown -h now$' && ! ran '^reboot' && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = "$2" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && grep -q '^STOPPED before ' "$q/host/s3/DONE" || fail "A25: the end before the deadline, $1: $(why)"
+  local a; for a in results partial; do [ "$(tar xzOf "$q/host/s3/$a.tgz" results/rt2-rivals/index.csv | tail -n +2 | wc -l | tr -d ' ')" = "$3" ] || fail "A25: the end before the deadline, $1: $a.tgz does not have the $3 rows"; done
+  [ "$(find "$q/host/s3/trials/$1" -name 'rep*.json' | wc -l | tr -d ' ')" = "$2" ] || fail "A25: the end before the deadline, $1: not every record is in the bucket"
+}
+hostr $late; early_end aws-unpinned 13 13; [ ! -e "$q/host/s3/phase1.tgz" ] || fail "A25: a first pass that was not finished left phase1.tgz"
+hostr; boot2 $late; early_end aws-pinned 13 106
+# the other stages have no such end
+host NOW=9999999990; done_is 0 && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "another stage ends itself before the deadline: $(why)"
 
 # A24, the stage main: two commits of rt2 on one host. Every record names the commit and the sha256 of the binary that made it, and a
 # host with another binary than it built ends there.

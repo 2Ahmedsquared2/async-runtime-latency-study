@@ -177,9 +177,10 @@ AS_IF = ("import sys; sys.path.insert(0, sys.argv[1]); import round2_verdict as 
          "v.A25_EVERYWHERE, v.A25_TIMER, v.NBOOT = tuple(sys.argv[2].split()), tuple(sys.argv[3].split()), int(sys.argv[4]); v.main(sys.argv[5:])")
 
 
-def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT):
+def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT, env=lambda h: f"sha=c\nhost_index={h}\nrun_id=art2-rrt2-1-1\n"):
     """p99: {trial, (trial, pass) or (trial, pass, host): factor}. gone: {(host, pass, trial)} without a run. more: (trial, workload) that ran outside its scope.
-    ran and planned: the trials with rows and those in the order files of the sweep, when they are not those of the trials file. edit: changes the lines of that file. real: the registered names as they are."""
+    ran and planned: the trials with rows and those in the order files of the sweep, when they are not those of the trials file. edit: changes the lines of that file. real: the registered names as they are.
+    env: the text of env.txt of a host, None for a host without that file."""
     fs, p99, ran = [], FAST | (p99 or {}), trials if ran is None else ran
     for h in range(3):
         d = os.path.join(str(tmp), f"host-{h}"); os.makedirs(d, exist_ok=True); rows = []
@@ -190,6 +191,8 @@ def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra
                     for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)): rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10])
             with open(os.path.join(d, f"order-{lb}-seed1.txt"), "w") as f: f.writelines(f"{t}|b|r||{w}|1\n" for t in (ran if planned is None else planned) for w in WLS if t not in TIMER or w == "timer1ms")
         fs.append(write(d, "index.csv", rows, H + ["measure_s"]))
+        if env(h) is not None:
+            with open(os.path.join(d, "env.txt"), "w") as f: f.write(env(h))
     tf = os.path.join(str(tmp), "rivals.trials")
     with open(tf, "w") as f: f.write("\n".join(edit(lines(TWINS if aa else trials, (("tokio-aa", "tokio-base"), ("rt2-aa", "rt2-base")) if aa else PAIRS, only))) + "\n")
     args = [] if script == TABLE else ["--workloads", " ".join(wls)] + (["--labels", f"{ORD} {QUIET}"] if script == SCRIPT else [])
@@ -246,6 +249,25 @@ def less(*out): return tuple(t for t in ALL if t not in out)
 def test_names_that_are_not_the_registered_27_get_no_decision(tmp_path, name, how):
     r = host_run(tmp_path, ("timer1ms",), real=True, **({"trials": ALL} | how), extra=("--a25", "--out", str(tmp_path / "report")))
     assert r.returncode == 2 and r.stdout == "" and re.search(rf"(^|[ ,]){name}($|[ ,.])", r.stderr, re.M), (r.returncode, r.stderr)
+    assert not (tmp_path / "report").exists()
+
+
+LAUNCH = "run_id=art2-rrt2-1-1\n"
+
+
+@pytest.mark.parametrize("aa", (False, True))
+@pytest.mark.parametrize("env,says", [
+    (lambda h: f"host_index={h}\nrun_id=art2-rrt2-{1 + (h == 2)}-1\n", "2 launches: art2-rrt2-1-1, art2-rrt2-2-1"),
+    (lambda h: f"host_index={h}\n" + (LAUNCH if h != 1 else ""), "host-1.*does not name its launch"),
+    (lambda h: f"host_index={h}\n" + (LAUNCH if h != 1 else "run_id=\n"), "host-1.*does not name its launch"),
+    (lambda h: f"host_index={h}\n" + LAUNCH if h != 1 else None, "host-1.*no env.txt"),
+    (lambda h: f"host_index={h if h != 1 else 2}\n" + LAUNCH, "host-1.*host_index=2"),
+    (lambda h: (f"host_index={h}\n" if h != 1 else "") + LAUNCH, "host-1.*no host_index"),
+])
+def test_hosts_that_are_not_of_one_launch_get_no_decision(tmp_path, env, says, aa):
+    """A25, point 5: runs of two launches are not pooled. The host writes the id of its launch and its own number into env.txt before its first run."""
+    r = host_run(tmp_path, aa=aa, env=env, extra=("--a25", "--out", str(tmp_path / "report")))
+    assert r.returncode == 2 and r.stdout == "" and re.search(says, r.stderr), (r.returncode, r.stderr)
     assert not (tmp_path / "report").exists()
 
 

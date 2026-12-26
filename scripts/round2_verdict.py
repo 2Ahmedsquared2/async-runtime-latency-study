@@ -333,6 +333,19 @@ def a25_not_given(wls):
     if rest: out.append(f"no trial that stays awake, {'; '.join(rest)}. There rt2-base, which never sleeps, stands over sleeping trials only")
     return f"Not given: {'. Also: '.join(out)} (A25, point 4)." if out else ""
 
+def a25_one_launch(files):
+    """Exit 2 unless all files are of one launch (A25, point 5) and each is in the folder of its own host. files: {index.csv: host-<i>}. The host writes env.txt beside index.csv before its first run."""
+    wrong, launches = [], set()
+    for f, h in files.items():
+        p = os.path.join(os.path.dirname(os.path.abspath(f)), "env.txt")
+        if not os.path.exists(p): wrong.append(f"{h or f}: no env.txt beside its index.csv"); continue
+        with open(p) as fh: env = dict(l.rstrip("\n").split("=", 1) for l in fh if "=" in l)
+        if env.get("run_id"): launches.add(env["run_id"])
+        else: wrong.append(f"{h or f}: its env.txt does not name its launch")
+        if f"host-{env.get('host_index')}" != h: wrong.append(f"{h or f}: its env.txt has " + (f"host_index={env['host_index']}" if "host_index" in env else "no host_index"))
+    if len(launches) > 1: wrong.append(f"the hosts are of {len(launches)} launches: {', '.join(sorted(launches))}")
+    if wrong: print(f"error: {'; '.join(wrong)} (A25, point 5). No decision", file=sys.stderr); sys.exit(2)
+
 def a25_registered(lines, act, only, files):
     """Exit 2, before any figure, unless the trials file and the records of every pass on every host have exactly the registered trials. The records of a pass are its rows and
     the order file that the sweep writes beside them before its first run: so a trial that was planned and has no good run is a failure (NO RESULT), and one that was never planned is refused."""
@@ -343,6 +356,7 @@ def a25_registered(lines, act, only, files):
     same("the trials file", [l.split("|")[0] for l in map(str.strip, lines) if l and not l.startswith("#")], A25_TWINS if aa else every)
     if not aa and (off := sorted(set(only.items()) ^ {(t, "timer1ms") for t in A25_TIMER})):
         print(f"error: the '# only:' lines of the trials file are not those of A25 (point 2): {', '.join(sorted({t for t, _ in off}))}. No decision", file=sys.stderr); sys.exit(2)
+    a25_one_launch(files)
     for f in files:
         had = {}
         with open(f, newline="") as fh:
