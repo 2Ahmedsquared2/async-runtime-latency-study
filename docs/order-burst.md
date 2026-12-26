@@ -224,13 +224,13 @@ Linux with io_uring, and three free cores: two for the exchange, one for the run
 
 The CPUs here and in `configs/order-burst/trials` are those of the measured host, where 2, 3 and 4 are three cores. Look at `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` before you run it elsewhere. The program refuses to run when `pin_core` is on a core of the exchange, or when it cannot read which CPUs share one.
 
-Both stages, and then the table:
+All three parts, and then the table. As root, because the idle states of CPUs 2, 3 and 4 are turned off after part A, and they stay off until the next start of the machine:
 
     TRIALS=configs/order-burst/trials VERSION=order-burst REPS=20 \
-      WORKLOADS="order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200" scripts/order_run.sh run
+      WORKLOADS="order-calm order-alone-10 order-alone-200 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200" scripts/order_run.sh run
     python3 scripts/order_burst_table.py results/order-burst/index.csv --trials configs/order-burst/trials
 
-The first stage has 52 minutes of warm-up and measuring, and all 20 trials have 8 hours and 40 minutes. Starting the runs comes on top: with an assumed 2.1 s each, about 5 minutes and 1 hour 40. With the index of one host the first line is `NO RESULT: 1 of 2 hosts`, or `NONE` if `plain` was over its limit; the tables below it are printed either way.
+Part A and the first stage have 82 minutes of warm-up and measuring, and all 2,900 runs have 8 hours and 52 minutes. Starting the runs comes on top: with an assumed 2.1 s each, about 18 minutes and 1 hour 42. A machine that shows no idle states on CPUs 2, 3 and 4, as most virtual ones, ends before the first run with `NO RESULT: idle states` in the status file. With the index of one host the first line is `NO RESULT: 1 of 2 hosts`, or `NONE` if `plain` was over its limit; the tables below it are printed either way.
 
 `ROUND=order scripts/round2_launch.sh plan` prints the plan for the same on two c7i.4xlarge hosts, with the cost of the whole and of the first stage. It takes no other numbers.
 
