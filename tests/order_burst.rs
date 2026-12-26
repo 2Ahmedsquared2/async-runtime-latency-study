@@ -258,6 +258,12 @@ fn the_record_lists_the_threads_and_the_idle_states_of_the_measured_cpus() {
         assert_eq!(main.len(), 1, "{rt}: {threads:?}");
         assert!(threads.iter().all(|t| t["last_cpu"].is_u64() && t["run_ns"].is_u64() && t["wait_ns"].is_u64()), "{rt}: {threads:?}");
         assert!(main[0]["run_ns"].as_u64().unwrap() > 0, "{rt}: {threads:?}");
+        // glommio runs on a thread of its own, and that one is gone when the program ends. All others run on the main thread.
+        let runtime: Vec<_> = threads.iter().filter(|t| t["runtime"] == true).collect();
+        assert_eq!(runtime.len(), 1, "{rt}: the threads marked as the runtime's: {threads:?}");
+        assert_eq!(runtime[0]["main"] == true, rt != "glommio", "{rt}: {threads:?}");
+        assert_eq!(runtime[0]["cpus"], pin.to_string(), "{rt}: {threads:?}");
+        assert!(runtime[0]["run_ns"].as_u64().unwrap() > 0, "{rt}: {threads:?}");
         if rt == "smol" {
             for helper in ["smol-", "async-io"] {
                 let on: Vec<_> =

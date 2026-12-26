@@ -37,8 +37,14 @@ def idle(off=True, **entered):
 def threads(trial, *more, wait=20000):
     """order_threads of a record: the runtime's own thread, smol's helpers where the program puts them, and any others as (name, CPUs, CPU time)."""
     helpers = [(n, "0-1,5-9,11,13-15", 700000) for n in ("async-io", "smol-1")] if trial.startswith("smol") else []
-    return [{"name": "order_burst", "cpus": "3", "last_cpu": 3, "run_ns": 9000000000, "wait_ns": wait, "main": True}] + [
-        {"name": n, "cpus": c, "last_cpu": 11, "run_ns": ns, "wait_ns": 0, "main": False} for n, c, ns in (*helpers, *more)]
+    return [{"name": "order_burst", "cpus": "3", "last_cpu": 3, "run_ns": 9000000000, "wait_ns": wait, "main": True, "runtime": True}] + [
+        {"name": n, "cpus": c, "last_cpu": 11, "run_ns": ns, "wait_ns": 0, "main": False, "runtime": False} for n, c, ns in (*helpers, *more)]
+
+
+def glommio_threads(own=True, main_marked=False, main_wait=888000000):
+    """order_threads of a glommio record: its idle main thread, and the thread that did the work if the record has it."""
+    main = {"name": "order_burst", "cpus": "0-1,3,5-9,11,13-15", "last_cpu": 5, "run_ns": 400000, "wait_ns": main_wait, "main": True, "runtime": main_marked}
+    return [main] + [{"name": "unnamed-3", "cpus": "3", "last_cpu": 3, "run_ns": 9000000000, "wait_ns": 3000000, "main": False, "runtime": not main_marked}] * own
 
 
 def in_two_groups(r):
@@ -89,7 +95,7 @@ def report(tmp_path, p99={}, extra={}, hosts=("host-0", "host-1"), reps=20, drop
                        **(more(r) if callable(more) else more)}
                 f = f"{label}/{t}/{wl}/rep{r}.json"
                 (d / f).write_text(json.dumps({n: v for n, v in raw.items() if v is not None}))
-                rows.append(f'v,{label},{t},x,{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},{seed}')
+                rows.append(f'v,{label},{t},{raw["runtime"]},{wl},{r},"",{int(us * 500)},{int(us * 1000)},{int(us * 1100)},900,m,c,results/order-burst/{f},10,b,0,{r},{seed}')
         (d / "index.csv").write_text("\n".join([HEAD, *order(h, rows)]) + "\n")
         (d / "status.txt").write_text("".join(status["aws"]))
         (d / "order-status-idle-on.txt").write_text("".join(status["aws-idle-on"]))
@@ -621,6 +627,38 @@ def test_every_row_says_which_other_threads_could_use_the_runtimes_cpu(tmp_path)
     assert row(r, "compio-one", "order-calm")[14:16] == ["2 (2.0 ms)", "7.00"]
     assert row(r, "tokio-one", "order-calm")[14:16] == ["0", "0.02"]
     assert row(r, "rt2-park", "order-calm")[14:16] == ["1 (time not read)", "not read"]
+
+
+NOT_SEEN = ["runtime's thread not seen"] * 2
+
+
+def test_the_wait_of_a_glommio_row_is_that_of_the_thread_that_ran_it(tmp_path):
+    # The main thread waits 888 ms in these records and may use CPU 3: it is one of the others.
+    k = ("glommio-one", "order-calm")
+    r = report(tmp_path, extra={k: {"runtime": "glommio", "order_threads": glommio_threads()}}, only=(*FEW, "glommio-one"))
+    assert valid(r) and row(r, *k)[14:16] == ["1 (0.4 ms)", "3.00"]
+
+
+def test_a_glommio_record_without_its_own_thread_gives_no_wait_and_keeps_its_delays(tmp_path):
+    gone, k, flood = glommio_threads(own=False), ("glommio-one", "order-calm"), ("glommio-one", "order-burst-8x10")
+    no_field = [{n: v for n, v in t.items() if n != "runtime"} for t in glommio_threads()]
+    cases = {"gone": gone, "main marked": glommio_threads(own=False, main_marked=True), "main marked beside its own": glommio_threads(main_marked=True), "no field": no_field}
+    for name, bad in cases.items():
+        (tmp_path / name).mkdir()
+        # in one run of the 20
+        some = lambda r, bad=bad: {"runtime": "glommio", "order_threads": bad if r == 13 else glommio_threads()}
+        r = report(tmp_path / name, {flood: 300}, {k: some, flood: some}, only=(*FEW, "glommio-one"))
+        assert valid(r) and row(r, *k)[14:16] == row(r, *flood)[14:16] == NOT_SEEN, name
+        assert "888" not in r.stdout, f"{name}: the wait of the main thread is on the page"
+        assert row(r, *k)[5:8] == row(r, "tokio-one", "order-calm")[5:8] and "| 3.00 |" in ratio(r, *flood) and ratio(r, *flood).endswith("| delay |"), name
+
+
+def test_any_row_without_one_marked_thread_says_that_it_was_not_seen(tmp_path):
+    one = threads("x")[0]
+    r = report(tmp_path, extra={("compio-one", "order-calm"): {"order_threads": [one | {"runtime": False}]},
+                                ("rt2-park", "order-calm"): {"order_threads": [one, one | {"main": False}]}})
+    assert row(r, "compio-one", "order-calm")[14:16] == row(r, "rt2-park", "order-calm")[14:16] == NOT_SEEN
+    assert row(r, "tokio-one", "order-calm")[14:16] == ["0", "0.02"]
 
 
 def test_a_record_without_a_main_thread_is_an_error(tmp_path):
