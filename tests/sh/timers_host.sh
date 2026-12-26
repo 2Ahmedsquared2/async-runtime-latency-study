@@ -93,7 +93,7 @@ t "the records are alone in their folder, which is named after the host" eval '[
 t "a record is uploaded when its run ends" eval '[ "$(find "$q/host/s3/trials" -name "rep*.json" | wc -l)" -eq 210 ]'
 rc=0; python3 scripts/many_timers_table.py --runs 5 --hosts 1 "$q/scored/host-1" > "$q/table" 2> "$q/err" || rc=$?
 t "the scorer reads the host and decides" eval '[ $rc = 0 ] && grep -q "^DECISION ALL: NO WHEEL" "$q/table" && grep -q "^| rt2 idle=park | 5 of 5, 5 of 5, 5 of 5 |" "$q/table" && grep -q "^| compio | 0 of 5" "$q/table"'
-paid | head -42 | cut -d' ' -f1,2,5 > "$q/order-1"
+paid | sed -n 1,42p | cut -d' ' -f1,2,5 > "$q/order-1"   # not head: it stops reading at line 42, tail then fails now and then, and pipefail ends the script
 
 # runs that go wrong at one size: a line each, and the rest goes on
 host 1 0 BAD="smol:1 tokio:2 glommio:3 monoio:124 compio:3"; keep 0
