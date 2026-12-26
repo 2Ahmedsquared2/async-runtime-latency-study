@@ -97,8 +97,6 @@ pub enum Event<'a> {
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
 
-const MINUTE: Duration = Duration::from_secs(60);
-
 /// Follows the books and trades of `kraken` until `stop`, and tells `on` what happens.
 pub async fn run(setup: &Setup, kraken: &mut Kraken, stop: &Shutdown, mut on: impl FnMut(Event<'_>)) {
     let limits = &setup.limits;
@@ -159,7 +157,7 @@ async fn follow(
     on: &mut impl FnMut(Event<'_>),
 ) -> Result<(), String> {
     let mut last = Instant::now();
-    // When a checksum was wrong, for the last minute.
+    // When a checksum was wrong, for the last `gap_window`.
     let mut gaps = Vec::new();
     // One timer for all limits. A message only moves a limit further away, so the timer is set anew when it fires and
     // not for every message.
@@ -182,9 +180,10 @@ async fn follow(
                         let wrong = kraken.read(&text, on).map_err(|e| e.to_string())?;
                         if let Some(gap) = wrong.last() {
                             gaps.extend(wrong.iter().map(|_| last));
-                            gaps.retain(|at| last - *at <= MINUTE);
+                            gaps.retain(|at| last - *at <= limits.gap_window);
                             if gaps.len() > limits.max_gaps {
-                                return Err(format!("{} gaps within a minute, the last: {}", gaps.len(), gap.why));
+                                let (n, window) = (gaps.len(), limits.gap_window);
+                                return Err(format!("{n} gaps within {window:?}, the last: {}", gap.why));
                             }
                         }
                         wrong
