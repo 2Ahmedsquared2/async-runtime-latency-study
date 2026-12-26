@@ -567,10 +567,14 @@ impl Session {
         self.send(&frame(true, TEXT, text.as_bytes()))
     }
 
-    fn wants(&mut self, wanted: &Value) {
+    fn request(&mut self) -> Value {
         let (opcode, text) = client_frame(&mut self.conn).unwrap();
         assert_eq!(opcode, TEXT);
-        assert_eq!(&serde_json::from_slice::<Value>(&text).unwrap(), wanted);
+        serde_json::from_slice(&text).unwrap()
+    }
+
+    fn wants(&mut self, wanted: &Value) {
+        assert_eq!(&self.request(), wanted);
     }
 
     /// The handshake, and the two subscriptions that must come with every connection.
@@ -768,22 +772,26 @@ fn wrong_checksums_further_apart_than_the_window_never_end_the_connection() {
     assert_log(&log, &["connected", gap, gap, gap, gap, "book BTC/USD 99.5 x 3 / 102 x 0.5"]);
 }
 
+/// One request names them all, so that a slow server cannot hold up the feed for each of them.
 #[test]
-fn a_book_that_is_wrong_twice_in_one_message_is_asked_for_once() {
+fn books_that_are_wrong_in_one_message_are_asked_for_in_one_request_and_each_once() {
     let one = script(|s| {
         s.subscribed();
-        let mut twice: Value =
-            serde_json::from_str(&book("snapshot", "BTC/USD", &[("100.5", "1.00")], &[], 1)).unwrap();
-        let data = twice["data"].as_array_mut().unwrap();
-        data.push(data[0].clone());
-        assert!(s.text(&twice.to_string()));
-        s.asked_again(&["BTC/USD"]);
-        assert!(s.text(&refilled("BTC/USD")));
+        let wrong = |symbol: &str| -> Value {
+            serde_json::from_str(&book("snapshot", symbol, &[("100.5", "1.00")], &[], 1)).unwrap()
+        };
+        let (mut all, eth) = (wrong("BTC/USD"), wrong("ETH/USD"));
+        let data = all["data"].as_array_mut().unwrap();
+        data.extend([eth["data"][0].clone(), data[0].clone()]);
+        assert!(s.text(&all.to_string()));
+        s.asked_again(&SYMBOLS);
+        assert!(s.text(&refilled("BTC/USD")) && s.text(&refilled("ETH/USD")));
         s.closed();
     });
-    let (log, _) = follow(LIMITS, vec![one], 4);
-    let gap = "gap BTC/USD: checksum*";
-    assert_log(&log, &["connected", gap, gap, "book BTC/USD 99.5 x 3 / 102 x 0.5"]);
+    let (log, _) = follow(LIMITS, vec![one], 6);
+    let (btc, eth) = ("gap BTC/USD: checksum*", "gap ETH/USD: checksum*");
+    let books = ["book BTC/USD 99.5 x 3 / 102 x 0.5", "book ETH/USD 99.5 x 3 / 102 x 0.5"];
+    assert_log(&log, &["connected", btc, eth, btc, books[0], books[1]]);
 }
 
 #[test]
@@ -861,8 +869,7 @@ fn a_book_that_stands_still_behind_heartbeats_is_asked_for_again() {
     );
 }
 
-/// Quiet markets are no fault of the connection: they do not count towards `max_gaps`. One request names them all, so
-/// that a slow server cannot hold up the feed for each of them.
+/// Quiet markets are no fault of the connection: they do not count towards `max_gaps`.
 #[test]
 fn quiet_books_are_renewed_on_the_same_connection_however_many_they_are() {
     let one = script(|s| {
@@ -872,7 +879,16 @@ fn quiet_books_are_renewed_on_the_same_connection_however_many_they_are() {
             sleep(ms(50));
             assert!(s.text(HEARTBEAT));
         }
-        s.asked_again(&SYMBOLS);
+        // The limits of the two pass moments apart, so the client finds both books in one round or in two.
+        let mut asked = Vec::new();
+        while asked.len() < SYMBOLS.len() {
+            let mut request = s.request();
+            assert_eq!(request["method"], "unsubscribe");
+            asked.extend(request["params"]["symbol"].as_array().unwrap().iter().cloned());
+            request["method"] = json!("subscribe");
+            s.wants(&request);
+        }
+        assert_eq!(json!(asked), json!(SYMBOLS));
         assert!(s.text(&refilled("BTC/USD")) && s.text(&refilled("ETH/USD")));
         s.closed();
     });
