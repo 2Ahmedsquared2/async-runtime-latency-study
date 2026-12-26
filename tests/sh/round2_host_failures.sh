@@ -438,7 +438,7 @@ hostj
 done_is 0 && ran '^shutdown -h now$' && [ "$(nruns)" = 80 ] && [ "$(reps phase1.tgz)" = "1:8 2:8" ] && [ "$(grep '^cargo' "$q/host/cmds")" = "cargo build --release --locked --features mini-knob,rt2,floor" ] || fail "A28: host: $(grep '^cargo' "$q/host/cmds") $(why)"
 [ "$(find "$q/host/s3" -path '*/trials/*' -name 'rep*.json' | wc -l | tr -d ' ')" = 16 ] && [ "$(find "$q/host/s3" -path '*/trials/*' -name 'rep*.json' -exec cat {} + | wc -l | tr -d ' ')" = 80 ] || fail "A28: the bucket does not have the five steps of each run"
 hostj FAIL='^cargo'; ended 9 1 && [ "$(nruns)" = 0 ] || fail "A28: a failed build: $(why)"
-hostj FAIL='^taskset .* smol-buffered echo64r'; done_is 6 && ran '^shutdown -h now$' && [ "$(nruns)" = 30 ] && grep -qx 'STOPPED after round 1: smol-buffered had no valid step at 350000 500000 650000 800000 950000 in it' "$q/host/s3/DONE" || fail "A28: went on without a floor: $(why)"
+hostj FAIL='^taskset .* smol-buffered echo64r'; done_is 6 && ran '^shutdown -h now$' && [ "$(nruns)" = 30 ] && grep -qE '^STOPPED after round 1: no rate left \(350000 lost by smol-buffered(-twin)? in round 1, 500000 .*, 950000 lost by smol-buffered(-twin)? in round 1\)$' "$q/host/s3/DONE" || fail "A28: went on without a floor: $(why)"
 hostj FAIL='^taskset .* tokio-joined echo64r'; done_is 0 && [ "$(nruns)" = 70 ] || fail "A28: stopped for a trial that the floor does not need: $(why)"
 hostj CUT=trial58; done_is 143 && ! grep -q FAILED "$q/host/s3/DONE" && [ "$(reps results.tgz)" = "1:8 2:3" ] || fail "A28: cut off: $(cat "$q/host/s3/DONE") $(why)"
 

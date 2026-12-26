@@ -447,7 +447,7 @@ echo "{\"kind\":\"tput-fixed\",\"trial\":\"$ARL_TRIAL\",\"knobs\":\"$(echo "${AR
 F
 printf '#!/bin/sh\ncat > /dev/null; echo "$1 $2 $(wc -l < "$1/rep$2.json" | tr -d " ") lines, $(wc -l < steps | tr -d " ") steps" >> hooks; exit 1\n' > "$H/bin/hook"; chmod +x "$H/bin/hook"
 joined() { rm -rf "$H/results" "$H/limits" "$H/steps" "$H/hooks" "$H/say"; [ -z "${1:-}" ] || printf '%b' "$1" > "$H/say"
-  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" TRIAL_HOOK="$H/bin/hook" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=joined WORKLOADS=echo64r RUNS=2 SEED=3 \
+  rc=0; ( cd "$H" && PATH="$H/bin:$PATH" TRIAL_HOOK="$H/bin/hook" ROUND_DIR=throughput HOST_INDEX=0 TPUT_STAGE=joined WORKLOADS=echo64r RUNS=${ROUNDS:-2} SEED=3 \
     TRIALS_FILE=configs/throughput/joined.trials bash scripts/round2_tput_run.sh ) > "$Q/out" 2> "$Q/err" || rc=$?; S=$H/results/throughput/status.txt; J=$H/results/throughput/host-0.jsonl; }
 # "<round> <trial> <rates of its steps> <only rep and steps>" for each line of the host file, sorted
 lines() { python3 -c '
@@ -474,12 +474,22 @@ done
 joined "$(for x in $FIVE; do echo "compio-buffered $x 1 exit1"; done)\n"
 t "host joined: a run without any good step has no line, and the host goes on" eval '[ $rc = 0 ] && [ "$(grep -c "^FAILED compio-buffered/echo64r/rep1 at " "$S")" = 5 ] && [ "$(wc -l < "$J" | tr -d " ")" = 9 ]'
 t "host joined: what a failed step said is kept" grep -q "why it failed" "$H/results/throughput/compio-buffered/echo64r/rep1.err"
-# a floor trial without a valid step at one rate: the host ends after that round, not in it
+# a floor trial without a valid step at one rate: that rate has no result on this host, and the others go on
 for x in rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin; do for c in late exit1; do
-  joined "$x 950000 1 $c\n"
-  t "host joined: $x with '$c' at one rate ends the host after the round, with the round's records" eval '[ $rc = 6 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 25 ] && [ "$(wc -l < "$J" | tr -d " ")" = 5 ] &&
-    [ "$(wc -l < "$H/hooks" | tr -d " ")" = 5 ] && grep -qx "STOPPED after round 1: $x had no valid step at 950000 in it" "$S"'
+  joined "$x 950000 1 $c\n"; lost="LOST 950000: $x had no valid step at it in round 1"; [ $c = late ] || lost="FAILED $x/echo64r/rep1 at 950000"$'\n'"$lost"
+  t "host joined: $x with '$c' at one rate loses that rate, which the status file names, and does not end the host" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 50 ] &&
+    [ "$(wc -l < "$J" | tr -d " ")" = 10 ] && [ "$(cat "$S")" = "$lost" ]'
 done; done
+joined "rt2-buffered 350000 1 late\nrt2-buffered 500000 1 exit143\n"
+t "host joined: a rate is named at the moment it is lost, before the next step" eval '[ $rc = 143 ] && [ "$(cat "$S")" = "LOST 350000: rt2-buffered had no valid step at it in round 1" ]'
+joined "rt2-buffered 950000 1 late\nsmol-buffered 950000 2 late\n"
+t "host joined: a rate that is lost already is not named again" eval '[ $rc = 0 ] && [ "$(cat "$S")" = "LOST 950000: rt2-buffered had no valid step at it in round 1" ]'
+# no rate left: the host ends after that round, not in it
+ROUNDS=3 joined "smol-buffered 350000 1 late\nrt2-buffered-twin 500000 1 exit1\nrt2-buffered 650000 2 late\nsmol-buffered-twin 800000 2 late\nrt2-buffered 950000 2 late\n"
+t "host joined: five rates lost by different floor trials in two rounds end the host after the second, with its records" eval '[ $rc = 6 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 50 ] &&
+  [ "$(wc -l < "$J" | tr -d " ")" = 10 ] && [ "$(wc -l < "$H/hooks" | tr -d " ")" = 10 ] && [ "$(grep -c "^LOST " "$S")" = 5 ] && [ "$(tail -1 "$S")" = "STOPPED after round 2: no rate left (350000 lost by smol-buffered in round 1, 500000 lost by rt2-buffered-twin in round 1, 650000 lost by rt2-buffered in round 2, 800000 lost by smol-buffered-twin in round 2, 950000 lost by rt2-buffered in round 2)" ]'
+ROUNDS=3 joined "smol-buffered 350000 1 late\nrt2-buffered-twin 500000 1 exit1\nrt2-buffered 650000 2 late\nsmol-buffered-twin 800000 2 late\n"
+t "host joined: four rates lost do not end the host" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 75 ] && [ "$(wc -l < "$J" | tr -d " ")" = 15 ] && ! grep -q STOPPED "$S"'
 joined "rt2-buffered 950000 1 limit\nsmol-buffered 950000 1 behind\n"
 t "host joined: a step at the lag limit, and one that the server did not hold, are valid" eval '[ $rc = 0 ] && [ ! -e "$S" ] && [ "$(wc -l < "$J" | tr -d " ")" = 10 ]'
 joined "compio-buffered 950000 1 late\n"
