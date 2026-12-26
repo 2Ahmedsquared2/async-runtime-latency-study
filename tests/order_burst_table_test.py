@@ -836,6 +836,14 @@ def test_the_run_stops_when_plain_is_above_its_limit_in_any_flood_or_may_be(tmp_
     assert got.startswith("stop: NONE: plain should be 'none' and is 'open'") and got.count("order-burst-64x10") == 1
 
 
+def test_a_good_host_is_not_stopped_while_the_last_part_has_not_started(tmp_path):
+    """As a host is at its first stage: parts A and B are there with their orders, and part C has neither an order file nor a row."""
+    got = stage(tmp_path, idle_on={}, files={("b", "order-aws-seed1-rest.txt"): None})
+    assert got.startswith("go on: plain "), got
+    there = tmp_path / "b/results/order-burst"
+    assert not (there / "order-aws-seed1-rest.txt").exists() and ",aws-idle-on," in (there / "index.csv").read_text()
+
+
 def test_just_under_the_limit_goes_on(tmp_path):
     assert stage(tmp_path, {("plain", "order-burst-64x10"): 145}).startswith("go on: ")
 
