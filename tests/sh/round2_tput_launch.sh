@@ -464,7 +464,7 @@ t "host joined: a step is what the program printed, also its largest number, and
   [ "$(grep -c "\"p99\": 18446744073709551615" "$J")" = 10 ] && [ "$(grep -c "\"knobs\": \"{x:1}\"" "$J")" = 2 ] && [ "$(grep -c "\"knobs\": \"none\"" "$J")" = 8 ]'
 t "host joined: a run is uploaded after its fifth step and before the next run, and a failed upload stops nothing" eval '[ "$(wc -l < "$H/hooks" | tr -d " ")" = 10 ] &&
   [ "$(sed "s/.* \([0-9]* lines, .*\)/\1/" "$H/hooks" | head -2 | tr "\n" ";")" = "5 lines, 5 steps;5 lines, 10 steps;" ]'
-t "host joined: the order file is what ran" eval '[ "$(cut -d"|" -f1 "$H/results/throughput/order-tput-seed3.txt")" = "$(awk "NR%5==1 {print \$1}" "$H/steps")" ]'
+t "host joined: the order file is what ran" eval '[ -s "$H/steps" ] && [ "$(cut -d"|" -f1 "$H/results/throughput/order-tput-seed3.txt")" = "$(awk "NR%5==1 {print \$1}" "$H/steps")" ]'
 # a step that fails costs its own rate only
 for c in 'exit101:' 'exit124: (stopped after 30s)' 'exit137: (killed: over 30s, or out of memory)' 'text: (not one line of json)' 'two: (not one line of json)' 'bare: (not one line of json)'; do
   joined "compio-buffered 800000 1 ${c%%:*}\n"
