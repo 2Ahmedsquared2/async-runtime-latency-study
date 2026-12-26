@@ -1482,7 +1482,7 @@ The author has not reviewed this amendment yet.
 
    These are counted and not timed. Branch misses on x86 were not measured. Any text about the new version gives both, beside the three costs of A24, point 7. Those three were counted on the `after` of A24 and not again.
    That the 4 instructions more made the p99 of `spawn` slower was not shown.
-3. **24 repeats of `wake`, in both passes,** and 12 of the other five tests. All 24 are blocks that hold only `wake`, on hosts that run nothing else (point 10), so each run but the first follows another `wake` run. Such a block has 7 runs and one of A24 had 42, so its pairs are closer together, and the 24 blocks cover a shorter time. That is 336 runs of `wake` a host, and 840 of the other five tests on each host of theirs.
+3. **24 repeats of `wake`, in both passes,** and 12 of the other five tests. All 24 are blocks that hold only `wake`, on hosts that run nothing else (point 10), so each run but the first of each pass follows another `wake` run (corrected 2026-12-26, before any run: there are two passes). Such a block has 7 runs and one of A24 had 42, so its pairs are closer together, and the 24 blocks cover a shorter time. That is 336 runs of `wake` a host, and 840 of the other five tests on each host of theirs.
    They narrow the interval. They do not promise that the two copies agree, because the reason for the 28.7% is not known. When a cell has no result again, nothing is published, as in A24.
    What they can find, from the spread of A24 in the quiet pass and without the difference of the two copies ("could see"; A24, point 6, said about 7% for the p50):
 
@@ -1517,7 +1517,20 @@ The author has not reviewed this amendment yet.
    | AMD EPYC | 10 | 1.000 |
 
    - **What it does not show.** None of these machines is of the type of this round, and none was more than 3% slower with the longer path. In A24's quiet pass the paths of `after-direct` had 55 and 56 bytes and those of its second copy 58 and 59, and the second copy was the slower one by 28.7%. That the path caused it is not shown. The change takes away one known unlike thing between the runs and no more, so the two copies can still differ.
-   - **What is left.** The path of the program itself is one byte longer for `before` than for `after` (43 and 42 bytes). In the same trial, one file under both names had a pooled p50 ratio of 1.000 (0.978 to 1.011 by machine). Its p99 was 4.2% higher under the longer name on the three machines with an EPYC 9V74 (in 56 of 81 blocks), and nothing clear was seen on the others.
+   - **What is left.** The path of the program itself is one byte longer for `before` than for `after` (43 and 42 bytes). In the same trial, one build under both names had a pooled p50 ratio of 1.000 (0.978 to 1.011 by machine). Its p99 differed on some machines (by machine since 2026-12-26, before any run; until then only the three EPYC 9V74 were given here, pooled):
+
+     | processor | machines | p99, longer name / shorter | higher / lower, of 27 blocks |
+     |---|---|---|---|
+     | AMD EPYC 9V74 | one of three | 1.125 | 27 / 0 |
+     | AMD EPYC 9V74 | the other two | 1.000, 1.004 | 13 / 7, 16 / 8 |
+     | AMD EPYC 7763 | two of five | 0.956, 0.990 | 4 / 17, 3 / 16 |
+     | AMD EPYC 7763 | the other three | 1.000 on each | 9 / 9, 11 / 8, 12 / 3 |
+     | AMD EPYC 9V45 | both | 1.000 on each | 9 / 13, 9 / 8 |
+     | Xeon | all ten | 0.993 to 1.014 | nothing clear |
+
+     The trial copied the program to both names, so it cannot tell the name from the copy. On one machine the difference was more than the limit of 10% for a p99. The second copy in this round starts the same file as `after`, so it does not cover a difference of this kind.
+
+     The throughput launch has one more unlike thing (added 2026-12-26, before any run): the trial's name is in the environment there (`ARL_TRIAL`) and is one byte longer for `before`; that launch has no second copy, and no effect is expected, which was not measured.
    - **Failed runs.** A run that fails leaves no record, also not one of an earlier run at its place. The one exception is the record in which `remote_wake` itself says why it failed, which `docs/remote-wake.md` registers; this round does not run that program.
 10. **`wake` is launched first and can end the round** (added 2026-12-26, before any run, a change from A24).
    - **Why.** One cell without a result, or one slowdown over the limit, already means that nothing is published. In draws from A24's runs `wake` alone decided the round that way in 71% if its +14.3% is real and lasts while the two copies agree again, always if the 28.7% between the copies lasts too, and in 9% if both are gone. Nearly all of it is the p50 of spinning `wake`, `epoll`, in the ordinary pass. So the rest is paid for only when `wake` has left the round open.
