@@ -5,7 +5,8 @@ Usage: tput_fixed_verdict.py HOST.jsonl OTHER_HOST.jsonl
        tput_fixed_verdict.py --stored [--at RATE] HOST.jsonl OTHER_HOST.jsonl    records of the A26 search, read between two steps; no result of the round
 
 A line of a host file is one run: {"rep": round, "steps": [five objects as ARL_TPUT_MODE=fixed prints them, one a rate]}. A step whose process failed is left out.
-env.txt beside it names the launch (run_id), the commit (sha) and the host (host_index); status.txt says whether the deadline cut the host off.
+env.txt beside it names the launch (run_id), the commit (sha) and the host (host_index); status.txt says whether the deadline cut the host off
+or the host ended itself because no rate was left: then it has no result at any rate.
 
 One file is one host; hosts are never pooled. Unit: one p99 per run and rate. Effect, interval and test as in tput_verdict.py; Holm over 25 on each host.
 A step with late senders is no valid run. A valid step with a lost request, or under 99% of the rate, is worse than any p99.
@@ -149,6 +150,16 @@ def check_launch(paths):
         refuse(f"the host files have the same host_index {found['host_index'][0]}")
 
 
+def ended_itself(path):
+    """What status.txt beside a host file says of a host that stopped because no rate was left: (round, why), or None."""
+    try:
+        text = open(os.path.join(os.path.dirname(os.path.abspath(path)), "status.txt")).read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = re.search(r"^STOPPED after round (\d+): (.*)$", text, re.MULTILINE)
+    return m and m.groups()
+
+
 def two_groups(values):
     """The largest gap between neighbours is over 10% of the median, with at least three runs on each side."""
     v = sorted(values)
@@ -175,8 +186,8 @@ def add_holm(scores):
 class Host:
     """One host. outcomes: {(trial, rate): one outcome a run}. need: the valid runs a trial needs at a rate."""
 
-    def __init__(self, outcomes, rates, need, cut=""):
-        self.outcomes, self.rates, self.need, self.cut = outcomes, rates, need, cut
+    def __init__(self, outcomes, rates, need, cut="", ended=None):
+        self.outcomes, self.rates, self.need, self.cut, self.ended = outcomes, rates, need, cut, ended
         self.valid = {k: sorted(x for x in xs if x not in (MISSING, LATE)) for k, xs in outcomes.items()}
         self.twins = {(t, rate): self.compare(TWINS[t], t, rate) for t in TWINS for rate in rates}
         self.scores = {(rival, rate): self.compare(OURS, rival, rate) for rival in RIVALS for rate in rates}
@@ -196,10 +207,18 @@ class Host:
 
     def no_result(self, rival, rate):
         """Why the pair has no result here, or ""."""
-        why = self.short(rate, OURS, rival)
+        why = [f"it ended itself after round {self.ended[0]}"] if self.ended else []
+        why += self.short(rate, OURS, rival)
         if few := self.short(rate, *TWINS, *TWINS.values()):
             why.append(f"no twin floor ({', '.join(few)})")
         return "; ".join(why)
+
+    def notes(self, name):
+        """What the report says of the host before its figures."""
+        if self.cut:
+            print(f"{name} was {self.cut}.\n")
+        if self.ended:
+            print(f"{name} ended itself after round {self.ended[0]} and has no result at any rate: {self.ended[1]}.\n")
 
     def side(self, rival, rate):
         """"ahead" or "behind" when rt2 clears the bar on this host, else "level"."""
@@ -230,9 +249,9 @@ def show_p99(ns):
     return "does not hold" if ns >= NEVER / 2 else f"{ns / 1000:.0f}"
 
 
-def host_of(rows, rates, need, cut, at):
+def host_of(rows, rates, need, cut, at, ended=None):
     """at(row, rate): the outcome of one run at one rate."""
-    return Host({(t, rate): [at(r, rate) for r in rows if r["trial"] == t] for t in TRIALS for rate in rates}, rates, need, cut)
+    return Host({(t, rate): [at(r, rate) for r in rows if r["trial"] == t] for t in TRIALS for rate in rates}, rates, need, cut, ended)
 
 
 def fixed_at(row, rate):
@@ -241,8 +260,7 @@ def fixed_at(row, rate):
 
 def print_host(path, h):
     print(f"# Host file {from_run(path)}\n")
-    if h.cut:
-        print(f"This host was {h.cut}.\n")
+    h.notes("This host")
     for rate in h.rates:
         print(f"## {rate:,} requests a second\n\n| trial | valid runs | median p99, us | every valid run in order, us | |\n|---|---|---|---|---|")
         for t in TRIALS:
@@ -283,8 +301,7 @@ def near_smol(hosts, rate):
 def print_both(hosts):
     print("# Both hosts\n")
     for i, h in enumerate(hosts):
-        if h.cut:
-            print(f"Host {i} was {h.cut}.\n")
+        h.notes(f"Host {i}")
     rates, head = hosts[0].rates, "| rate | pair | host 0 | host 1 | reading |\n|---|---|---|---|---|"
     line = lambda rate, rival, says: print(f"| {rate:,} | {OURS} over {rival} | {' | '.join(h.cell(rival, rate) for h in hosts)} | {says} |")
     print(f"### Pairs\n\nAhead: a lower p99, with the whole interval beyond {BAR} and the twin floor and p under {ALPHA} on both hosts. Behind: the same the other way.\n"
@@ -324,7 +341,7 @@ def main():
             rate = a.at or 650_000
             hosts.append(host_of(rows, (rate,), OPTIONS_RUNS, "", lambda r, rate: between(r["steps"], rate)))
         else:
-            hosts.append(host_of(*(lambda rows, need, cut: (rows, RATES, need, cut))(*whole_rounds(path, rows, TRIALS)), fixed_at))
+            hosts.append(host_of(*(lambda rows, need, cut: (rows, RATES, need, cut))(*whole_rounds(path, rows, TRIALS)), fixed_at, ended_itself(path)))
     print(STORED if a.stored else NOTES)
     for path, h in zip(a.hosts, hosts):
         print_host(path, h)

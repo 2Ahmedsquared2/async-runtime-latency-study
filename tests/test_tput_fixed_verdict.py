@@ -357,6 +357,20 @@ def test_a_host_cut_off_by_its_deadline_needs_18_whole_rounds(tmp_path):
     assert "tokio-joined 17 of 18 valid runs" in reading(o, 650_000, "tokio-joined"), o
 
 
+def test_a_host_that_ended_itself_has_no_result_at_any_rate_and_the_report_says_so(tmp_path):
+    lost = ", ".join(f"{rate} lost by rt2-buffered-twin in round 6" for rate in RATES)
+    ended = f"LOST 350000: rt2-buffered-twin had no valid step at it in round 6\nSTOPPED after round 6: no rate left ({lost})\nexit=6 phase=start\n"
+    for full in (6, 20):   # by the mark in its status file, however many rounds are in the host file
+        o = report(tmp_path, full=full, status=ended)
+        assert all("host 1: it ended itself after round 6" in reading(o, rate, r) and reading(o, rate, r).startswith("NO RESULT") for rate in RATES for r in RIVALS), o
+        assert all(near(o, rate).startswith("NO RESULT") for rate in RATES) and joined_range(o).startswith("NO RESULT")
+        assert o.count("ended itself after round 6 and has no result at any rate: no rate left (350000 lost by") == 2 and "host 0" not in reading(o, 350_000, "tokio-joined"), o
+    # A rate that was lost while the others went on costs that rate alone.
+    o = report(tmp_path, status="LOST 500000: smol-buffered had no valid step at it in round 9\n" + OK, change=once(500_000, "smol-buffered", {9}, lag_p99=60_000, valid=False))
+    assert reading(o, 500_000, "tokio-joined").startswith("NO RESULT") and "ended itself" not in o
+    untouched(o, 500_000)
+
+
 @pytest.mark.parametrize("env, says", (({"run_id": "art2-rtput-2-2"}, "2 launches"), ({"sha": "b" * 40}, "2 commits"), ({"host_index": 0}, "host_index"),
                                        ({"run_id": None}, "run_id"), ({"sha": None}, "sha"), ({"host_index": None}, "host_index")))
 def test_hosts_of_two_launches_or_two_commits_are_refused(tmp_path, env, says):
