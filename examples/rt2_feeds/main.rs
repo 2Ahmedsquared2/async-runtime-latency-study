@@ -11,7 +11,7 @@
 //! The table goes to stdout, what happens to the connection to stderr. Ctrl-C ends it early, in order.
 //!
 //! A symbol that Kraken refuses is named on stderr and its row stays empty, while the others go on. The next connection
-//! asks for it again.
+//! asks for it again. If only the trades of a symbol are refused, its book goes on without them.
 
 pub mod book;
 pub mod feed;

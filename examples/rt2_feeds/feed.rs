@@ -78,7 +78,8 @@ pub enum Event<'a> {
     Disconnected(&'a str),
     /// One book is empty until its new snapshot comes.
     Gap(&'a Gap),
-    /// Kraken does not take this symbol. Its book stays empty until the next connection asks again; the others go on.
+    /// Kraken does not send the book of this symbol. It stays empty until the next connection asks again. The
+    /// other books go on.
     Refused {
         symbol: usize,
         why: &'a str,
