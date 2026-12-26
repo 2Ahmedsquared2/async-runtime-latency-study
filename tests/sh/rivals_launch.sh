@@ -66,6 +66,7 @@ seeded() { [ $rc = 0 ] && [ "$(hosts)" = 3 ] && for i in 0 1 2; do [ "$(gets $i)
 no_host() { [ $rc != 0 ] && [ "$(hosts)" = 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 launch
 t "launch: three hosts, each with the stage, its own seed, the deadline of \$18.50 and the commit" seeded 1
+t "launch: the user data has 512 bytes left of EC2's 16384" eval '[ "$(wc -c < "$Q/ud-0")" -le 15872 ]'
 t "launch: prints its commit" grep -qx "commit $(g rev-parse HEAD)" "$Q/out"
 t "launch: every host ends itself, by terminating, at its deadline" eval '[ "$(grep -c "^ec2 run-instances .*--instance-initiated-shutdown-behavior terminate " "$Q/aws.log")" = 3 ]'
 t "launch: the state file has the stage, for collect" eval 'grep -qx RT2_STAGE=rivals "$Q"/st/art2-rrt2-*.state'
