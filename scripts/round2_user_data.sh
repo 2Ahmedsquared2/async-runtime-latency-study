@@ -153,7 +153,7 @@ if [ ! -f "$MARK" ]; then
     mkdir -p target/release-mimalloc
     cp target/mm-build/release/async-runtime-latency target/release-mimalloc/
   fi
-  mkdir -p results/$ROUND_DIR; { echo "sha=$head"; echo "host_index=$HOST_INDEX"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
+  mkdir -p results/$ROUND_DIR; { printf '%s\n' "sha=$head" "host_index=$HOST_INDEX" "run_id=$RUN_ID"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
   [ -z "${BINARIES:-}" ] || cat "$BINARIES" >> results/$ROUND_DIR/env.txt
   # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
   # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.

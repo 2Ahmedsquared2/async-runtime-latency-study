@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Two versions of rt2, before and after its fixes, timed on the same hosts: is the new one slower?
 
-Usage: rt2_before_after.py [--rehearsal] LATENCY_RUN TPUT_RUN
+Usage: rt2_before_after.py [--rehearsal] LATENCY_RUN TPUT_RUN                                   A24
+       rt2_before_after.py [--rehearsal] --amendment A27 --first ANSWER WAKE_RUN                A27, before anything else is launched
+       rt2_before_after.py [--rehearsal] --amendment A27 WAKE_RUN OTHER_LATENCY_RUN TPUT_RUN    A27, the whole round
+A24 (the default) and A27 are two runs of the same round: other commits, and in A27 24 repeats of wake, in a launch of its own. The rules are the
+same. --first judges that launch as the whole round will, corrected for the same 71 cells, and writes ANSWER, a new file that round2_launch.sh asks
+for: "go on", or "stop" when the round is decided (over a limit, or a cell or the data without a result). Going on says nothing about the version.
 Each is the folder of a collected run (round2_launch.sh collect), with host-<i>/DONE and host-<i>/phase2.tgz (latency) or phase1.tgz
 (throughput). The archives are read as they are; nothing is unpacked to disk.
 
@@ -19,14 +24,22 @@ judged", and their twin takes no result away.
 step more than the interval says, and "could see" is a whole number of steps.
 
 The last line is NO SLOWDOWN, SLOWDOWN <cells> or NO RESULT <why>. Unless nothing may be published it gives the figures of the cells that were
-not judged. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call.
---rehearsal takes any number of hosts and repeats and any measuring time, and "-" for a stage that was not run. It is never a result."""
+not judged. Exit code: 0 for the first two, 1 for NO RESULT, 2 for a wrong call. With --first: GO ON (0), or STOP and the line that ends the round
+(3 over a limit, 1 without a result).
+--rehearsal takes any number of hosts and repeats and any measuring time, and "-" for a launch that was not run. It is never a result."""
 import argparse, collections, csv, functools, gzip, io, json, math, os, re, statistics, sys, tarfile, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from round2_verdict import LATE_NS, no_result, number
 from tput_verdict import NEVER, check_record, reread
 
-COMMITS = {"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "1f58bf1f477089da2b80eb07c912f00220896111"}
+# What the registration page names: the two commits, the tests of the latency stage with other repeats than its 12, and the tests of each of its launches.
+Round = collections.namedtuple("Round", "commits more launches")
+AMENDMENTS = {
+    "A24": Round({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "1f58bf1f477089da2b80eb07c912f00220896111"}, {},
+                 (("spawn", "wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst"),)),
+    # the same two as in scripts/before_after_build.sh and in the table of A27
+    "A27": Round({"before": "8c8cde509d3de4ac7f505274a06b114e4f01c8b9", "after": "651e47476fb3d801a3ea7bbe63f6edbe854849d1"}, {"wake": 24},
+                 (("wake",), ("spawn", "timer1ms", "echo64", "t2o-steady", "t2o-burst")))}
 DIRECT, EPOLL, PARK = {"pin_core": 3}, {"pin_core": 3, "direct_sockets": 0}, {"idle": "park", "pin_core": 3}
 TWIN = {"direct": ("after-direct-aa", "after-direct")}   # one binary twice: what two equal versions differ by in this run
 PASSES = ("aws-unpinned", "aws-pinned")                  # the ordinary pass, and the quiet one after the reboot
@@ -48,7 +61,8 @@ LATENCY = Stage("latency", "phase2.tgz", 3, 12, {"before-direct": DIRECT, "after
                 "after-epoll": EPOLL, "before-park": PARK, "after-park": PARK}, ("direct", "epoll", "park"), tuple(MEASURE_S))
 TPUT = Stage("throughput", "phase1.tgz", 2, 20, {"before-spin": DIRECT, "after-spin": DIRECT, "before-park": PARK, "after-park": PARK}, ("spin", "park"), ("echo64r",))
 MIXED = (0.2, 0.8)         # before has to be the first of its pair in this share of the pairs of a host
-MIXED_PAIRS = 20           # with fewer, a good shuffle misses that share too often; only a rehearsal has so few, the stages have 216 and 40
+LATENCY_CELLS = len(PASSES) * len(LATENCY.tests) * 2 * len(LATENCY.pairs) - len(NOISY)   # 71, also when one launch of the stage is judged alone
+MIXED_PAIRS = 20           # with fewer, a good shuffle misses that share too often; only a rehearsal has so few, the stages have 216 (A27: 72 and 180) and 40
 FLOOR = 0.02               # two copies of one binary differed by about this much in earlier runs
 TWIN_LIMIT = 1.05
 STOP = {"p50": 0.05, "mst1ms": 0.05, "p99": 0.10}   # above it the new version is not published
@@ -86,6 +100,11 @@ def text(files, name):
     return files[name].decode()
 
 
+def plain(message):
+    """A message may quote a record: whatever is not a plain printable character is written as its escape."""
+    return "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in message)
+
+
 def same(x):
     return json.dumps(x, sort_keys=True)   # as text: 1 and true are not the same setting
 
@@ -96,12 +115,12 @@ def settings(line):
     return {k: same(json.loads(v)) if k == "ARL_KNOBS" else v for k, v in out.items()}
 
 
-def binaries(files):
+def binaries(files, commits):
     """{version: (path, sha256)} from the lines path|commit|sha256 that the build wrote."""
     lines = [ln.split("|") for ln in text(files, "binaries.txt").splitlines() if ln]
-    if len(lines) != 2 or any(len(x) != 3 for x in lines) or {x[1] for x in lines} != set(COMMITS.values()):
+    if len(lines) != 2 or any(len(x) != 3 for x in lines) or {x[1] for x in lines} != set(commits.values()):
         raise Unreadable("binaries.txt does not name the two registered commits, once each")
-    got = {v: next((p, sha) for p, commit, sha in lines if commit == c) for v, c in COMMITS.items()}
+    got = {v: next((p, sha) for p, commit, sha in lines if commit == c) for v, c in commits.items()}
     if not all(re.fullmatch("[0-9a-f]{64}", sha) for _, sha in got.values()):
         raise Unreadable("binaries.txt has a line without a sha256")
     if got["before"][1] == got["after"][1] or got["before"][0] == got["after"][0]:
@@ -109,17 +128,18 @@ def binaries(files):
     return got
 
 
-def check_origin(at, trial, commit, sha, built, say):
+def check_origin(at, trial, commit, sha, commits, built, say):
     version = trial.split("-")[0]
-    if commit != COMMITS[version]:
-        say(f"{at}: {trial}: a record of commit {commit or 'unknown'}, not of {COMMITS[version]}")
+    if commit != commits[version]:
+        say(f"{at}: {trial}: a record of commit {commit or 'unknown'}, not of {commits[version]}")
     if sha != built[version][1]:
         say(f"{at}: {trial}: a record of another binary than the one built for {version}")
 
 
 def check_order(at, stage, reps, lines, ran, built, say):
-    """ran: (trial, test, repeat) of each row, in the order of the file. Every run once, in the shuffled order, repeat after repeat, versions mixed."""
-    extra = {"ARL_T2O_CPU": "2"} if stage is LATENCY else {}
+    """ran: (trial, test, repeat) of each row, in the order of the file. Every run once, in the shuffled order, repeat after repeat, versions mixed.
+    reps: how many repeats each test has."""
+    extra = {} if stage is TPUT else {"ARL_T2O_CPU": "2"}
     order = []
     for ln in lines:
         trial, path, runtime, env, test, rep = ln.split("|")
@@ -128,7 +148,7 @@ def check_order(at, stage, reps, lines, ran, built, say):
             say(f"{at}: {trial}: the order file has other settings than registered")
         if trial in stage.trials and path != built[trial.split("-")[0]][0]:
             say(f"{at}: {trial}: the order file names another binary, {path}")
-    want = {(t, w, r) for t in stage.trials for w in stage.tests for r in range(1, reps + 1)}
+    want = {(t, w, r) for t in stage.trials for w in stage.tests for r in range(1, reps[w] + 1)}
     for t in stage.trials:
         if not any(x[0] == t for x in ran):
             say(f"{at}: no run of {t}")
@@ -143,11 +163,13 @@ def check_order(at, stage, reps, lines, ran, built, say):
     if [r for *_, r in ran] != sorted(r for *_, r in ran):
         say(f"{at}: the repeats were not run as blocks")
     place = {x: n for n, x in enumerate(ran)}
-    pairs = [(place[f"before-{p}", w, r], place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps + 1)
+    pairs = [(r, place[f"before-{p}", w, r] < place[f"after-{p}", w, r]) for p in stage.pairs for w in stage.tests for r in range(1, reps[w] + 1)
              if (f"before-{p}", w, r) in place and (f"after-{p}", w, r) in place]
-    share = sum(b < a for b, a in pairs) / len(pairs) if pairs else 0
-    if len(pairs) >= MIXED_PAIRS and not MIXED[0] <= share <= MIXED[1]:
-        say(f"{at}: the versions were not mixed: before ran first in {share:.0%} of the pairs")
+    # only wake of A27 has repeats after those of its stage: all of them one way round would leave the share of the whole within the limits
+    for where, some in (("", pairs), (f" in the repeats after {stage.reps}", [x for x in pairs if x[0] > stage.reps])):
+        share = sum(first for _, first in some) / len(some) if some else 0
+        if len(some) >= MIXED_PAIRS and not MIXED[0] <= share <= MIXED[1]:
+            say(f"{at}: the versions were not mixed{where}: before ran first in {share:.0%} of the pairs")
 
 
 def positive(x):
@@ -157,7 +179,7 @@ def positive(x):
     return x
 
 
-def latency_host(at, i, files, reps, built, rehearsal, say):
+def latency_host(stage, at, i, files, reps, commits, built, rehearsal, say):
     """{(pass, trial, test): {repeat: (p50, p99, how late the ticks were sent)}}"""
     rows = list(csv.DictReader(io.StringIO(text(files, "index.csv"))))
     out = collections.defaultdict(dict)
@@ -165,12 +187,12 @@ def latency_host(at, i, files, reps, built, rehearsal, say):
         say(f"{at}: rows of an unknown pass, {', '.join(sorted(other))}")
     for label in PASSES:
         here, mine = f"{at} {label}", [r for r in rows if r["label"] == label]
-        check_order(here, LATENCY, reps, text(files, f"order-{label}-seed{i + 1}.txt").splitlines(), [(r["trial"], r["workload"], int(r["rep"])) for r in mine], built, say)
+        check_order(here, stage, reps, text(files, f"order-{label}-seed{i + 1}.txt").splitlines(), [(r["trial"], r["workload"], int(r["rep"])) for r in mine], built, say)
         for r in mine:
             trial, test, rep = r["trial"], r["workload"], int(r["rep"])
-            if trial not in LATENCY.trials or test not in MEASURE_S:
+            if trial not in stage.trials or test not in stage.tests:
                 continue   # named by check_order
-            check_origin(here, trial, r["commit"], r["bin_sha256"], built, say)
+            check_origin(here, trial, r["commit"], r["bin_sha256"], commits, built, say)
             if r["seed"] != str(i + 1):
                 say(f"{here}: rows of seed {r['seed']}, not {i + 1}")
             if r["runtime"] != "rt2" or settings(r["settings"]) != {"ARL_KNOBS": same(LATENCY.trials[trial]), "ARL_T2O_CPU": "2"}:
@@ -188,7 +210,7 @@ def latency_host(at, i, files, reps, built, rehearsal, say):
     return out
 
 
-def tput_host(at, i, files, reps, built, rehearsal, say):
+def tput_host(stage, at, i, files, reps, commits, built, rehearsal, say):
     """{trial: {repeat: record}}, with the points as {name: point}"""
     rows = [json.loads(ln) for ln in text(files, f"host-{i}.jsonl").splitlines() if ln.strip()]
     out = collections.defaultdict(dict)
@@ -201,9 +223,13 @@ def tput_host(at, i, files, reps, built, rehearsal, say):
         trial = r["trial"]
         if trial not in TPUT.trials:
             continue   # named by check_order
-        check_origin(at, trial, r.get("commit"), r.get("bin_sha256"), built, say)
+        check_origin(at, trial, r.get("commit"), r.get("bin_sha256"), commits, built, say)
         if r["runtime"] != "rt2" or same(r.get("knobs")) != same(TPUT.trials[trial]):
             say(f"{at}: {trial}: other settings than registered")
+        if not r["steps"]:
+            say(f"{at}: {trial}: a search with no steps")
+        elif r["mst1ms"] and not any(s["passed"] and s["offered_rate"] == r["mst1ms"] for s in r["steps"]):
+            say(f"{at}: {trial}: its peak is not the rate of a step that passed")
         reread(r)   # rule A18: which late sends were the server's doing
         r["points"] = {p["name"]: p for p in r["points"]}
         for name in (*COMMON, *UNSCORED):
@@ -220,14 +246,24 @@ def tput_host(at, i, files, reps, built, rehearsal, say):
     return out
 
 
-def read_stage(stage, run, rehearsal, say):
-    """The data of every host of a run, each checked. What is wrong goes to say()."""
+def repeats(stage, more, order):
+    """{test: how many repeats it has}: the registered numbers, or in a rehearsal (order: the lines of its order file) what was planned there."""
+    most = {False: stage.reps, True: 0}
+    if order is not None:
+        planned = [ln.split("|")[4:6] for ln in order]
+        most = {own: max((int(rep) for test, rep in planned if (test in more) == own), default=0) for own in (False, True)}
+    return {w: (more[w] if order is None else most[True]) if w in more else most[False] for w in stage.tests}
+
+
+def read_stage(stage, run, rehearsal, amendment, say):
+    """(the data of every host of a run, each checked; the run id; the checkout), "unknown" for one that the hosts do not agree on. What is wrong goes to say()."""
+    commits, more, _ = AMENDMENTS[amendment]
     try:
         found = sorted((d for d in os.listdir(run) if re.fullmatch("host-[0-9]+", d)), key=lambda d: int(d[5:]))
     except OSError as e:
         say(f"{stage.name}: the folder of the run cannot be read: {e.strerror}")
-        return []
-    hosts, checkouts = [], set()
+        return [], "unknown", "unknown"
+    hosts, checkouts, launches = [], set(), set()
     if not found or not rehearsal and len(found) != stage.hosts:
         say(f"{stage.name}: {len(found)} hosts, not {stage.hosts}")
     if found != [f"host-{i}" for i in range(len(found))]:
@@ -245,13 +281,16 @@ def read_stage(stage, run, rehearsal, say):
                     say(f"{at}: {ln}")
             env = dict(ln.split("=", 1) for ln in text(files, "env.txt").splitlines() if "=" in ln)
             checkouts.add(env.get("sha"))
+            launches.add(env.get("run_id"))
+            if amendment != "A24" and not env.get("run_id"):   # the hosts of A24 did not write it
+                say(f"{at}: its env.txt does not name its launch")
             if env.get("host_index") != str(i):
                 say(f"{at}: its env.txt says host_index={env.get('host_index')}")
             tag = "tput" if stage is TPUT else PASSES[0]
             if f"order-{tag}-seed{i + 1}.txt" not in files:
                 raise Unreadable(f"no order file of seed {i + 1}")
-            reps = max(int(ln.split("|")[5]) for ln in text(files, f"order-{tag}-seed{i + 1}.txt").splitlines()) if rehearsal else stage.reps
-            hosts.append((latency_host if stage is LATENCY else tput_host)(at, i, files, reps, binaries(files), rehearsal, say))
+            reps = repeats(stage, more, text(files, f"order-{tag}-seed{i + 1}.txt").splitlines() if rehearsal else None)
+            hosts.append((tput_host if stage is TPUT else latency_host)(stage, at, i, files, reps, commits, binaries(files, commits), rehearsal, say))
         except Unreadable as e:
             say(f"{at}: {e}")
         except OSError as e:
@@ -260,14 +299,22 @@ def read_stage(stage, run, rehearsal, say):
             say(f"{at}: malformed data: {type(e).__name__}: {str(e)[:120]}")
     if len(checkouts) > 1:
         say(f"{stage.name}: the hosts ran different checkouts")
+    if len(launches) > 1:
+        say(f"{stage.name}: the hosts are of {len(launches)} different launches")
     if stage is TPUT:
         for name in COMMON:
             if len({r["points"][name]["offered"] for h in hosts for runs in h.values() for r in runs.values() if name in r["points"]}) > 1:
                 say(f"{stage.name}: {name} was not the same rate in all runs")
-    return hosts
+    one = lambda found, form: next(iter(found)) if len(found) == 1 and re.fullmatch(form, str(next(iter(found)))) else "unknown"
+    return hosts, one(launches, "art2-[a-z0-9]+-[0-9]+-[0-9]+"), one(checkouts, "[0-9a-f]{40}")
 
 
 # --- the arithmetic. All in ln(after / before), turned so that above 0 is slower.
+
+def above(share, limit):
+    """Exactly the limit is not above it. As floats 55 / 50 - 1 is a little over 0.1, and no two recorded times are this close to a limit without being on it."""
+    return share - limit > 1e-9
+
 
 class Cell:
     """groups: for each host its list of differences, one a repeat. twin: the same for the A/A twin. void: why it has no result.
@@ -330,16 +377,16 @@ def judge(c, cells):
     if c.step:   # the first whole number of steps above it
         one = math.expm1(c.step)
         see = math.log1p(one * (math.floor(math.expm1(see) / one + 1e-9) + 1))
-    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if math.exp(twin) > TWIN_LIMIT and not c.one_way else "")
+    void = c.void or (f"the twin differs by {math.exp(twin) - 1:.1%}" if above(math.exp(twin), TWIN_LIMIT) and not c.one_way else "")
     if c.unscored:
         verdict = "no verdict"
     elif void:
         verdict = "no result"
-    elif c.cost(mid) > FLOOR and clo > 0 and mid > twin and min(sides) > 0:
+    elif above(c.cost(mid), FLOOR) and clo > 0 and mid > twin and min(sides) > 0:
         verdict = "slowdown"
     elif c.one_way:
         verdict = "not judged"
-    elif c.cost(mid) < -FLOOR and chi < 0 and -mid > twin and max(sides) < 0:
+    elif above(-c.cost(mid), FLOOR) and chi < 0 and -mid > twin and max(sides) < 0:
         verdict = "faster"
     else:
         verdict = "no change"
@@ -351,7 +398,7 @@ def unmet(c, j):
     (lo, hi), mid = j["corrected"], j["mid"]
     if lo <= 0 <= hi:
         return ""
-    failed = {f"under {FLOOR:.0%}": abs(c.cost(mid)) <= FLOOR, "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
+    failed = {f"under {FLOOR:.0%}": not above(abs(c.cost(mid)), FLOOR), "not above the A/A difference": j["twin"] is not None and abs(mid) <= j["twin"],
               "hosts disagree": min(j["sides"]) <= 0 <= max(j["sides"])}
     return ", ".join(k for k, v in failed.items() if v)
 
@@ -371,10 +418,11 @@ def step_of(hosts, before, get):
     return step(statistics.median(get(r) for h in hosts for r in h[before].values()))
 
 
-def latency_cells(hosts):
+def latency_cells(hosts, tests):
+    """hosts and tests are those of one launch, so a run is only ever compared with runs of its own host and launch."""
     out = []
     for label in PASSES:
-        for test in LATENCY.tests:
+        for test in tests:
             for k, figure in enumerate(("p50", "p99")):
                 for pair in LATENCY.pairs:
                     get = lambda run: run[k]
@@ -435,13 +483,14 @@ def short_runs(cells):
 def table(stage, cells):
     """Print the cells of a stage; returns [(cell, its figures)] of the scored ones, and of the noisy ones that count one way or not at all."""
     scored, noisy = [], []
-    n, both, one = len(cells[0].groups), sum(not (c.unscored or c.one_way) for c in cells), sum(bool(c.one_way) for c in cells)
-    print(f"\n## {stage.name}: after / before, {n} host{'s' if n != 1 else ''}, {both} scored cells{f' and {one} judged for a slowdown only' if one else ''}, intervals corrected for {both + one}\n")
+    n, both, one = max(len(c.groups) for c in cells), sum(not (c.unscored or c.one_way) for c in cells), sum(bool(c.one_way) for c in cells)
+    correct = LATENCY_CELLS if stage is LATENCY else both + one
+    print(f"\n## {stage.name}: after / before, {n} host{'s' if n != 1 else ''}, {both} scored cells{f' and {one} judged for a slowdown only' if one else ''}, intervals corrected for {correct}\n")
     head = ["pass" if stage is LATENCY else "test", "test" if stage is LATENCY else "point", "figure", "pair", *(f"host-{i}" for i in range(n)),
             "pooled", "corrected", "A/A", "could see", "left open", "verdict"]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
     for c in cells:
-        j = judge(c, both + one)
+        j = judge(c, correct)
         if c.one_way or c.unscored in NOISY.values():
             noisy.append((c, j))
         elif not c.unscored:
@@ -495,7 +544,7 @@ def summary(scored, noisy, publish):
 def last_line(scored, noisy):
     """(the last line, the exit code, whether anything may be published)"""
     gone, slow = [c.name for c, j in scored if j["verdict"] == "no result"], slowdowns(scored + noisy)
-    if any(j["verdict"] == "slowdown" and c.cost(j["mid"]) > STOP[c.figure] for c, j in scored + noisy):
+    if any(j["verdict"] == "slowdown" and above(c.cost(j["mid"]), STOP[c.figure]) for c, j in scored + noisy):
         return f"SLOWDOWN {slow}: over the limit, nothing is published{'; no result for ' + ', '.join(gone) if gone else ''}", 0, False
     if gone:   # such a cell can hide more than the limit, so a small slowdown elsewhere does not make the run publishable
         rest = f"SLOWDOWN {slow}: nothing is published" if slow else f"no slowdown in the other {len(scored) - len(gone)}{not_judged(noisy)}"
@@ -508,18 +557,40 @@ def last_line(scored, noisy):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("latency", metavar="LATENCY_RUN")
-    ap.add_argument("tput", metavar="TPUT_RUN")
+    ap.add_argument("runs", metavar="RUN", nargs="+")
+    ap.add_argument("--first", metavar="ANSWER", help="judge the launch that comes first in the round, alone, and write the answer to this new file")
     ap.add_argument("--rehearsal", action="store_true", help="a trial run with other numbers; never a result")
+    ap.add_argument("--amendment", choices=AMENDMENTS, default="A24", help="the registration that the two runs belong to; data of another one is refused")
     a = ap.parse_args(argv)
-    stages = [(s, run) for s, run in ((LATENCY, a.latency), (TPUT, a.tput)) if not (a.rehearsal and run == "-")]
-    if not stages:
+    commits, _, launches = AMENDMENTS[a.amendment]
+    split = len(launches) > 1
+    parts = [LATENCY._replace(name=f"latency launch {n}" if split else "latency", tests=tests) for n, tests in enumerate(launches, 1)] + [TPUT]
+    if a.first:
+        if not split:
+            ap.error(f"{a.amendment} has no launch that is judged first")
+        if os.path.lexists(a.first):
+            ap.error("the answer file is there already; an answer is never written over")
+        parts = parts[:1]
+    if len(a.runs) != len(parts):
+        ap.error(f"{len(a.runs)} runs given, not {len(parts)}: {', '.join(p.name for p in parts)}")
+    if empty := [v for v, c in commits.items() if not c.strip("0")]:
+        print(f"NO RESULT: {a.amendment} does not name the commit of {empty[0]} yet")
+        return 1
+    given = [(s, run) for s, run in zip(parts, a.runs) if not (a.rehearsal and run == "-")]
+    if not given:
         ap.error("no run given")
     wrong = collections.Counter()
-    say = lambda message: wrong.update([message])
-    data = [(s, read_stage(s, run, a.rehearsal, say)) for s, run in stages]
-    print(f"# rt2 before ({COMMITS['before'][:8]}) and after ({COMMITS['after'][:8]}) its fixes, on the same hosts")
+    say = lambda message: wrong.update([plain(message)])
+    data = [(s, *read_stage(s, run, a.rehearsal, a.amendment, say)) for s, run in given]
+
+    def answer(word):
+        """The file that scripts/round2_launch.sh wants before it launches the rest: which launch was judged, of which checkout, and the word."""
+        if a.first:
+            with open(a.first, "x") as f:
+                f.write(f"answer={'rehearsal' if a.rehearsal else word}\nrun_id={data[0][2]}\ncommit={data[0][3]}\n")
+    print(f"# rt2 before ({commits['before'][:8]}) and after ({commits['after'][:8]}) its fixes, on the same hosts")
     if wrong:
+        answer("stop")
         print("\nThe data does not pass its checks, so nothing is scored:\n")
         for message, n in wrong.items():
             print(f"- {message}" + (f" ({n} times)" if n > 1 else ""))
@@ -527,12 +598,21 @@ def main(argv=None):
         return 1
     if a.rehearsal:
         print("\nREHEARSAL: the number of hosts and repeats and the measuring time were not checked. This is not a result.")
+    if split:
+        print("\n`wake` ran on hosts of its own, in a launch before the others: host-0 of its rows is not host-0 of the other tests.")
+    tables = [(LATENCY, [c for stage, hosts, *_ in data if stage is not TPUT for c in latency_cells(hosts, stage.tests)]),
+              (TPUT, [c for stage, hosts, *_ in data if stage is TPUT for c in tput_cells(hosts)])]
     scored, noisy = [], []
-    for stage, hosts in data:
-        cells = (latency_cells if stage is LATENCY else tput_cells)(hosts)
-        for all_stages, new in zip((scored, noisy), table(stage, cells)):
+    for stage, cells in tables:
+        for all_stages, new in zip((scored, noisy), table(stage, cells) if cells else ()):
             all_stages += new
     line, code, publish = last_line(scored, noisy)
+    if a.first:
+        answer("go on" if publish else "stop")
+        small = slowdowns(scored + noisy)
+        line, code = (f"GO ON: {', '.join(data[0][0].tests)} does not decide the round. This is no claim about the version" +
+                      (f"; SLOWDOWN {small}: within the limits" if small else ""), 0) if publish else (f"STOP: {line}", code or 3)
+        publish = False   # nothing is published from one launch
     if fast := ", ".join(c.name for c, j in scored if j["verdict"] == "faster"):
         print(f"\nfaster: {fast}")
     summary(scored, noisy, publish and not a.rehearsal)

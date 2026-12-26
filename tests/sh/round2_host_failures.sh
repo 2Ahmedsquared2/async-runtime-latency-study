@@ -101,7 +101,7 @@ why() { echo "DONE='$(head -1 "$q/host/s3/DONE" 2>/dev/null)' runs=$(wc -l < "$q
 # A good PHASES=1 boot, so that the failures below are the injected ones.
 host
 done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
-tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt | grep -qx 'sha=abc' || fail "env.txt does not hold the measured commit"
+tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt > "$q/env"; grep -qx 'sha=abc' "$q/env" && grep -qx 'host_index=0' "$q/env" && grep -qx 'run_id=r' "$q/env" || fail "env.txt does not hold the measured commit, the host and its launch"
 [ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
 
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
@@ -333,6 +333,13 @@ boot2
 want="8 after $NEW $(sha after 2>/dev/null || true)
 6 before $OLD $(sha before 2>/dev/null || true)"
 done_is 0 && [ "$(nruns)" = 7 ] && ! ran '^cargo' && [ "$(kinds phase2.tgz)" = "$want" ] || fail "A24: second boot: $(kinds phase2.tgz) $(why)"
+# A27: more repeats of wake than of the other tests, in both boots, from the one line that the launcher writes above the script
+sed 's/ WORKLOADS=spawn/ WORKLOADS="spawn wake" REPS_wake=2/' "$UDM" > "$q/ud.wake"; keep=$UDM; UDM=$q/ud.wake; sysfs; hostm
+reps() { tar xzOf "$q/host/s3/$1" results/rt2-main/index.csv 2>/dev/null | awk -F, 'NR>1 {print $2, $5, $6}' | sort | uniq -c | awk '{$1=$1; print}' | tr '\n' ,; }
+one="7 aws-unpinned spawn 1,7 aws-unpinned wake 1,7 aws-unpinned wake 2,"
+[ "$(reps phase1.tgz)" = "$one" ] || fail "A27: first boot: $(reps phase1.tgz) $(why)"
+boot2; done_is 0 && [ "$(reps phase2.tgz)" = "${one//un}$one" ] || fail "A27: second boot: $(reps phase2.tgz) $(why)"
+UDM=$keep
 hostt
 rows() { tar xzOf "$q/host/s3/phase1.tgz" results/throughput/host-0.jsonl 2>/dev/null | python3 -c 'import json,sys
 for d in sorted((json.loads(l) for l in sys.stdin), key=lambda d: d["trial"]): print(d["trial"], d.get("rep"), d.get("commit"), d.get("bin_sha256"), d["built"] == d.get("commit"))'; }
@@ -408,6 +415,10 @@ for s in 1 2 3; do
   (cd "$M"; mix TRIALS=configs/rt2/main.trials LABEL=aws-unpinned VERSION=m$s REPS=12 SEED=$s WORKLOADS="spawn wake" scripts/knob_sweep.sh) || fail "A24: sweep with seed $s: $(tail -2 "$q/mix.log")"
   python3 "$q/mixed.py" "$M/results/m$s/order-aws-unpinned-seed$s.txt" "$M/results/m$s/index.csv" 14 12 || fail "A24: the sweep with seed $s is not mixed"
 done
+# A27: wake has blocks of its own after the others, and REPS_<workload> changes no other test
+(cd "$M"; mix TRIALS=configs/rt2/main.trials LABEL=aws-unpinned VERSION=m27 REPS=3 REPS_wake=5 REPS_t2o_burst=1 WORKLOADS="spawn wake t2o-burst" scripts/knob_sweep.sh) || fail "A27: sweep: $(tail -2 "$q/mix.log")"
+[ "$(awk -F'|' '{print $6, $5}' "$M/results/m27/order-aws-unpinned-seed1.txt" | sort | uniq -c | awk '{$1=$1; print}' | tr '\n' ,)" = "7 1 spawn,7 1 t2o-burst,7 1 wake,7 2 spawn,7 2 wake,7 3 spawn,7 3 wake,7 4 wake,7 5 wake," ] &&
+  cut -d'|' -f6 "$M/results/m27/order-aws-unpinned-seed1.txt" | sort -nc && [ "$(wc -l < "$M/results/m27/index.csv" | tr -d ' ')" = 64 ] || fail "A27: the repeats of the sweep"
 for s in 1 2; do
   (cd "$M"; mix ROUND_DIR=t$s HOST_INDEX=0 TPUT_STAGE=main WORKLOADS=echo64r RUNS=20 SEED=$s TRIALS_FILE=configs/throughput/main.trials scripts/round2_tput_run.sh) || fail "A24: throughput with seed $s: $(tail -2 "$q/mix.log")"
   python3 "$q/mixed.py" "$M/results/t$s/order-tput-seed$s.txt" "$M/results/t$s/host-0.jsonl" 4 20 || fail "A24: throughput with seed $s is not mixed"
