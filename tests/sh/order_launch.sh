@@ -36,33 +36,40 @@ chmod +x "$Q/bin/aws" "$Q/bin/git"; export PATH="$Q/bin:$PATH" CHANGED=nothing
 run() { local verb=$1; shift; rc=0; : > "$Q/aws.log"; env STATE_DIR="$Q/state" ROUND=order "$@" bash scripts/round2_launch.sh "$verb" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 refused() { [ "$rc" != 0 ] && [ ! -s "$Q/aws.log" ] && grep -q "$1" "$Q/err"; }
 
-# 17 trials x 20 runs x (6 calm + 6 x 12 for the floods and their controls) s = 26520 s, on 2 hosts at $0.714 an hour = $10.52; 2 of the trials: 3120 s, $1.24
+# By hand: 17 trials x 20 runs x (6 calm + 7 x 12 for the floods and their controls) s = 30600 s, and part A 7 x 20 x 6 + 2 x 20 x 12 = 1320 s: 31920 s,
+# on 2 hosts at $0.714 an hour = $12.66. Part A and 2 of the trials: 1320 + 3600 = 4920 s, $1.95. Runs: 180 + 17 x 20 x 8 = 2900. With 2.1 s more for
+# each and 30 minutes of build: (31920 + 6090 + 1800) / 60 = 663.5 minutes.
+all="order-calm order-alone-10 order-alone-200 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
 run plan
-t "plan: 2 hosts, 20 runs, one phase, \$18, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/err" ] &&
-  grep -Eq "^PLAN run_id=art2-rorder-[0-9]+-[0-9]+ type=c7i.4xlarge hosts=2 rate=.0.714/.* cap=.18 total .* runs/cell=20\$" "$Q/out" &&
-  grep -qx "STAGES first: trials=2 est_s_per_host=3120 est_cost_usd=1.24; the other 15 trials run only if plain is within 1.5 times its control" "$Q/out" &&
-  grep -q "trials=17 workloads=\"order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200\" reps=20 phases=1 est_s_per_host=26520 est_cost_usd=10.52 .* max_run_min=680\$" "$Q/out"'
-# 65 of 350 runs of glommio-latency hung in the worst trial so far (docs/order-burst.md), and a host has 140 of them. Each is stopped at the grace, and
+t "plan: 2 hosts, 20 runs, one phase, \$20, no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/err" ] &&
+  grep -Eq "^PLAN run_id=art2-rorder-[0-9]+-[0-9]+ type=c7i.4xlarge hosts=2 rate=.0.714/.* cap=.20 total .* runs/cell=20\$" "$Q/out" &&
+  grep -qx "STAGES idle states on, then first: trials=2 est_s_per_host=4920 est_cost_usd=1.95; the other 15 trials run only if plain is within 1.5 times its control" "$Q/out" &&
+  grep -q "trials=17 workloads=\"$all\" reps=20 phases=1 est_s_per_host=31920 est_cost_usd=12.66 .* max_run_min=730\$" "$Q/out"'
+t "plan: 2,900 runs a host, and the minutes they need" grep -qx "RUNS a host: 2900, of these 180 with the idle states on; expected_min=664 with the build, max_run_min=730" "$Q/out"
+# 65 of 350 runs of glommio-latency hung in the worst trial so far (docs/order-burst.md), and a host has 160 of them. Each is stopped at the grace, and
 # killed 5 s later when it does not end then. Without a grace in order_run.sh it is the 60 s of knob_sweep.sh.
 est=$(sed -n 's/^ESTIMATE .* est_s_per_host=\([0-9]*\) .*/\1/p' "$Q/out"); grace=$(sed -n 's/^[^#]*TRIAL_GRACE_S=\([0-9]*\).*/\1/p' scripts/order_run.sh); grace=${grace:-60}
-t "plan: with 2.1 s more for each of the 2,380 runs and 26 hung ones, half an hour is left for the build" eval '[ $((${est:-99999} + 2380 * 21 / 10 + 26 * (grace + 5) + 1800)) -lt $((680 * 60)) ]'
-t "both hosts for the whole limit cost under 18 dollars" awk 'BEGIN { exit !(680 / 60 * 2 * 0.714 < 18) }'
-for v in RUNS=10 HOSTS=3 BUDGET_USD=19 PHASES=2 MEASURE_S=5 MEASURE_S=10 WARMUP_S=2 SEED=2 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8; do
+t "plan: with 2.1 s more for each of the 2,900 runs and 30 hung ones, half an hour is left for the build" eval '[ $((${est:-99999} + 2900 * 21 / 10 + 30 * (grace + 5) + 1800)) -lt $((730 * 60)) ]'
+t "both hosts for the whole limit cost under 17.50 dollars" awk 'BEGIN { exit !(730 / 60 * 2 * 0.714 < 17.5) }'
+# The seeds 1 and 2 are those of the first run.
+for v in RUNS=10 HOSTS=3 BUDGET_USD=18 BUDGET_USD=21 PHASES=2 MEASURE_S=5 MEASURE_S=10 WARMUP_S=2 SEED=1 SEED=2 SEED=4 WORKLOADS=order-calm INSTANCE_TYPE=c7i.2xlarge HOURLY_USD=0.8 \
+  "WORKLOADS=order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200"; do
   run plan "$v"; t "plan: $v is refused" refused "takes no other numbers"
 done
-# 540 minutes pass the check of the time and leave 100 s for the build; the toolchain is the one that the page and the tests know
-for v in MAX_RUN_MIN=540 MAX_RUN_MIN=679 MAX_RUN_MIN=681 RUST_VERSION=1.89.0; do run plan "$v"; t "plan: $v is refused" refused "${v%%=*} is fixed"; done
-for v in MAX_RUN_MIN=680 RUST_VERSION=1.88.0; do run plan "$v"; t "plan: $v, the number itself, is taken" [ "$rc" = 0 ]; done
-for v in order_calm order_alone_10 order_alone_200 order_burst_8x10 order_burst_32x10 order_burst_64x10 order_burst_32x200 timer1ms timer100us; do
+# 600 minutes pass the check of the time and leave too little for the build, and 756 is what the budget alone would give; the toolchain is the one that the page and the tests know
+for v in MAX_RUN_MIN=600 MAX_RUN_MIN=729 MAX_RUN_MIN=731 MAX_RUN_MIN=756 RUST_VERSION=1.89.0; do run plan "$v"; t "plan: $v is refused" refused "${v%%=*} is fixed"; done
+for v in SEED=3 BUDGET_USD=20 MAX_RUN_MIN=730 RUST_VERSION=1.88.0; do run plan "$v"; t "plan: $v, the number itself, is taken" [ "$rc" = 0 ]; done
+for v in ${all//-/_} timer1ms timer100us; do
   run plan "MEASURE_S_$v=7"; t "plan: another length for $v is refused" refused "MEASURE_S_$v is fixed"
 done
 
 L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
-run launch "${L[@]}" CHANGED=:configs/order-burst/trials
-t "launch: a trials file that is not the one of the commit is refused" refused "configs/order-burst/trials is not the one in"
+for f in configs/order-burst/trials configs/order-burst/idle-on.trials scripts/order_run.sh scripts/round2_host_tune.sh scripts/cpu_state.sh; do
+  run launch "${L[@]}" CHANGED=":$f"; t "launch: $f is not the one of the commit: refused" refused "$f is not the one in"
+done
 run launch "${L[@]}"
 t "launch: two hosts that end when they shut down, each with its own seed" eval '[ $rc = 0 ] && [ "$(grep -c "run-instances .*--instance-type c7i.4xlarge .*shutdown-behavior terminate" "$Q/aws.log")" = 2 ] &&
-  sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=680 .*ROUND=order PHASES=1.*SEED=.1." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.2."'
+  sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=730 .*ROUND=order PHASES=1.*SEED=.3." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.4."'
 t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
 t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
@@ -130,7 +137,7 @@ case "$1 $2" in
 esac
 A
 mkdir -p "$Q/state"
-printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=18\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
+printf 'RUN_ID=art2-rorder-1-1\nSTART=%s\nHOSTS=2\nHOURLY_USD=0.714\nBUDGET_USD=20\nRESULTS_BUCKET=b\nAWS_REGION=us-east-1\nROUND=order\nPHASES=1\n' "$(($(date +%s) - 60))" > "$Q/state/art2-rorder-1-1.state"
 status() { run status RUN_ID=art2-rorder-1-1 H0="$1" H1="$2"; ended=$(grep -c terminate-instances "$Q/aws.log" || true); }
 for x in "sd g" "g sd" "sd d" "sd sd"; do
   # shellcheck disable=SC2086

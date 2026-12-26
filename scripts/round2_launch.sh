@@ -28,8 +28,8 @@
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
-#      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials, c7i.4xlarge, HOSTS 2, RUNS 20, BUDGET_USD 18, one phase, no reboot. No other number is taken.
-#      Two stages (scripts/order_run.sh): each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
+#      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
+#      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
 #      number and no other budget. The trials are in scripts/timers_run.sh. plan: 300 s a round. Run ids art2-rtimers-.
 #      ROUND=wake (docs/remote-wake.md): exploratory, one build of rt2. configs/remote-wake/trials through scripts/wake_run.sh, c7i.4xlarge, HOSTS 2, one phase, RUNS 20,
@@ -80,8 +80,9 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
 esac
 # order: not registered (exploratory), so no page can allow another number: order_ready refuses every one
 case "$VERB:${ROUND:-2}" in plan:order|launch:order)
-  registered BUDGET_USD 18; registered RUNS 20; registered PHASES 1; registered HOSTS 2; registered WORKLOADS "order-calm order-alone-10 order-alone-200 order-burst-8x10 order-burst-32x10 order-burst-64x10 order-burst-32x200"
-  registered WARMUP_S 1; registered MEASURE_S 11; registered SEED 1; registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
+  registered BUDGET_USD 20; registered RUNS 20; registered PHASES 1; registered HOSTS 2; registered WORKLOADS "order-calm order-alone-10 order-alone-200 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
+  registered WARMUP_S 1; registered MEASURE_S 11; registered SEED 3;   # the first run had 1 and 2
+  registered INSTANCE_TYPE $TYPE; registered HOURLY_USD $RATE ;;
 esac
 # tput: HOSTS 2, BUDGET_USD 1.50 (t0) or 10 (t1), RUNS 5 (t0) or 10 (t1; 20 is a DEVIATION the registration page must name, with BUDGET_USD 20), one phase, c7i.4xlarge; cal: 1 host, $0.55, 1 run
 case "$VERB:${ROUND:-2}" in plan:tput|launch:tput)
@@ -287,7 +288,7 @@ estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}"
       else if(!(p[2] in known)) no(scope[j], p[2] " is not one of the workloads of this run"); else only[p[1]]=p[2]}
     if(bad) exit 2
     for(j=1;j<=n;j++) for(i=1;i<=c;i++) if((rt[j]!="uring-fixed" || wl[i]=="echo64" || wl[i]=="echo4k") && (!(name[j] in only) || only[name[j]]==wl[i]))
-      s+=(wl[i]=="wake"?kw:k)*(w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"?5:m))   # order-*: as in order_run.sh
+      s+=(wl[i]=="wake"?kw:k)*(w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"&&m+0?5:m))   # order-*: as in order_run.sh; with MEASURE_S=0 a run counts as its warm-up
     printf "%d %d\n",n,s}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
 #   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when
@@ -396,13 +397,18 @@ rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wa
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
 order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
   for v in "${!MEASURE_S_order_@}" MEASURE_S_timer1ms MEASURE_S_timer100us; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
-  # A shorter limit passes the check of the estimate and leaves no time for the build; 680 is what the budget allows.
-  [ "${MAX_RUN_MIN:-680}" = 680 ] || { echo "REFUSED: ROUND=order: MAX_RUN_MIN is fixed" >&2; exit 1; }
+  # A shorter limit passes the check of the estimate and leaves no time for the build; the budget alone would give 756.
+  MAX_RUN_MIN=${MAX_RUN_MIN:-730}; [ "$MAX_RUN_MIN" = 730 ] || { echo "REFUSED: ROUND=order: MAX_RUN_MIN is fixed" >&2; exit 1; }
   [ "$RUST_VERSION" = 1.88.0 ] || { echo "REFUSED: ROUND=order: RUST_VERSION is fixed" >&2; exit 1; }
-  [ -f "$TRIALS" ] || { echo "REFUSED: $TRIALS is not there" >&2; exit 1; }; }
-# What a run costs that stops after the first stage: measured the same way as the whole.
-order_stages() { local n s; read -r n s < <(estimate "$WLS" <(scripts/order_run.sh first "$TRIALS"))
-  echo "STAGES first: trials=$n est_s_per_host=$s est_cost_usd=$(awk -v s="$s" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}'); the other $((N-n)) trials run only if plain is within 1.5 times its control"; }
+  IDLE_ON=${TRIALS%/*}/idle-on.trials   # part A, as in order_run.sh
+  for v in "$TRIALS" "$IDLE_ON"; do [ -f "$v" ] || { echo "REFUSED: $v is not there" >&2; exit 1; }; done; }
+# $1 trials file or pipe -> A: seconds of part A; T: trials of $1; S: seconds of both. With WARMUP_S=1 MEASURE_S=0 they are runs. Not in a subshell: a refusal ends the plan.
+order_estimate() { read -r _ A < <(estimate "order-calm order-alone-10" "$IDLE_ON"); read -r T S < <(estimate "$WLS" "$1"); S=$((A+S)); }
+# What a run costs that stops after the first stage, measured the same way as the whole, and what a host needs for all: 2.1 s more for each run, and 30 minutes of build.
+order_stages() { order_estimate <(scripts/order_run.sh first "$TRIALS")
+  echo "STAGES idle states on, then first: trials=$T est_s_per_host=$S est_cost_usd=$(awk -v s="$S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}'); the other $((N-T)) trials run only if plain is within 1.5 times its control"
+  WARMUP_S=1 MEASURE_S=0 order_estimate "$TRIALS"
+  echo "RUNS a host: $S, of these $A with the idle states on; expected_min=$(((EST_S + S*21/10 + 1800 + 59) / 60)) with the build, max_run_min=$MAX_RUN_MIN"; }
 # One host whose plain is not within its limit decides the run, so the other one is not paid for any longer. Only when the first has sent everything (DONE)
 # and the other has its own answer (STAGE1), or has ended.
 order_stopped() { local i s d stop=0 wait=0
@@ -416,7 +422,7 @@ order_stopped() { local i s d stop=0 wait=0
   [ $stop = 1 ] && [ $wait = 0 ] || return 0
   echo "stopped after the first stage: tearing down"; teardown; exit 4; }
 order_committed() { local f
-  for f in "$TRIALS" scripts/order_run.sh scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
+  for f in "$TRIALS" "$IDLE_ON" scripts/order_run.sh scripts/cpu_state.sh scripts/round2_host_tune.sh scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done; }
 rt2_registered() { local f line a=A22 page=docs/round3-registration.md
@@ -502,6 +508,7 @@ case "$VERB" in
     elif [ "$ROUND" = tput ]; then unbuilt "$TRIALS"; sec=40; case $TPUT_STAGE in t1|rt2|main) sec=86 ;; nagle) sec=92 ;; options) sec=95 ;; esac
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
+    elif [ "$ROUND" = order ]; then unbuilt "$IDLE_ON"; unbuilt "$TRIALS"; order_estimate "$TRIALS"; N=$T EST_S=$S
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     # A host that reaches its deadline loses the whole stage. main, from the file times of A24: 2.0 s more for each run of rt2 (tput's 86 s hold it) and 3.5 minutes until both versions are built.
