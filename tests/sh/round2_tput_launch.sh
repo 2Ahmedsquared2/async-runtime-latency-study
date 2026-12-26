@@ -441,7 +441,7 @@ cat > "$H/bin/fake" <<'F'
 r=$ARL_TPUT_RATE; echo "$ARL_TRIAL $r $ARL_TPUT_MODE $ARL_TPUT_SECS ${ARL_TPUT_LADDER-none} ${ARL_TPUT_BURST-none}" >> steps
 n=$(grep -c "^$ARL_TRIAL $r " steps); lag=900 valid=true lost=0
 case "$(sed -n "s/^$ARL_TRIAL $r $n //p" say 2>/dev/null)" in
-  late) lag=50001 valid=false ;; limit) lag=50000 ;; behind) lag=null lost=9 ;; text) echo "no json"; exit ;; two) echo '{"valid":true}' ;; bare) echo '{}'; exit ;;
+  late) lag=50001 valid=false ;; lag) lag=50001 ;; invalid) valid=false ;; limit) lag=50000 ;; behind) lag=null lost=9 ;; text) echo "no json"; exit ;; two) echo '{"valid":true}' ;; bare) echo '{}'; exit ;;
   exit*) echo "why it failed" >&2; exit "$(sed -n "s/^$ARL_TRIAL $r $n exit//p" say)" ;; esac
 echo "{\"kind\":\"tput-fixed\",\"trial\":\"$ARL_TRIAL\",\"knobs\":\"$(echo "${ARL_KNOBS-none}" | tr -d '"')\",\"offered\":$r,\"lost\":$lost,\"p99\":18446744073709551615,\"lag_p99\":$lag,\"valid\":$valid}"
 F
@@ -475,8 +475,8 @@ joined "$(for x in $FIVE; do echo "compio-buffered $x 1 exit1"; done)\n"
 t "host joined: a run without any good step has no line, and the host goes on" eval '[ $rc = 0 ] && [ "$(grep -c "^FAILED compio-buffered/echo64r/rep1 at " "$S")" = 5 ] && [ "$(wc -l < "$J" | tr -d " ")" = 9 ]'
 t "host joined: what a failed step said is kept" grep -q "why it failed" "$H/results/throughput/compio-buffered/echo64r/rep1.err"
 # a floor trial without a valid step at one rate: that rate has no result on this host, and the others go on
-for x in rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin; do for c in late exit1; do
-  joined "$x 950000 1 $c\n"; lost="LOST 950000: $x had no valid step at it in round 1"; [ $c = late ] || lost="FAILED $x/echo64r/rep1 at 950000"$'\n'"$lost"
+for x in rt2-buffered rt2-buffered-twin smol-buffered smol-buffered-twin; do for c in late lag invalid exit1; do   # lag and invalid: each half of the rule on its own
+  joined "$x 950000 1 $c\n"; lost="LOST 950000: $x had no valid step at it in round 1"; [ $c != exit1 ] || lost="FAILED $x/echo64r/rep1 at 950000"$'\n'"$lost"
   t "host joined: $x with '$c' at one rate loses that rate, which the status file names, and does not end the host" eval '[ $rc = 0 ] && [ "$(wc -l < "$H/steps" | tr -d " ")" = 50 ] &&
     [ "$(wc -l < "$J" | tr -d " ")" = 10 ] && [ "$(cat "$S")" = "$lost" ]'
 done; done
