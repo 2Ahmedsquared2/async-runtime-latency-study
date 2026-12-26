@@ -256,6 +256,14 @@ The first run on measured hosts (commit 521024eb) left three things open.
 
 The repeat is one more launch on two hosts of the same type. It is exploratory like the first: nothing is registered and nobody is ranked. Its rules and three predictions are in this section, committed before the launch. The two runs are never pooled, the table refuses records of two commits, and the figures of the first run stay as its own table printed them. Another launch would need a section of its own.
 
+**All results of the first run were known when the rules and predictions were written**, those of `rt2` included, and the trials and floods to leave out were chosen with them in view. These bear on the rules:
+
+- `plain` was `none` and `plain-held` was `delay` in every flood on both hosts.
+- The hosts disagreed on 5 of 80 verdicts.
+- Every planned run was there and in its order.
+- The p99 of the feed delay was at most 3.3 ms in any run. The largest delay was not recorded.
+- The two-groups rule also marks rows outside `order-calm`, five on one host and six on the other. Nine of the eleven are smol trials with 8 feeds; the others are one of `tokio-biased` and one of `rt2-park`.
+
 ### What changes
 
 | | first run | repeat |
