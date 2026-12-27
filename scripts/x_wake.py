@@ -15,6 +15,11 @@ RULES, fixed before the first run.
     smol-pin@sib. The same measure for rt2-read@sib. A machine with no gap (0 or less) has nothing to explain and does not count for (b).
 Each needs three of four machines. With fewer that count: all but one of them, and at least two must count.
 A machine where CPU 3 has no sibling is reported as such and does not count.
+
+ROUND 2 (X_ONLY=asleep), fixed before it runs. Round 1 got no Xeon 6975P-C, the model on which rt2-park@sib took 5.7 us and smol-pin@sib
+1.7. Its gaps on the sibling were 0.4 to 0.6 us, so the large gap is still open. Eight machines are asked for. Only those where the paired
+gap on the sibling is at least 2 us count, and rule (b) with its counting is applied to them unchanged. All eight are reported.
+fast = share of samples up to 3.5 us, to see whether the runs mix a fast and a slow kind of wake.
 """
 import json, os, random, re, statistics, subprocess, sys
 from collections import Counter
@@ -63,7 +68,8 @@ ASLEEP = {
     "smol-pin-timers": ("smol", {**SMOL, "X_PRE_TIMER": "1"}),
 }
 TRIALS = {t + p: (rt, env if cpu is None else {**env, "X_NOTIFIER_CPU": str(cpu)})
-          for t, (rt, env) in (AWAKE | ASLEEP).items() for p, cpu in PLACES.items()}
+          for t, (rt, env) in (AWAKE | ASLEEP).items() for p, cpu in PLACES.items()
+          if os.environ.get("X_ONLY") != "asleep" or (t in ASLEEP and p)}
 COUNTED = [t + "@sib" for t in ("rt2-park", "rt2-futex", "rt2-read", "smol-pin", "smol-pin-timers") if SIB is not None]
 # (a, b): a over b, paired by repetition
 PAIRS = [(t + "@sib", t + "@far") for t in (*AWAKE, *ASLEEP)]
@@ -176,7 +182,7 @@ def table():
         ncpu = statistics.median(int(r["notifier"]["cpu_us"]) / int(r["owner"]["wakes"]) for r in rows)
         over = [100 * float(r["owner"]["over"]) for r in rows]
         print(f"{t:22} n {len(rows):2} p50 {spread([r['p50'] / 1000 for r in rows]):22} p99 {spread([r['p99'] / 1000 for r in rows], 2):20} over% {spread(over, 2):22}"
-              f" high {sum(r['p99'] > 1400 for r in rows):2} slept {slept:.2f} notifier {ncpu:.2f} us/wake, on " + " ".join(f"{c}:{100 * n / total:.0f}%" for c, n in sorted(cpus.items())))
+              f" fast% {spread([100 * float(r['owner']['fast']) for r in rows], 1):18} high {sum(r['p99'] > 1400 for r in rows):2} slept {slept:.2f} notifier {ncpu:.2f} us/wake, on " + " ".join(f"{c}:{100 * n / total:.0f}%" for c, n in sorted(cpus.items())))
     print(f"\nFREE {TAG}: the awake runs with a free notifier, by p99: most used CPU and its share, first and last CPU, moves")
     for t in AWAKE:
         for i, r in sorted(got.get(t, {}).items(), key=lambda x: x[1]["p99"]):
