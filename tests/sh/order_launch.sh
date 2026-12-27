@@ -97,7 +97,7 @@ printf 'import os, sys\nassert sys.argv[1:] == ["results/order-burst/index.csv",
 printf '#!/bin/sh\necho "$2" >> "$Q/h/tries"\n[ "$(wc -l < "$Q/h/tries")" -gt "${PUT_FAILS:-0}" ] || exit 1\necho "sent $2: $(cat "$1")"\n' > "$Q/h/put"
 printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$Q/bin/taskset"; chmod +x "$Q/bin/taskset" "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
 tries() { [ "$(grep -c '^STAGE1$' "$Q/h/tries")" = "$1" ] && [ "$(tr '\n' ' ' < "$Q/h/sleeps")" = "$2" ]; }
-host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
+host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>"$Q/h/err") || true; }
 HOSTPART=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' "$PWD/scripts/round2_user_data.sh")
 with="aws order-burst 20 11 calm 5 grace 20 w"
 idle_on="tokio-one smol-one glommio-one monoio-one compio-one rt2-park plain aws-idle-on order-burst 20 11 calm 5 grace 20 order-calm order-alone-10"
@@ -130,6 +130,8 @@ go on: x
 $rest
 0 phase1" ]'
 t "host: an answer that cannot be sent is tried three times" tries 3 "5 5 "
+host SYSFS="$Q/none" PUT_FAILS=9 > /dev/null
+t "host: the message about an answer that cannot be sent names no stage, because it can come before the first one" grep -qx "order_run: the answer could not be sent in 3 tries" "$Q/h/err"
 t "host: a host without idle states sends that as its answer, at the third try too" eval '[ "$(host SYSFS="$Q/none" PUT_FAILS=2)" = "sent STAGE1: stop: NO RESULT: idle states: CPU 2 shows none but polling
 1" ] && tries 3 "5 5 "'
 t "host: a sweep that fails is no finished phase" eval '[ "$(host PLAIN="go on: x" SWEEP_RC=7 | tail -1 | tr -d " ")" = 7 ]'
