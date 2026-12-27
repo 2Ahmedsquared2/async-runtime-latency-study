@@ -1,12 +1,13 @@
 //! How long the loop may go without looking at the sockets, counted in task polls and timer wakes, so that a slow
 //! machine cannot change the answer.
 
-use super::{select, sleep, sleep_until, spawn, with_local_if_present, yield_now, Config, Either, Idle, Runtime, TcpListener, TcpStream, POLLS_PER_TURN};
+use super::{channel, select, sleep, sleep_until, spawn, with_local_if_present, yield_now, Config, Either, Idle, Runtime, TcpListener, TcpStream, POLLS_PER_TURN};
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -298,17 +299,46 @@ fn reading_ahead_takes_all_that_waits_with_one_call() {
     }
 }
 
-/// A stream with `n` bytes in the runtime's buffer, and the far end that keeps it open. The caller starts with a whole share.
-async fn with_buffered(n: usize) -> (std::net::TcpStream, TcpStream) {
+/// Runs `body` on a runtime of its own. A wake that is lost fails the test instead of leaving it to wait for ever.
+fn in_time(cfg: Config, mode: &str, body: impl AsyncFnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        Runtime::with_config(cfg).block_on(body());
+        tx.send(()).unwrap();
+    });
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("{mode}: not over after 30 s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{mode}: failed, see the panic above"),
+    }
+}
+
+async fn from_std_peer() -> (std::net::TcpStream, TcpStream) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-    let (mut near, _) = l.accept().await.unwrap();
-    std::io::Write::write_all(&mut far, &vec![7; n + 1]).unwrap();
+    let far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    (far, l.accept().await.unwrap().0)
+}
+
+/// Streams with `n` bytes each in the runtime's buffer, and the far ends that keep them open. The caller starts with a
+/// whole share.
+async fn several_buffered(streams: usize, n: usize) -> Vec<(std::net::TcpStream, TcpStream)> {
+    let mut all = Vec::new();
+    for _ in 0..streams {
+        let (mut far, near) = from_std_peer().await;
+        std::io::Write::write_all(&mut far, &vec![7; n + 1]).unwrap();
+        all.push((far, near));
+    }
     sleep(Duration::from_millis(50)).await;
-    near.read_exact(&mut [0]).await.unwrap();
-    assert_eq!(near.buffered(), n, "one call takes all that waits");
+    for (_, near) in &mut all {
+        near.read_exact(&mut [0]).await.unwrap();
+        assert_eq!(near.buffered(), n, "one call takes all that waits");
+    }
     yield_now().await;
-    (far, near)
+    all
+}
+
+async fn with_buffered(n: usize) -> (std::net::TcpStream, TcpStream) {
+    several_buffered(1, n).await.pop().unwrap()
 }
 
 /// More than the 512 reads that a share has for them, and less than one buffer.
@@ -318,7 +348,7 @@ const BUFFERED: usize = 8192;
 #[cfg_attr(miri, ignore)] // sockets
 fn one_poll_takes_up_to_512_messages_out_of_the_buffer() {
     for (mode, cfg) in modes() {
-        Runtime::with_config(cfg).block_on(async {
+        in_time(cfg, mode, async move || {
             for (messages, want) in [(129, 1), (200, 1), (512, 1), (513, 2)] {
                 let (_far, mut near) = with_buffered(16 * messages).await;
                 let mut all = Box::pin(async {
@@ -342,7 +372,7 @@ fn one_poll_takes_up_to_512_messages_out_of_the_buffer() {
 #[cfg_attr(miri, ignore)] // sockets
 fn a_task_that_only_reads_from_its_buffer_lets_other_tasks_and_timers_run() {
     for (mode, cfg) in modes() {
-        Runtime::with_config(cfg).block_on(async {
+        in_time(cfg, mode, async move || {
             let (_far, mut near) = with_buffered(BUFFERED).await;
             let read = Rc::new(Cell::new(0));
             let due = Instant::now() + Duration::from_millis(100);
@@ -384,7 +414,7 @@ fn a_task_that_only_reads_from_its_buffer_lets_other_tasks_and_timers_run() {
 #[cfg_attr(miri, ignore)] // sockets
 fn select_comes_back_to_its_first_future_while_the_second_reads_from_its_buffer() {
     for (mode, cfg) in modes() {
-        Runtime::with_config(cfg).block_on(async {
+        in_time(cfg, mode, async move || {
             let read = Cell::new(0);
             let (_far, mut near) = with_buffered(BUFFERED).await;
             let (mut last, mut longest, mut asked) = (0, 0, 0);
@@ -426,7 +456,7 @@ fn select_comes_back_to_its_first_future_while_the_second_reads_from_its_buffer(
 #[cfg_attr(miri, ignore)] // sockets
 fn a_read_of_no_bytes_counts_as_a_whole_call() {
     for (mode, cfg) in modes() {
-        Runtime::with_config(cfg).block_on(async {
+        in_time(cfg, mode, async move || {
             let (_far, mut near) = with_buffered(64).await;
             let reads = std::future::poll_fn(|cx| {
                 let mut n = 0;
@@ -444,7 +474,7 @@ fn a_read_of_no_bytes_counts_as_a_whole_call() {
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
 fn reads_from_the_buffer_and_from_the_kernel_share_the_128_calls() {
-    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+    in_time(Config { idle: Idle::Park, ..Config::default() }, "park", async || {
         for before in 0..=5 {
             // One more socket than a share has calls, with a byte in each.
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -475,4 +505,140 @@ fn reads_from_the_buffer_and_from_the_kernel_share_the_128_calls() {
             assert_eq!(before + 4 * kernel + after, 4 * 128, "quarters of a call, {before} reads from the buffer first");
         }
     });
+}
+
+/// A sleep that is over, a value from a channel and a child that runs inside the poll are whole calls too.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn sleeps_values_and_children_share_the_128_calls_with_reads_from_the_buffer() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            for kind in ["sleep", "value", "child"] {
+                for before in 0..=5 {
+                    let (tx, mut rx) = channel::<u8>(200);
+                    for _ in 0..200 {
+                        assert!(tx.try_send(1).is_ok());
+                    }
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    let (whole, after) = poll_fn(|cx| {
+                        for _ in 0..before {
+                            assert!(near.poll_read(cx, &mut [0]).is_ready());
+                        }
+                        let mut one = || match kind {
+                            "sleep" => pin!(sleep(Duration::ZERO)).poll(cx).is_ready(),
+                            "value" => rx.poll_recv(cx).is_ready(),
+                            _ => pin!(spawn(async {})).poll(cx).is_ready(),
+                        };
+                        let whole = (0..200).take_while(|_| one()).count();
+                        let mut after = 0;
+                        while near.poll_read(cx, &mut [0]).is_ready() {
+                            after += 1;
+                        }
+                        Poll::Ready((whole, after))
+                    })
+                    .await;
+                    assert_eq!(whole, 128 - usize::div_ceil(before, 4), "{mode}, {kind}: whole calls after {before} reads from the buffer");
+                    assert_eq!(before + 4 * whole + after, 4 * 128, "{mode}, {kind}: quarters of a call, {before} reads from the buffer first");
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WaitsFor {
+    /// A deadline that passes at the start of the first reader's first poll.
+    Timer,
+    /// A byte on a quiet socket, sent at the start of this poll of the first reader.
+    Socket(usize),
+}
+
+/// Messages that all tasks read between the event a task waits for and the poll of that task. `readers` tasks read
+/// from buffers that are full, and so does the main future if `main_reads`.
+async fn read_before_the_waiter_runs(what: WaitsFor, readers: usize, main_reads: bool) -> usize {
+    let mut streams = several_buffered(readers + 1, BUFFERED).await;
+    let (_far_main, mut near_main) = streams.pop().unwrap();
+    let (far_quiet, mut quiet) = from_std_peer().await;
+    let read = Rc::new(Cell::new(0));
+    let at_event = Rc::new(Cell::new(None));
+    let due = Instant::now() + Duration::from_millis(100);
+    let seen = read.clone();
+    let waiter = spawn(async move {
+        match what {
+            WaitsFor::Timer => sleep_until(due).await,
+            WaitsFor::Socket(_) => quiet.read_exact(&mut [0]).await.unwrap(),
+        }
+        seen.get()
+    });
+    yield_now().await;
+    let mut far_quiet = Some(far_quiet);
+    let mut tasks = Vec::new();
+    for (far, mut near) in streams {
+        let (count, at_event, far_quiet) = (read.clone(), at_event.clone(), far_quiet.take());
+        tasks.push(spawn(async move {
+            let _open = far;
+            let mut reading = pin!(async {
+                for _ in 0..BUFFERED {
+                    near.read_exact(&mut [0]).await.unwrap();
+                    count.set(count.get() + 1);
+                }
+            });
+            let mut polls = 0;
+            poll_fn(|cx| {
+                polls += 1;
+                if let Some(mut far) = far_quiet.as_ref() {
+                    match what {
+                        WaitsFor::Timer if polls == 1 => {
+                            assert!(Instant::now() < due, "100 ms passed before the first read");
+                            while Instant::now() < due {}
+                            at_event.set(Some(count.get()));
+                        }
+                        WaitsFor::Socket(poll) if polls == poll => {
+                            std::io::Write::write_all(&mut far, &[1]).unwrap();
+                            // On loopback the byte is there long before this ends.
+                            let end = Instant::now() + Duration::from_millis(2);
+                            while Instant::now() < end {}
+                            at_event.set(Some(count.get()));
+                        }
+                        _ => {}
+                    }
+                }
+                reading.as_mut().poll(cx)
+            })
+            .await;
+        }));
+    }
+    yield_now().await;
+    if main_reads {
+        for _ in 0..BUFFERED {
+            near_main.read_exact(&mut [0]).await.unwrap();
+            read.set(read.get() + 1);
+        }
+    }
+    let at_waiter = waiter.await;
+    for t in tasks {
+        t.await;
+    }
+    at_waiter - at_event.get().expect("the event came")
+}
+
+/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers and one of the main
+/// future, looks at timers and sockets only then, and the task that is woken goes behind all readers.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn how_many_messages_others_read_before_a_task_that_waited_runs() {
+    for (mode, cfg) in modes() {
+        for (readers, main_reads, want) in [(1, false, 1536), (2, false, 2048), (4, false, 3072), (1, true, 2048), (2, true, 3072), (4, true, 4608)] {
+            in_time(cfg.clone(), mode, async move || {
+                let timer = read_before_the_waiter_runs(WaitsFor::Timer, readers, main_reads).await;
+                let mut socket = Vec::new();
+                for poll in 1..=4 {
+                    socket.push(read_before_the_waiter_runs(WaitsFor::Socket(poll), readers, main_reads).await);
+                }
+                println!("{mode}, {readers} reading tasks, main future reads: {main_reads}: {timer} before the timer's task, {socket:?} before the socket's");
+                assert_eq!(timer, want, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
+                assert_eq!(socket.iter().max(), Some(&want), "{mode}: before the task of a readable socket, {readers} readers, main future reads: {main_reads}");
+            });
+        }
+    }
 }
