@@ -402,7 +402,7 @@ def a25_spin_p50(files):
     return L
 
 SPIN_P50 = {"spawn": "When the measured core stands still for some 10 ms, smol's helper thread can take over the events until the end of the run. The p50 is then far lower than in the other runs.",
-            "wake": "The same can happen here. The p50 of such a run is often far lower too, but it can also be a little higher."}
+            "wake": "The same can happen here."}
 PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
 OUTCOMES = ("BEHIND", "NO RESULT", "LEVEL", "AHEAD")   # over several passes, trials or runtimes the first one that occurs is the outcome
