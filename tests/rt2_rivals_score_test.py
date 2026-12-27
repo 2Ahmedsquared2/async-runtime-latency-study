@@ -180,7 +180,7 @@ AS_IF = ("import sys; sys.path.insert(0, sys.argv[1]); import round2_verdict as 
 def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra=("--a25",), script=SCRIPT, trials=SMALL, only=TIMER, more=(), aa=False, ran=None, planned=None, real=False, edit=lambda ls: ls, boot=v.NBOOT, env=lambda h: f"sha=c\nhost_index={h}\nrun_id=art2-rrt2-1-1\n", kept={}, sha=None):
     """p99: {trial, (trial, pass) or (trial, pass, host): factor}. gone: {(host, pass, trial)} without a run. more: (trial, workload) that ran outside its scope.
     ran and planned: the trials with rows and those in the order files of the sweep, when they are not those of the trials file. edit: changes the lines of that file. real: the registered names as they are.
-    env: the text of env.txt of a host, None for a host without that file. kept: {(host, pass, trial): good runs of the 8 planned}. sha: (host, pass, trial) to the sha256 of the binary."""
+    env: the text of env.txt of a host, None for a host without that file. kept: {(host, pass, trial) or (host, pass, trial, workload): good runs of the 8 planned}. sha: (host, pass, trial) to the sha256 of the binary."""
     fs, p99, ran = [], FAST | (p99 or {}), trials if ran is None else ran
     for h in range(3):
         d = os.path.join(str(tmp), f"host-{h}"); os.makedirs(d, exist_ok=True); rows = []
@@ -188,7 +188,7 @@ def host_run(tmp, wls=("wake",), p99=None, gone=(), commit=lambda lb: "c", extra
             for t in ran:
                 for w in wls:
                     if (h, lb, t) in gone or (t in TIMER and w != "timer1ms" and (t, w) not in more): continue
-                    for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)[:kept.get((h, lb, t), 8)]):
+                    for i, x in enumerate(runs(p99.get((t, lb, h), p99.get((t, lb), p99.get(t, 1.0))), 8)[:kept.get((h, lb, t, w), kept.get((h, lb, t), 8))]):
                         rows.append(["v1", lb, t, "r", w, i, "", 1, x, 1, 1, "h", commit(lb), f"{lb}/{t}/{w}/rep{i}.json", 10] + ([sha(h, lb, t)] if sha else []))
             with open(os.path.join(d, f"order-{lb}-seed1.txt"), "w") as f: f.writelines(f"{t}|b|r||{w}|{i}\n" for t in (ran if planned is None else planned) for w in WLS if t not in TIMER or w == "timer1ms" for i in range(8))
         fs.append(write(d, "index.csv", rows, H + ["measure_s"] + (["bin_sha256"] if sha else [])))
@@ -249,27 +249,47 @@ def test_a_cell_with_fewer_good_runs_than_planned_is_named_in_the_why_and_no_out
     assert outcome(o) == outcome(whole) and len(outcome(o)) == 2 * (2 * 6 + 1)
 
 
+def test_a_test_without_a_short_cell_does_not_get_the_remark_of_the_one_before_it(tmp_path):
+    """Short in wake alone. The row over all five runtimes says so there, and not in echo64, which comes after it."""
+    o = ok(host_run(tmp_path, ("wake", "echo64"), kept={(1, QUIET, "tokio-ct", "wake"): 5}))
+    assert [cells(o, "rt2-base", w, "all five")[1] for w in ("wake", "echo64")] == [
+        "ahead of each of them; some of their trials have fewer good runs than planned, see the rows above", "ahead of each of them"]
+    assert "tokio-ct 5 of 8" in cells(o, "rt2-base", "wake", "tokio")[1] and "fewer good runs" not in cells(o, "rt2-base", "echo64", "tokio")[1]
+
+
 def test_the_read_ahead_twin_is_named_where_its_runs_count(tmp_path):
     o = ok(host_run(tmp_path, ("wake", "echo64"), kept={(1, ORD, "rt2-noahead"): 6}))
     assert "rt2-noahead 6 of 8 (host-1, ordinary pass)" in cells(o, "rt2-base", "echo64", "smol")[1]
     assert "fewer good runs" not in cells(o, "rt2-base", "wake", "smol")[1] + cells(o, "rt2-park", "echo64", "smol")[1]
 
 
-def test_the_p50_of_every_smol_spin_run_in_spawn_is_listed_by_host_pass_and_round(tmp_path):
+def test_the_p50_of_every_smol_spin_run_is_listed_by_host_pass_and_round(tmp_path):
     row = lambda lb, t, w, rep, p50: ["v1", lb, t, "r", w, rep, "", p50, 9, 9, 1, "h", "c", "f"]
     f = write(str(tmp_path), "index.csv", [row(ORD, "smol-spin", "spawn", 10, 130), row(ORD, "smol-spin", "spawn", 2, 2245), row(QUIET, "smol-spin", "spawn", 1, 2405),
                                            row(ORD, "smol-spin", "wake", 1, 777), row(ORD, "smol-spin-helper", "spawn", 1, 888)])
-    said = v.a25_spin_p50({f: "host-1"})
-    assert [l for l in said if l.startswith("- ")] == ["- host-1, ordinary pass: 2245 (round 2), 130 (round 10)", "- host-1, quiet pass: 2405 (round 1)"]
-    assert "777" not in "".join(said) and "888" not in "".join(said)
+    spawn, wake = "\n".join(v.a25_spin_p50({f: "host-1"})).split("### smol-spin in ")[1:]
+    listed = lambda text: [l for l in text.splitlines() if l.startswith("- ")]
+    assert spawn.startswith("spawn: ") and listed(spawn) == ["- host-1, ordinary pass: 2245 (round 2), 130 (round 10)", "- host-1, quiet pass: 2405 (round 1)"]
+    assert wake.startswith("wake: ") and listed(wake) == ["- host-1, ordinary pass: 777 (round 1)"]
+    assert "888" not in spawn + wake
     assert v.a25_spin_p50({write(str(tmp_path), "none.csv", [row(ORD, "smol-pin", "spawn", 1, 5)]): "host-1"}) == []
+
+
+def test_a_run_that_is_in_the_index_of_both_phases_is_listed_once(tmp_path):
+    """The index of phase 2 also has the rows of phase 1, and the report is given both."""
+    row = lambda lb, rep, p50: ["v1", lb, "smol-spin", "r", "spawn", rep, "", p50, 9, 9, 1, "h", "c", "f"]
+    first = [row(ORD, 1, 2245), row(ORD, 2, 2245)]
+    fs = {write(str(tmp_path), "phase1.csv", first): "host-1", write(str(tmp_path), "phase2.csv", [*first, row(QUIET, 1, 2405)]): "host-1"}
+    assert [l for l in v.a25_spin_p50(fs) if l.startswith("- ")] == ["- host-1, ordinary pass: 2245 (round 1), 2245 (round 2)", "- host-1, quiet pass: 2405 (round 1)"]
 
 
 def test_the_p50_list_of_smol_spin_is_in_the_report_and_changes_no_outcome(tmp_path):
     o = ok(host_run(tmp_path, ("spawn",), trials=(*SMALL, "smol-spin")))
     listed = o.split("\n## Both passes")[1].split("\n## host-0")[0].split("### smol-spin in spawn")[1]
     assert listed.count("- host-") == 6 and "- host-2, quiet pass: 1 (round 0), 1 (round 1)" in listed
-    assert "### smol-spin in spawn" not in ok(host_run(tmp_path, ("wake",), trials=(*SMALL, "smol-spin")))
+    w = ok(host_run(tmp_path, ("wake",), trials=(*SMALL, "smol-spin")))
+    assert "### smol-spin in wake" in w and "### smol-spin in spawn" not in w
+    assert "### smol-spin" not in ok(host_run(tmp_path, ("echo64",), trials=(*SMALL, "smol-spin")))
     assert len(summary_rows(o)) == 2 * (6 + 1)
 
 

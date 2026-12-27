@@ -388,17 +388,21 @@ def a25_short(files, by_host):
     return out
 
 def a25_spin_p50(files):
-    """The p50 of every run of smol-spin in spawn, a line for each host and pass, or [] when there is none. It is for the reader and changes no outcome."""
-    seen = {}
+    """The p50 of every run of smol-spin in spawn and in wake, a line for each host and pass, or [] when there is none. It is for the reader and changes no outcome.
+    A run can stand in the index of both phases, and is listed once."""
+    seen, L = {}, []
     for f, h in files.items():
         with open(f, newline="") as fh:
             for r in csv.DictReader(fh):
-                if (r["trial"], r["workload"]) == ("smol-spin", "spawn"): seen.setdefault((h, r["label"]), []).append((int(r["rep"]), float(r["p50_ns"])))
-    if not seen: return []
-    return ["### smol-spin in spawn: the p50 of every run, in ns", "",
-            "When the measured core stands still for some 10 ms, smol's helper thread can take over the events until the end of the run. The p50 is then far lower than in the other runs. No outcome uses this list.", "",
-            *(f"- {h or 'this host'}, {name} pass: " + ", ".join(f"{p50:g} (round {rep})" for rep, p50 in sorted(seen[h, lb])) for h in host_order({h for h, _ in seen}) for lb, name in PASSES if (h, lb) in seen), ""]
+                if r["trial"] == "smol-spin" and r["workload"] in SPIN_P50: seen.setdefault((r["workload"], h, r["label"]), set()).add((int(r["rep"]), float(r["p50_ns"])))
+    for w, why in SPIN_P50.items():
+        if here := {h for x, h, _ in seen if x == w}:
+            L += [f"### smol-spin in {w}: the p50 of every run, in ns", "", f"{why} No outcome uses this list.", "",
+                  *(f"- {h or 'this host'}, {name} pass: " + ", ".join(f"{p50:g} (round {rep})" for rep, p50 in sorted(seen[w, h, lb])) for h in host_order(here) for lb, name in PASSES if (w, h, lb) in seen), ""]
+    return L
 
+SPIN_P50 = {"spawn": "When the measured core stands still for some 10 ms, smol's helper thread can take over the events until the end of the run. The p50 is then far lower than in the other runs.",
+            "wake": "The same can happen here."}
 PASSES = (("aws-unpinned", "ordinary"), ("aws-pinned", "quiet"))
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
 OUTCOMES = ("BEHIND", "NO RESULT", "LEVEL", "AHEAD")   # over several passes, trials or runtimes the first one that occurs is the outcome

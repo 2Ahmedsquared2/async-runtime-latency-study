@@ -185,7 +185,7 @@ jobs:
   python:
     name: "python: Python tests"
     runs-on: ubuntu-24.04
-    timeout-minutes: 40 # took 10 to 16 minutes
+    timeout-minutes: 40 # took 8 to 18 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

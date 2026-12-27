@@ -1,6 +1,8 @@
 """scripts/order_burst_table.py on made-up runs. By hand: a flood p99 of 300 us over 100 us with one feed is 3.00x."""
 import json, os, shutil, subprocess, sys
 
+import pytest
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TRIALS = os.path.join(ROOT, "configs/order-burst/trials")
 FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
@@ -510,6 +512,38 @@ def test_a_host_that_stopped_after_its_first_stage_has_no_order_of_the_last_part
     assert result(r).startswith("NONE: plain")
 
 
+def cut_in_part_c(tmp_path, rounds, rename=True, **k):
+    """The page when the deadline cut host-1 off in part C after so many rounds: the sweep gives its order file the name of the part only when the part ends."""
+    tmp_path.mkdir()
+    report(tmp_path, idle_on={}, drop={("host-1", t, wl, r) for t in FEW if t not in FIRST for wl in WORKLOADS for r in range(rounds + 1, 21)}, **k)
+    there = tmp_path / "host-1/results/order-burst"
+    if rename:
+        (there / "order-aws-seed2-rest.txt").rename(there / "order-aws-seed2.txt")
+    return table([str(tmp_path / h / "results/order-burst/index.csv") for h in ("host-0", "host-1")], tmp_path / "trials")
+
+
+def test_a_host_that_was_cut_off_in_part_c_is_judged_by_the_runs_that_it_has(tmp_path):
+    r = cut_in_part_c(tmp_path / "18", 18)
+    assert valid(r) and "is in no order file" not in r.stdout
+    assert r.stdout == cut_in_part_c(tmp_path / "ended", 18, rename=False).stdout, "the name of the order file is no difference"
+    r = cut_in_part_c(tmp_path / "7", 7)
+    assert result(r) == "NO RESULT: rt2-base on host-1, order-alone-10: 7 of 20 RUNS"
+    assert (held(r)["P1"], held(r)["P3"]) == ("held", "held"), "part A was over before"
+    slow = {("host-0", "plain", "order-burst-8x10"): 400}
+    assert result(cut_in_part_c(tmp_path / "slow", 7, p99=slow)).startswith("NONE: plain")
+
+
+def test_a_host_that_was_cut_off_in_part_c_still_has_to_keep_its_order(tmp_path):
+    first = len(IDLE_ON) * 20 + 2 * len(WORKLOADS) * 20
+    r = cut_in_part_c(tmp_path / "swapped", 18, order=lambda h, rows: rows if h == "host-0" else swapped(first + 5, 1)(h, rows))
+    assert result(r).startswith("NO RESULT: host-1: order of runs: ") and "planned behind it" in result(r)
+    # the same name without the file of part B is that of a host that was cut off there: B has no order then
+    there = tmp_path / "swapped/host-1/results/order-burst"
+    (there / "order-aws-seed2-first.txt").unlink()
+    r = table([str(tmp_path / "swapped" / h / "results/order-burst/index.csv") for h in ("host-0", "host-1")], tmp_path / "swapped/trials")
+    assert result(r) == "NO RESULT: host-1: order of runs: order-aws-seed2-first.txt is missing"
+
+
 def test_a_refused_host_is_named_before_a_slow_plain_and_stops_at_the_first_stage(tmp_path):
     slow, on = {("plain", "order-burst-8x10"): 400}, {("plain", "order-calm"): {"order_idle": idle(False)}}
     assert result(report(tmp_path, slow, on)).startswith("NO RESULT: host-0: idle states: plain, order-calm, run 1: ")
@@ -880,6 +914,28 @@ def test_a_good_host_is_not_stopped_while_the_last_part_has_not_started(tmp_path
     assert got.startswith("go on: plain "), got
     there = tmp_path / "b/results/order-burst"
     assert not (there / "order-aws-seed1-rest.txt").exists() and ",aws-idle-on," in (there / "index.csv").read_text()
+
+
+def test_the_run_stops_when_plain_had_no_queue_in_a_flood(tmp_path):
+    for name in ("s", "page", "late"):
+        (tmp_path / name).mkdir()
+    none = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}}
+    assert stage(tmp_path / "s", extra=none) == "stop: NONE: plain had no queue on one host, order-burst-64x10"
+    # the page of such a run says that too, and not that the trials of part C are missing
+    r = report(tmp_path / "page", extra=none, only=FIRST, files={(h, f"order-aws-seed{n}-rest.txt"): None for n, h in enumerate(("host-0", "host-1"), 1)})
+    assert result(r) == "NONE: plain had no queue on host-0, order-burst-64x10"
+    # a control has no queue, and a plain without a figure is named for that
+    late = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0, "order_send_lag_p99_ns": 60000}}
+    assert stage(tmp_path / "late", extra=late).endswith("order-burst-64x10: SENT LATE")
+
+
+@pytest.mark.parametrize("wl", ["order-alone-64x10", "order-alone-10", "order-burst-8x10"])   # the control of that flood, another control, another flood
+def test_a_missing_figure_of_plain_is_named_before_its_missing_queue_on_the_page_too(tmp_path, wl):
+    for name in ("s", "page"):
+        (tmp_path / name).mkdir()
+    fields = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}, ("plain", wl): {"order_send_lag_p99_ns": 60000}}
+    assert stage(tmp_path / "s", extra=fields) == f"stop: NO RESULT: plain on one host, {wl}: SENT LATE"
+    assert result(report(tmp_path / "page", extra=fields)) == f"NO RESULT: plain on host-0, {wl}: SENT LATE"
 
 
 def test_just_under_the_limit_goes_on(tmp_path):

@@ -93,8 +93,10 @@ for c in 2 3 4; do
   t "CPU $c shows no state but polling: that is sent as the answer, once" sent "CPU $c shows none but polling"
 done
 host PUT=
-t "without a place to send it the host ends the same way" eval '[ $rc = 1 ] && [ ! -s "$q/steps" ] && [ ! -s "$q/sent" ] && grep -q "^NO RESULT: idle states: CPU 4 " "$O/status.txt"'
-ended() { [ "$rc" = 1 ] && [ "$(runs $on)" = 9 ] && [ "$(wc -l < "$q/steps" | tr -d ' ')" = 9 ] && grep -q '^NO RESULT: idle states: ' "$O/status.txt" && [ -s "$O/order-state-after.txt" ]; }
+t "without a place to send it the host ends the same way" eval '[ $rc = 1 ] && [ ! -s "$q/steps" ] && [ ! -s "$q/sent" ] && grep -q "^NO RESULT: idle states: CPU 4 " "$O/status.txt" && ! grep -q "could not be sent" "$q/log"'
+sys; host PUT= PLAIN="go on: x"
+t "without a place to send it a good host runs all its parts, and tries nothing" eval '[ $rc = 0 ] && [ "$(runs $off)" = 34 ] && ! grep -q "could not be sent" "$q/log"'
+ended() { [ "$rc" = 1 ] && [ "$(runs $on)" = 9 ] && [ "$(wc -l < "$q/steps" | tr -d ' ')" = 9 ] && grep -q '^NO RESULT: idle states: ' "$O/status.txt" && [ -s "$O/order-state-after.txt" ] && [ -s "$O/order-state-end.txt" ]; }
 # a file that takes the 1 and does not keep it
 sys; ln -sf /dev/null "$cpu/cpu3/cpuidle/state2/disable"; on=00000000; host
 t "a state that stays on ends the host after part A" eval 'ended && grep -qx tune_exit=0 "$O/order-tune.txt" && grep -q ": 8 of 9 on the pinned CPUs" "$O/status.txt"'

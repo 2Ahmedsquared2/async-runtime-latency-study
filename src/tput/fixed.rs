@@ -58,6 +58,7 @@ pub(super) fn run(rt: &str, wl: &str) -> Result<(), RunFail> {
             "kind": "tput-fixed", "runtime": rt, "workload": wl, "trial": trial_label(), "knobs": knobs,
             "server_cpu": cpu, "gen_cpus": gen, "offered": rate, "achieved": o.achieved, "echoes": o.ops, "lost": o.lost,
             "p50": o.corrected_p50, "p99": o.corrected_p99, "lag_p99": o.lag_p99, "valid": o.valid,
+            "blocked_ms": o.blocked_ms,
             "recv_busy": o.recv_busy, "server_cpu_ms": o.server_cpu_ms, "wall_ms": o.wall_ms,
             "data_segs": o.segments.map(|s| s.data), "calls": calls, "ask_ns": ask_ns,
         })

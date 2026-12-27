@@ -364,6 +364,8 @@ fn fixed_mode_runs_one_step_and_prints_its_counts() {
         assert_eq!(code, 0, "{rt}: {err}");
         let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{rt}: {e}: {out}"));
         assert_eq!((&v["kind"], &v["runtime"], &v["lost"]), (&json!("tput-fixed"), &json!(rt), &json!(0)), "{v}");
+        // With this a reader can tell senders that a slow server held up from a generator that was late by itself.
+        assert!(v["blocked_ms"].is_u64(), "{v}");
         // Half a second of warm-up at 5,000 a second, then the second that was asked for.
         assert_eq!(v["echoes"], json!(7_500), "{v}");
         let c: Calls = serde_json::from_value(v["calls"].clone()).unwrap();

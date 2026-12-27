@@ -41,7 +41,7 @@ run:1)
       "$STAGE_HOOK" "$d/first-stage.txt" STAGE1 && return 0
       [ "$i" = 3 ] || sleep 5
     done
-    echo "order_run: the answer of the first stage could not be sent in 3 tries" >&2
+    echo "order_run: the answer could not be sent in 3 tries" >&2
   }
   # Before anything is measured: a host that hides its idle states can show neither part.
   state > "$d/order-state-before.txt"
@@ -53,6 +53,7 @@ run:1)
   tune=$d/order-tune.txt
   TUNE_ONLY=idle PIN_CPUS=2,3,4 ISOLATED_CPUS=2,3,4 TUNE_FILE=$tune scripts/round2_host_tune.sh >&2 || true   # its status is in the file
   state > "$d/order-state-after.txt"
+  trap 'state > "$d/order-state-end.txt" || true' EXIT
   off=$(sed -n 's/^idle_states_off=//p' "$tune" 2> /dev/null) || off=""
   # A state that takes the value and stays on does not fail the tuning, so the counts are compared.
   if ! grep -qx tune_exit=0 "$tune" 2> /dev/null || ! [[ $off =~ ^([1-9][0-9]*)\ of\ ([0-9]+)\  && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]]; then
@@ -60,7 +61,6 @@ run:1)
   fi
   # Linux counts an idle state when the CPU leaves it, and turning it off wakes no CPU. One that still sleeps from before is woken here, not in the first run.
   for c in 2 3 4; do taskset -c "$c" true || no_result "CPU $c could not be used after the tuning"; done
-  trap 'state > "$d/order-state-end.txt" || true' EXIT
   stage first
   python3 scripts/order_burst_table.py "$d/index.csv" --first-stage > "$d/first-stage.txt"
   cat "$d/first-stage.txt"

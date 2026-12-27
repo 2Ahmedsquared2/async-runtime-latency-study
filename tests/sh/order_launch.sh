@@ -72,7 +72,8 @@ for v in "# only: tokio-one order-calm=not of the form" "# only: gone|order-calm
   in_copy "${v%%=*}"; t "plan: part A with the line \"${v%%=*}\" is refused" eval 'refused "REFUSED: ${v%%=*}: ${v#*=}" && ! grep -q "^PLAN\|^ESTIMATE" "$Q/out"'
 done
 
-L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
+# the longest name that the launcher takes for a bucket, because it is in the user data whose size is checked below
+L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET="$(printf 'b%.0s' {1..63})")
 for f in configs/order-burst/trials configs/order-burst/idle-on.trials scripts/order_run.sh scripts/round2_host_tune.sh scripts/cpu_state.sh; do
   run launch "${L[@]}" CHANGED=":$f"; t "launch: $f is not the one of the commit: refused" refused "$f is not the one in"
 done
@@ -81,7 +82,7 @@ t "launch: two hosts that end when they shut down, each with its own seed" eval 
   sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=730 .*ROUND=order PHASES=1.*SEED=.3." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.4."'
 t "launch: the commit is printed" [ "$(grep '^commit ' "$Q/out")" = "commit $(git rev-parse HEAD)" ]
 t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
-t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
+t "the user data is within the 16384 bytes of EC2, with a bucket name of 63 letters" eval '[ "$(sed -n 2p "$Q/ud-0" | grep -o "RESULTS_BUCKET=b\{63\} " | wc -l)" -eq 1 ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
 # ---- the host ----
 t "host table: the same folder and trials file" eval '[ "$(ROUND=order bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "order-burst configs/order-burst/trials" ]'
@@ -97,7 +98,7 @@ printf 'import os, sys\nassert sys.argv[1:] == ["results/order-burst/index.csv",
 printf '#!/bin/sh\necho "$2" >> "$Q/h/tries"\n[ "$(wc -l < "$Q/h/tries")" -gt "${PUT_FAILS:-0}" ] || exit 1\necho "sent $2: $(cat "$1")"\n' > "$Q/h/put"
 printf '#!/bin/sh\necho "$1" >> "$Q/h/sleeps"\n' > "$Q/bin/sleep"; printf '#!/bin/sh\nshift 2\nexec "$@"\n' > "$Q/bin/taskset"; chmod +x "$Q/bin/taskset" "$Q/h/scripts/knob_sweep.sh" "$Q/h/put" "$Q/bin/sleep"
 tries() { [ "$(grep -c '^STAGE1$' "$Q/h/tries")" = "$1" ] && [ "$(tr '\n' ' ' < "$Q/h/sleeps")" = "$2" ]; }
-host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>/dev/null) || true; }
+host() { rm -rf "$Q/h/results"; : > "$Q/h/tries"; : > "$Q/h/sleeps"; (cd "$Q/h"; env ROUND=order ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials RUNS=20 WORKLOADS=w SEED=2 PUT="$Q/h/put" SYSFS="$Q/sys" "$@" bash -c "set -eu; trap 'echo \$? \${PHASE_KEY:-}' EXIT; $HOSTPART" 2>"$Q/h/err") || true; }
 HOSTPART=$(sed -n '/^  if \[ "$ROUND" = order \]/,/exit 0; fi$/p' "$PWD/scripts/round2_user_data.sh")
 with="aws order-burst 20 11 calm 5 grace 20 w"
 idle_on="tokio-one smol-one glommio-one monoio-one compio-one rt2-park plain aws-idle-on order-burst 20 11 calm 5 grace 20 order-calm order-alone-10"
@@ -130,6 +131,8 @@ go on: x
 $rest
 0 phase1" ]'
 t "host: an answer that cannot be sent is tried three times" tries 3 "5 5 "
+host SYSFS="$Q/none" PUT_FAILS=9 > /dev/null
+t "host: the message about an answer that cannot be sent names no stage, because it can come before the first one" grep -qx "order_run: the answer could not be sent in 3 tries" "$Q/h/err"
 t "host: a host without idle states sends that as its answer, at the third try too" eval '[ "$(host SYSFS="$Q/none" PUT_FAILS=2)" = "sent STAGE1: stop: NO RESULT: idle states: CPU 2 shows none but polling
 1" ] && tries 3 "5 5 "'
 t "host: a sweep that fails is no finished phase" eval '[ "$(host PLAIN="go on: x" SWEEP_RC=7 | tail -1 | tr -d " ")" = 7 ]'
