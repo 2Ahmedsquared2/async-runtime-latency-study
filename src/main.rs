@@ -156,11 +156,13 @@ fn main() {
     if a.len() >= 3 && matches!(a[2].as_str(), "echo64r" | "echo4kr") {
         if a.len() != 3 { eprintln!("usage: <runtime> echo64r|echo4kr"); std::process::exit(2); }
         refuse_unknown_env();
+        smol_helpers_ok("the throughput harness").unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         std::process::exit(async_runtime_latency::tput::run(&a[1], &a[2]));
     }
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
+    smol_helpers_ok(rt).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     async_runtime_latency::t2o::reserve_cpu(wl).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
@@ -557,9 +559,9 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 17] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+    const KNOWN: [&str; 18] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
         "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS",
-        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL", "ARL_T2O_CPU"];
+        "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL", "ARL_T2O_CPU", "ARL_SMOL_HELPERS"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
         #[cfg(feature = "floor")]
@@ -568,15 +570,30 @@ fn refuse_unknown_env() {
     }
 }
 
+/// ARL_SMOL_HELPERS is refused where it would not be used, or not as it reads.
+fn smol_helpers_ok(rt: &str) -> Result<(), String> {
+    let Some(v) = std::env::var_os("ARL_SMOL_HELPERS") else { return Ok(()) };
+    if v != "same" && v != "away" { return Err(format!("ARL_SMOL_HELPERS must be same or away, got {v:?}")); }
+    if !matches!(rt, "smol" | "smol-knob") { return Err(format!("ARL_SMOL_HELPERS is a setting of smol, not of {rt}")); }
+    if std::env::var_os("ARL_SMOL_PIN_CORE").is_none() { return Err("ARL_SMOL_HELPERS needs ARL_SMOL_PIN_CORE: without a pin there is no core to keep free".into()); }
+    Ok(())
+}
+
 /// smol has no builder, so its Round 1 knobs come from env vars:
-/// ARL_SMOL_PIN_CORE pins the block_on thread only (smol's own threads start before the pin and stay off that core),
+/// ARL_SMOL_PIN_CORE pins the block_on thread only,
+/// ARL_SMOL_HELPERS=same|away says where smol's own threads run beside that pin: `away`, also when it is not set, keeps them off the
+/// pinned core. `same` starts them on this thread before it is pinned, so they may run there too, as in every run before A25,
 /// ARL_SMOL_NODELAY=0 turns Nagle on for both ends of the echo,
 /// ARL_SMOL_RCVBUF / SNDBUF / BUSY_POLL_US / QUICKACK set echo client socket options.
 /// `start_threads` starts the threads of smol that the run uses.
 fn smol_env(start_threads: fn()) {
     if let Ok(c) = std::env::var("ARL_SMOL_PIN_CORE") {
         let id: usize = c.parse().unwrap_or_else(|_| { eprintln!("ARL_SMOL_PIN_CORE: bad core {c}"); std::process::exit(2) });
-        async_runtime_latency::placement::start_off_cpu(id, start_threads).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+        if std::env::var("ARL_SMOL_HELPERS").as_deref() == Ok("same") {
+            start_threads();
+        } else {
+            async_runtime_latency::placement::start_off_cpu(id, start_threads).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+        }
         if !core_affinity::set_for_current(core_affinity::CoreId { id }) { eprintln!("could not pin to core {id}"); std::process::exit(2) }
     }
     match std::env::var("ARL_SMOL_NODELAY").as_deref() {
