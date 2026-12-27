@@ -55,7 +55,12 @@ impl AsyncWrite for TcpStream {
             match self.inner.shutdown(Shutdown::Write) {
                 // The peer has reset the connection: there is nothing left to end.
                 Err(e) if e.kind() != ErrorKind::NotConnected => return Poll::Ready(Err(e)),
-                _ => self.write_closed = true,
+                _ => {
+                    self.write_closed = true;
+                    if let Some(j) = &self.joined {
+                        j.ended.set(true);
+                    }
+                }
             }
         }
         Poll::Ready(Ok(()))

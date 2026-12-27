@@ -386,6 +386,7 @@ impl Runtime {
     /// Nothing to run: spin or sleep until a wake, a deadline or a socket gives a reason to look again.
     /// True if it looked at the sockets.
     fn wait(&self, io: &net::Io) -> bool {
+        io.before_wait();
         let next = next_deadline();
         let park_until = match self.cfg.idle {
             Idle::NeverPark => return self.spin(io),

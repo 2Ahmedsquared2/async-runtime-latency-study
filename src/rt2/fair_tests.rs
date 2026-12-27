@@ -421,10 +421,10 @@ fn a_long_burst_of_joined_replies_is_cut_by_the_share_of_a_poll() {
     });
 }
 
-/// A write too large to keep goes to the kernel with the kept bytes in front of it, in one call.
+/// A write too large to keep goes to the kernel behind the kept bytes, each in a call of its own.
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
-fn a_large_write_takes_the_kept_bytes_with_it() {
+fn a_large_write_goes_behind_the_kept_bytes() {
     Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
         let (mut near, mut far, sent) = with_requests_waiting(8, true).await;
         let before = kernel_calls();
@@ -432,8 +432,146 @@ fn a_large_write_takes_the_kept_bytes_with_it() {
         let large = vec![9u8; 40_000];
         let took = std::future::poll_fn(|cx| near.poll_write(cx, &large)).await.unwrap();
         assert!(took > 0, "a write of a full buffer never reports nothing");
-        assert_eq!((near.kept(), kernel_calls() - before), (0, 2));
+        assert_eq!((near.kept(), kernel_calls() - before), (0, 3), "the read, the kept bytes, the large write");
         let back = arrived(&mut far, 2 * 64 + took);
         assert!(back[..128] == sent[..128] && back[128..] == large[..took]);
+    });
+}
+
+/// One call of `poll_write`, whatever it returns.
+async fn write_once(s: &mut TcpStream, b: &[u8]) -> Poll<std::io::Result<usize>> {
+    std::future::poll_fn(|cx| Poll::Ready(s.poll_write(cx, b))).await
+}
+
+/// As `with_requests_waiting` with the choice on, but the socket is full first: its far end has read none of the bytes
+/// whose number is returned, and the kernel has refused a write.
+async fn with_a_full_socket(requests: usize) -> (TcpStream, std::net::TcpStream, usize) {
+    let (mut near, far, _) = with_requests_waiting(requests, false).await;
+    let chunk = vec![1u8; 1 << 20];
+    let mut filled = 0;
+    // A short write is not enough: the kernel still moves bytes to the far end and makes room again.
+    while let Poll::Ready(n) = write_once(&mut near, &chunk).await {
+        filled += n.unwrap();
+        sleep(Duration::from_millis(2)).await;
+    }
+    // A runtime without events takes the waker of the refused call back on its next idle turn.
+    sleep(Duration::from_millis(5)).await;
+    near.set_join_replies(true);
+    (near, far, filled)
+}
+
+fn stuck() -> usize {
+    with_local_if_present(|l| l.io.stuck()).unwrap()
+}
+
+/// A runtime that reaches its sockets directly has no event that says "room again". A socket that was full once must
+/// still get the send at the end of the poll when it has room.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_socket_that_was_full_once_is_sent_to_at_the_end_of_the_poll_again() {
+    for (name, cfg) in [("direct", Config { direct_sockets: 1024, ..Config::default() }), ("epoll", Config { direct_sockets: 0, ..Config::default() })] {
+        Runtime::with_config(cfg).block_on(async move {
+            let (mut near, mut far, filled) = with_a_full_socket(8).await;
+            answer(&mut near, 1).await;
+            yield_now().await;
+            assert_eq!((near.kept(), stuck()), (64, 1), "{name}: the socket is full");
+            arrived(&mut far, filled);
+            sleep(Duration::from_millis(20)).await;
+            assert_eq!((near.kept(), stuck()), (0, 0), "{name}: the runtime sent it when there was room");
+            arrived(&mut far, 64);
+            answer(&mut near, 1).await;
+            yield_now().await;
+            assert_eq!(near.kept(), 0, "{name}: sent when the poll ended");
+        });
+    }
+}
+
+/// The kernel may take a part of what is kept; over loopback it takes all or nothing, so the test says so in its place.
+/// The rest stays in order, and the memory does not grow with what has gone.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn kept_bytes_that_go_in_parts_stay_in_order_and_bounded() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, mut far, sent) = with_requests_waiting(100, true).await;
+        // A fresh share: all of this is one poll, or the runtime would send at its end.
+        yield_now().await;
+        answer(&mut near, 3).await;
+        for _ in 0..55 {
+            answer(&mut near, 1).await;
+            near.kernel_took(64);
+            assert_eq!(near.kept(), 3 * 64);
+        }
+        assert!(near.kept_capacity() <= 1024, "{} bytes of memory for 256 kept at most", near.kept_capacity());
+        near.flush().await.unwrap();
+        assert!(arrived(&mut far, 3 * 64) == sent[55 * 64..58 * 64], "the last three replies");
+    });
+}
+
+/// A stream that is dropped while its socket is full leaves the rest to the runtime. That takes no socket of the eight
+/// a runtime may read directly, and it ends: a peer that never reads does not hold the socket for good.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_stream_dropped_on_a_full_socket_is_given_up_after_a_while_and_changes_nothing_else() {
+    Runtime::with_config(Config { direct_sockets: 2, ..Config::default() }).block_on(async {
+        let (mut near, far, _) = with_a_full_socket(8).await;
+        // The second of two sockets: one more and the runtime would change to epoll.
+        let _second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        answer(&mut near, 1).await;
+        drop(near);
+        let epoll = with_local_if_present(|l| l.io.uses_epoll()).unwrap();
+        assert_eq!((stuck(), epoll), (1, false));
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(stuck(), 0, "the peer read nothing: given up");
+        drop(far);
+    });
+}
+
+/// After the end of the write side a write is an error in the call, also where it would have been kept.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_write_after_the_end_of_the_write_side_is_not_kept() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, _far, _) = with_requests_waiting(8, true).await;
+        answer(&mut near, 1).await;
+        near.shutdown(std::net::Shutdown::Write).unwrap();
+        near.read_exact(&mut [0; 64]).await.unwrap();
+        let r = write_once(&mut near, &[0; 64]).await;
+        assert!(matches!(&r, Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe), "{r:?}");
+        assert_eq!(near.kept(), 0);
+    });
+}
+
+/// `shutdown` sends the kept bytes itself, so it is the call that reports their error.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_shutdown_reports_the_error_of_its_send() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, far, _) = with_requests_waiting(8, true).await;
+        answer(&mut near, 1).await;
+        near.flush().await.unwrap();
+        // The far end goes away with a reply that it never read, which resets the connection.
+        drop(far);
+        sleep(Duration::from_millis(20)).await;
+        answer(&mut near, 1).await;
+        let e = near.shutdown(std::net::Shutdown::Write).expect_err("the kept reply was refused");
+        assert!(matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe), "{e}");
+        assert_eq!(near.kept(), 0);
+    });
+}
+
+/// With the setting on, the connection for orders joins too, and it can have acknowledgements read ahead. A program
+/// turns the choice off on that stream, and then its order goes to the kernel in the call.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_stream_with_the_choice_turned_off_sends_in_the_call_whatever_is_read_ahead() {
+    Runtime::with_config(Config { idle: Idle::Park, join_replies: true, ..Config::default() }).block_on(async {
+        let (mut orders, mut far, _) = with_requests_waiting(2, true).await;
+        orders.set_join_replies(false);
+        orders.read_exact(&mut [0; 64]).await.unwrap();
+        assert_eq!(orders.buffered(), 64, "an acknowledgement is read ahead");
+        let before = kernel_calls();
+        orders.write_all(b"order").await.unwrap();
+        assert_eq!((orders.kept(), kernel_calls() - before), (0, 1));
+        assert_eq!(arrived(&mut far, 5), b"order");
     });
 }

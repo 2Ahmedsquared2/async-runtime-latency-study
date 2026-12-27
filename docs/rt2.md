@@ -136,22 +136,22 @@ Off by default, and then nothing below applies: a write reaches the kernel befor
 
 `TcpStream::set_join_replies(true)` turns it on for one stream, the setting `join_replies` for every new stream of a runtime. With `read_ahead` one read brings many small requests, and each reply was still a call of its own. A stream that joins its replies keeps a write while it still holds bytes that were read ahead: more requests of the same peer are already here, so their replies can leave together. Kept bytes go to the kernel in one call, at the first of these:
 
-- the next write to the stream that finds nothing read ahead. It takes the kept bytes with it, in front of its own, so the last reply of a batch costs no extra call;
+- the next write to the stream that finds nothing read ahead. It goes behind the kept bytes and all of it is sent in one call, so the last reply of a batch costs no extra call. It is reported as written like a kept one: what a full socket refuses, the runtime sends later;
 - the next read of the stream that has to ask the kernel;
 - a `flush`, a `close`, a `shutdown`, the drop of the stream;
-- 32 KB of them: the write that would pass that sends;
+- 32 KB of them: the write that would pass that sends the kept bytes first and then itself, in a call of its own;
 - the end of the task's poll. The loop sends what was kept in a poll before it runs anything else.
 
 What it does not change, and what it costs:
 
-- **A write to another stream is not held.** Only the stream that has the bytes read ahead keeps anything. A task that reads a burst from a feed and writes an order to a second connection sends that order in the call, as before.
+- **A write to another stream is not held.** A stream keeps a write only for bytes that it has read ahead itself. A task that reads a burst from a feed and writes an order to a second connection sends that order in the call, as before, if that connection does not join or has nothing read ahead. With the setting `join_replies` the order connection joins too: an order written while two acknowledgements of that connection are read ahead is kept to the end of the poll. Turn it off on such a stream with `set_join_replies(false)`, or flush after the order.
 - **It is a choice because a reply can wait.** Reply i of a batch leaves after the program's work on the requests behind it in that poll, 63 at most. It no longer waits for the sends of the replies before it. If the work on one request takes longer than a send, the first replies of a batch leave later than they did. On a connection that carries both a feed and orders, call `flush` after the order: it sends at once, behind what was kept before it.
 - **One request at a time costs what it did.** Nothing is read ahead then, so the write goes to the kernel.
-- **Fair share.** A kept write is one of the 128 calls of a poll, as a write is.
-- **Order.** A stream has one queue. A write that goes to the kernel sends the kept bytes first in the same call, so the kernel gets the bytes in the order of the writes, also from the two halves of `split`. A vectored write is never kept; it sends what was kept first, in a call of its own.
+- **Fair share.** A kept write is one of the 128 calls of a poll, as a write is. A flush or a close that has kept bytes to send counts too, waits while the socket is full or the share is used up, and refuses another runtime, unlike a flush with nothing to send.
+- **Order.** A stream has one queue, and no write goes to the kernel while bytes are kept in front of it. So the kernel gets the bytes in the order of the writes, also from the two halves of `split`. A vectored write is never kept; it sends what was kept first, in a call of its own.
 - **A full socket.** Kept bytes stay in order and the runtime sends them when the socket has room, without a task. Up to 32 KB can be kept; a write beyond that waits like any write to a full socket.
 - **An error can come after its write.** A send that the runtime makes can fail when the write has long returned. The next write or flush of the stream returns that error once, and the kept bytes are dropped.
-- **Drop, close, shutdown.** Kept bytes go first. If the socket is full when the stream is dropped, the runtime keeps a duplicate of the socket, sends the rest and closes it, as the kernel does for a socket that is closed with bytes unsent. If the write side is to end while the socket is full, it ends when the bytes are out, and a write after that is an error. Only when the runtime itself is dropped are bytes lost that a full socket still refuses.
+- **Drop, close, shutdown.** Kept bytes go first, and `shutdown` returns the error of that send if it fails. If the socket is full when the stream is dropped, the runtime keeps a duplicate of the socket, sends the rest and closes it, much as the kernel goes on sending for a socket that is closed with bytes unsent. It gives up 30 seconds after the drop, at its next look at the sockets, so a peer that never reads does not hold the socket. If the write side is to end while the socket is full, it ends when the bytes are out. A write after the end of the write side is never kept, and is an error. Kept bytes are lost in three cases: the runtime is dropped while a socket is still full, the 30 seconds pass, or the process has no descriptor left for the duplicate.
 - **TCP_NODELAY** is not touched. With Nagle's algorithm on, a short joined write can wait in the kernel like any short write.
 - **Without `read_ahead`** nothing is ever kept.
 - **Memory**: what a stream kept at most, up to 32 KB, stays with it until it is dropped.
