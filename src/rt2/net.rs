@@ -26,6 +26,7 @@ use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
@@ -856,15 +857,8 @@ impl TcpStream {
     }
 
     /// Not safe to cancel: bytes read before the future is dropped are lost.
-    pub async fn read_exact(&mut self, b: &mut [u8]) -> io::Result<()> {
-        let mut n = 0;
-        while n < b.len() {
-            match poll_fn(|cx| self.poll_read(cx, &mut b[n..])).await? {
-                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-                k => n += k,
-            }
-        }
-        Ok(())
+    pub fn read_exact<'a>(&'a mut self, b: &'a mut [u8]) -> impl Future<Output = io::Result<()>> + 'a {
+        ReadExact { stream: self, buf: b, done: 0 }
     }
 
     /// Not safe to cancel: a part of `b` may have been written.
@@ -877,6 +871,29 @@ impl TcpStream {
             }
         }
         Ok(())
+    }
+}
+
+/// Written by hand, because an `async fn` moves its arguments on the first poll: two stores of 8 bytes that one load of 16
+/// reads back. The CPU cannot pass them on that way, so every message waited for it: about 14 ns on the Xeons we tried.
+struct ReadExact<'a> {
+    stream: &'a mut TcpStream,
+    buf: &'a mut [u8],
+    done: usize,
+}
+
+impl Future for ReadExact<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = self.get_mut();
+        while me.done < me.buf.len() {
+            match ready!(me.stream.poll_read(cx, &mut me.buf[me.done..]))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                k => me.done += k,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
