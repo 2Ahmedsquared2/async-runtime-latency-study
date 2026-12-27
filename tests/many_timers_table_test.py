@@ -1,5 +1,5 @@
 """scripts/many_timers_table.py on made-up records. By hand: 210 ns for rt2 over 200 ns for the best of the others is 1.05x."""
-import json, os, subprocess, sys
+import itertools, json, os, subprocess, sys
 
 import pytest
 
@@ -357,6 +357,86 @@ def test_a_copy_that_was_written_again_is_refused(tmp_path, again):
     runs = host / "rt2" / "timers-10000-usual"
     (runs / "rep3.json").write_text(again((runs / "rep2.json").read_text()))
     refused(table("--runs", 7, "--hosts", 1, host), "are the same record")
+
+
+# ---- one launch and one commit ----
+
+NO_WHEEL = ("NO WHEEL: rt2 210.0 ns is 1.05x of tokio 200.0 ns, 95% interval 1.05 to 1.05; compio does not count, its runs failed; "
+            "the same answer with it (rt2 210.0 ns is 1.05x of tokio 200.0 ns, 95% interval 1.05 to 1.05)")
+BOTH = ("host-0", "host-1")
+AS_BEFORE = {**{f"{h}, {o}": NO_WHEEL for h in BOTH for o in ("usual", "mixed")}, "ALL": "NO WHEEL: the same on every host and in both orders"}
+SHA = "a" * 40
+
+
+def env(folder, i=0, **other):
+    """What the host writes into env.txt before its first run. None leaves a key out."""
+    e = {"sha": SHA, "host_index": i, "run_id": "run-1"} | other
+    (folder / "env.txt").write_text("".join(f"{k}={v}\n" for k, v in e.items() if v is not None) + "rustc 1.88.0\ncpu1 governor=none idle_off=none\n")
+
+
+def said(r):
+    """The lines on the commit and on what was not checked."""
+    return [l for l in r.stdout.splitlines() if l.startswith(("Commit", "Not checked"))]
+
+
+def test_the_decisions_are_those_of_before_the_check(tmp_path):
+    """AS_BEFORE is what the script printed for these records at 7ba00be8."""
+    without = report(tmp_path, hosts=BOTH)
+    note = "Not checked in full, whether the hosts are of one launch and commit: host-0 has no env.txt that can be read; host-1 has no env.txt that can be read."
+    assert decisions(without) == AS_BEFORE and said(without) == [note]
+    for i, h in enumerate(BOTH):
+        env(tmp_path / h, i)
+    whole = table("--runs", 7, "--hosts", 2, *(tmp_path / h for h in BOTH))
+    assert decisions(whole) == AS_BEFORE and said(whole) == [f"Commit: {SHA}"]
+    assert whole.stdout.replace(f"Commit: {SHA}\n", "") == without.stdout.replace(note + "\n", "")
+
+
+@pytest.mark.parametrize("other, says", [
+    ({"sha": "b" * 40}, "2 commits (sha): "), ({"run_id": "run-2"}, "2 launches (run_id): run-1, run-2"), ({"host_index": 0}, "have the same host_index 0")])
+def test_hosts_that_do_not_belong_together_are_refused(tmp_path, other, says):
+    write(tmp_path, hosts=BOTH)
+    env(tmp_path / "host-0")
+    env(tmp_path / "host-1", **{"i": 1} | other)
+    refused(table("--runs", 7, "--hosts", 2, *(tmp_path / h for h in BOTH)), says)
+
+
+def test_the_env_beside_the_folder_or_inside_it_is_read(tmp_path):
+    """The host writes results/many-timers/env.txt, and the records into host-<i> beside it."""
+    paths = []
+    for i, h in enumerate(BOTH):
+        out = tmp_path / f"unpacked-{i}" / "results" / "many-timers"
+        write(out, hosts=(h,), change=lambda *a, i=i: {"delay_control_p50_ns": 30_000 + i})
+        env(out, i, sha="ab"[i] * 40)
+        paths.append((out / h, tmp_path / f"unpacked-{i}"))
+    for a, b in itertools.product(paths[0], paths[1]):
+        refused(table("--runs", 7, "--hosts", 2, a, b), "2 commits (sha): ")
+    for one_host in paths[0]:
+        assert said(table("--runs", 7, "--hosts", 1, one_host)) == [f"Commit: {SHA}"]
+
+
+def test_one_host_without_a_commit_is_scored_and_it_is_said(tmp_path):
+    r = report(tmp_path)
+    one(r, "NO WHEEL")
+    assert said(r) == ["Not checked, of which commit the runs are: host-0 has no env.txt that can be read."]
+    env(tmp_path / "host-0", sha=None)
+    assert said(table("--runs", 7, "--hosts", 1, tmp_path / "host-0")) == ["Not checked, of which commit the runs are: the env.txt of host-0 has no sha."]
+
+
+def test_one_env_beside_two_hosts_is_not_checked(tmp_path):
+    write(tmp_path, hosts=BOTH)
+    env(tmp_path)
+    r = table("--runs", 7, "--hosts", 2, *(tmp_path / h for h in BOTH))
+    assert decisions(r) == AS_BEFORE
+    assert said(r) == ["Not checked in full, whether the hosts are of one launch and commit: host-0 and host-1 have the same env.txt file."]
+
+
+def test_two_env_files_in_one_folder_are_not_checked(tmp_path):
+    write(tmp_path)
+    env(tmp_path / "host-0")
+    env(tmp_path / "host-0" / "rt2", sha="b" * 40)
+    r = table("--runs", 7, "--hosts", 1, tmp_path / "host-0")
+    one(r, "NO WHEEL")
+    assert said(r) == ["Not checked, of which commit the runs are: host-0 has 2 env.txt files."]
 
 
 def test_the_plan_must_be_given(tmp_path):
