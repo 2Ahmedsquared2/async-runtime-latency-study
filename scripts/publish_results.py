@@ -105,7 +105,7 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}|vol[0-9a-f]{17}")),   # the last: a volume's serial number
     ("MAC address", pattern(r"(?<![0-9a-f])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")),
     ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
-    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]|github_pat)_[a-z0-9]{30}")),
+    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9_]{30})")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
     ("user and host name", pattern(r"[a-z0-9._%+-]@[a-z0-9-]*[a-z]")),   # also with no dot; "100@200" is neither
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
@@ -337,6 +337,22 @@ def tree(top: Path) -> list[str]:
     return sorted(out)
 
 
+def differs(row: dict[str, str], data: bytes) -> list[str]:
+    """The figures that a row of index.csv does not have as the JSON file of its run has them."""
+    try:
+        run = json.loads(data)
+    except ValueError:
+        run = None
+    out = []
+    for name, column in (("p50", "p50_ns"), ("p99", "p99_ns"), ("p999", "p999_ns"), ("count", "count")):
+        try:
+            if float(row[column]) != float(run[name]):
+                out.append(name)
+        except (KeyError, TypeError, ValueError):
+            out.append(name)
+    return out
+
+
 class Run:
     """A collected run folder: what of it is published, and what is wrong with it."""
 
@@ -350,6 +366,7 @@ class Run:
         self.links: list[str] = []
         self.left_out = 0
         self.repeated: list[tuple[str, str, int]] = []   # an earlier phase that stays behind, the one that holds it, its number of files
+        self.without_row: dict[str, int] = {}   # host and phase -> its JSON files that index.csv does not name
         self.missing: dict[str, list[str]] = {}   # host -> what is not there
         self.hosts = self.launched()
         self.phases = self.unpacked()
@@ -444,24 +461,52 @@ class Run:
             self.take(partial, partial, KEEP_PARTIAL.fullmatch)
 
     def commit(self) -> str:
-        found = {m[1] if (m := re.search(rb"^sha=([0-9a-f]{40})$", data, re.MULTILINE)) else None
-                 for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name)}
+        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name)
+                 for sha in re.findall(rb"^sha=([0-9a-f]{40})$", data, re.MULTILINE) or [None]}
         if len(found) != 1 or None in found:
             raise Refused("the env.txt files do not give one commit (sha=) for the whole run")
         return next(iter(found)).decode()   # type: ignore[union-attr]
+
+    def check_rows(self) -> None:
+        """Each row of an index.csv belongs to this run and has the figures of its JSON file. The messages name files and rows, so call it after
+        the files were checked."""
+        sha = self.commit()
+        for at in [f"{host}/{phase}" for host, phases in self.phases.items() for phase in phases]:
+            for run in re.findall(rb"^run_id=(.*)$", self.files[f"{at}/env.txt"], re.MULTILINE):   # the hosts write it since December 2026
+                if run.decode().strip() != self.id:
+                    raise Refused(f"{at}/env.txt is of another run")
+            wrong, seen = [], set()
+            for row in csv.DictReader(io.StringIO(self.files[f"{at}/index.csv"].decode("utf-8"))):
+                if row.get("version") != self.round:
+                    raise Refused(f"{at}/index.csv has rows of more than one round, or of another one")
+                name = f"{row.get('label')}/{row.get('trial')}/{row.get('workload')}/rep{row.get('rep')}"
+                if name in seen:
+                    wrong.append(f"{name} stands twice")
+                    continue
+                seen.add(name)
+                if row.get("commit") != sha:
+                    wrong.append(f"{name} has another commit than env.txt")
+                if f"{at}/{name}.json" not in self.files:
+                    wrong.append(f"{name} has no JSON file")
+                elif other := differs(row, self.files[f"{at}/{name}.json"]):
+                    wrong.append(f"{name} differs from its JSON file in {', '.join(other)}")
+            if wrong:
+                more = [f"and {len(wrong) - MOST_FINDINGS} more"] if len(wrong) > MOST_FINDINGS else []
+                raise Refused("\n  ".join([f"{at}/index.csv does not fit the other files of the run:", *wrong[:MOST_FINDINGS], *more]))
+            self.without_row[at] = sum(name.startswith(f"{at}/") and name.endswith(".json") and name[len(at) + 1:-5] not in seen for name in self.files)
 
     def runs_per_cell(self) -> str:
         cells: list[int] = []
         failed = 0
         for host, phases in self.phases.items():   # the last phase repeats the rows and the status of the one before it
             rows = list(csv.DictReader(io.StringIO(self.files[f"{host}/{phases[-1]}/index.csv"].decode("utf-8"))))
-            if any(row.get("version") != self.round for row in rows):
-                raise Refused(f"{host}/{phases[-1]}/index.csv has rows of more than one round, or of another one")
             cells += Counter((row.get("label"), row.get("trial"), row.get("workload")) for row in rows).values()
             failed += len(re.findall(rb"^FAILED ", self.files[f"{host}/{phases[-1]}/status.txt"], re.MULTILINE))
         most = max(cells, default=0)
         fewer = sum(n < most for n in cells)
+        alone = sum(self.without_row[f"{host}/{phases[-1]}"] for host, phases in self.phases.items())
         return (f"{most}" + (f"; {fewer} cell(s) that ran have fewer" if fewer else "")
+                + (f"; {alone} JSON file(s) have no row in index.csv" if alone else "")
                 + (f"; {failed} failed run(s) are in status.txt" if failed else ""))
 
     def note(self, bucket_check: str) -> str:
@@ -493,7 +538,8 @@ def checksums(files: dict[str, bytes]) -> bytes:
     return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())).encode()
 
 
-RUN_ID = re.compile(r"(?<![A-Za-z0-9])art2-(?:r[1-5]|rcmp|cmp|rnext|rtput)-[0-9]{1,11}-[0-9]{1,11}(?![0-9])")   # as `launch` makes it. Not a private value
+# As `launch` makes it: the rounds of check_run_id in round2_launch.sh, and cmp, which rcmp was called before. Not a private value.
+RUN_ID = re.compile(r"(?<![A-Za-z0-9])art2-(?:r[1-5]|rcmp|cmp|rnext|rrt2|rtput|rorder|rtimers|rwake)-[0-9]{1,11}-[0-9]{1,11}(?![0-9])")
 
 
 def bucket_name(state: Path, run_id: str | None = None) -> tuple[str, str]:
@@ -636,10 +682,11 @@ def publish(args: argparse.Namespace) -> None:
     base = f"results/{run.round}/{run.id}"
     files = {**run.files, "NOTE.md": b""}
     found = [f"{shown(name, [*rules, BARE_ID])}: a link or a special file" for name in run.links] + findings({base: b""}, rules) + findings(files, rules)
-    if not found:   # the note reads index.csv and env.txt, which are known to be text now
+    if not found:   # check_rows and the note read index.csv and env.txt, which are known to be text now
         if args.leave_out_repeated_phases:   # what stays behind was checked too
             run.leave_out_repeated()
             files = {**run.files, "NOTE.md": b""}
+        run.check_rows()   # a phase that was left out has nothing that the last one does not have
         files["NOTE.md"] = run.note(checked).encode("utf-8", "replace")
         found = findings({"NOTE.md": files["NOTE.md"]}, rules)
     if found:

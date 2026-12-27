@@ -27,7 +27,8 @@ IPV6 = ":".join(["2001", "db8", "", "7"])
 INTERNAL, PUBLIC = "made-up-name.example." + "compute.internal", "ec2" + f"-{DASHES}.example.amazonaws" + ".com"
 BUCKET = "-".join(["made", "up", "bucket", "name"])
 ACCESS_KEYS = ["".join([a, "IA", "MADEUP7", "MADEUP7", "XY"]) for a in ("AK", "AS")]
-TOKENS = ["-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----", "aws_secret" + "_access_key=made-up", "gh" + "p_" + "a1B2" * 9, "github" + "_pat_" + "a1B2" * 20]
+TOKENS = ["-----BEGIN " + "OPENSSH PRIVATE" + " KEY-----", "aws_secret" + "_access_key=made-up", "gh" + "p_" + "a1B2" * 9, "github" + "_pat_" + "a1B2" * 20,
+          "_".join(["github", "pat", "11MADEUP0" + "a1B2" * 3 + "c", "a1B2" * 14 + "c3D"])]   # the last: 22 characters, a "_" and 59 more, as GitHub makes a fine-grained one
 LABEL = "Secret" + "Access" + "Key"
 DASHED = "-".join(["1111", "2222", "3333"])
 SERIAL = "vol" + "0123456789abcdef0"
@@ -73,9 +74,9 @@ class Case(unittest.TestCase):
         for label in ("aws-unpinned", "aws-pinned")[:n]:
             for rep in (1, 2):
                 f = f"{label}/tokio-base/spawn/rep{rep}"
-                self.put(self.at(f + ".json", i, n), json.dumps({"p50": 1, "p99": 111122223333, "count": 5, "hist": HEX, "hist_base64_v2": BASE64}))
+                self.put(self.at(f + ".json", i, n), json.dumps({"p50": 1, "p99": 111122223333, "p999": 111122223334, "count": 5, "hist": HEX, "hist_base64_v2": BASE64}))
                 self.put(self.at(f + ".err", i, n), "made-up warning: 127.0.0.1:80, tokio::runtime::task\n" if rep == 2 else "")
-                rows.append(f'{self.rnd},{label},tokio-base,tokio-knob,spawn,{rep},"",1,2,3,5,x86_64-8cpu-made-up,{SHA},results/{self.rnd}/{f}.json,10,{"b" * 64},0,{rep},1')
+                rows.append(f'{self.rnd},{label},tokio-base,tokio-knob,spawn,{rep},"",1,111122223333,111122223334,5,x86_64-8cpu-made-up,{SHA},results/{self.rnd}/{f}.json,10,{"b" * 64},0,{rep},1')
             self.put(self.at(f"order-{label}-seed1.txt", i, n), "tokio-base|b|tokio-knob||spawn|1\n")
         self.put(self.at("index.csv", i, n), "\n".join(rows) + "\n"); self.put(self.at("status.txt", i, n), f"exit=0 phase=phase{n}\n")
         self.put(self.at("env.txt", i, n), f"sha={SHA}\nhost_index={i}\nrustc 1.88.0 (6b00bc388 2025-06-23)\n6.1.158-180.294.amzn2023.x86_64\n")
@@ -566,6 +567,42 @@ class Refused(Case):
     def test_rows_of_another_round_in_index_csv(self):
         self.add(self.at("index.csv"), "round2,aws-unpinned,tokio-base\n"); self.refused("host-1/phase1/index.csv has rows of more than one round")
 
+    def change(self, name, old, new):
+        with open(os.path.join(self.run_dir, name)) as fh: text = fh.read()
+        self.assertIn(old, text); self.put(name, text.replace(old, new, 1))
+
+    def test_a_row_that_is_not_the_one_of_its_json_file(self):
+        """The row of repeat 1 has p50 1, p99 111122223333, p99.9 111122223334 and count 5, as its file has."""
+        for what, old, new in (("p50", ',"",1,', ',"",7,'), ("p99", ",111122223333,", ",111122223339,"), ("p999", ",111122223334,", ",9,"), ("count", ",5,x86", ",6,x86"), ("p50", ',"",1,', ',"",,')):
+            with self.subTest(what=what, new=new):
+                self.change(self.at("index.csv"), old, new); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep1", what, "JSON file"); self.phase(1, 1)
+        run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
+        for text in ("{}", "[]", "not json"):
+            with self.subTest(text): self.put(run, text); self.refused("host-1/phase1/index.csv", "tokio-base/spawn/rep1", "JSON file"); self.phase(1, 1)
+
+    def test_a_row_without_its_json_file(self):
+        os.remove(os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep2.json"))); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep2", "no JSON file")
+
+    def test_a_row_that_stands_twice(self):
+        with open(os.path.join(self.run_dir, self.at("index.csv"))) as fh: row = fh.read().splitlines()[1]
+        self.add(self.at("index.csv"), row + "\n"); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep1", "twice")
+
+    def test_a_row_of_another_commit(self):
+        for commit in ("d" * 40, SHA + "-dirty", ""):
+            with self.subTest(commit): self.change(self.at("index.csv"), f",{SHA},", f",{commit},"); self.refused("host-1/phase1/index.csv", "commit", "env.txt"); self.phase(1, 1)
+
+    def test_an_earlier_phase_is_compared_too(self):
+        self.make("round2", 2); self.change(self.at("index.csv", 1, 1), f",{SHA},", f",{'d' * 40},"); self.refused("host-1/phase1/index.csv", "commit")
+
+    def test_an_env_txt_of_another_run_or_with_two_commits(self):
+        self.add(self.at("env.txt"), "run_id=art2-r1-9-9\n"); self.refused("host-1/phase1/env.txt", "another run"); self.phase(1, 1)
+        self.add(self.at("env.txt"), f"sha={'d' * 40}\n"); self.refused("commit"); self.phase(1, 1)
+        self.add(self.at("env.txt"), f"run_id={self.id}\n"); self.assertEqual(self.publish().returncode, 0)
+
+    def test_the_note_names_a_json_file_without_a_row(self):
+        self.put(self.at("aws-unpinned/tokio-base/spawn/rep3.json"), '{"p50": 1}\n'); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(self.dest, "results/round1", self.id, "NOTE.md")) as fh: self.assertIn("1 JSON file(s) have no row in index.csv", fh.read())
+
     def test_a_run_without_a_report(self):
         for f in ("VERDICTS.md", "PERCENTILES.md"): os.remove(os.path.join(self.run_dir, "report", f))
         self.refused("report"); os.rmdir(os.path.join(self.run_dir, "report")); self.refused("report")
@@ -732,6 +769,29 @@ class Check(Case):
         for w in (self.id, other): self.assertIn(w, p.stdout)
         self.says_no(self.check({"t1.md": f"{other}\n{BUCKET}-two\n"}, "--state", second), "t1.md:2: bucket name", secret=BUCKET)
         write(second, f"RUN_ID={ACCOUNT}\nRESULTS_BUCKET={BUCKET}\n"); self.says_no(self.check({"a.csv": "x\n"}, "--state", second), "RUN_ID", secret=ACCOUNT)
+
+    def launched(self):
+        """The rounds in the run ids that round2_launch.sh accepts, from its own line: r1 to r5, rcmp, ..."""
+        with open(os.path.join(ROOT, "scripts/round2_launch.sh")) as fh: found = re.findall(r"^check_run_id\(\) \{ check RUN_ID 'art2-\(([^)]*)\)-\[0-9\]\+-\[0-9\]\+'; \}", fh.read(), re.MULTILINE)
+        self.assertEqual(len(found), 1, "check_run_id of round2_launch.sh has another form")
+        rounds = []
+        for part in found[0].split("|"):
+            m = re.fullmatch(r"([a-z0-9]+)(?:\[(\d)-(\d)\])?", part); self.assertIsNotNone(m, part)
+            rounds += [f"{m[1]}{n}" for n in range(int(m[2]), int(m[3]) + 1)] if m[2] else [part]
+        return rounds
+
+    def test_every_round_that_the_launcher_makes_is_known(self):
+        rounds = self.launched(); self.assertLessEqual({"r1", "r5", "rcmp", "rtput", "rrt2"}, set(rounds)); self.assertNotIn("r6", rounds)
+        self.assertEqual([r for r in rounds if not script.RUN_ID.fullmatch(f"art2-{r}-1700000000-2")], [], "publish_results.py does not know these")
+
+    def test_a_file_of_each_round_needs_the_state_file_of_its_run(self):
+        """cmp: the id of the comparison before it was called rcmp."""
+        for r in ("r1", "r2", "r3", "r4", "r5", "rcmp", "cmp", "rnext", "rtput", "rrt2", "rorder", "rtimers", "rwake"):
+            with self.subTest(r):
+                run = f"art2-{r}-1700000000-2"; self.says_no(self.check({"t.md": f"made from {run}\n"}), f"names {run}", "--state")
+                own = os.path.join(self.d, "own.state"); write(own, f"RUN_ID={run}\nRESULTS_BUCKET={BUCKET}-two\n")
+                p = self.check({"t.md": f"made from {run}\n"}, "--state", own); self.assertEqual(p.returncode, 0, p.stderr); self.assertIn(run, p.stdout)
+                self.says_no(self.check({"t.md": f"made from {run}\n{BUCKET}-two\n"}, "--state", own), "t.md:2: bucket name", secret=BUCKET)
 
     def test_a_file_that_names_no_run_is_named_beside_the_runs_of_the_state_files(self):
         p = self.check({"a.csv": "x\n"}, folder=os.path.join(self.d, "elsewhere")); self.assertEqual(p.returncode, 0, p.stderr)
