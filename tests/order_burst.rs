@@ -53,7 +53,24 @@ fn good(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> Option<serde_json::
 
 /// (name, runtime, settings) of the trials file, without the CPU numbers of the measured host.
 fn trials() -> Vec<(String, String, String)> {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/configs/order-burst/trials")).unwrap();
+    trials_of("configs/order-burst/trials")
+}
+
+/// The trials of docs/rt2-next-registration.md whose runtime and settings the first file does not have: one of each.
+fn next_trials() -> Vec<(String, String, String)> {
+    let mut seen: Vec<(String, String)> = trials().into_iter().map(|t| (t.1, t.2)).collect();
+    let mut v = Vec::new();
+    for t in trials_of("configs/rt2/next-order.trials") {
+        if !seen.contains(&(t.1.clone(), t.2.clone())) {
+            seen.push((t.1.clone(), t.2.clone()));
+            v.push(t);
+        }
+    }
+    v
+}
+
+fn trials_of(file: &str) -> Vec<(String, String, String)> {
+    let text = std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mut v = Vec::new();
     for l in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let f: Vec<&str> = l.split('|').collect();
@@ -69,9 +86,11 @@ fn trials() -> Vec<(String, String, String)> {
 
 #[test]
 fn every_trial_sends_every_order_and_reads_every_feed() {
-    let all = trials();
+    let (all, next) = (trials(), next_trials());
     assert!(all.len() >= 14, "{} trials", all.len());
-    for (name, rt, knobs) in all {
+    // Ten buffered twins, tokio's with its driver asked each turn, and with rt2 its asked-first form and the planted fault.
+    assert!(next.len() >= if cfg!(feature = "rt2") { 12 } else { 10 }, "{} new trials", next.len());
+    for (name, rt, knobs) in all.into_iter().chain(next) {
         for (wl, feeds, orders, messages) in [
             ("order-calm", 8, 100, 800),
             // One burst each 16 ms, in every flood and in every control.
@@ -354,17 +373,41 @@ fn an_order_held_behind_the_feeds_is_slower_and_one_sent_at_once_is_not() {
     }
 }
 
+/// `turn`: the other feeds hand the thread back after each message, so the marked feed is asked while most of them still wait. Without it a
+/// buffered runtime with no share of calls reads every feed to its end in one poll, and the marked one is asked after them.
+#[test]
+fn with_a_turn_the_marked_feed_is_asked_while_the_others_still_wait() {
+    for (name, rt, knobs) in next_trials().into_iter().filter(|t| t.2.contains(r#""turn":true"#)) {
+        let Some(j) = good(&rt, "order-burst-32x200", "0.4", &knobs) else { continue };
+        let waiting = j["order_waiting_feeds_p50"].as_u64().unwrap();
+        assert!(waiting >= 8, "{name}: at half of the orders {waiting} of 31 other feeds were waiting");
+    }
+}
+
+/// The planted fault of the before-and-after scorer keeps every order back for at least its time.
+#[test]
+fn the_planted_wait_is_in_every_order() {
+    if !cfg!(feature = "rt2") {
+        return;
+    }
+    let Some(j) = good("rt2", "order-calm", "0.4", r#"{"plant_order_ns":300000}"#) else { return };
+    let p50 = j["order_from_sent_p50_ns"].as_u64().unwrap();
+    assert!(p50 >= 300_000, "an order left {p50} ns after its message, with 300,000 ns planted");
+}
+
 #[test]
 fn what_a_runtime_does_not_have_is_refused() {
     for (rt, knobs, says) in [
-        ("compio", r#"{"urgent":"biased"}"#, "compio has no"),
-        ("glommio", r#"{"urgent":"biased"}"#, "glommio has no"),
+        ("compio", r#"{"urgent":"latency"}"#, "compio has no"),
+        ("glommio", r#"{"urgent":"priority"}"#, "glommio has no"),
+        ("smol", r#"{"buffered":true,"turn":true}"#, "turn goes with biased only"),
+        ("tokio", r#"{"plant_order_ns":1000}"#, "unsupported setting plant_order_ns"),
         ("tokio", r#"{"urgent":"latency"}"#, "tokio has no"),
         ("tokio", r#"{"urgnt":"biased"}"#, "unsupported setting urgnt"),
         ("tokio", r#"{"pin_core":0}"#, "ARL_ORDER_CPUS"),
         ("tokio", r#"{"buffered":1}"#, "unsupported value buffered"),
         ("tokio", r#"{"buffered":true,"multi_thread":true}"#, "goes with no other setting"),
-        ("smol", r#"{"buffered":true}"#, "unsupported setting buffered"),
+        ("smol", r#"{"buffered":1}"#, "unsupported value buffered"),
         ("nothing", "{}", "no runtime nothing"),
     ] {
         let (o, j) = run(rt, "order-calm", "0.1", knobs);

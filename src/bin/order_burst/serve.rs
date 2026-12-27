@@ -2,9 +2,11 @@
 //! connection, and sends an order when a message asks for one. The loops are the same text for all; only the calls differ.
 use std::future::Future;
 use std::net::SocketAddr;
+use std::cell::Cell;
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -17,8 +19,51 @@ pub struct Program {
     pub orders_at: SocketAddr,
 }
 
-/// Bytes that a buffered tokio reads ahead of its caller on each feed: as many as rt2 does (`READ_AHEAD` in src/rt2/net.rs).
+/// Bytes that a buffered trial reads ahead of its caller on each feed: as many as rt2 does (`READ_AHEAD` in src/rt2/net.rs).
+/// Each runtime reads through the buffered reader that it ships: `BufReader` of tokio, smol (futures-lite), monoio and compio, and glommio's
+/// `TcpStream::buffered_with`.
 const BUFFER: usize = 32 * 1024;
+
+/// `turn`: a feed that is not the marked one hands the thread back after each message, so that the marked feed is asked before the next one.
+/// The same text for every runtime, and no runtime's own share of calls is needed for it.
+static TURN: AtomicBool = AtomicBool::new(false);
+/// The planted fault of the before-and-after scorer: nanoseconds that the program stays busy before it writes each order. 0 in every other trial.
+static PLANT_NS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Set by a feed that handed the thread back, and taken by `All`, which then stops its round.
+    static TURNED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Pending once, with its own wake, in a trial with `turn`. Ready at once in every other trial.
+struct Turn(bool);
+
+fn turn() -> Turn {
+    Turn(!TURN.load(Ordering::Relaxed))
+}
+
+impl Future for Turn {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        TURNED.with(|t| t.set(true));
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+fn planted() {
+    let ns = PLANT_NS.load(Ordering::Relaxed);
+    if ns > 0 {
+        let (t, d) = (Instant::now(), Duration::from_nanos(ns));
+        while t.elapsed() < d {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// What a runtime ships so that one piece of work goes before the rest.
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +73,7 @@ enum Urgent {
     /// tokio: the task has no share of calls that can be used up (`task::unconstrained`).
     Unconstrained,
     /// One task holds all feeds and looks at the marked one first: `select!` with `biased` (tokio, monoio), `future::or` (smol), `select` (rt2).
+    /// glommio and compio ship nothing of the kind. They get `future::or` of futures-lite, the function that smol's trial uses.
     Biased,
     /// smol: two executors, the marked task alone in the first, as in the example `priority` of async-executor.
     Priority,
@@ -37,12 +83,12 @@ enum Urgent {
 
 /// The tools and the settings of each runtime.
 const RUNTIMES: [(&str, &[&str], &[&str]); 8] = [
-    ("tokio", &["unconstrained", "biased"], &["pin_core", "multi_thread", "buffered"]),
-    ("smol", &["priority", "biased"], &["pin_core"]),
-    ("glommio", &["latency"], &["pin_core", "spin_before_park_us"]),
-    ("monoio", &["biased"], &["pin_core"]),
-    ("compio", &[], &["pin_core", "event_interval"]),
-    ("rt2", &["biased"], &["pin_core", "idle", "read_ahead"]),
+    ("tokio", &["unconstrained", "biased"], &["pin_core", "multi_thread", "buffered", "turn", "event_interval"]),
+    ("smol", &["priority", "biased"], &["pin_core", "buffered", "turn"]),
+    ("glommio", &["latency", "biased"], &["pin_core", "spin_before_park_us", "buffered", "turn"]),
+    ("monoio", &["biased"], &["pin_core", "buffered", "turn"]),
+    ("compio", &["biased"], &["pin_core", "event_interval", "buffered", "turn"]),
+    ("rt2", &["biased"], &["pin_core", "idle", "read_ahead", "turn", "plant_order_ns"]),
     ("plain", &[], &["pin_core"]),
     ("plain-held", &[], &["pin_core"]),
 ];
@@ -80,7 +126,7 @@ impl Setup {
                 return Err(format!("unsupported setting {k}"));
             }
             let ok = match k.as_str() {
-                "multi_thread" | "read_ahead" | "buffered" => v.is_boolean(),
+                "multi_thread" | "read_ahead" | "buffered" | "turn" => v.is_boolean(),
                 "idle" => v.is_string(),
                 _ => v.is_u64(),
             };
@@ -93,6 +139,11 @@ impl Setup {
         if s.on("multi_thread") && (s.pin.is_some() || s.urgent != Urgent::No || s.on("buffered")) {
             return Err("multi_thread goes with no other setting: it is tokio as it comes".into());
         }
+        if s.on("turn") && s.urgent != Urgent::Biased {
+            return Err("turn goes with biased only: with a task for each feed there is no one to hand the thread back to".into());
+        }
+        TURN.store(s.on("turn"), Ordering::Relaxed);
+        PLANT_NS.store(s.num("plant_order_ns").unwrap_or(0), Ordering::Relaxed);
         Ok(s)
     }
 
@@ -163,6 +214,7 @@ macro_rules! borrowed {
             let mut b = [0u8; MSG];
             while s.read_exact(&mut b).await.is_ok() {
                 if let Some(order) = f.take(&b) {
+                    planted();
                     if to.write_all(&order).await.is_err() { break; }
                 }
                 $($after;)?
@@ -175,6 +227,7 @@ macro_rules! borrowed {
             let mut b = [0u8; MSG];
             while s.read_exact(&mut b).await.is_ok() {
                 f.take(&b);
+                turn().await;
                 $($after;)?
             }
         }
@@ -192,6 +245,7 @@ macro_rules! owned {
                 b = $back;
                 if $r.is_err() { break; }
                 if let Some(order) = f.take(b[..].try_into().expect("a whole message")) {
+                    planted();
                     o.copy_from_slice(&order);
                     let $got = to.write_all(o).await;
                     o = $back;
@@ -209,6 +263,7 @@ macro_rules! owned {
                 b = $back;
                 if $r.is_err() { break; }
                 f.take(b[..].try_into().expect("a whole message"));
+                turn().await;
             }
         }
     }};
@@ -237,6 +292,11 @@ impl<F: Future<Output = ()>> Future for All<F> {
             let at = (self.first + i) % n;
             if let Some(f) = &mut self.of[at] {
                 if f.as_mut().poll(cx).is_ready() { self.of[at] = None } else { left = true }
+                // A feed handed the thread back after one message: the round ends here, and the next one starts with the feed after it.
+                if TURNED.with(|t| t.replace(false)) {
+                    self.first = at;
+                    return Poll::Pending;
+                }
             }
         }
         if left { Poll::Pending } else { Poll::Ready(()) }
@@ -277,6 +337,9 @@ impl Setup {
     fn tokio(&self, p: Program) -> Done {
         let mut b = if self.on("multi_thread") { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
         self.pin_here()?;
+        if let Some(n) = self.num("event_interval") {
+            b.event_interval(u32::try_from(n).map_err(text)?);
+        }
         let (urgent, buffered) = (self.urgent, self.on("buffered"));
         b.enable_all().build().map_err(text)?.block_on(async move {
             let (marked, others) = connect!(p, tokio::net::TcpStream::connect, |s: &tokio::net::TcpStream| s.set_nodelay(true).map_err(text));
@@ -298,22 +361,34 @@ impl Setup {
             None => start_smol_threads(),
         }
         self.pin_here()?;
-        let urgent = self.urgent;
+        let (urgent, buffered) = (self.urgent, self.on("buffered"));
         // One thread, as for the others: the executor runs where `block_on` is.
         let (first, second) = (smol::LocalExecutor::new(), smol::LocalExecutor::new());
         let program = async {
             let (marked, others) = connect!(p, smol::net::TcpStream::connect, |s: &smol::net::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = borrowed!(marked);
-            let others = others.into_iter().map(|x| borrowed!(feed x));
-            if urgent == Urgent::Biased {
-                let all = All::new(others);
-                biased!(marked, all, |m, o| async { (&mut m).await; true }.or(async { (&mut o).await; false }).await);
-                return Ok(());
+            // The same tasks for a feed that is read from its socket and for one that is read through smol's `BufReader`.
+            macro_rules! tasks {
+                ($marked:expr, $others:expr) => {{
+                    let marked = borrowed!($marked);
+                    let others = $others.into_iter().map(|x| borrowed!(feed x));
+                    if urgent == Urgent::Biased {
+                        let all = All::new(others);
+                        biased!(marked, all, |m, o| async { (&mut m).await; true }.or(async { (&mut o).await; false }).await);
+                    } else {
+                        let tasks: Vec<_> = others.map(|x| second.spawn(x)).collect();
+                        if urgent == Urgent::Priority { &first } else { &second }.spawn(marked).await;
+                        for t in tasks {
+                            t.await;
+                        }
+                    }
+                }};
             }
-            let tasks: Vec<_> = others.map(|x| second.spawn(x)).collect();
-            if urgent == Urgent::Priority { &first } else { &second }.spawn(marked).await;
-            for t in tasks {
-                t.await;
+            if buffered {
+                let ahead = |s| smol::io::BufReader::with_capacity(BUFFER, s);
+                let (s, to, f) = marked;
+                tasks!((ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect::<Vec<_>>());
+            } else {
+                tasks!(marked, others);
             }
             Ok(())
         };
@@ -333,28 +408,47 @@ impl Setup {
 
     /// glommio starts a thread of its own, which is gone when this returns. So the threads are read on it, after the last message.
     fn glommio(&self, p: Program) -> Result<Vec<Value>, String> {
-        use futures_lite::{AsyncReadExt, AsyncWriteExt};
+        use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
         use glommio::{Latency, LocalExecutorBuilder, Placement, Shares};
         let mut b = LocalExecutorBuilder::new(self.pin.map_or(Placement::Unbound, Placement::Fixed));
         if let Some(us) = self.num("spin_before_park_us") {
             b = b.spin_before_park(Duration::from_micros(us));
         }
-        let latency = self.urgent == Urgent::Latency;
+        let (urgent, buffered) = (self.urgent, self.on("buffered"));
         b.spawn(move || async move {
             let (marked, others) = connect!(p, glommio::net::TcpStream::connect, |s: &glommio::net::TcpStream| s.set_nodelay(true).map_err(text));
             let mut tasks = Vec::new();
-            if latency {
-                // The shares of the queues are 1000 and 100. The feeds look after each message whether they should make way.
-                let queue = |shares, l, name| glommio::executor().create_task_queue(Shares::Static(shares), l, name);
-                let first = queue(1000, Latency::Matters(Duration::from_micros(100)), "orders");
-                let rest = queue(100, Latency::NotImportant, "feeds");
-                tasks.push(glommio::spawn_local_into(borrowed!(marked, glommio::yield_if_needed().await), first).map_err(text)?);
-                for x in others {
-                    tasks.push(glommio::spawn_local_into(borrowed!(feed x, glommio::yield_if_needed().await), rest).map_err(text)?);
-                }
+            // The same tasks for a feed that is read from its socket and for one that is read through glommio's own buffer.
+            macro_rules! start {
+                ($marked:expr, $others:expr) => {{
+                    let (marked, others) = ($marked, $others);
+                    if urgent == Urgent::Latency {
+                        // The shares of the queues are 1000 and 100. The feeds look after each message whether they should make way.
+                        let queue = |shares, l, name| glommio::executor().create_task_queue(Shares::Static(shares), l, name);
+                        let first = queue(1000, Latency::Matters(Duration::from_micros(100)), "orders");
+                        let rest = queue(100, Latency::NotImportant, "feeds");
+                        tasks.push(glommio::spawn_local_into(borrowed!(marked, glommio::yield_if_needed().await), first).map_err(text)?);
+                        for x in others {
+                            tasks.push(glommio::spawn_local_into(borrowed!(feed x, glommio::yield_if_needed().await), rest).map_err(text)?);
+                        }
+                    } else if urgent == Urgent::Biased {
+                        // glommio ships no select. `or` of futures-lite asks its first future first, as in smol's trial.
+                        let (marked, all) = (borrowed!(marked), All::new(others.into_iter().map(|x| borrowed!(feed x))));
+                        tasks.push(glommio::spawn_local(async move {
+                            biased!(marked, all, |m, o| async { (&mut m).await; true }.or(async { (&mut o).await; false }).await)
+                        }));
+                    } else {
+                        tasks.push(glommio::spawn_local(borrowed!(marked)));
+                        tasks.extend(others.into_iter().map(|x| glommio::spawn_local(borrowed!(feed x))));
+                    }
+                }};
+            }
+            if buffered {
+                let ahead = |s: glommio::net::TcpStream| s.buffered_with(glommio::net::Preallocated::new(BUFFER));
+                let (s, to, f) = marked;
+                start!((ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect::<Vec<_>>());
             } else {
-                tasks.push(glommio::spawn_local(borrowed!(marked)));
-                tasks.extend(others.into_iter().map(|x| glommio::spawn_local(borrowed!(feed x))));
+                start!(marked, others);
             }
             for t in tasks {
                 t.await;
@@ -367,19 +461,31 @@ impl Setup {
     fn monoio(&self, p: Program) -> Done {
         use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
         self.pin_here()?;
-        let urgent = self.urgent;
+        let (urgent, buffered) = (self.urgent, self.on("buffered"));
         monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().build().map_err(uring)?.block_on(async move {
             let (marked, others) = connect!(p, monoio::net::TcpStream::connect, |s: &monoio::net::TcpStream| s.set_nodelay(true).map_err(text));
-            let marked = owned!(marked, |r, back| (r, back));
-            let others = others.into_iter().map(|x| owned!(feed x, |r, back| (r, back)));
-            if urgent == Urgent::Biased {
-                biased!(marked, All::new(others), |m, o| monoio::select! { biased; _ = &mut m => true, _ = &mut o => false });
-                return Ok(());
+            // The same tasks for a feed that is read from its socket and for one that is read through monoio's `BufReader`.
+            macro_rules! tasks {
+                ($marked:expr, $others:expr) => {{
+                    let marked = owned!($marked, |r, back| (r, back));
+                    let others = $others.into_iter().map(|x| owned!(feed x, |r, back| (r, back)));
+                    if urgent == Urgent::Biased {
+                        biased!(marked, All::new(others), |m, o| monoio::select! { biased; _ = &mut m => true, _ = &mut o => false });
+                    } else {
+                        let mut tasks: Vec<_> = others.map(monoio::spawn).collect();
+                        tasks.push(monoio::spawn(marked));
+                        for t in tasks {
+                            t.await;
+                        }
+                    }
+                }};
             }
-            let mut tasks: Vec<_> = others.map(monoio::spawn).collect();
-            tasks.push(monoio::spawn(marked));
-            for t in tasks {
-                t.await;
+            if buffered {
+                let ahead = |s| monoio::io::BufReader::with_capacity(BUFFER, s);
+                let (s, to, f) = marked;
+                tasks!((ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect::<Vec<_>>());
+            } else {
+                tasks!(marked, others);
             }
             Ok(())
         })
@@ -388,15 +494,40 @@ impl Setup {
     fn compio(&self, p: Program) -> Done {
         use compio::io::{AsyncReadExt, AsyncWriteExt};
         use compio::BufResult;
+        use futures_lite::FutureExt;
         self.pin_here()?;
+        let (urgent, buffered) = (self.urgent, self.on("buffered"));
         let mut b = compio::runtime::RuntimeBuilder::new();
         if let Some(n) = self.num("event_interval") {
             b.event_interval(usize::try_from(n).expect("64 bit"));
         }
         b.build().map_err(uring)?.block_on(async move {
             let (marked, others) = connect!(p, compio::net::TcpStream::connect, nodelay);
-            let mut tasks: Vec<_> = others.into_iter().map(|x| compio::runtime::spawn(owned!(feed x, |r, back| BufResult(r, back)))).collect();
-            tasks.push(compio::runtime::spawn(owned!(marked, |r, back| BufResult(r, back))));
+            let mut tasks = Vec::new();
+            // The same tasks for a feed that is read from its socket and for one that is read through compio's `BufReader`.
+            macro_rules! start {
+                ($marked:expr, $others:expr) => {{
+                    let marked = owned!($marked, |r, back| BufResult(r, back));
+                    let others = $others.into_iter().map(|x| owned!(feed x, |r, back| BufResult(r, back)));
+                    if urgent == Urgent::Biased {
+                        // compio ships no select. `or` of futures-lite asks its first future first, as in smol's trial.
+                        let all = All::new(others);
+                        tasks.push(compio::runtime::spawn(async move {
+                            biased!(marked, all, |m, o| async { (&mut m).await; true }.or(async { (&mut o).await; false }).await)
+                        }));
+                    } else {
+                        tasks.extend(others.map(compio::runtime::spawn));
+                        tasks.push(compio::runtime::spawn(marked));
+                    }
+                }};
+            }
+            if buffered {
+                let ahead = |s| compio::io::BufReader::with_capacity(BUFFER, s);
+                let (s, to, f) = marked;
+                start!((ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect::<Vec<_>>());
+            } else {
+                start!(marked, others);
+            }
             for t in tasks {
                 t.await.map_err(|_| "a task panicked".to_string())?;
             }
@@ -413,7 +544,10 @@ impl Setup {
     fn rt2(&self, p: Program) -> Done {
         use async_runtime_latency::rt2;
         let urgent = self.urgent;
-        rt2::Runtime::try_with_config(rt2::config_from_knobs(&self.knobs)?)?.block_on(async move {
+        let mut knobs = self.knobs.clone();
+        knobs.remove("turn");
+        knobs.remove("plant_order_ns");
+        rt2::Runtime::try_with_config(rt2::config_from_knobs(&knobs)?)?.block_on(async move {
             let (marked, others) = connect!(p, rt2::TcpStream::connect, |s: &rt2::TcpStream| s.set_nodelay(true).map_err(text));
             let marked = borrowed!(marked);
             let others = others.into_iter().map(|x| borrowed!(feed x));
