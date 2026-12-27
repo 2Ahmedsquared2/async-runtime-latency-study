@@ -88,9 +88,13 @@ sweep "$Q/rivals" "$ALL" 1; t "stage rivals: the sweep runs 22 trials in four wo
 # part A of the order burst has workloads of its own: two trials in both (1 + 5 and 1 + 10 s a run), five in order-calm alone, 30 runs: 2 x 510 + 5 x 180 s
 est configs/order-burst/idle-on.trials "order-calm order-alone-10"
 t "part A of the order burst: 7 trials, 1920 s" eval '[ "$out" = "7 1920" ] || { echo "$out" >&2; false; }'
-# every file of the stages that have been measured: no line of them reads as a scope
+# the next order launch, at the lengths of the first one: 28 trials in all seven workloads (1 + 5 and 6 times 1 + 10 s), four in order-calm alone and one in
+# order-alone-10 alone, 30 runs: 28 x 2160 + 4 x 180 + 330 s
+est configs/rt2/next-order.trials "order-calm order-alone-10 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
+t "the next order launch: 33 trials, 61530 s" eval '[ "$out" = "33 61530" ] || { echo "$out" >&2; false; }'
+# every other file: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
-  case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials) continue ;; esac
+  case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials | configs/rt2/next-order.trials) continue ;; esac
   est "$f"; t "estimate takes $f" [ "$rc" = 0 ]
 done
 exit $bad
