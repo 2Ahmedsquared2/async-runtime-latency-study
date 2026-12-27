@@ -567,6 +567,8 @@ impl Drop for Runtime {
                 }
             }
         }
+        // The streams of the tasks are gone and each made its last attempt to send. What full sockets still refuse is lost.
+        with_local(|l| l.io.clone()).close();
         drop(end);
         if let Some(p) = first_panic {
             if std::thread::panicking() {

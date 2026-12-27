@@ -22,8 +22,9 @@ pub(super) mod std_io;
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::io::{self, IoSliceMut, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -33,6 +34,8 @@ use std::task::{ready, Context, Poll, Waker};
 
 /// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
 const READ_AHEAD: usize = 32 * 1024;
+/// Most bytes a stream keeps for a joined send. A write that would pass it goes to the kernel, with the kept bytes.
+const JOIN_MAX: usize = READ_AHEAD;
 /// Socket calls and sleeps a task may complete in one poll before it has to let the others run.
 pub(crate) const CALLS_PER_POLL: u32 = 128;
 
@@ -111,6 +114,16 @@ pub(crate) struct Io {
     calls: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
+    /// Streams that kept bytes in the poll that runs now. They are sent when it ends.
+    unsent: RefCell<Vec<Rc<Joined>>>,
+    /// `unsent` is not empty: one load at the end of every poll.
+    has_unsent: Cell<bool>,
+    /// Streams whose socket was full at such a send. They are tried again when the sockets are looked at, and each
+    /// counts in `waiting`, so that a spinning runtime keeps looking.
+    stuck: RefCell<Vec<Rc<Joined>>>,
+    stuck_n: Cell<usize>,
+    /// The runtime is gone: nothing sends for a stream any more.
+    closed: Cell<bool>,
 }
 
 /// What an `epoll_wait` saw apart from sockets.
@@ -215,6 +228,11 @@ impl Io {
             kernel_calls: Cell::new(0),
             calls: Cell::new(0),
             scratch: Cell::new(Vec::new()),
+            unsent: RefCell::new(Vec::new()),
+            has_unsent: Cell::new(false),
+            stuck: RefCell::new(Vec::new()),
+            stuck_n: Cell::new(0),
+            closed: Cell::new(false),
         }
     }
 
@@ -225,6 +243,9 @@ impl Io {
     /// To be called when a task's poll has ended. Returns the units of work in what it completed: four calls are one.
     #[inline]
     pub(crate) fn end_of_poll(&self) -> usize {
+        if self.has_unsent.get() {
+            self.send_unsent();
+        }
         usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
     }
 
@@ -248,6 +269,124 @@ impl Io {
     #[inline]
     pub(crate) fn count(&self) {
         self.calls.set(self.calls.get() + 1);
+    }
+
+    /// `j` has bytes that are to leave when the poll ends.
+    fn keep(&self, j: &Rc<Joined>) {
+        if !j.listed.replace(true) {
+            self.unsent.borrow_mut().push(j.clone());
+            self.has_unsent.set(true);
+        }
+    }
+
+    /// The poll has ended: send what its streams kept. A stream whose socket is full goes on the list of those.
+    #[inline(never)]
+    fn send_unsent(&self) {
+        self.has_unsent.set(false);
+        let mut list = self.unsent.take();
+        for j in list.drain(..) {
+            j.listed.set(false);
+            if self.send_kept(&j, false) {
+                self.wait_for_room(j);
+            }
+        }
+        // Nothing was listed meanwhile, since no code of the program ran. The memory of the list is kept.
+        self.unsent.replace(list);
+    }
+
+    /// The socket of `j` is full. The runtime sends the rest when there is room.
+    fn wait_for_room(&self, j: Rc<Joined>) {
+        if !j.stuck.replace(true) {
+            self.stuck.borrow_mut().push(j);
+            self.stuck_n.set(self.stuck_n.get() + 1);
+            self.waiting.set(self.waiting.get() + 1);
+        }
+    }
+
+    /// Try the streams whose socket was full. `anyway`: also those that no event has reported as having room, for a
+    /// runtime that has no events.
+    #[cold]
+    fn retry_stuck(&self, anyway: bool) {
+        let mut list = self.stuck.take();
+        list.retain(|j| {
+            let still = self.send_kept(j, anyway);
+            j.stuck.set(still);
+            still
+        });
+        let gone = self.stuck_n.get() - list.len();
+        self.stuck_n.set(list.len());
+        self.waiting.set(self.waiting.get() - gone);
+        self.stuck.replace(list);
+    }
+
+    /// Send what `j` holds, without waiting. True if bytes are left because the socket is full. An error is kept for
+    /// the next write or flush of the stream, and the bytes are dropped.
+    fn send_kept(&self, j: &Joined, anyway: bool) -> bool {
+        if j.held() == 0 {
+            return false;
+        }
+        let index = at(j.index.get());
+        if !anyway {
+            let inner = self.inner.borrow();
+            let d = &inner.sources[index].write;
+            if !(d.ready || d.closed) {
+                return true;
+            }
+        }
+        // SAFETY: the descriptor is open, since its stream, or the duplicate in `j.orphan`, lives as long as `j` holds
+        // bytes. `ManuallyDrop` keeps this borrowed view from closing it.
+        let sock = ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(j.fd.get()) });
+        let result = loop {
+            #[cfg(test)]
+            self.kernel_calls.set(self.kernel_calls.get() + 1);
+            let sent = (&*sock).write(&j.buf.borrow()[j.sent.get()..]);
+            match sent {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    j.advance(n);
+                    if j.held() == 0 {
+                        break Ok(());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut inner = self.inner.borrow_mut();
+                    let d = &mut inner.sources[index].write;
+                    (d.ready, d.closed) = (false, false);
+                    return true;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        if let Err(e) = result {
+            j.clear();
+            j.end_write.set(false);
+            *j.err.borrow_mut() = Some(e);
+        }
+        if j.end_write.replace(false) {
+            // Nobody is left to tell about an error.
+            let _ = sock.shutdown(Shutdown::Write);
+        }
+        // The stream is gone: this closes its socket, now that the last byte is out or will never be.
+        let orphan = j.orphan.borrow_mut().take();
+        drop(orphan);
+        false
+    }
+
+    /// The runtime is dropped. Bytes that full sockets still refuse are lost, and the sockets of streams that are gone
+    /// are closed.
+    pub(crate) fn close(&self) {
+        self.closed.set(true);
+        self.has_unsent.set(false);
+        let lists = [self.unsent.take(), self.stuck.take()];
+        self.waiting.set(self.waiting.get() - self.stuck_n.replace(0));
+        for j in lists.iter().flatten() {
+            j.clear();
+            j.listed.set(false);
+            j.stuck.set(false);
+            let orphan = j.orphan.borrow_mut().take();
+            drop(orphan);
+        }
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -310,7 +449,7 @@ impl Io {
                 }
             }
         }
-        self.waiting.set(0);
+        self.waiting.set(self.stuck_n.get());
         {
             let mut batch = Wakers(wakers.drain(..));
             for w in batch.0.by_ref() {
@@ -318,6 +457,9 @@ impl Io {
             }
         }
         self.scratch.set(wakers);
+        if self.stuck_n.get() > 0 {
+            self.retry_stuck(true);
+        }
     }
 
     /// Look at the sockets once, without blocking. Returns true if a task may have been woken.
@@ -370,6 +512,10 @@ impl Io {
             }
         }
         drop(batch);
+        if n > 0 && self.stuck_n.get() > 0 {
+            // An event may have said that one of the full sockets has room.
+            self.retry_stuck(false);
+        }
         seen
     }
 
@@ -395,6 +541,51 @@ impl Io {
         }
         self.waiting.set(self.waiting.get() - out.iter().flatten().count());
         out
+    }
+}
+
+/// What a stream that joins its replies has kept back: bytes that a write reported as written and the kernel does not
+/// have yet. The runtime shares it, to send them when the poll ends and, after a full socket, when there is room.
+struct Joined {
+    /// The choice is on. Bytes may be left after it was turned off.
+    on: Cell<bool>,
+    /// `buf[sent..]` is still to go, in the order of the writes.
+    buf: RefCell<Vec<u8>>,
+    sent: Cell<usize>,
+    /// The socket and its place in `Io`: those of the stream, or of `orphan`.
+    fd: Cell<RawFd>,
+    index: Cell<u32>,
+    /// In `Io::unsent`.
+    listed: Cell<bool>,
+    /// In `Io::stuck`.
+    stuck: Cell<bool>,
+    /// The error of a send that the runtime made. The next write or flush of the stream returns it.
+    err: RefCell<Option<io::Error>>,
+    /// The write side ends when the last byte is out: it was to end while the socket was full.
+    end_write: Cell<bool>,
+    /// The stream was dropped while its socket was full: a duplicate of the socket with a place of its own, which the
+    /// runtime closes when the last byte is out. The kernel does the same for a socket that is closed with bytes unsent.
+    orphan: RefCell<Option<(Reg, std::net::TcpStream)>>,
+}
+
+impl Joined {
+    fn held(&self) -> usize {
+        self.buf.borrow().len() - self.sent.get()
+    }
+
+    fn clear(&self) {
+        self.buf.borrow_mut().clear();
+        self.sent.set(0);
+    }
+
+    /// The kernel took `n` of the held bytes.
+    fn advance(&self, n: usize) {
+        let sent = self.sent.get() + n;
+        if sent == self.buf.borrow().len() {
+            self.clear();
+        } else {
+            self.sent.set(sent);
+        }
     }
 }
 
@@ -698,7 +889,8 @@ pub struct TcpStream {
     ahead: Box<[u8]>,
     from: usize,
     to: usize,
-    join_stub: bool,
+    /// Set once the program has chosen to join replies on this stream.
+    joined: Option<Rc<Joined>>,
     /// The write side was ended through `AsyncWrite::poll_close`.
     #[cfg(feature = "rt2-io")]
     write_closed: bool,
@@ -707,16 +899,20 @@ pub struct TcpStream {
 impl TcpStream {
     /// `s` must be non-blocking.
     fn from_std(s: std::net::TcpStream) -> io::Result<Self> {
-        Ok(TcpStream {
+        let mut stream = TcpStream {
             reg: Reg::new(s.as_raw_fd())?,
             inner: s,
             ahead: Box::default(),
             from: 0,
             to: 0,
-            join_stub: false,
+            joined: None,
             #[cfg(feature = "rt2-io")]
             write_closed: false,
-        })
+        };
+        if stream.reg.io.join_replies {
+            stream.set_join_replies(true);
+        }
+        Ok(stream)
     }
 
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
@@ -753,20 +949,73 @@ impl TcpStream {
     }
 
     /// Close one or both directions. The peer sees the end of the stream after the data written so far.
+    ///
+    /// Bytes that a joined stream kept go first. If the socket is full, the write side ends when the runtime has sent
+    /// them.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        if let Some(j) = &self.joined {
+            if j.held() > 0 && !matches!(how, Shutdown::Read) {
+                return self.shutdown_behind_kept(j, how);
+            }
+        }
         self.inner.shutdown(how)
     }
 
+    #[cold]
+    fn shutdown_behind_kept(&self, j: &Rc<Joined>, how: Shutdown) -> io::Result<()> {
+        let io = &self.reg.io;
+        if !io.send_kept(j, true) {
+            return self.inner.shutdown(how);
+        }
+        if io.closed.get() {
+            j.clear();
+            return self.inner.shutdown(how);
+        }
+        j.end_write.set(true);
+        io.wait_for_room(j.clone());
+        if matches!(how, Shutdown::Both) {
+            return self.inner.shutdown(Shutdown::Read);
+        }
+        Ok(())
+    }
+
+    /// Join replies: while this stream holds bytes that were read ahead, so that more requests of its peer are already
+    /// here, a write to it is kept and reported as written. Kept bytes leave in one call, at the first of: the next
+    /// write that finds nothing read ahead (it takes them with it), the next read that has to ask the kernel, a
+    /// [`flush`](Self::flush), 32 KB of them, and the end of the task's poll. Off unless the setting `join_replies` is on.
+    ///
+    /// The price: a reply waits for the work on the requests behind it in that poll, so call `flush` after a message
+    /// that must not wait. An error of a send that comes after its write shows at the next write or flush. Nothing is
+    /// kept on a runtime that does not read ahead. Turning it off leaves what is kept to leave as above.
     pub fn set_join_replies(&mut self, on: bool) {
-        self.join_stub = on;
+        match &self.joined {
+            Some(j) => j.on.set(on),
+            None if on => {
+                self.joined = Some(Rc::new(Joined {
+                    on: Cell::new(true),
+                    buf: RefCell::new(Vec::new()),
+                    sent: Cell::new(0),
+                    fd: Cell::new(self.inner.as_raw_fd()),
+                    index: Cell::new(self.reg.index),
+                    listed: Cell::new(false),
+                    stuck: Cell::new(false),
+                    err: RefCell::new(None),
+                    end_write: Cell::new(false),
+                    orphan: RefCell::new(None),
+                }));
+            }
+            None => {}
+        }
     }
 
+    /// Whether this stream joins its replies.
     pub fn join_replies(&self) -> bool {
-        self.join_stub
+        self.joined.as_ref().is_some_and(|j| j.on.get())
     }
 
+    /// Bytes that writes to a joined stream reported as written and the kernel does not have yet.
     pub fn kept(&self) -> usize {
-        0
+        self.joined.as_ref().map_or(0, |j| j.held())
     }
 
     /// Bytes that have been read ahead and can be taken without a call into the kernel.
@@ -778,6 +1027,10 @@ impl TcpStream {
     fn poll_socket_read(&mut self, cx: &mut Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut sock = &self.inner;
         let io = &self.reg.io;
+        if let Some(j) = &self.joined {
+            // Nothing is read ahead any more, so nothing more will join what is kept.
+            io.send_kept(j, false);
+        }
         if !io.read_ahead || b.len() >= READ_AHEAD || b.is_empty() {
             let r = self.reg.poll(cx, false, || sock.read(b));
             if matches!(r, Poll::Ready(Ok(n)) if n < b.len()) {
@@ -834,13 +1087,113 @@ impl TcpStream {
     }
 
     pub fn poll_write(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(j) = &self.joined {
+            return self.poll_write_joined(j, cx, b);
+        }
         self.reg.poll(cx, true, || (&self.inner).write(b))
     }
 
-    /// Always ready: the kernel has the bytes of a write when the write returns. For code that works with streams which
-    /// hold bytes back, such as TLS.
-    #[allow(clippy::unused_self, reason = "same shape as the streams that do have something to flush")]
-    pub fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// A write to a stream that joins its replies.
+    fn poll_write_joined(&self, j: &Rc<Joined>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        let io = &self.reg.io;
+        if !io.is_current() {
+            ready!(count_call(cx));
+            return Poll::Ready(Err(outside()));
+        }
+        if !io.may_go_on(cx) {
+            return Poll::Pending;
+        }
+        if let Some(e) = self.failed_or_ended(j) {
+            io.count();
+            return Poll::Ready(Err(e));
+        }
+        if j.on.get() && self.to > self.from && !b.is_empty() && j.held() + b.len() <= JOIN_MAX {
+            j.buf.borrow_mut().extend_from_slice(b);
+            io.keep(j);
+            io.count();
+            return Poll::Ready(Ok(b.len()));
+        }
+        loop {
+            let held = j.held();
+            if held == 0 {
+                return self.reg.poll(cx, true, || (&self.inner).write(b));
+            }
+            // The kept bytes go first, and `b` behind them in the same call.
+            let r = {
+                let buf = j.buf.borrow();
+                let kept = &buf[j.sent.get()..];
+                self.reg.poll(cx, true, || (&self.inner).write_vectored(&[IoSlice::new(kept), IoSlice::new(b)]))
+            };
+            match ready!(r) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(n) if n > held => {
+                    j.clear();
+                    return Poll::Ready(Ok(n - held));
+                }
+                Ok(n) => {
+                    j.advance(n);
+                    if b.is_empty() && n == held {
+                        return Poll::Ready(Ok(0));
+                    }
+                }
+                Err(e) => {
+                    j.clear();
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+    }
+
+    /// The error of a send that the runtime made for this stream, once; or that its write side is to end.
+    fn failed_or_ended(&self, j: &Joined) -> Option<io::Error> {
+        if let Some(e) = j.err.borrow_mut().take() {
+            return Some(e);
+        }
+        j.end_write.get().then(|| io::Error::new(io::ErrorKind::BrokenPipe, "rt2: write after the end of the write side"))
+    }
+
+    /// Ready at once unless the stream joins its replies and has kept some: the kernel has the bytes of every other
+    /// write when the write returns. With kept bytes it sends them, and waits if the socket is full. For code that
+    /// works with streams which hold bytes back, such as TLS.
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.joined {
+            Some(j) if j.held() > 0 || j.err.borrow().is_some() => self.poll_send_kept(j, cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_send_kept(&self, j: &Joined, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let io = &self.reg.io;
+        if !io.is_current() {
+            ready!(count_call(cx));
+            return Poll::Ready(Err(outside()));
+        }
+        if !io.may_go_on(cx) {
+            return Poll::Pending;
+        }
+        if let Some(e) = j.err.borrow_mut().take() {
+            io.count();
+            return Poll::Ready(Err(e));
+        }
+        while j.held() > 0 {
+            let r = {
+                let buf = j.buf.borrow();
+                self.reg.poll(cx, true, || (&self.inner).write(&buf[j.sent.get()..]))
+            };
+            match ready!(r) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(n) => j.advance(n),
+                Err(e) => {
+                    j.clear();
+                    j.end_write.set(false);
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        if j.end_write.replace(false) {
+            // The write side was to end behind these bytes.
+            self.inner.shutdown(Shutdown::Write)?;
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -888,5 +1241,32 @@ impl AsFd for TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         self.give_back();
+        if let Some(j) = self.joined.take() {
+            if j.held() > 0 {
+                self.leave_kept(&j);
+            }
+        }
+    }
+}
+
+impl TcpStream {
+    /// The stream goes away with kept bytes: one attempt to send. If the socket is full, the runtime gets a duplicate of
+    /// it and sends the rest when there is room. Without a runtime, or without a descriptor for the duplicate, the rest
+    /// is lost.
+    #[cold]
+    fn leave_kept(&self, j: &Rc<Joined>) {
+        let io = &self.reg.io;
+        if !io.send_kept(j, true) {
+            return;
+        }
+        let orphan = if io.closed.get() { None } else { self.inner.try_clone().ok().and_then(|dup| Some((io.add(dup.as_raw_fd()).ok()?, dup))) };
+        let Some((reg, dup)) = orphan else {
+            j.clear();
+            return;
+        };
+        j.fd.set(dup.as_raw_fd());
+        j.index.set(reg.index);
+        *j.orphan.borrow_mut() = Some((reg, dup));
+        io.wait_for_room(j.clone());
     }
 }

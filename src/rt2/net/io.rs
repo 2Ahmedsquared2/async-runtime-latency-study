@@ -36,19 +36,22 @@ impl AsyncWrite for TcpStream {
         TcpStream::poll_write(self.get_mut(), cx, buf)
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    /// Never kept: on a stream that joins its replies, what was kept goes first, in a call of its own.
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         self.check_open()?;
+        std::task::ready!(TcpStream::poll_flush(&mut self, cx))?;
         self.reg.poll(cx, true, || (&self.inner).write_vectored(bufs))
     }
 
-    /// Always ready: the kernel has the bytes of a write when the write returns.
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    /// Ready at once, unless the stream joins its replies and has kept some: see [`TcpStream::poll_flush`].
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpStream::poll_flush(&mut self, cx)
     }
 
-    /// Ends the write side only: what the peer still sends can be read.
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Ends the write side only: what the peer still sends can be read. What a joined stream kept is sent first.
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.write_closed {
+            std::task::ready!(TcpStream::poll_flush(&mut self, cx))?;
             match self.inner.shutdown(Shutdown::Write) {
                 // The peer has reset the connection: there is nothing left to end.
                 Err(e) if e.kind() != ErrorKind::NotConnected => return Poll::Ready(Err(e)),
