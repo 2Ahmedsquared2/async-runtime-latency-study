@@ -128,7 +128,7 @@ Every trial is called `delay` above 1.5, and that word should mean that other fe
 A valid run needs `plain` within its limit, so each host runs `plain` and `plain-held` before the other trials, in all eight workloads, and judges `plain` on its own records. Only [part A](#three-parts-on-each-host) comes before them. The other 15 trials run only if `plain` is `none` in all three floods, each with a queue. Otherwise the host stops there:
 
 - `plain` is above 1.5 in a flood, or its interval reaches above it: `NONE`.
-- `plain` had no queue in a flood: `NONE`. (Added 2026-12-26. Before that such a host went on, and the page said `NONE` at the end.)
+- `plain` had no queue in a flood: `NONE`. (Added 2026-12-26. Before that such a host went on, and the page said `NONE` at the end.) Where `plain` also lacks a figure on that host, in any flood or control, that is named first, as `NO RESULT`.
 - `plain` has no figure in a flood or its control, for any of the reasons above: `NO RESULT`.
 - the idle states are not shown to be off, or the runs left their planned order: `NO RESULT`.
 

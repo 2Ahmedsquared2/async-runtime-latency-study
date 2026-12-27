@@ -55,6 +55,7 @@ cat > "$q/fakebin" <<'B'
 echo "$1 $2" >> "$Q/host/runs"; n=$(wc -l < "$Q/host/runs" | tr -d ' ')
 # SWAP=<n>: during run n both binaries of the pair become others
 [ "${SWAP:-}" != "$n" ] || for b in target/release-before target/release-after; do { cat $b/async-runtime-latency; echo "# swapped"; } > $b/new; chmod +x $b/new; mv -f $b/new $b/async-runtime-latency; done
+[ "${BREAK:-}" != all ] && [ "${BREAK:-}" != "$n" ] || exit 1   # every run fails, or run n
 [[ -z "${FAIL_KNOBS:-}" || "${ARL_KNOBS:-}" != *"$FAIL_KNOBS"* ]] || exit 1   # every run with these settings fails; no argument names the trial (A27)
 [ "${CUT:-}" != "trial$n" ] || kill -TERM -- "-$(cat "$Q/host/pgid")"
 [ -n "${5:-}" ] || { echo "{\"trial\":\"$ARL_TRIAL\",\"valid\":true,\"lag_p99\":9,\"built\":\"$(sed -n 's/^# built from //p' "$0")\"}"; exit; }   # a throughput run prints its record
@@ -104,6 +105,10 @@ host
 done_is 0 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || die "mock host does not work: $(why)"
 tar xzOf "$q/host/s3/phase1.tgz" results/round1/env.txt > "$q/env"; grep -qx 'sha=abc' "$q/env" && grep -qx 'host_index=0' "$q/env" && grep -qx 'run_id=r' "$q/env" || fail "env.txt does not hold the measured commit, the host and its launch"
 [ "$(collected 1)" = finished ] || fail "collect does not take a finished host: $(cat "$q/col/log")"
+# Every run fails: the host still sends what it has and shuts down, and DONE does not say 0. One good run is enough for a 0.
+host BREAK=all
+done_is 10 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] && grep -qx "round2: no good run" "$q/host/log" && [ -s "$q/host/s3/FAILED" ] && [ "$(collected 1)" = finished ] || fail "every run failed: $(why)"
+host BREAK=1; done_is 0 && [ ! -e "$q/host/s3/FAILED" ] && grep -q '^FAILED ' "$q/host/s3/DONE" || fail "one of two runs failed: $(why)"
 
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
 host FAIL='^git checkout'
@@ -209,6 +214,11 @@ grep -qx 'Slice=bench.slice' "$units/round2-phase2.service" && grep -qx 'Allowed
 boot2
 done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(grep -c '^taskset -c 1 .*async-runtime-latency' "$q/host/cmds")" = 2 ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] && [ "$(collected 2)" = finished ] \
   || fail "good phase 2: $(why); collect: $(collected 2)"
+# both boots count: with every run of one of them failed the host has good runs, with every run of both it has none
+for b in all:none:0 none:all:0 all:all:10; do IFS=: read -r one two want <<< "$b"
+  sysfs; host PHASES=2 BREAK=$one; boot2 BREAK=$two
+  done_is "$want" && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(collected 2)" = finished ] || fail "two boots, runs that fail $one and $two: $(why); collect: $(collected 2)"; done
+sysfs; host PHASES=2; boot2
 [ "$(cat "$part")" = root ] || fail "B15: bench.slice is '$(cat "$part")', not a partition root"
 [ "$(cat "$q/sysfs/devices/virtual/workqueue/cpumask")" = 00000005 ] || fail "B15: unbound kernel work is not kept on CPUs 0,2: $(cat "$q/sysfs/devices/virtual/workqueue/cpumask")"
 # B16: every idle state but state0 (polling) is off on the CPU the benchmark runs on, and only there.

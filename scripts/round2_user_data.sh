@@ -68,14 +68,15 @@ cd /opt/b && tar czf /tmp/partial.tgz $(ls results/$ROUND_DIR/{index.csv,status.
 HOOK
 chmod +x /usr/local/bin/round2_trial_upload
 export TRIAL_HOOK=/usr/local/bin/round2_trial_upload STATUS_FILE=/opt/b/results/$ROUND_DIR/status.txt
-# DONE is written from the EXIT trap, so a failed step (set -e) still produces results + DONE with its status.
+# Called by the EXIT trap, so a failed step (set -e) still sends results and DONE with its status.
 finish() {
   rc=$?; set +e; trap '' TERM  # a deadline that comes now must not stop the upload and DONE
+  # only the header after both boots (tput has none)
+  [ $rc != 0 ] || [ $(($(wc -l 2>/dev/null </opt/b/results/$ROUND_DIR/index.csv))) != 1 ] || { rc=10; echo "round2: no good run"; }
   mkdir -p /opt/b/results/$ROUND_DIR; echo "exit=$rc phase=${PHASE_KEY:-results}" >> "$STATUS_FILE"
-  # A failure of any kind, also before the build, leaves a FAILED marker with the tail of the boot log in the bucket, and if even that cannot
-  # be sent, one line on the console: a host that stops in under two minutes must say why. Only what this script printed goes in: phase 1, the lines
-  # of the cloud-init log after log0 (the rest holds the host's address, MAC and host-key fingerprints); phase 2, the journal of its unit, shown
-  # as the message alone (-o cat: no host name). Neither holds a bucket name (see the top).
+  # Any failure, also before the build, leaves a FAILED marker in the bucket, or if that cannot be sent, one line on the console. Only what this
+  # script printed goes in: phase 1, the cloud-init log after log0 (above it: address, MAC, key fingerprints); phase 2, the journal of
+  # its unit without the host name (-o cat). Neither has a bucket name (see the top).
   if [ "$rc" != 0 ]; then
     { echo "exit=$rc phase=${PHASE_KEY:-start} host_index=${HOST_INDEX:-unset}"
       if [ -n "$P2" ]; then journalctl -u round2-phase2.service --no-pager -n 40 -o cat 2>/dev/null

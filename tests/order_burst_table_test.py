@@ -938,6 +938,11 @@ def test_a_missing_figure_of_plain_is_named_before_its_missing_queue_on_the_page
     assert result(report(tmp_path / "page", extra=fields)) == f"NO RESULT: plain on host-0, {wl}: SENT LATE"
 
 
+def test_a_missing_figure_of_plain_on_one_host_does_not_hide_its_missing_queue_on_the_other(tmp_path):
+    r = report(tmp_path, extra={("host-0", "plain", "order-alone-64x10"): {"order_send_lag_p99_ns": 60000}, ("host-1", "plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}})
+    assert result(r) == "NONE: plain had no queue on host-1, order-burst-64x10"
+
+
 def test_just_under_the_limit_goes_on(tmp_path):
     assert stage(tmp_path, {("plain", "order-burst-64x10"): 145}).startswith("go on: ")
 

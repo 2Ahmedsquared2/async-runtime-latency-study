@@ -44,7 +44,7 @@
 #      GIT_SHA (HEAD; must be on a branch of the repository the host clones, which must also be origin here), RETRY_S (10, whole seconds between teardown tries)
 #      AWS_REGION, INSTANCE_PROFILE and RESULTS_BUCKET can also come from .env.aws (gitignored), one NAME=value per line, no quotes;
 #      it may also hold AWS_ACCOUNT_ID, HOST_ADDRESSES and INSTANCE_IDS, which are not used here, and no other name. AWS_ENV_FILE names another file
-#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us, WARMUP_S, WORKLOADS, SEED, and REPS_wake (ROUND=rt2 RT2_STAGE=main WORKLOADS=wake only)
+#      passed to the host when set: MEASURE_S, MEASURE_S_timer1ms, MEASURE_S_timer100us (refused in ROUND=rt2 and order), WARMUP_S, WORKLOADS, SEED, and REPS_wake (ROUND=rt2 RT2_STAGE=main WORKLOADS=wake only)
 #      RT2_STAGE=main and TPUT_STAGE=main are the round of A27, three launches: WORKLOADS=wake ($2.17), then the other five latency tests ($5.46) and the
 #      throughput ($3.97), $11.60 together. The last two need WAKE_ANSWER, the file with "go on" that scripts/rt2_before_after.py --first wrote about the first
 # A bucket in another region than AWS_REGION: the host and collect then rely on the aws CLI following S3's redirect to the
@@ -77,6 +77,7 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
     rivals) n=15 b=18.50 w="spawn wake timer1ms echo64" ;;   # A25
     helpers) n=30 b=6.00 w="spawn wake echo64" ;;   # A29
     *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o, main, rivals or helpers" >&2; exit 1 ;; esac
+  [ -z "${MEASURE_S_timer100us:-}" ] || { echo "REFUSED: ROUND=rt2: MEASURE_S_timer100us is set, and no stage has that test" >&2; exit 1; }
   # The first launch of either stage gives its hosts the seeds 1, 2 and 3
   case $RT2_STAGE:${SEED:-} in rivals:[0123]|helpers:[0123]) echo "REFUSED: ROUND=rt2: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1, 2 and 3); a repeat takes 4 or more" >&2; exit 1 ;; esac
   case $RT2_STAGE in main|rivals|helpers) registered RUST_VERSION 1.88.0 ;; esac
