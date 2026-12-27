@@ -1,6 +1,7 @@
 //! Library pieces for the async runtime latency harness: replay pacing, a local
 //! fake exchange, and additional workloads.
 
+pub mod x_wake;
 pub mod adapters;
 pub mod analysis;
 pub mod awake;

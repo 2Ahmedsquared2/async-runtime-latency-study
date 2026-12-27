@@ -215,6 +215,11 @@ impl Io {
         }
     }
 
+    /// Scratch: sockets that are open on this runtime.
+    pub(crate) fn live(&self) -> usize {
+        self.inner.borrow().live
+    }
+
     pub(crate) fn has_waiters(&self) -> bool {
         self.waiting.get() > 0
     }

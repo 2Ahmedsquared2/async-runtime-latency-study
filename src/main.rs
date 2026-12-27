@@ -16,7 +16,9 @@ static NOTIFIER_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 async fn measure<F, Fut>(warm: Duration, meas: Duration, mut op: F) -> Histogram<u64>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = u64> {
     let end = Instant::now() + warm;
-    while Instant::now() < end { op().await; async_runtime_latency::w2::mark_wake(); }
+    let mut warm_wakes = 0;
+    while Instant::now() < end { op().await; async_runtime_latency::w2::mark_wake(); warm_wakes += 1; }
+    async_runtime_latency::x_wake::WARM_WAKES.store(warm_wakes, std::sync::atomic::Ordering::Relaxed);
     wl_lib::EARLY_WAKEUPS.store(0, std::sync::atomic::Ordering::Relaxed);
     async_runtime_latency::w2::reset_timerfd_reads();
     let mut h = wl_lib::hist();
@@ -54,12 +56,22 @@ macro_rules! workloads {
                 let (ev2, st2) = (ev.clone(), stamp.clone());
                 NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // CI/CD r1 (PR #26): never inherit a single-core pin from the runtime thread.
+                // Scratch: both threads go through a pointer, to the stamp in the `Arc` or to one with lines of its own.
+                let own = async_runtime_latency::x_wake::is("X_STAMP", "own");
+                let at = move |s: &std::sync::Arc<std::sync::atomic::AtomicU64>| -> *const std::sync::atomic::AtomicU64 {
+                    if own { &async_runtime_latency::x_wake::OWN_STAMP.0 } else { std::sync::Arc::as_ptr(s) } };
                 let th = async_runtime_latency::placement::spawn_notifier(move || {
+                    async_runtime_latency::x_wake::place_notifier();
+                    // SAFETY: `st2` or the static keeps the stamp alive for the whole closure.
+                    let st = unsafe { &*at(&st2) };
                     for () in rx {
-                    st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
+                    st.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1);
+                    async_runtime_latency::x_wake::note_cpu(); }
+                    async_runtime_latency::x_wake::notifier_done(); });
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
                     l.await; let now = base.elapsed().as_nanos() as u64;
-                    now.saturating_sub(stamp.load(std::sync::atomic::Ordering::Acquire)) } }).await;
+                    // SAFETY: `stamp` or the static keeps it alive.
+                    now.saturating_sub(unsafe { &*at(&stamp) }.load(std::sync::atomic::Ordering::Acquire)) } }).await;
                 drop(tx); th.join().unwrap();
                 h
             }
@@ -351,7 +363,9 @@ fn main() {
             let cfg = async_runtime_latency::rt2::config_from_knobs(&k).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             let r = async_runtime_latency::rt2::Runtime::try_with_config(cfg).unwrap_or_else(|e| { eprintln!("rt2 refused: {e}"); std::process::exit(2) });
-            r.block_on(async { workloads!(rt2_spawn, rt2_detach, async_runtime_latency::rt2::sleep, async_runtime_latency::rt2::TcpListener, async_runtime_latency::rt2::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) })
+            let h = r.block_on(async { workloads!(rt2_spawn, rt2_detach, async_runtime_latency::rt2::sleep, async_runtime_latency::rt2::TcpListener, async_runtime_latency::rt2::TcpStream, rt, wl, w, m, std::cell::RefCell<_>) });
+            async_runtime_latency::x_wake::PARKS.store(r.parks(), std::sync::atomic::Ordering::Relaxed);
+            h
         }
         ("mini", _) => {
             // Staged own runtime (docs/mini-runtime.md): MINI_STEP selects the cumulative design.
@@ -405,6 +419,7 @@ fn main() {
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
+    if wl == "wake" { async_runtime_latency::x_wake::owner_done(h.len()); }
     if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_threads={}", NOTIFIER_THREADS.load(std::sync::atomic::Ordering::Relaxed)); }
     let mut o = match cens {
         Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
