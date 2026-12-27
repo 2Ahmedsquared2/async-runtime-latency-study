@@ -946,8 +946,8 @@ fn the_public_feeds_say_what_a_price_is() {
 #[test]
 fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
     use async_runtime_latency::rt2::{self, Runtime, TcpStream};
-    /// 128 shares of 128 calls when it is read a byte at a time.
-    const N: usize = 128 * 128;
+    /// 32 shares when it is read a byte at a time: four reads from the runtime's buffer count as one of the 128 calls.
+    const N: usize = 32 * 512;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (written, all_there) = tokio::sync::oneshot::channel();
@@ -964,7 +964,7 @@ fn the_time_limit_of_the_soak_ends_a_reading_that_always_has_more() {
             all_there.await.unwrap();
             rt2::yield_now().await; // the reading starts with a whole share
             let read = std::cell::Cell::new(0);
-            // Never has to wait for a byte. The pause after each makes the whole take 128 polls of 6 ms and more.
+            // Never has to wait for a byte. The pause after each makes the whole take 32 polls of 25 ms and more.
             let reading = async {
                 while read.get() < N {
                     assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 1);

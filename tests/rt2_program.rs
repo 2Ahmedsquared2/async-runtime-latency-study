@@ -488,8 +488,8 @@ fn a_timeout_ends_a_future_that_uses_up_every_share() {
 #[cfg_attr(miri, ignore = "sockets")]
 fn a_timeout_ends_the_reading_of_a_socket_that_always_has_more() {
     on_each(|| async {
-        // 64 shares of 128 reads, all there before the first one, so no read ever finds the socket empty.
-        const N: usize = 64 * 128;
+        // 16 shares of 512 reads, all there before the first one, so no read ever finds the socket empty.
+        const N: usize = 16 * 512;
         let l = rt2::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (c, a) = join(rt2::TcpStream::connect(l.local_addr().unwrap()), l.accept()).await;
         let (mut s, mut peer) = (c.unwrap(), a.unwrap().0);
@@ -505,7 +505,8 @@ fn a_timeout_ends_the_reading_of_a_socket_that_always_has_more() {
         };
         // Over from the start. The first poll still gives the reading its share.
         assert_eq!(timeout(Duration::ZERO, all).await, Err(Elapsed));
-        assert_eq!(reads, 128);
+        // One call that takes everything, and the other 127 calls in reads from the buffer, four for one.
+        assert_eq!(reads, 1 + 4 * 127);
     });
 }
 

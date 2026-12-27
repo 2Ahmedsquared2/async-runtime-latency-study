@@ -16,8 +16,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// 128 shares of 128 calls when it is read a byte at a time.
-const N: usize = 128 * 128;
+/// 32 shares when it is read a byte at a time: four reads from the runtime's buffer count as one of the 128 calls.
+const N: usize = 32 * 512;
 
 /// A stream with `N` bytes waiting in it, and what ends the thread that holds the other end open.
 async fn full_stream() -> (TcpStream, impl FnOnce()) {
@@ -71,7 +71,7 @@ fn a_deadline_polled_first_ends_the_reading_of_a_busy_stream() {
     in_every_mode(10, || async {
         let (mut s, done) = full_stream().await;
         let read = Cell::new(0);
-        // Reading everything takes 128 polls of 6 ms and more. The deadline comes during the first few.
+        // Reading everything takes 32 polls of 25 ms and more. The deadline comes during the first few.
         let deadline = pin!(rt2::sleep(Duration::from_millis(20)));
         let reading = pin!(read_all(&mut s, &read, Duration::from_micros(50)));
         let deadline_ended = matches!(select(deadline, reading).await, Either::Left(_));

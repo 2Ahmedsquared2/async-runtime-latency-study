@@ -584,14 +584,14 @@ fn a_stream_that_always_has_data_lets_other_tasks_run() {
                 rt2::yield_now().await;
             }
         });
-        for _ in 0..N / 16 {
-            s.read_exact(&mut [0u8; 16]).await.unwrap();
+        for _ in 0..N / 4 {
+            s.read_exact(&mut [0u8; 4]).await.unwrap();
         }
-        // 4096 reads are 32 shares of 128.
+        // 16384 reads are 32 shares, at four reads from the buffer for a call.
         let during = turns.get();
         done.set(true);
         other.await;
-        assert!(during >= 30, "the other task ran {during} times during 4096 reads");
+        assert!(during >= 30, "the other task ran {during} times during 16384 reads");
         go.send(()).unwrap();
         peer.join().unwrap().unwrap();
     });
@@ -977,15 +977,15 @@ impl Wake for DropsTheWriteHalf {
 fn a_waker_may_drop_the_write_half_during_a_read() {
     in_every_mode(5, || async {
         let (s, peer) = connect(|mut p| {
-            p.write_all(&[1; 200]).unwrap();
+            p.write_all(&[1; 800]).unwrap();
             read_all(&p)
         })
         .await;
         let (mut r, w) = s.split();
-        rt2::sleep(Duration::from_millis(20)).await; // all 200 bytes are in the socket by now
+        rt2::sleep(Duration::from_millis(20)).await; // all 800 bytes are in the socket by now
         OWNED.set(Some(w));
         let waker = Waker::from(Arc::new(DropsTheWriteHalf));
-        // The share ends after 128 reads of one poll. The next one wakes its waker while the stream is borrowed.
+        // The share ends after at most 512 reads of one poll. The next one wakes its waker while the stream is borrowed.
         let reads = poll_fn(|_| {
             let mut cx = Context::from_waker(&waker);
             let mut n = 0;
@@ -996,11 +996,11 @@ fn a_waker_may_drop_the_write_half_during_a_read() {
             Poll::Ready(n)
         })
         .await;
-        assert!(reads <= 128, "{reads} reads in one poll");
+        assert!(reads <= 512, "{reads} reads in one poll");
         assert!(OWNED.with_borrow(Option::is_none), "the waker ran");
         let mut rest = Vec::new();
         rt2::yield_now().await;
-        while rest.len() < 200 - reads {
+        while rest.len() < 800 - reads {
             let mut b = [0u8; 64];
             let n = r.read(&mut b).await.unwrap();
             assert!(n > 0, "the stream is still open");
