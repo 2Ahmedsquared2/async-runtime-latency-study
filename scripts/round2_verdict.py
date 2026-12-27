@@ -16,7 +16,8 @@ Several hosts (files under host-<i>/ folders): each host is its own family with 
 frozen text, so that output is marked exploratory, also when only some host-<i> folders of the run are given. A run with one host prints exactly the pre-registered report.
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
 say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
-hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen."""
+hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen.
+A cell with fewer runs than the fullest one of its label and host is named in a WARNING line over the table. It changes no verdict."""
 import collections, csv, glob, itertools, json, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
@@ -591,6 +592,24 @@ def a22_hold_back(out, reading):
         undecided += [f"{h or 'this host'} {r['verdict']}" for h in out for r in out[h]["res"] if r["key"] == k and (r["ratio"] is None or r["p_holm"] is None)]
         reading[lb, a, b, w] = held_back(a, b, w, reading.get(k) == says, undecided) or says
 
+def uneven(counts):
+    """(runs of the fullest cell, the cells with fewer as text, "" when there is none). counts: {(trial, workload): runs}, 0 for a cell that has none."""
+    most, by = max(counts.values(), default=0), {}
+    for (t, w), n in counts.items(): by.setdefault(w, {})[t] = n
+    return most, "; ".join(f"{w}: " + (", ".join(f"{t} {n}" for t, n in ts.items() if n < most) if any(ts.values()) else "no runs") for w, ts in by.items() if min(ts.values()) < most)
+
+def warnings(res, twins=None):
+    """A line for each label with cells that have fewer runs than its fullest one. res: verdicts(). twins: {(label, trial, workload): runs} of the noise floor (A7)."""
+    out, count = [], {}
+    for r in res:
+        lb, kn, bs, w = r["key"]; count.setdefault(lb, {}).update({(kn, w): r["n"][0], (bs, w): r["n"][1]})
+    for (lb, t, w), n in (twins or {}).items(): count.setdefault(lb, {})[t, w] = n
+    for lb, cells in count.items():
+        most, short = uneven(cells); mine = [r for r in res if r["key"][0] == lb]; m = sum(r["m"] is not None for r in mine)
+        if short: out.append(f"WARNING: {lb}: fewer runs than the fullest cell, which has {most}. {short}. The missing runs may be the slow ones, so a verdict that rests on such a cell can be "
+                             "too good or too bad for its trial." + (f" Holm is over {m} of {len(mine)} pairs." if m < len(mine) else ""))
+    return out
+
 def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
     """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None. lines: the trials file, for the line about the pin (A22)."""
     fam = family(runs, labels, act, wls, scope(lines or ()))
@@ -603,8 +622,11 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
         if A7_TWIN["one"] == "rt2":
             st = a22_stage(wls); notes = (A22_READING[st] + A22_RULE[st] if st else "", a22_pinned(act, lines or ()), a22_not_given(wls))
             L[6:6] = [x for note in notes if note for x in (note, "")]
+    res = a7["res"] if a7 else verdicts(fam)
+    twins = {(lb, f"{s}-{x}", w): len(runs.get((lb, f"{s}-{x}", w), [])) for lb in labels for s in A7_TWIN.values() for x in ("base", "aa") for w in wls} if a7 else {}
+    L[-2:-2] = [x for line in warnings(res, twins) for x in (line, "")]   # over the head of the table
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
-    for r in (a7["res"] if a7 else verdicts(fam)):
+    for r in res:
         lb, kn, bs, w = r["key"]
         if a7 and a7["hosts"][r["key"]].startswith(NOT_AHEAD): r = r | {"verdict": f"{r['verdict']}, not ahead (last column)"}   # one cell copied alone must not read as a lead
         if r["ratio"] is None or r["p_holm"] is None:

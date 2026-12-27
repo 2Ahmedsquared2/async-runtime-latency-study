@@ -237,3 +237,38 @@ def test_every_round_has_its_own_title_without_contrast_lines_too(tmp_path):
         # One host: rounds 1 and 2 print the frozen heading; a later round is not what was pre-registered there
         assert o == (f"# {title} verdicts" if title[-1] not in "12" else "# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)"), o
         assert an.round_name(f"configs/{rnd}/trials") == title
+
+
+def short_run(tmp, short, trials=PLAIN, wls="spawn", hosts=1):
+    """What the script prints for hosts with 10 runs of every trial in spawn. short: {(host, trial): the runs that are left of it, the fastest ones}."""
+    fs = []; os.makedirs(tmp / "round3", exist_ok=True); tf = tmp / "round3" / "trials"; tf.write_text(trials)
+    for i in range(hosts):
+        d = tmp / "run" / f"host-{i}"; os.makedirs(d, exist_ok=True); by = {}
+        for r in sorted(rows(ts=MEANS), key=lambda r: r[8]): by.setdefault(r[2], []).append(r)
+        fs.append(write(str(d), "index.csv", [r for t, rs in by.items() for r in rs[:short.get((i, t), 10)]]))
+    o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", str(tf), "--workloads", wls], capture_output=True, text=True); assert o.returncode == 0, o.stderr
+    return o.stdout
+
+
+def warned(text): return [l for l in text.splitlines() if "WARNING:" in l]
+
+
+def test_cells_with_fewer_runs_than_the_others_are_named_over_the_table(tmp_path):
+    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,) = warned(o)
+    assert line.startswith("WARNING: L: fewer runs than the fullest cell, which has 10. spawn: a-all 6, b-all 0; wake: no runs. ") and line.endswith("Holm is over 2 of 6 pairs."), line
+    assert o.split("\n").index(line) + 2 == o.split("\n").index(next(l for l in o.split("\n") if l.startswith("| label |"))), o
+    line, = warned(short_run(tmp_path, {(0, "a-all"): 9})); assert ". spawn: a-all 9. " in line and "Holm" not in line, line
+
+
+def test_a_warning_changes_no_row_of_the_report(tmp_path):
+    # The fixture is what the script printed for these runs before it knew the warning
+    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,) = warned(o)
+    with open(os.path.join(ROOT, "tests", "fixtures", "round2_verdict", "uneven_runs.md")) as fh: assert o.replace(line + "\n\n", "") == fh.read()
+
+
+def test_the_warning_is_per_host_and_leaves_out_what_was_never_planned(tmp_path):
+    assert not warned(short_run(tmp_path, {}, hosts=2))
+    zero, one = short_run(tmp_path, {(1, "a-base"): 5}, hosts=2).split("\n## host-1")
+    assert not warned(zero) and [". spawn: a-base 5. " in l for l in warned(one)] == [True], one
+    only = PLAIN + "# only: b-all|wake\n"   # b-all runs in wake alone, so its cell in spawn is not a missing one
+    assert not warned(short_run(tmp_path, {(0, "b-all"): 0}, only)) and warned(short_run(tmp_path, {(0, "b-all"): 0}))

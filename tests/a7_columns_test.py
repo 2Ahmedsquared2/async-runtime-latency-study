@@ -313,6 +313,33 @@ def test_the_latency_stage_ignores_the_lateness(tmp_path):
     for ns in (12000, None): assert late_run(tmp_path, {(1, t): ns for t in A22_TRIALS}, wls=("echo64",)) == good
 
 
+def drop(index, trial, left, workload=""):
+    """Take the rows of a trial out of an index.csv but for the first few, in one workload or in all."""
+    with open(index) as f: head, *body = f.readlines()
+    mine = [l for l in body if l.split(",")[2] == trial and workload in l.split(",")[4]]
+    with open(index, "w") as f: f.writelines([head, *(l for l in body if l not in mine[left:])])
+
+
+def test_a_noise_floor_from_fewer_runs_is_named(tmp_path):
+    """No pair of the trials file has the twin, and the reading of every pair rests on it."""
+    o = run(str(tmp_path), (0.3, 0.3, 0.3)); assert o.returncode == 0 and "WARNING" not in o.stdout, o.stderr
+    drop(tmp_path / "main" / "host-1" / "index.csv", "compio-aa", 6)
+    fs = [str(tmp_path / "main" / f"host-{i}" / "index.csv") for i in range(3)]
+    o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", str(tmp_path / "main.trials"), "--workloads", "spawn", "--a7"], capture_output=True, text=True).stdout
+    assert [l.split(". ")[1] for l in o.splitlines() if l.startswith("WARNING: L: ")] == ["spawn: compio-aa 6"], o
+
+
+def test_the_table_of_all_trials_names_the_cells_with_fewer_runs(tmp_path):
+    whole = late_run(tmp_path, {}, script=TABLE); assert "WARNING" not in whole
+    drop(tmp_path / "host-1" / "index.csv", "smol-base", 6); drop(tmp_path / "host-1" / "index.csv", "rt2-park", 0)
+    fs = [str(tmp_path / f"host-{i}" / "index.csv") for i in range(3)]
+    o = subprocess.run([sys.executable, TABLE, *fs, "--trials", str(tmp_path / "late.trials")], capture_output=True, text=True); assert o.returncode == 0, o.stderr
+    zero, one, two = o.stdout.split("## host-")[1:]; (line,) = [l for l in one.splitlines() if "WARNING" in l]
+    assert "WARNING" not in zero + two and line.startswith("WARNING: fewer runs than the fullest row, which has 10. t2o-steady: smol-base 6, rt2-park 0."), o.stdout
+    rows = lambda text: [l for l in text.splitlines() if l.startswith("| ") and "smol-base" not in l and "| rt2-park |" not in l]
+    assert rows(o.stdout) == rows(whole)
+
+
 def test_an_earlier_round_prints_the_same_bytes_as_before_the_lateness_rule(tmp_path):
     """The two files are what the script printed at 61905440, before it knew the rule. The runs here carry a late field all the same."""
     tmp = str(tmp_path / "comparison")   # the title comes from the folder of the trials file

@@ -11,7 +11,7 @@ table (A22, point 3), and VERDICTS.md gives its pairs no verdict there.
 A host packs its whole results folder after each pass, so its second index file holds the rows of the first pass again: a row that is the same is counted once."""
 import csv, os, re, statistics, sys
 
-from round2_verdict import A22_READING, LAG, a22_not_given, a22_pinned, a22_stage, explicit, no_result, number, raw, scope, use_a25
+from round2_verdict import A22_READING, LAG, a22_not_given, a22_pinned, a22_stage, explicit, no_result, number, raw, scope, uneven, use_a25
 
 
 def trials(path):
@@ -77,6 +77,9 @@ def main(a):
             tail = "n/a" if None in p999 else median(p999, ".2f")
             print(f"| {name} | {who} | {len(v)} | {median(p50, '.2f')} | {median(p99, '.2f')} | {tail} | {median(cores, '.2f')} | {median(slept, '.3f')} | {lag(late) if wl.startswith('t2o-') else '-'} |")
         print()
+        most, short = uneven({(name, wl): len(by.get(name, ())) for name, _ in names if only.get(name, wl) == wl})
+        if short:
+            print(f"WARNING: fewer runs than the fullest row, which has {most}. {short}. The missing runs may be the slow ones, so the medians of such a row can be too low.\n")
 
 
 if __name__ == "__main__":
