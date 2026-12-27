@@ -1657,6 +1657,10 @@ Added after an audit of the article; the author has not reviewed this note yet. 
     of `tokio-base` is 2.9, 2.9 and 3.2 µs on the three hosts, against 3.9 to 4.1, 4.0 to 4.2 and 4.2 to 4.4 µs for the three finals. In the unpinned pass on host 2 it is 3.6 µs
     against 4.2 µs for `glommio-final`: about 1.17 from the medians as printed, where the floor is 1.176. So tokio's defaults against tuned glommio would not be beyond the floor
     on that host in that pass.
+  - Added 2026-12-27: a later version of the article also says that tuned smol beats the three thread-per-core runtimes at `wake` in the pinned pass. That too is a pair across the
+    groups, which this page does not rank. Tested: `smol-final` against `compio-final`, `glommio-final` and `monoio-final`. Each of the three is WORSE than smol on all three
+    hosts. The ratios, in that order: 1.49, 1.57, 1.58 on host 0, 1.56, 1.62, 1.63 on host 1 and 1.47, 1.50, 1.53 on host 2. It holds for smol after tuning only: its default
+    does not beat compio or glommio there. The run of A29 has since confirmed smol's own gain at `wake` in that pass.
   - Beside the order, the article says which three runtimes are thread per core and that much of tokio's gap at `spawn` and `echo64` is the trip between threads. It does not
     print the registered note that the two groups "differ in design, not only in speed".
 - **What the article leaves to the reports.** The article is a short telling. The reports are on the branch `results-article-data`.
