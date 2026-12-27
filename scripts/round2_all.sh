@@ -6,7 +6,8 @@
 # both its tables there, PERCENTILES.md and VERDICTS.md, from its own trials file; so do rounds 3 and 4 and the comparison
 # (results/comparison/<run>), with both labels; the comparison also gets <run>/report-aa, the verdicts of its A/A contrasts
 # (configs/comparison/aa.trials), kept apart from the main ones. A22 (results/rt2-latency/<run>, results/rt2-t2o/<run>) gets the same and RT2.md:
-# who keeps a core awake in each trial and the CPU time it took. A25 (results/rt2-rivals/<run>): the same, and in VERDICTS.md the outcome over both passes. Round 2: then the verdicts:
+# who keeps a core awake in each trial and the CPU time it took. A25 (results/rt2-rivals/<run>): the same, and in VERDICTS.md the outcome over both passes.
+# A29 (results/rt2-helpers/<run>): report/HELPERS.md alone, from scripts/helpers_verdict.py; exit 0 with an outcome for every claim, 1 for no result or refused records. Round 2: then the verdicts:
 #   python3 scripts/round2_verdict.py results/round2/<run>/unpacked/host-*/phase*/results/round2/index.csv --labels "aws-unpinned aws-pinned"
 set -euo pipefail; cd "$(dirname "$0")/.."
 d=${1:-results/round2}; shopt -s nullglob
@@ -41,6 +42,7 @@ if [ ${#tgz[@]} -gt 0 ]; then
       for i in "${f[@]}"; do p=${i#"$d/unpacked/"}; h=${p%%/*}; p=${p#*/}; p=${p%%/*}; want=aws-unpinned; [ "$p" = phase1 ] || want=$labels
         for l in $want; do o=("$(dirname "$i")/order-$l-seed"*.txt); [ ${#o[@]} -gt 0 ] || { echo "error: $h: $p.tgz has no order-$l-seed*.txt beside its index.csv" >&2; bad=1; }; done; done
       [ $bad = 0 ] || exit 1 ;;
+    rt2-helpers) python3 scripts/helpers_verdict.py "${f[@]}" --out "$d/report"; exit ;;   # A29: a rule and a scorer of its own, none of the tables below
     *) echo "error: $d holds results of an unknown round: $r" >&2; exit 1 ;;
   esac
   if [ -n "$t" ]; then

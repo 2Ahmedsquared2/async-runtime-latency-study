@@ -6,7 +6,7 @@ ratio of the two levels below, and its interval is at most 2% wide on each side.
   one host of three outside 5% (p50) or 10% (p99), by effect or by spread    -> not same       -> corrected
   one host of three where new is not BETTER than shipped                     -> no win         -> dropped
   a host, pass, test or trial missing, or a trial with fewer than 25 runs    -> no result for every claim, and no figure is printed"""
-import csv, os, random, subprocess, sys
+import csv, os, random, subprocess, sys, tarfile
 import pytest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SCRIPT = os.path.join(ROOT, "scripts", "helpers_verdict.py")
@@ -288,3 +288,47 @@ def test_the_same_records_give_the_same_text(tmp_path):
 def test_a_wrong_call_ends_with_2(args):
     r = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, timeout=60)
     assert r.returncode == 2 and r.stdout == ""
+
+
+# ---- through round2_all.sh, from the archives that the hosts sent ----
+def collected(d, rows, **kw):
+    """A run folder as `round2_launch.sh collect` leaves it: host-<i>/phase<n>.tgz and the number of hosts that were launched."""
+    save(d / "made", rows, **kw)
+    run = d / "run"; run.mkdir()
+    for phase in sorted((d / "made" / "unpacked").glob("host-*/phase*")):
+        host = run / phase.parent.name; host.mkdir(exist_ok=True)
+        with tarfile.open(host / f"{phase.name}.tgz", "w:gz") as z: z.add(phase / "results", "results")
+    (run / "hosts_launched").write_text("3\n")
+    return run
+
+
+def round2_all(run):
+    return subprocess.run(["bash", "scripts/round2_all.sh", str(run)], cwd=ROOT, capture_output=True, text=True, timeout=300, env={**os.environ, "CONFIRM_LAUNCH": "no"})
+
+
+def reports(run): return sorted(str(p.relative_to(run)) for p in run.glob("report*/**/*"))
+
+
+def test_round2_all_scores_the_stage_with_this_scorer_alone(tmp_path):
+    """No VERDICTS.md, RT2.md or report-aa of the other rt2 stages: they judge by another rule."""
+    run = collected(tmp_path, records()); r = round2_all(run)
+    assert r.returncode == 0, r.stderr
+    assert reports(run) == ["report/HELPERS.md"]
+    text = (run / "report" / "HELPERS.md").read_text()
+    assert text.count("| confirmed |") == len(ALL) and text in r.stdout
+
+
+def test_round2_all_ends_with_1_on_no_result_and_writes_it_down(tmp_path):
+    run = collected(tmp_path, without(records(), trial="smol-old-aa", workload="wake", at="host-1", label=QUIET)); r = round2_all(run)
+    assert r.returncode == 1 and reports(run) == ["report/HELPERS.md"]
+    assert "NO RESULT: 1 of 90 cells" in (run / "report" / "HELPERS.md").read_text()
+
+
+def test_round2_all_ends_with_1_on_refused_records(tmp_path):
+    run = collected(tmp_path, records(reps=6), run={"host-0": "run-1", "host-1": "run-1", "host-2": "run-2"}); r = round2_all(run)
+    assert r.returncode == 1 and "more than one launch" in r.stderr and reports(run) == []
+
+
+def test_round2_all_gives_no_outcome_when_a_launched_host_sent_nothing(tmp_path):
+    run = collected(tmp_path, without(records(reps=6), at="host-2")); r = round2_all(run)
+    assert r.returncode == 1 and "error: host-2: launched" in r.stderr and reports(run) == []
