@@ -914,6 +914,19 @@ def test_a_good_host_is_not_stopped_while_the_last_part_has_not_started(tmp_path
     assert not (there / "order-aws-seed1-rest.txt").exists() and ",aws-idle-on," in (there / "index.csv").read_text()
 
 
+def test_the_run_stops_when_plain_had_no_queue_in_a_flood(tmp_path):
+    for name in ("s", "page", "late"):
+        (tmp_path / name).mkdir()
+    none = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}}
+    assert stage(tmp_path / "s", extra=none) == "stop: NONE: plain had no queue on one host, order-burst-64x10"
+    # the page of such a run says that too, and not that the trials of part C are missing
+    r = report(tmp_path / "page", extra=none, only=FIRST, files={(h, f"order-aws-seed{n}-rest.txt"): None for n, h in enumerate(("host-0", "host-1"), 1)})
+    assert result(r) == "NONE: plain had no queue on host-0, order-burst-64x10"
+    # a control has no queue, and a plain without a figure is named for that
+    late = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0, "order_send_lag_p99_ns": 60000}}
+    assert stage(tmp_path / "late", extra=late).endswith("order-burst-64x10: SENT LATE")
+
+
 def test_just_under_the_limit_goes_on(tmp_path):
     assert stage(tmp_path, {("plain", "order-burst-64x10"): 145}).startswith("go on: ")
 

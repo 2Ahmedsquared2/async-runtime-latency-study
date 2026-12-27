@@ -28,7 +28,8 @@ No failed run is repeated. Each is counted in its row and named at the end. A ra
 First line: NO RESULT (the idle states of a host are not shown to be off in parts B and C, its runs left their planned order, or a host or a needed
 trial is incomplete), NONE (a needed trial had no queue, plain is slow, or plain-held is not), or valid for the four needed trials, with the rows that
 carry a note or have no figure. The needed trials are plain, plain-held, rt2-base and rt2-biased, in the floods and their controls. plain and
-plain-held run first. A host on which plain is not "none" in every flood stops there, and the first line is NONE, or NO RESULT when plain has no figure."""
+plain-held run first. A host on which plain is not "none" in every flood, or had no queue in one, stops there, and the first line is NONE, or NO RESULT when
+plain has no figure."""
 import csv, functools, glob, json, os, random, re, statistics, sys
 
 from round2_verdict import SEED, _eff, boot_ci
@@ -419,8 +420,14 @@ def slow_plain(seen, hosts):
     return next((not_as_wanted(seen, h, wl, "plain", "none") for h in hosts for wl in FLOODS if seen[h, "plain", wl][0] in ("delay", "open")), "")
 
 
+def idle_plain(cells, hosts):
+    """Which flood of plain had no queue on one of these hosts. That too no other trial can make valid. A plain without a figure is named for that."""
+    return next((f"NONE: plain had no queue on {h}, {wl}" for h in hosts for wl in FLOODS
+                 if not why_not(runs := cells.get((h, wl), {}).get("plain", [])) and not queued(runs)), "")
+
+
 def first_stage(paths):
-    """Whether the other trials are worth their cost. Only plain decides: they run when it is shown to be within its limit in every flood."""
+    """Whether the other trials are worth their cost. Only plain decides: they run when it is shown to be within its limit in every flood, with a queue."""
     parts, hosts = read(paths)
     # What refuses the host at the end is known now, before the other trials are paid for.
     if why := refused(parts, hosts):
@@ -432,6 +439,8 @@ def first_stage(paths):
     for wl in CONTROLS + FLOODS:
         if why := why_not(cells.get((host, wl), {}).get("plain", [])):
             return f"stop: NO RESULT: plain on {host}, {wl}: {why}"
+    if why := idle_plain(cells, [host]):
+        return f"stop: {why}"
     return f"go on: plain is at or below {LIMIT} times its control: " + ", ".join(f"{wl} {x[1]:.2f} ({x[2]:.2f} to {x[3]:.2f})" for (_, _, wl), x in seen.items())
 
 
@@ -440,7 +449,7 @@ def verdict(cells, seen, hosts, names, refusal):
     if refusal:
         return refusal
     # Before anything that is missing: a run that stopped after its first stage has no other trial.
-    if why := slow_plain(seen, hosts):
+    if why := slow_plain(seen, hosts) or idle_plain(cells, hosts):
         return why
     if len(hosts) != HOSTS:
         return f"NO RESULT: {len(hosts)} of {HOSTS} hosts"
