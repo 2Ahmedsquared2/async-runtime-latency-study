@@ -61,7 +61,9 @@ fn places(runtime: &str, workload: &str, env: &[(&str, &str)]) -> (Vec<usize>, V
     own.sort();
     assert!(c.wait().unwrap().success(), "{workload} {env:?}");
     assert!(std::fs::remove_file(&f).is_ok(), "{workload} {env:?}: no result file");
-    assert!(own.iter().any(|t| t.0 == "async-io") && own.iter().any(|t| t.0.starts_with("smol-")), "{workload} {env:?}: {own:?}");
+    // With a pin both are started before the run. Without one smol starts them when it needs them, and `wake` spawns nothing, so it has no pool.
+    let pool = own.iter().any(|t| t.0.starts_with("smol-")) || !env.iter().any(|e| e.0 == "ARL_SMOL_PIN_CORE");
+    assert!(pool && own.iter().any(|t| t.0 == "async-io"), "{workload} {env:?}: {own:?}");
     (main, own)
 }
 
