@@ -176,12 +176,17 @@ fn run(rt: &str, wl: &str, warm: Duration, measure: Duration) -> Result<Value, S
         measured.iter().zip(idle_start.iter().zip(&idle())).map(|(c, (a, b))| (c.to_string(), idle_between(a, b))).collect();
     let mut o = serde_json::to_value(async_runtime_latency::summarize(rt, wl, &r.delay)).map_err(|e| e.to_string())?;
     let q = |h: &hdrhistogram::Histogram<u64>, q: f64| Value::from(h.value_at_quantile(q));
+    // Without a locked instruction the count holds for one thread only.
+    let foreign = |q: f64| if setup.one_thread() { Value::from(r.foreign.value_at_quantile(q)) } else { Value::Null };
     let from_sent = async_runtime_latency::summarize(rt, wl, &r.from_sent).hist_base64_v2;
     for (k, v) in [
         ("order_program_cpus", program_cpus.into()),
         ("order_from_sent_hist_base64_v2", from_sent.into()),
         ("order_waiting_feeds_p50", lower_median(&r.waiting).into()),
         ("order_waiting_feeds", r.waiting.into()),
+        ("order_foreign_messages_p50", foreign(0.5)),
+        ("order_foreign_messages_p99", foreign(0.99)),
+        ("order_foreign_messages_max", foreign(1.0)),
         ("knobs", Value::Object(knobs)),
         ("cpu_ms", r.cpu_ms.into()),
         ("order_feeds", shape.feeds.into()),

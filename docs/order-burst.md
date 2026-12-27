@@ -63,6 +63,7 @@ wrk2, the open-source HTTP load generator, does the same: it counts from the tim
 | `hist_base64_v2`, `order_from_sent_hist_base64_v2` | the whole histogram of each delay |
 | `order_waiting_feeds` | entry n: the orders whose message was taken while n other feeds were not read to the end of that burst |
 | `order_waiting_feeds_p50` | the median of that |
+| `order_foreign_messages_p50`, `_p99`, `_max` | messages of other feeds that the program handled between the release of the marked message and taking it (since 2026-12-27; null for tokio with several threads) |
 | `order_send_lag_p99_ns` | how late the exchange was |
 | `order_feed_read_per_s` | feed messages read per second in the measured part |
 | `order_feed_kept_up_pct` | feed messages read in the measured part, of those sent in it |

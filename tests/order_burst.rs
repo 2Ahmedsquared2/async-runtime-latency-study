@@ -4,6 +4,7 @@
 //! - `plain`, which looks at the marked feed first, is not held up by the other feeds;
 //! - `plain-held`, the same loop with the order kept until no feed has anything left, comes out slower, and only in a flood;
 //! - in a flood, other feeds have unread messages when the marked message is taken, and the record says how many;
+//! - the record says how many messages of other feeds the program handled between the release of the marked message and taking it;
 //! - no thread of the program runs on a core of the exchange;
 //! - the record names every thread at the end with the CPUs it may use, and the idle states of the three measured CPUs;
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a core with.
@@ -88,8 +89,9 @@ fn trials_of(file: &str) -> Vec<(String, String, String)> {
 fn every_trial_sends_every_order_and_reads_every_feed() {
     let (all, next) = (trials(), next_trials());
     assert!(all.len() >= 14, "{} trials", all.len());
-    // Ten buffered twins, tokio's with its driver asked each turn, and with rt2 its asked-first form and the planted fault.
-    assert!(next.len() >= if cfg!(feature = "rt2") { 12 } else { 10 }, "{} new trials", next.len());
+    // Five buffered twins and their asked-first forms, but tokio's plain one is in the first file; tokio and compio with the driver asked each
+    // turn; and with rt2 its asked-first form, no read ahead, and two sizes of the planted fault.
+    assert!(next.len() >= if cfg!(feature = "rt2") { 15 } else { 11 }, "{} new trials", next.len());
     for (name, rt, knobs) in all.into_iter().chain(next) {
         for (wl, feeds, orders, messages) in [
             ("order-calm", 8, 100, 800),
@@ -375,13 +377,47 @@ fn an_order_held_behind_the_feeds_is_slower_and_one_sent_at_once_is_not() {
 
 /// `turn`: the other feeds hand the thread back after each message, so the marked feed is asked while most of them still wait. Without it a
 /// buffered runtime with no share of calls reads every feed to its end in one poll, and the marked one is asked after them.
+/// How many messages go before the marked one is still each runtime's own: it sees the marked feed only when it next looks at its sockets.
+/// The most that its source allows, from the constant that decides it, doubled for a look that comes just before the release.
 #[test]
 fn with_a_turn_the_marked_feed_is_asked_while_the_others_still_wait() {
+    use std::io::Write;
+    let mut wrong = Vec::new();
     for (name, rt, knobs) in next_trials().into_iter().filter(|t| t.2.contains(r#""turn":true"#)) {
         let Some(j) = good(&rt, "order-burst-32x200", "0.4", &knobs) else { continue };
         let waiting = j["order_waiting_feeds_p50"].as_u64().unwrap();
         assert!(waiting >= 8, "{name}: at half of the orders {waiting} of 31 other feeds were waiting");
+        let [p50, p99, max] = ["p50", "p99", "max"].map(|q| j[format!("order_foreign_messages_{q}")].as_u64().unwrap());
+        assert!(p50 <= p99 && p99 <= max, "{name}: {p50}, {p99}, {max}");
+        // Past the capture of the test harness: the log of a green run shows the counts too.
+        writeln!(std::io::stderr(), "{name}: {p50} messages of other feeds before half of the orders, {max} before the worst").unwrap();
+        let most = match (rt.as_str(), knobs.contains("event_interval")) {
+            ("smol", _) | (_, true) => 1,
+            ("monoio", _) => 3,
+            ("rt2", _) => 32,
+            ("tokio" | "compio", _) => 61,
+            // glommio looks again when no feed that it knows to be readable has anything left, and each has 200.
+            _ => 400,
+        };
+        if p50 > 2 * most {
+            wrong.push(format!("{name}: {p50} messages before half of the orders, at most {most} expected"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The count of other feeds' messages where the answer is known, and none where the program can have several threads.
+#[test]
+fn the_messages_of_other_feeds_before_an_order_are_in_the_record() {
+    let count = |rt: &str, wl: &str, knobs: &str| good(rt, wl, "0.4", knobs).map(|j| j["order_foreign_messages_p50"].clone());
+    // The other feeds are silent, or a message is alone in the program.
+    for wl in ["order-alone-32x200", "order-calm"] {
+        assert_eq!(count("plain", wl, "{}"), Some(0.into()), "{wl}");
+    }
+    // A task for each feed: some of the others come first, and never more than there are.
+    let one = count("tokio", "order-burst-32x200", "{}").unwrap().as_u64().unwrap();
+    assert!((1..=31 * 200).contains(&one), "{one}");
+    assert_eq!(count("tokio", "order-burst-32x200", r#"{"multi_thread":true}"#), Some(serde_json::Value::Null));
 }
 
 /// The planted fault of the before-and-after scorer keeps every order back for at least its time.

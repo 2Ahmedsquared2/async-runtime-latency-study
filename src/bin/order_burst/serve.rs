@@ -147,6 +147,11 @@ impl Setup {
         Ok(s)
     }
 
+    /// Every feed is read on the same thread.
+    pub fn one_thread(&self) -> bool {
+        !self.on("multi_thread")
+    }
+
     fn on(&self, k: &str) -> bool {
         self.knobs.get(k).and_then(Value::as_bool).unwrap_or(false)
     }
