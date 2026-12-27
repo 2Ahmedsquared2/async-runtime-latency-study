@@ -448,12 +448,14 @@ class Cell:
         few = lambda ps: f" ({len(ps)} of {self.registered} runs)" if ps and len(ps) < self.registered else ""
         return f"p99 at burst-common {unit(x)}{few(a)}, {other} {unit(y)}{few(b)}: {says}"
 
-    def pairs(self):
+    def pairs(self, absent=()):
+        """The pairs of the trials that ran, and with those that did not (absent) the ones that were planned."""
         if self.fixed:
             return list(self.fixed)
-        finals = [t for t in self.trials if t.endswith("-final") or t == "mini-knob"]
-        own = [(f, f[:-6] + "-base") for f in finals if f[:-6] + "-base" in self.trials]
-        return own + list(itertools.combinations(self.bases, 2)) + list(itertools.combinations(finals, 2))
+        trials = sorted([*self.trials, *absent], key=place)
+        finals = [t for t in trials if t.endswith("-final") or t == "mini-knob"]
+        own = [(f, f[:-6] + "-base") for f in finals if f[:-6] + "-base" in trials]
+        return own + list(itertools.combinations([t for t in trials if t.endswith("-base")], 2)) + list(itertools.combinations(finals, 2))
 
     def score(self):
         out = {}
@@ -747,6 +749,10 @@ def print_merging(c0, c1):
 def print_pairs(c, scores):
     m = len(scores) if c.options else sum(1 for r in scores.values() if r)
     print(f"\nPairs, Holm over {m} tests on this host and workload. This is one host; a win needs two.\n")
+    planned = c.pairs(c.absent)
+    short = sorted({t for p in planned for t in p if len(c.mst.get(t, ())) < MIN_TEST}, key=place)
+    if short and not c.options:   # A26 counts a missing pair as a test
+        print(f"WARNING: no result for pairs with {', '.join(short)}, so the correction is over {m} of the {len(planned)} pairs. Fewer pairs make a win easier.\n")
     print(f"| pair | factor | 95% interval | Holm p | server CPU ms at {c.cpu_at} | generator CPU ms at {c.cpu_at} | ops per server CPU s at {c.cpu_at} | this host |")
     print("|---|---|---|---|---|---|---|---|")
     for (a, b), r in scores.items():

@@ -488,6 +488,24 @@ def test_an_absent_base_or_twin_is_named_and_leaves_no_floor(tmp_path):
     assert "Missing runs (10 expected a trial): smol-final 0\n" in o and "tokio-final ahead" in o, o
 
 
+def test_pairs_that_a_missing_trial_takes_out_of_the_correction_are_counted(tmp_path):
+    warned = lambda text: [ln for ln in text.splitlines() if "WARNING:" in ln]
+    assert not warned(run(fixture("t1_host0.jsonl")).stdout)
+    for path, m in ((without(tmp_path, "smol-final"), 2), (without(tmp_path, "smol-base", name="b.jsonl"), 2), (without(tmp_path, runs=4, name="c.jsonl"), 0)):
+        o = run(path).stdout
+        who = "smol-final" if m and "h.jsonl" in path else "smol-base" if m else "tokio-base, tokio-final, smol-base, smol-final"
+        assert warned(o) == [f"WARNING: no result for pairs with {who}, so the correction is over {m} of the 4 pairs. Fewer pairs make a win easier."], o
+    # A run that passed no rate is a result of the trial, and the runs are all there.
+    assert not warned(run(rewrite(tmp_path, "z.jsonl", lambda r: r.update(mst1ms=0) if r["trial"] == "smol-final" else None)).stdout)
+
+
+def test_the_warning_about_missing_pairs_changes_no_row(tmp_path):
+    # The fixture is what the script printed for these runs before it knew the warning
+    o = run(without(tmp_path, "smol-final")).stdout
+    with open(fixture("t1_missing_trial.md")) as fh:
+        assert re.sub(r"WARNING: .*\n\n", "", o) == fh.read()
+
+
 def test_trials_all_short_by_the_same_number_are_named(tmp_path):
     o = run(without(tmp_path, runs=8)).stdout
     assert "Missing runs (10 expected a trial): tokio-base 8, tokio-aa 8, tokio-final 8, smol-base 8, smol-aa 8, smol-final 8, null 8" in o, o
