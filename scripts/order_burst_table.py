@@ -421,9 +421,9 @@ def slow_plain(seen, hosts):
 
 
 def idle_plain(cells, hosts):
-    """Which flood of plain had no queue on one of these hosts. That too no other trial can make valid. A plain without a figure is named for that."""
-    return next((f"NONE: plain had no queue on {h}, {wl}" for h in hosts for wl in FLOODS
-                 if not why_not(runs := cells.get((h, wl), {}).get("plain", [])) and not queued(runs)), "")
+    """Which flood of plain had no queue on one of these hosts. That too no other trial can make valid. A host on which plain lacks a figure, in a flood or a control, is named for that."""
+    return next((f"NONE: plain had no queue on {h}, {wl}" for h in hosts if not any(why_not(cells.get((h, x), {}).get("plain", [])) for x in CONTROLS + FLOODS)
+                 for wl in FLOODS if not queued(cells[h, wl]["plain"])), "")
 
 
 def first_stage(paths):

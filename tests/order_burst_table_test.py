@@ -1,6 +1,8 @@
 """scripts/order_burst_table.py on made-up runs. By hand: a flood p99 of 300 us over 100 us with one feed is 3.00x."""
 import json, os, shutil, subprocess, sys
 
+import pytest
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TRIALS = os.path.join(ROOT, "configs/order-burst/trials")
 FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
@@ -925,6 +927,15 @@ def test_the_run_stops_when_plain_had_no_queue_in_a_flood(tmp_path):
     # a control has no queue, and a plain without a figure is named for that
     late = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0, "order_send_lag_p99_ns": 60000}}
     assert stage(tmp_path / "late", extra=late).endswith("order-burst-64x10: SENT LATE")
+
+
+@pytest.mark.parametrize("wl", ["order-alone-64x10", "order-alone-10", "order-burst-8x10"])   # the control of that flood, another control, another flood
+def test_a_missing_figure_of_plain_is_named_before_its_missing_queue_on_the_page_too(tmp_path, wl):
+    for name in ("s", "page"):
+        (tmp_path / name).mkdir()
+    fields = {("plain", "order-burst-64x10"): {"order_waiting_feeds_p50": 0}, ("plain", wl): {"order_send_lag_p99_ns": 60000}}
+    assert stage(tmp_path / "s", extra=fields) == f"stop: NO RESULT: plain on one host, {wl}: SENT LATE"
+    assert result(report(tmp_path / "page", extra=fields)) == f"NO RESULT: plain on host-0, {wl}: SENT LATE"
 
 
 def test_just_under_the_limit_goes_on(tmp_path):
