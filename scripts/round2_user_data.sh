@@ -16,7 +16,7 @@ case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
-  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals|helpers) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
@@ -126,8 +126,8 @@ else
   [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
   shutdown -h +"$left"
 fi
-# A25: the sweep ends itself 300 s before the deadline (exit 8), so that no upload races the shutdown. A hung run gets 15 s, not 60.
-if [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15; fi
+# A25, A29: the sweep ends 300 s before the deadline (exit 8): no upload races the shutdown. A hung run gets 15 s.
+case $ROUND:${RT2_STAGE:-} in rt2:rivals|rt2:helpers) END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15 ;; esac
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.

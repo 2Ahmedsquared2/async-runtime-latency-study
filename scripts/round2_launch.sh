@@ -30,6 +30,7 @@
 #      ROUND=rt2 (A22): RT2_STAGE=latency (RUNS 15, BUDGET_USD 16.90) or t2o (tick to order; RUNS 20, BUDGET_USD 8), HOSTS 3, both phases. Trials configs/rt2/<stage>.trials
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
+#      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
 #      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
@@ -73,12 +74,14 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
   case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;;
     main) n=12; case ${WORKLOADS:-} in wake) b=2.17; registered REPS_wake 24 ;; "$REST") b=5.46 ;;   # A27: A24's numbers, 24 repeats of wake, and wake in a launch before the others
         *) echo "REFUSED: RT2_STAGE=main has two launches: WORKLOADS=wake, and after its answer WORKLOADS=\"$REST\"; not '${WORKLOADS:-}'" >&2; exit 1 ;; esac; w=$WORKLOADS ;;
-    rivals) n=15 b=18.50 w="spawn wake timer1ms echo64"   # A25. The first launch gives its hosts the seeds 1, 2 and 3
-      case ${SEED:-} in [0123]) echo "REFUSED: ROUND=rt2: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1, 2 and 3); a repeat takes 4 or more" >&2; exit 1 ;; esac ;;
-    *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o, main or rivals" >&2; exit 1 ;; esac
-  case $RT2_STAGE in main|rivals) registered RUST_VERSION 1.88.0 ;; esac
+    rivals) n=15 b=18.50 w="spawn wake timer1ms echo64" ;;   # A25
+    helpers) n=30 b=6.00 w="spawn wake echo64" ;;   # A29
+    *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o, main, rivals or helpers" >&2; exit 1 ;; esac
+  # The first launch of either stage gives its hosts the seeds 1, 2 and 3
+  case $RT2_STAGE:${SEED:-} in rivals:[0123]|helpers:[0123]) echo "REFUSED: ROUND=rt2: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1, 2 and 3); a repeat takes 4 or more" >&2; exit 1 ;; esac
+  case $RT2_STAGE in main|rivals|helpers) registered RUST_VERSION 1.88.0 ;; esac
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
-  registered MEASURE_S_timer1ms 30; registered SEED "$([ "$RT2_STAGE" = rivals ] && echo "${SEED:-1}" || echo 1)"; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
+  registered MEASURE_S_timer1ms 30; registered SEED "$(case $RT2_STAGE in rivals|helpers) echo "${SEED:-1}" ;; *) echo 1 ;; esac)"; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
 esac
 # order: not registered (exploratory), so no page can allow another number: order_ready refuses every one
 case "$VERB:${ROUND:-2}" in plan:order|launch:order)
@@ -399,8 +402,8 @@ wake_answered() { local LC_ALL=C no="REFUSED: WAKE_ANSWER:" a id c
   [ "${BASH_REMATCH[1]}" = "go on" ] || { echo "$no the answer is ${BASH_REMATCH[1]}, not go on: nothing more of this round is launched" >&2; exit 1; }
   grep -qx "A27_LAUNCH=wake" "$STATE_DIR/$id.state" 2>/dev/null || { echo "$no $id is not a launch of wake that was started from here" >&2; exit 1; }
   git diff --quiet "$c" "$GIT_SHA" -- . ':(exclude)docs' 2>/dev/null || { echo "$no it is about commit $c, and $GIT_SHA differs from that in more than docs/, or this checkout does not know it" >&2; exit 1; }; }
-# ROUND=rt2 (A22, A27 for the stage main and A25 for rivals). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
-rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wake) b=2.17 ;; main:*) b=5.46 ;; rivals:*) b=18.50 ;; esac
+# ROUND=rt2 (A22, A27 for the stage main, A25 for rivals and A29 for helpers). Not DEVIATION lines: no line on the registration page adds a host or lifts the cap.
+rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wake) b=2.17 ;; main:*) b=5.46 ;; rivals:*) b=18.50 ;; helpers:*) b=6.00 ;; esac
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
@@ -434,17 +437,19 @@ order_committed() { local f
   for f in "$TRIALS" "$IDLE_ON" scripts/order_run.sh scripts/cpu_state.sh scripts/round2_host_tune.sh scripts/order_burst_table.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_user_data.sh scripts/round2_launch.sh docs/order-burst.md; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done; }
-rt2_registered() { local f line a=A22 page=docs/round3-registration.md
+rt2_registered() { local f line more=() a=A22 page=docs/round3-registration.md
   ! pair_stage || a=A27
-  [ "$RT2_STAGE" != rivals ] || a=A25
+  case $RT2_STAGE in rivals) a=A25 ;; helpers) a=A29 more=(scripts/helpers_verdict.py) ;; esac   # A29: its rule is fixed before the run
   grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which ROUND=rt2 RT2_STAGE=$RT2_STAGE needs" >&2; exit 1; }
-  for f in "$TRIALS" "$AA" scripts/rt2_trials.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_host_tune.sh scripts/round2_pick_cpus.sh scripts/round2_user_data.sh scripts/round2_launch.sh $page; do
+  for f in "$TRIALS" "$AA" scripts/rt2_trials.py scripts/round2_verdict.py scripts/knob_sweep.sh scripts/round2_host_tune.sh scripts/round2_pick_cpus.sh scripts/round2_user_data.sh scripts/round2_launch.sh $page ${more[@]+"${more[@]}"}; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
   while IFS= read -r line; do
     [ -z "$line" ] || grep -qxF -- "$line" $page || { echo "REFUSED: $page does not name this: $line" >&2; exit 1; }
   done <<<"$DEVIATIONS"; }
-# A25: the hosts build GIT_SHA, so what is built must not be something else in this checkout, a new file included
+# The stages rivals (A25) and helpers (A29): their hosts build what this checkout holds, and they need 30 minutes to spare
+own_source() { case $ROUND:${RT2_STAGE:-} in rt2:rivals|rt2:helpers) ;; *) return 1 ;; esac; }
+# A25 and A29: the hosts build GIT_SHA, so what is built must not be something else in this checkout, a new file included
 same_source() { local built=(src Cargo.toml Cargo.lock rust-toolchain.toml)
   git diff --quiet "$GIT_SHA" -- "${built[@]}" && [ -z "$(git ls-files --others --exclude-standard -- "${built[@]}")" ] ||
     { echo "REFUSED: src/ or a Cargo or toolchain file is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }; }
@@ -521,16 +526,17 @@ case "$VERB" in
     else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     # A host that reaches its deadline loses the whole stage. main, from the file times of A24: 2.0 s more for each run of rt2 (tput's 86 s hold it) and 3.5 minutes until both versions are built.
-    # rivals, from those of A22's latency stage: 2.2115 s more for each run, and 179 s for the build and the reboot.
-    HOST_MIN=""; if pair_stage || [ "$ROUND:${RT2_STAGE:-}" = rt2:rivals ]; then
+    # rivals, from those of A22's latency stage: 2.2115 s more for each run, and 179 s for the build and the reboot. helpers: the same, and 30 minutes more for the builds.
+    HOST_MIN=""; if pair_stage || own_source; then
       read -r _ n < <(WARMUP_S=1 MEASURE_S=0 MEASURE_S_timer1ms=0 estimate "$WLS" "$TRIALS"); [ "$ROUND" = rt2 ] || n=0
-      if pair_stage; then HOST_MIN=$(( (EST_S + n*21/10 + 300 + 59) / 60 )); else HOST_MIN=$(( (EST_S + n*22115/10000 + 179 + 59) / 60 )); fi
+      if pair_stage; then HOST_MIN=$(( (EST_S + n*21/10 + 300 + 59) / 60 )); else HOST_S=$((EST_S + n*22115/10000 + 179)); [ "$RT2_STAGE" != helpers ] || HOST_S=$((HOST_S + 1800)); HOST_MIN=$(( (HOST_S + 59) / 60 )); fi
       [ $((HOST_MIN + 30)) -le "$MAX_RUN_MIN" ] || { echo "REFUSED: a host needs about $HOST_MIN min with its builds, and fewer than 30 are left before the deadline of $MAX_RUN_MIN min" >&2; exit 1; }; fi
     RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS${REPS_wake:+ REPS_wake=$REPS_wake} phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
     [ -z "$HOST_MIN" ] || echo "HOST TIME expected_min=$HOST_MIN with the builds, max_run_min=$MAX_RUN_MIN"
+    [ "$ROUND:${RT2_STAGE:-}" != rt2:helpers ] || awk -v n="$n" -v s="$HOST_S" -v h="$HOSTS" -v r="$HOURLY_USD" -v b="$BUDGET_USD" 'BEGIN{printf "RUNS a host: %d; expected cost $%.2f with the builds, limit $%.2f\n", n, h*s/3600*r, b}'
     ! pair_stage || { echo "PAIR before=$BEFORE after=$AFTER"; ! unnamed || echo "NOT READY: after is a placeholder, and launch refuses it"; }
     [ "$ROUND" != next ] || { printf '%s\n' "${PASSLINES[@]}"
       [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }; }
@@ -544,7 +550,7 @@ case "$VERB" in
     on_origin
     ! pair_stage || { pair_on_main; pair_registered; }
     case $ROUND in [12]) ;; next) next_registered ;; rt2) rt2_registered ;; order) order_committed ;; timers|wake) fixed_committed ;; tput) tput_registered ;; *) as_registered ;; esac
-    [ "$ROUND:${RT2_STAGE:-}" != rt2:rivals ] || same_source
+    ! own_source || same_source
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
@@ -564,7 +570,7 @@ case "$VERB" in
     [ "$ROUND" != rt2 ] || echo "RT2_STAGE=$RT2_STAGE" >> "$STATE_DIR/$RUN_ID.state"   # collect: the results folder of the stage
     [ "$ROUND:${RT2_STAGE:-}:${WORKLOADS:-}" != rt2:main:wake ] || echo "A27_LAUNCH=wake" >> "$STATE_DIR/$RUN_ID.state"   # wake_answered
     trap - EXIT
-    case "$ROUND:${RT2_STAGE:-}:${TPUT_STAGE:-}" in rt2:rivals:*|tput:*:options|tput:*:joined|order:*) echo "commit $GIT_SHA" ;; esac
+    case "$ROUND:${RT2_STAGE:-}:${TPUT_STAGE:-}" in rt2:rivals:*|rt2:helpers:*|tput:*:options|tput:*:joined|order:*) echo "commit $GIT_SHA" ;; esac
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
     load_state; check_run_id
