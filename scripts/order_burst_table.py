@@ -165,12 +165,16 @@ def idle_fault(host, cells, of):
 
 def order_fault(of):
     """Where the runs of a host leave the order that was written before them, or an empty string. A planned run without a row is a missing run and
-    no fault of the order. The file of the last part may be missing when no run of it is there: the host stopped after its first stage."""
+    no fault of the order. The file of the last part may be missing when no run of it is there: the host stopped after its first stage. A host that was
+    cut off in the last part has it without the part in its name, because order_run.sh renames it only when the part ends."""
     if len(of["seeds"]) != 1:
         return f"more than one seed: {', '.join(sorted(of['seeds']))}"
     planned = []
     for label, part in PARTS:
-        name = f"order-{label}-seed{min(of['seeds'])}-{part}.txt"
+        begun = f"order-{label}-seed{min(of['seeds'])}"
+        name = f"{begun}-{part}.txt"
+        if part == "rest" and not os.path.exists(os.path.join(of["folder"], name)):
+            name = f"{begun}.txt"
         try:
             with open(os.path.join(of["folder"], name)) as f:
                 for line in f:
