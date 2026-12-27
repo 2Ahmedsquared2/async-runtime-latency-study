@@ -123,6 +123,23 @@ def test_percentile_table_and_its_reproduction(repo):
     assert p.returncode == 1 and "NOT THE SAME" in p.stderr and "REPRODUCED" not in p.stdout
 
 
+def test_cells_with_fewer_runs_than_the_others_are_named(repo):
+    raw = repo / "raw/run-1"
+    table = lambda *args: subprocess.run([sys.executable, str(repo / "repo/scripts/latency_tables.py"), *map(str, args)], capture_output=True, text=True, check=True)
+    whole, cpu = table("percentiles", repo / "raw").stdout, table("cpu", raw)
+    assert "WARNING" not in whole and not cpu.stderr
+    (raw / "host-1/phase1/lab/x-new/wake/rep1.json").unlink()
+    o = table("percentiles", repo / "raw").stdout
+    says = "WARNING: x: fewer runs than the fullest cell, which has 3: h1 x-new wake 2. The missing runs may be the slow ones.\n"
+    assert o.endswith("|\n\n" + says) and "| x | wake | h1 | 3/2 |" in o, o
+    rest = lambda text: [ln for ln in text.splitlines() if "| wake | h1 |" not in ln and ln != says.strip()]
+    assert rest(o)[:-1] == rest(whole), o
+    o = table("cpu", raw)   # the CSV is compared byte for byte with the published one, so the warning is not in it
+    assert "WARNING" not in o.stdout and o.stderr == says.replace("x:", "lab:", 1).replace("h1", "host-1"), o.stderr
+    shutil.rmtree(raw / "host-1/phase1/lab/x-new/wake")
+    assert "host-1 x-new wake 0." in table("cpu", raw).stderr
+
+
 def test_a_search_run_that_is_not_there_is_named(repo):
     for args in (["--percentiles"], ["--percentiles", "repo"]):
         p = reproduce(repo, *args)

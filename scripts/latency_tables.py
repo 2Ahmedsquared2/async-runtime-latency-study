@@ -12,7 +12,7 @@ stored histogram by the same rule (the highest value that counts as equal to the
 this way must be the stored ones. A cell is the median over the runs. The speed-up is base over final of these medians.
 
 A run that stands twice in a folder (each phase repeats the earlier ones) counts once, and two different files for one run are refused."""
-import base64, csv, json, math, os, re, statistics, struct, sys
+import base64, csv, itertools, json, math, os, re, statistics, struct, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAIRS = os.path.join(ROOT, "configs/tables/base-final")
@@ -46,6 +46,22 @@ def load(run, label=None):
                 sys.exit(f"error: {path}: {e}")
     if not out:
         sys.exit(f"error: no run file host-<i>/.../{label or '<label>'}/<trial>/<workload>/rep<k>.json in {run}")
+    return out
+
+
+def uneven(name, counts):
+    """A warning that names the cells with fewer runs than the fullest one, in a list of none or one. counts: {cell as text: its runs}."""
+    most = max(counts.values(), default=0)
+    short = [f"{cell} {n}" for cell, n in counts.items() if n < most]
+    return [f"WARNING: {name}: fewer runs than the fullest cell, which has {most}: {', '.join(short)}. The missing runs may be the slow ones."] if short else []
+
+
+def cpu_warnings(rows):
+    """uneven() for each label of cpu_table(). A trial that ran in one workload or on one host only has a cell with 0 runs in the others."""
+    out = []
+    for label in dict.fromkeys(r[1] for r in rows[1:]):
+        runs = {(r[0], r[2], r[3]): r[4] for r in rows[1:] if r[1] == label}
+        out += uneven(label, {" ".join(k): runs.get(k, 0) for k in itertools.product(*(dict.fromkeys(x) for x in zip(*runs)))})
     return out
 
 
@@ -134,8 +150,9 @@ def percentile_table(roots, wanted=None):
              "Some finals were chosen on these same runs, which can make their speed-ups look larger than they are. A final is a setup and not only a runtime:",
              "`smol-pin3-nodelayoff` has TCP_NODELAY off, and `glommio-pin3-spin7` keeps its core busy for up to 7 us before it sleeps. CPU time is not in this table.", "",
              "| runtime | workload | host | n | base p50 / p75 / p99 (us) | final p50 / p75 / p99 (us) | speed-up p50 / p75 / p99 |", "|---|---|---|---|---|---|---|"]
+    warnings = []
     for name, run, label, *trials in wanted:
-        data = load(where[run], label)
+        data, counts = load(where[run], label), {}
         for w in WORKLOADS:
             for host in sorted({k[0] for k in data}):
                 cells = []
@@ -148,14 +165,19 @@ def percentile_table(roots, wanted=None):
                     except (ValueError, KeyError, struct.error, IndexError) as e:
                         sys.exit(f"error: {run} {host} {label} {t} {w}: {e}")
                 (n, b), (m, f) = cells
+                counts |= {f"h{host[5:]} {t} {w}": k for t, (k, _) in zip(trials, cells)}
                 lines.append(f"| {name} | {w} | h{host[5:]} | {n}/{m} | {' / '.join(map(us, b))} | {' / '.join(map(us, f))} | "
                              + " / ".join(f"{x / y:.1f}x" for x, y in zip(b, f)) + " |")
-    return "\n".join(lines) + "\n"
+        warnings += uneven(name, counts)
+    return "\n".join(lines + ([""] + warnings if warnings else [])) + "\n"
 
 
 def main(a):
     if len(a) == 2 and a[0] == "cpu":
-        csv.writer(sys.stdout, lineterminator="\n").writerows(cpu_table(a[1]))
+        rows = cpu_table(a[1])
+        csv.writer(sys.stdout, lineterminator="\n").writerows(rows)
+        for line in cpu_warnings(rows):
+            print(line, file=sys.stderr)   # not in the CSV, which reproduce_tables.sh compares byte for byte
     elif len(a) > 1 and a[0] == "percentiles":
         print(percentile_table(a[1:]), end="")
     else:
