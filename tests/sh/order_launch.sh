@@ -72,7 +72,8 @@ for v in "# only: tokio-one order-calm=not of the form" "# only: gone|order-calm
   in_copy "${v%%=*}"; t "plan: part A with the line \"${v%%=*}\" is refused" eval 'refused "REFUSED: ${v%%=*}: ${v#*=}" && ! grep -q "^PLAN\|^ESTIMATE" "$Q/out"'
 done
 
-L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b)
+# the longest name that the launcher takes for a bucket, because it is in the user data whose size is checked below
+L=(CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET="$(printf 'b%.0s' {1..63})")
 for f in configs/order-burst/trials configs/order-burst/idle-on.trials scripts/order_run.sh scripts/round2_host_tune.sh scripts/cpu_state.sh; do
   run launch "${L[@]}" CHANGED=":$f"; t "launch: $f is not the one of the commit: refused" refused "$f is not the one in"
 done
@@ -81,7 +82,7 @@ t "launch: two hosts that end when they shut down, each with its own seed" eval 
   sed -n 2p "$Q/ud-0" | grep -q "MAX_RUN_MIN=730 .*ROUND=order PHASES=1.*SEED=.3." && sed -n 2p "$Q/ud-1" | grep -q "HOST_INDEX=1 .*SEED=.4."'
 t "launch: the commit is printed" [ "$(grep '^commit ' "$Q/out")" = "commit $(git rev-parse HEAD)" ]
 t "no login or setting of the caller reaches aws" [ ! -e "$Q/login" ]
-t "the user data is under EC2's 16384 bytes" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
+t "the user data is within the 16384 bytes of EC2, with a bucket name of 63 letters" eval '[ "$(sed -n 2p "$Q/ud-0" | grep -o "RESULTS_BUCKET=b\{63\} " | wc -l)" -eq 1 ] && [ "$(wc -c < "$Q/ud-0")" -le 16384 ]'
 
 # ---- the host ----
 t "host table: the same folder and trials file" eval '[ "$(ROUND=order bash -c "$(sed -n "/^case .ROUND in/,/^esac/p" scripts/round2_user_data.sh); echo \$ROUND_DIR \$TRIALS_FILE")" = "order-burst configs/order-burst/trials" ]'
