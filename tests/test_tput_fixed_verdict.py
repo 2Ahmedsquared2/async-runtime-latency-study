@@ -461,6 +461,16 @@ def test_a_record_that_is_not_registered_is_refused(tmp_path, change, says):
     assert o.returncode != 0 and o.stdout == "" and says in o.stderr and "host-1.jsonl:" in o.stderr and "Traceback" not in o.stderr, o
 
 
+def test_a_step_without_one_echo_does_not_hold_its_rate_and_refuses_no_file(tmp_path):
+    """The program writes the p99 of an empty histogram, 0, when a server takes the requests and never answers. All of them are lost then."""
+    silent = once(650_000, "tokio-joined", {1, 2}, p99=0, achieved=0.0, lost=2_925_000)
+    o = score(host(tmp_path, 0), host(tmp_path, 1, change=silent))
+    assert o.returncode == 0, o.stderr
+    assert "does not hold this rate in 2 of 20" in o.stdout.split("# Host file")[2].split("## 650,000")[1].split("| tokio-joined |")[1].splitlines()[0], o.stdout
+    late = once(650_000, "tokio-joined", {1, 2}, p99=0, lost=2_925_000, valid=False)
+    assert "late senders in 2" in score(host(tmp_path, 0), host(tmp_path, 1, change=late)).stdout
+
+
 def test_rounds_and_copies(tmp_path):
     def rewritten(f):
         a, b = host(tmp_path, 0), host(tmp_path, 1)
