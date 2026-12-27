@@ -1,0 +1,48 @@
+"""Whether the host files that a scorer reads together are of one launch and one commit, and of a host each.
+
+A host writes run_id, sha and host_index into env.txt before its first run. Older files have no run_id, and a host file can have been moved away from
+its env.txt. What a file cannot show is said and not refused; only values that contradict each other are wrong.
+"""
+import itertools, os
+
+KEYS = ("run_id", "sha", "host_index")
+
+
+def facts(path):
+    """{key: its values in env.txt, each once}, or None when there is no such file that can be read."""
+    try:
+        with open(path or "", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    pairs = [ln.split("=", 1) for ln in lines if "=" in ln]
+    return {key: list(dict.fromkeys(v for k, v in pairs if k == key and v)) for key in KEYS}
+
+
+def compare(hosts):
+    """hosts: {name: path of its env.txt, or None}. Gives (what is wrong, what could not be checked), a text each."""
+    wrong, unchecked, found, files = [], [], {}, {}
+    for name, path in hosts.items():
+        env = facts(path)
+        if env is None:
+            unchecked.append(f"{name} has no env.txt that can be read")
+            continue
+        first = files.setdefault(os.path.realpath(path), name)
+        if first != name:
+            unchecked.append(f"{first} and {name} have the same env.txt file")
+            continue
+        found[name] = env
+        wrong += [f"the env.txt of {name} has {len(v)} values of {k}: {', '.join(v)}" for k, v in env.items() if len(v) > 1]
+        if len(hosts) > 1:
+            unchecked += [f"the env.txt of {name} has no {k}" for k, v in env.items() if not v]
+    one = {k: {name: env[k][0] for name, env in found.items() if len(env[k]) == 1} for k in KEYS}
+    for k, what in (("run_id", "launches"), ("sha", "commits")):
+        if len(values := list(dict.fromkeys(one[k].values()))) > 1:
+            wrong.append(f"the hosts are of {len(values)} {what} ({k}): {', '.join(values)}")
+    wrong += [f"{a} and {b} have the same host_index {x}" for (a, x), (b, y) in itertools.combinations(one["host_index"].items(), 2) if x == y]
+    return wrong, unchecked
+
+
+def note(unchecked):
+    """The line of a report that says what was not checked, or nothing."""
+    return f"Not checked in full, whether the hosts are of one launch and commit: {'; '.join(unchecked)}." if unchecked else ""
