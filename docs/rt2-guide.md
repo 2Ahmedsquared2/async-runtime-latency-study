@@ -312,6 +312,8 @@ fn main() {
 
 Inside one poll a task may complete 128 socket calls, sleeps and channel receives. After that all of them answer `Pending`, and the task is queued again behind the others. A connection with endless input therefore cannot keep the core from the other tasks, and a library never sees more than an ordinary `Pending`. Tokio gives a task the same share, with the same number.
 
+A read that the runtime serves from its own buffer, without a call into the kernel, counts as a quarter. So one poll takes up to 512 small messages that have arrived together, and a ready task may wait that long for its turn. If your work on each message is slow, give way yourself, as described at the end of this section.
+
 A `bind` is one of these calls, whether it works or not. An `accept`, a `connect` or a host lookup that fails at once counts as well, and so does the error for a socket that belongs to another runtime. So a task that tries again without a pause does not stop the others. It does keep the core busy: wait between tries, for example with `rt2::Backoff`.
 
 One thing follows that is easy to miss. The share belongs to the whole task. The future that is polled first can use it up every time, and a sleep polled after it then never completes, even when its deadline has passed.

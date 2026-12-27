@@ -28,9 +28,9 @@ block_on loop                         waker.wake()
   nothing to run: spin, or park
 ```
 
-Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll, one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, remote wakes and all of them together: at most 128 polls or timers.
+Every kind of work has a bounded share of a trip, in all three idle modes, so none can shut out another. A unit is one poll, four socket calls or sleeps inside a poll (or 16 reads from the runtime's own buffer), one fired timer or 16 remote wakes, and a trip counts as one more even if it did nothing. The count starts again only after a real look at the sockets: a deadline that is always due brings the loop round without a wait, and that must not count as a look. `src/rt2/fair_tests.rs` measures the longest gap under very short sleeps, many ready tasks, a busy connection, reads from a buffer that is never empty, remote wakes and all of them together: at most 128 polls or timers.
 
-Within one poll a task may complete 128 socket calls, sleeps, channel receives and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
+Within one poll a task may complete 128 socket calls, sleeps, channel receives and children that ran inside it. A read that is served from the runtime's buffer counts as a quarter of a call. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
 `ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
@@ -109,6 +109,10 @@ The peer's close can come in the same event as its last bytes. It is remembered 
 
 A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2::channel` and children that ran inside it count too. So does every `bind`, a `connect` or a host lookup that fails without a wait, and a call on a socket of another runtime, which is always an error. After that it is queued again behind the others, so a connection with endless input cannot keep the core. Tokio has the same limit, with the same number.
 
+A read that takes bytes out of the runtime's own buffer (`read_ahead`, below) counts as a quarter of a call, because it does not enter the kernel. So a poll takes up to 512 small messages that are already here, where whole calls would stop it at 128 and have the task queued again in the middle of them. A whole call is made only if a whole one is left, so no mix of the two passes 128. A read into an empty slice counts in full: it takes nothing out of the buffer, and a loop of them would never end.
+
+What that can cost the others: a task that is ready may wait for 512 such reads of another task, and for what that task does with each message, before its turn. A due timer waits for the end of the loop's trip, which two such polls fill, so for up to 1,024 of them, and the task it wakes may be queued behind 512 more. With whole calls each of these numbers was a quarter of that. In `select` the first future is asked again after at most 512. Tokio's `BufReader` does not count such reads at all.
+
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 
 - Poll the sleep first, then the socket that is seldom ready, and the busy one last. [`rt2-guide.md`](rt2-guide.md#128-calls-in-one-poll) says more about it.
@@ -122,7 +126,7 @@ On by default. A read hands the kernel two buffers in one `readv`: the caller's,
 
 - One message at a time costs what it did: one call, one copy. The read comes back short, so the runtime also knows that the socket is empty.
 - A stream holds a buffer only while it has unread bytes in it, and one unread byte holds all 32 KB. A buffer that comes back is kept for the next stream and is never given back to the allocator. So the runtime keeps 32 KB for every stream that had unread bytes at the same moment, also after those streams have closed: 2,000 of them took a process from 4 to 58 MB, and it stayed there. A limit on connections bounds it; a limit on the kept buffers is not built yet. A connection with nothing unread holds no buffer, and a stream is at most 32 KB ahead of its caller, so a slow reader still pushes back on its peer.
-- Reads from the buffer count toward the 128 calls of a poll.
+- Four reads from the buffer count as one of the 128 calls of a poll.
 - A read that is given up loses nothing: the bytes belong to the stream before the caller sees them.
 - Every write is still a call of its own.
 
