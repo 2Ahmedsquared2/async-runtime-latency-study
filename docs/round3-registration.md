@@ -1579,6 +1579,70 @@ The author has not reviewed this amendment yet. No run of this round has happene
 8. **Runs that are missing.** A host ends itself after a round once no rate is left at which each of the four floor trials had a valid step in every round so far. A rate that lost a floor trial's step has NO RESULT on that host, and the other rates go on; the status file names each rate when it is lost. A host cut off by its deadline is scored on its whole rounds, and needs 18 of them, as in A26 point 11.
 9. **Money.** The estimate is $2.30, the limit $4. The runs are $1.78 of it, the figure that the launcher prints: 28 s a run and 75 minutes a host. The rest is about 20 minutes a host for boot, build and upload. The launcher ends a host after 151 minutes. The scorer is `scripts/tput_fixed_verdict.py`. Before the launch it is run with `--stored` on the records of A26 at 650,000 a second, and the author compares what it prints with their own notes of the reading named above. This page leaves the figures out.
 
+## Amendment A29: smol before and after its tuning, with its helper threads on and off the measured core (2026-12-26, written before any run of it)
+No run of this stage has happened when this is written.
+
+**Why.** Tuned smol was pinned to core 3 in rounds 1 and 2, in the comparison and in A22. Its helper threads were started on the main thread before the pin, so they were allowed to run on that core too. Since the stage `rivals` (A25) they are kept off it. The gains stated for the tuning in `spawn` and `wake` are from the old setup, and the trials that compared the two setups ran on shared machines and were too noisy to rule out a difference. This stage measures smol as shipped, the old setup and the new one beside each other, once, on the machine type of the comparison. The rule below then says which gains keep their figures, which get new ones and which go.
+
+**What was known before this page.** The trials on shared machines that A25 names, and all stored runs of smol. They shaped the choice of tests and the two limits of point 3.
+
+1. **Trials**, 5, stage `helpers`, all from one binary of one commit:
+
+| trial | settings | what it is |
+|---|---|---|
+| `smol-base` | none | smol as shipped |
+| `smol-old`, `smol-old-aa` | `ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=same` | tuned smol as it was measured: helper threads started on the main thread before the pin, allowed on core 3 |
+| `smol-new`, `smol-new-aa` | the same with `ARL_SMOL_HELPERS=away` | the helper threads are kept off core 3 |
+
+   - The switch is new. Unset means `away`, which is what the program has done since A25. Old and new both set it, with values of equal length: A27 found that the length of an argument alone can move `wake`.
+   - A side is pooled with its twin, so old and new have 60 runs each on a host, pass and test, and `smol-base` has 30. The twin pairs give the floor. It is printed and changes no outcome.
+   - The old setup is not run from an old commit: that would change the harness along with the thing under test.
+2. **Stage.** `ROUND=rt2 RT2_STAGE=helpers`: 3 x c7i.2xlarge, 30 runs of each trial, the ordinary and then the quiet pass, and `spawn`, `wake` and `echo64` with 1 s of warm-up and 10 s measured, as in the comparison. That is 900 runs and 9,900 s of measuring on each host.
+   - **Money.** The limit is $6.00 and the expected cost about $4.13. At the pace of A25 (2.21 s a run above its warm-up and measuring, 179 s a host outside the passes) and with 30 minutes more for the builds, a host needs about 232 minutes; the limit ends it after 302. The launcher refuses a deadline with fewer than 30 minutes to spare.
+   - **The end of a host.** As in A25: a run starts only if it is over 300 s before the deadline even when it hangs, and a run that hangs is stopped 15 s after its planned end.
+   - **Noise**, measured on stored runs of the same machine type: pinned smol in the comparison (30 runs) and in A22 (15 runs), three hosts each. Half the width of the 95% interval of a ratio of two medians of one trial, resampled at 30 runs a side, from the lowest host to the highest. Pooling with the twin gives about 0.7 of it.
+
+| pass, test | p50 | p99 |
+|---|---|---|
+| quiet `spawn` | 1.0 to 2.1% | 1.2 to 2.5% |
+| quiet `wake` | 1.4 to 4.9% | 1.4 to 3.7% |
+| quiet `echo64` | 1.3 to 2.2% | 1.0 to 2.4% |
+| ordinary `spawn` | 1.2 to 4.7% | 1.5 to 19.3% |
+| ordinary `wake` | 1.4 to 4.8% | 2.2 to 6.4% |
+| ordinary `echo64` | 0.6 to 1.2% | 0.8 to 5.6% |
+
+   - So the limits of point 3 can be met in the quiet pass in all three tests. In the ordinary pass the p99 of `spawn` can miss its limit from spread alone, on a host where the runs fall in two groups. Point 3 treats that like an effect.
+   - `echo64` is in because the helper threads were on the measured core most there. `timer1ms` is out: it costs as much as the other three together, and its spread on one host of the comparison was too wide for the limit of 5%. This stage says nothing about it.
+3. **The rule.** For each host, pass and test, over the p50 and the p99 of the runs: ratio = exp(median log A - median log B), with a 95% bootstrap interval and a fixed seed.
+   - **Same:** the interval of new over old is inside 5% for the p50 and inside 10% for the p99, on all three hosts. An interval that touches a limit is not inside it.
+   - **Win:** the p99 of new over `smol-base` is BETTER by the rule of the comparison (Holm p under 0.05, ratio 0.90 or less, interval below 1) on all three hosts. The Holm family is the three tests of one pass on one host.
+   - A stated gain is judged on every pass and test that it rests on. `echo64` was said to have stayed as it was, so it has to be the same and needs no win; when it is not the same, what rests on it is corrected. The two statements without a figure of their own rest on the win alone.
+   - What is judged, in 10 rows. The figures of single tests have a row for each test, so one test can be corrected while another is confirmed:
+
+| statement | pass | has to be the same | has to be a win |
+|---|---|---|---|
+| round 1 | ordinary | `wake`, `spawn` | `wake`, `spawn` |
+| round 2 | both | `wake`, `spawn`, `echo64` | `wake`, `spawn` |
+| final comparison | quiet | `wake`, `spawn` | `wake`, `spawn` |
+| latency gains, a row for `wake` and one for `spawn` | quiet | that test | that test |
+| p99 after tuning, a row for `wake` and one for `spawn` | quiet | that test | that test |
+| p99 after tuning, `echo64` | quiet | `echo64` | none |
+| how many of the gains are in `spawn` and `wake`: the two of smol | quiet | none | `wake`, `spawn` |
+| staying in one place | quiet | none | `wake` |
+
+   - The outcomes:
+
+| outcome | when | what happens |
+|---|---|---|
+| confirmed | same and win | the gain keeps its figures, all from the old runs |
+| corrected | win, not same; an effect and too much spread are treated alike | before and after are both replaced by `smol-base` and new of this run, host 0, same pass; new is pooled with its twin. The scorer prints the p99 of every run in order. Whether they fall in two groups is judged by eye from that list, and then both are given |
+| dropped | no win | the claim goes, and a count that included it is made again |
+
+   - No pair of before and after holds an old and a new figure.
+   - In the chart that orders the runtimes, smol's place after a correction is stated only if the old and the new figure give the same one. Otherwise it is a tie.
+4. **No result.** When a host, a pass, a test or a trial is missing, or a trial has under 25 good runs in a test, pass and host, the run has no result for any gain, also not for those whose own runs are all there, and no figure of it is given. It is launched again as a whole from the same commit with `SEED=4`, because the hosts of the first launch have the seeds 1, 2 and 3. Two launches are never pooled. The scorer refuses records with other settings than those of point 1, and records of more than one commit, binary or launch.
+5. **The scorer** is `scripts/helpers_verdict.py`; `scripts/round2_all.sh` runs it on the collected run. It ends with 0 when every row has an outcome, and with 1 for no result or refused records. The launcher refuses to start when the scorer is not in the launched commit, so the rule is fixed before the first run. Another commit, trial or rule needs a dated note here before the run.
+
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
 

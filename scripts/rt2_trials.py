@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""The trials files of three amendments (docs/round3-registration.md). A22: rt2 beside tokio, smol, monoio, glommio and compio.
+"""The trials files of four amendments (docs/round3-registration.md). A22: rt2 beside tokio, smol, monoio, glommio and compio.
 A24, the stages main and tput-main: rt2 before and after its fixes, two binaries on one host. A25, the stage rivals: rt2 beside every rival at its
 best known setting. Five of its trials run in timer1ms alone, by a line "# only: <trial>|timer1ms" that scripts/knob_sweep.sh reads.
+A29, the stage helpers: smol as shipped, and its tuned setup with smol's own threads on the pinned core or off it.
 
-Usage: rt2_trials.py make                  writes configs/rt2/{latency,t2o,main,rivals}.trials, their -aa.trials and configs/throughput/{rt2,main}.trials
+Usage: rt2_trials.py make                  writes configs/rt2/{latency,t2o,main,rivals,helpers}.trials, their -aa.trials and configs/throughput/{rt2,main}.trials
        rt2_trials.py check STAGE [FILE]    exit 1 unless FILE, and the -aa file beside it, are what make writes
-                                           STAGE is latency, t2o, tput, main, tput-main or rivals
+                                           STAGE is latency, t2o, tput, main, tput-main, rivals or helpers
 
 A22: the defaults and the tuned setups are read from the files that the comparison (cmp) and T1 measured, so they are the same lines here. One is
-not: smol's tuned setup turns TCP_NODELAY off, which alone doubles throughput on three runtimes (A20). Here it is on in every trial, and that
+not: smol's tuned setup turns TCP_NODELAY off, which alone doubles throughput on three runtimes (A20). Here it is on in every trial of A22 and A25, and that
 setup without this part is called smol-pin."""
 import os, sys
 
@@ -16,7 +17,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # rt2-base and rt2-park, reading one message per call as the five others do (A22, point 5). In the latency stage and in tick to order both, in throughput the first
 NOAHEAD = {"rt2-noahead": ["rt2", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'], "rt2-park-noahead": ["rt2", 'ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}']}
 BIN = "target/release/async-runtime-latency"
-STAGES = ("latency", "t2o", "tput", "main", "tput-main", "rivals")
+STAGES = ("latency", "t2o", "tput", "main", "tput-main", "rivals", "helpers")
 FIVE = ("tokio", "smol", "glommio", "monoio", "compio")
 EXCHANGE_CPU = 2   # not CPU 3, where the pinned trials run, and not the core that the host keeps for itself
 NEVER = "never: sleeps when it has nothing to do"
@@ -145,10 +146,25 @@ def versions_files(stage):
             "configs/rt2/main-aa.trials": versions_text(["Amendment A24, stage main: the A/A pair, one binary twice."], trials[1:3], [("after-direct-aa", "after-direct")])}
 
 
+def helpers_files():
+    """{path: text} of A29. Not through text(): the tuned setup is the one that was measured, with TCP_NODELAY off."""
+    tuned = "ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS="
+    trials = [("smol-base", ""), *((f"smol-{v}{twin}", tuned + where) for v, where in (("old", "same"), ("new", "away")) for twin in ("", "-aa"))]
+    head = ["Amendment A29, stage helpers: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.",
+            "smol-base is smol as shipped. The others are its tuned setup: the loop pinned to core 3, and TCP_NODELAY is off.",
+            "ARL_SMOL_HELPERS says where smol's own threads run: same, they may run on core 3 too, as before A25; away, on every other core. The two words are equally long (A27)."]
+    twins = "Amendment A29, stage helpers: the two A/A pairs, scored apart from the others."
+    out = lambda head, trials, pairs: "\n".join([*(f"# {l}" for l in head), *(f"{t}|{BIN}|smol|{env}" for t, env in trials), *(f"# contrast: {a}|{b}" for a, b in pairs)]) + "\n"
+    return {"configs/rt2/helpers.trials": out(head, trials, [("smol-new", "smol-old"), ("smol-new", "smol-base"), ("smol-old", "smol-base")]),
+            "configs/rt2/helpers-aa.trials": out([twins], trials[1:], [("smol-old-aa", "smol-old"), ("smol-new-aa", "smol-new")])}
+
+
 def files(stage):
     """{path: text} of one stage."""
     if stage in ("main", "tput-main"):
         return versions_files(stage)
+    if stage == "helpers":
+        return helpers_files()
     built = "One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py."
     if stage == "tput":
         head = [f"Amendment A22, throughput stage rt2: name|binary|runtime|ENV=VAL. {built}",

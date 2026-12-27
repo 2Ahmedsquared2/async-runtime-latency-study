@@ -1,0 +1,7 @@
+# Amendment A29, stage helpers: the two A/A pairs, scored apart from the others.
+smol-old|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=same
+smol-old-aa|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=same
+smol-new|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=away
+smol-new-aa|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=away
+# contrast: smol-old-aa|smol-old
+# contrast: smol-new-aa|smol-new

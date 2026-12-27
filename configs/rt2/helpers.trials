@@ -1,0 +1,11 @@
+# Amendment A29, stage helpers: name|binary|runtime|ENV=VAL;ENV2=VAL2. One binary, built on the host with --features mini-knob,rt2. Written by scripts/rt2_trials.py.
+# smol-base is smol as shipped. The others are its tuned setup: the loop pinned to core 3, and TCP_NODELAY is off.
+# ARL_SMOL_HELPERS says where smol's own threads run: same, they may run on core 3 too, as before A25; away, on every other core. The two words are equally long (A27).
+smol-base|target/release/async-runtime-latency|smol|
+smol-old|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=same
+smol-old-aa|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=same
+smol-new|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=away
+smol-new-aa|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_SMOL_NODELAY=0;ARL_SMOL_HELPERS=away
+# contrast: smol-new|smol-old
+# contrast: smol-new|smol-base
+# contrast: smol-old|smol-base

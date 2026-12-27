@@ -348,6 +348,21 @@ early_end() { # <pass> <runs of it> <rows in all>
 }
 hostr $late; early_end aws-unpinned 17 17; [ ! -e "$q/host/s3/phase1.tgz" ] || fail "A25: a first pass that was not finished left phase1.tgz"
 hostr; boot2 $late; early_end aws-pinned 17 110
+# A29, the stage helpers: its five trials in three tests in both boots, from one build, and round2_all.sh hands what came back to its own scorer. One repeat on one
+# host is far too little, so the scorer reads every row, finds the settings registered, and gives no result.
+UDH=$q/ud.helpers; sed 's/ ROUND=1 WORKLOADS=spawn/ ROUND=rt2 RT2_STAGE=helpers SEED=4 WORKLOADS="spawn wake echo64"/' "$q/ud.local" > "$UDH"
+hosth() { sysfs; UD=$UDH; host PHASES=2 "$@"; UD=""; }
+hosth; runs1=$(wc -l < "$q/host/runs" | tr -d ' '); boot2
+done_is 0 && [ "$runs1" = 15 ] && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = 15 ] || fail "A29: two boots of five trials in three tests: $runs1 $(why)"
+[ "$(tar tzf "$q/host/s3/phase2.tgz" | grep 'order-' | sort)" = "$(printf 'results/rt2-helpers/order-aws-%s-seed4.txt\n' pinned unpinned)" ] || fail "A29: the lists of planned runs are not in phase2.tgz"
+HV=$q/helpers; rm -rf "$HV"; mkdir -p "$HV/host-0"; cp "$q"/host/s3/phase[12].tgz "$HV/host-0/"; echo 1 > "$HV/hosts_launched"
+rc=0; bash scripts/round2_all.sh "$HV" > "$q/col/log" 2>&1 || rc=$?
+[ $rc = 1 ] && grep -q '^NO RESULT: 90 of 90 cells ' "$HV/report/HELPERS.md" 2>/dev/null && [ "$(grep -c '^- host-0, .*: 1 good runs$' "$HV/report/HELPERS.md")" = 30 ] && [ ! -e "$HV/report/VERDICTS.md" ] ||
+  fail "A29: the report of what the host sent: exit $rc, $(tail -2 "$q/col/log")"
+# The same early end as in rivals: from 371 s before the deadline the 5th run is the last one that may start, and it has not a second to spare.
+hosth NOW=9999999628 RUN_TAKES=10 MEASURE_S=10
+done_is 8 && ran '^shutdown -h now$' && ! ran '^reboot' && [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = 5 ] && [ ! -e "$q/host/s3/phase1.tgz" ] && grep -q '^STOPPED before .*: it may take 26s and 5s more' "$q/host/s3/DONE" ||
+  fail "A29: the end before the deadline: $(why)"
 # the other stages have no such end
 host NOW=9999999990; done_is 0 && [ "$(wc -l < "$q/host/runs")" -eq 2 ] || fail "another stage ends itself before the deadline: $(why)"
 
