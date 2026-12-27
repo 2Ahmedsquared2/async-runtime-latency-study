@@ -81,7 +81,7 @@ case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
   case $RT2_STAGE:${SEED:-} in rivals:[0123]|helpers:[0123]) echo "REFUSED: ROUND=rt2: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1, 2 and 3); a repeat takes 4 or more" >&2; exit 1 ;; esac
   case $RT2_STAGE in main|rivals|helpers) registered RUST_VERSION 1.88.0 ;; esac
   registered BUDGET_USD $b; registered RUNS $n; registered PHASES 2; registered HOSTS 3; registered WORKLOADS "$w"; registered WARMUP_S 1; registered MEASURE_S 10
-  registered MEASURE_S_timer1ms 30; registered SEED "$(case $RT2_STAGE in rivals|helpers) echo "${SEED:-1}" ;; *) echo 1 ;; esac)"; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
+  registered MEASURE_S_timer1ms 30; registered SEED "$(case $RT2_STAGE in (rivals|helpers) echo "${SEED:-1}" ;; (*) echo 1 ;; esac)"; registered INSTANCE_TYPE c7i.2xlarge; registered HOURLY_USD 0.357 ;;
 esac
 # order: not registered (exploratory), so no page can allow another number: order_ready refuses every one
 case "$VERB:${ROUND:-2}" in plan:order|launch:order)

@@ -135,6 +135,28 @@ def test_a_gain_under_10_percent_is_no_win(tmp_path):
     assert out[PLACE] == out[ROUND1] == "dropped"
 
 
+def test_a_gain_that_may_be_under_10_percent_is_no_win(tmp_path):
+    """New is about 9% under shipped, and 10% is inside its interval: significant, but not BETTER."""
+    wide = lambda r: 1815.0 * (1 + 0.004 * ((r * 11) % 30 - 14.5))
+    _, out, text = score(tmp_path, records([((None, QUIET, "wake", NEW + OLD, "p99_ns"), wide)]))
+    for h in HOSTS: assert "| SIGNIFICANT, BELOW MARGIN |" in line(text, "quiet", "wake", h)
+    assert out[PLACE] == out[GAIN["wake"]] == "dropped" and out[GAIN["spawn"]] == "confirmed"
+
+
+def test_no_win_in_spawn_changes_the_count_and_not_the_place(tmp_path):
+    _, out, _ = score(tmp_path, records([((None, QUIET, "spawn", NEW + OLD, "p99_ns"), 2000.0)]))
+    assert out[COUNT] == "dropped" and out[PLACE] == "confirmed"
+
+
+def test_the_holm_family_is_the_three_tests_of_a_pass_on_a_host(tmp_path, monkeypatch):
+    asked, real = [], hv.verdicts
+    monkeypatch.setattr(hv, "verdicts", lambda pairs: asked.append(list(pairs)) or real(pairs))
+    score(tmp_path, records())
+    families = {}
+    for key in asked[0]: families.setdefault(key[0], set()).add(key[-1])   # round2_verdict.py corrects over the keys with the same first part
+    assert len(asked) == 1 and len(families) == 6 and all(tests == set(TESTS) for tests in families.values())
+
+
 def test_new_is_over_old_and_not_old_over_new(tmp_path):
     """Every run alike: 951 over 1000 is 0.951 and inside 5%; the other way round it is 1.052 and outside."""
     change = [((None, QUIET, "wake", side, "p50_ns"), lambda r, x=x: x / jitter(r)) for side, x in ((OLD, 1000), (NEW, 951))]

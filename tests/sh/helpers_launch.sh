@@ -47,6 +47,11 @@ WARMUP_S=2|1
 MEASURE_S=9|10
 RUST_VERSION=1.80.0|1.88.0
 D
+# macOS has bash 3.2 as /bin/bash, and that one reads a case with bare patterns inside $( ) as a syntax error
+old_bash() { rc=0; env STATE_DIR="$Q/state" ROUND=rt2 "$@" /bin/bash scripts/round2_launch.sh plan > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; [ "$rc" = 0 ] && [ ! -s "$Q/err" ] && grep -q '^PLAN' "$Q/out"; }
+for s in latency t2o rivals helpers; do t "plan $s: /bin/bash reads the launcher" old_bash RT2_STAGE=$s; done
+t "plan main: /bin/bash reads the launcher" old_bash RT2_STAGE=main WORKLOADS=wake
+for s in rivals helpers; do t "plan $s: /bin/bash takes SEED=4" old_bash RT2_STAGE=$s SEED=4; done
 t "the committed trials files are what scripts/rt2_trials.py writes" python3 scripts/rt2_trials.py check helpers
 
 # ---- the other stages of rt2: every line of their plans as it was before this stage, and nothing on stderr ----
