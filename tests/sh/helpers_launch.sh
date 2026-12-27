@@ -52,6 +52,8 @@ old_bash() { rc=0; env STATE_DIR="$Q/state" ROUND=rt2 "$@" /bin/bash scripts/rou
 for s in latency t2o rivals helpers; do t "plan $s: /bin/bash reads the launcher" old_bash RT2_STAGE=$s; done
 t "plan main: /bin/bash reads the launcher" old_bash RT2_STAGE=main WORKLOADS=wake
 for s in rivals helpers; do t "plan $s: /bin/bash takes SEED=4" old_bash RT2_STAGE=$s SEED=4; done
+# On Linux /bin/bash is a later one, so the checks above cannot fail there. This one finds that fault in the text, on every machine
+t "the launcher has no case with a bare pattern inside \$( )" eval '! grep -oE "\\\$\\(case .*esac\\)" scripts/round2_launch.sh | sed "s/;; *esac)//" | grep -E "( in|;;) +[^( ]"'
 t "the committed trials files are what scripts/rt2_trials.py writes" python3 scripts/rt2_trials.py check helpers
 
 # ---- the other stages of rt2: every line of their plans as it was before this stage, and nothing on stderr ----
