@@ -5,9 +5,7 @@
 # No set -x, and every upload goes through round2_put: this log is copied to the console output, and set -x or a message of
 # aws would write the bucket name and run id there.
 set -eu
-# Before anything else: the host ends itself, also when a line below fails. Until 2026-12-27 the exit trap and the timed shutdown were set some
-# 90 lines down, and a failure above them (a helper that could not be written, say) left a host on that nothing ended. `finish` takes the trap
-# over once it exists. A MAX_RUN_MIN that shutdown does not take ends the host at once. After a reboot the deadline is set again from its file.
+# First, so that a failure in any line below ends the host. `finish` takes the trap over once it exists.
 trap 'shutdown -h now' EXIT
 shutdown -h +"${MAX_RUN_MIN:-600}"
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
@@ -59,7 +57,7 @@ upload() {
 }
 # Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial so a lost host loses at most one trial.
 # partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
-# Keys are trials/<label>/<trial>/<workload>/rep<n>.json; runs up to 2026-12-14 have trials/results/round<N>/<label>/...
+# Keys are trials/<label>/<trial>/<workload>/rep<n>.json.
 # An empty .err is not sent, so a good trial still costs two uploads.
 cat > /usr/local/bin/round2_trial_upload <<'HOOK'
 #!/bin/bash
@@ -163,8 +161,7 @@ if [ ! -f "$MARK" ]; then
   fi
   mkdir -p results/$ROUND_DIR; { printf '%s\n' "sha=$head" "host_index=$HOST_INDEX" "run_id=$RUN_ID"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
   [ -z "${BINARIES:-}" ] || cat "$BINARIES" >> results/$ROUND_DIR/env.txt
-  # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings, the trials file as a path from the repo root. The settings field is TRIAL_GRACE_S=<n> or
-  # TUNE_ONLY=idle. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
+  # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
   # The rule for a line is the one written above read_passes in scripts/round2_launch.sh. The whole file is checked before the first pass: a line that breaks it ends the host with exit 64.
   check_passes() {
     local line label tf wl settings word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' n=0 labels=" "
