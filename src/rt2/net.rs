@@ -512,8 +512,9 @@ impl Io {
             }
         }
         drop(batch);
-        if n > 0 && self.stuck_n.get() > 0 {
-            // An event may have said that one of the full sockets has room.
+        if self.stuck_n.get() > 0 {
+            // An event may have said that one of the full sockets has room, or its stream has sent the bytes itself.
+            // A socket that is still full costs no call here.
             self.retry_stuck(false);
         }
         seen

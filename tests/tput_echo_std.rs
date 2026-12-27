@@ -178,6 +178,21 @@ fn rt2_writes_once_per_message_with_and_without_read_ahead() {
     }
 }
 
+/// With `join_replies` the plain server answers eight messages that came together with one write. Without reading ahead
+/// the runtime does not know that they came together, and nothing changes.
+#[cfg(all(target_os = "linux", feature = "rt2"))]
+#[test]
+fn rt2_joins_the_replies_to_messages_that_came_together_when_a_trial_asks() {
+    let _g = serial();
+    for (read_ahead, want) in [(true, 1), (false, 8)] {
+        let mut s = spec("rt2", 64, test_core());
+        s.knobs.insert("join_replies".into(), json!(true));
+        s.knobs.insert("read_ahead".into(), json!(read_ahead));
+        let h = start_server(&s).unwrap();
+        assert_eq!(common::segments_for_eight_messages(h.addr), want, "read_ahead {read_ahead}");
+    }
+}
+
 #[cfg(feature = "rt2")]
 #[test]
 fn rt2_echo_round_trips_64_connections_at_64_and_4096_bytes() {
