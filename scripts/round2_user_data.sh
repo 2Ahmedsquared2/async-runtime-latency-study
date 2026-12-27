@@ -5,6 +5,11 @@
 # No set -x, and every upload goes through round2_put: this log is copied to the console output, and set -x or a message of
 # aws would write the bucket name and run id there.
 set -eu
+# Before anything else: the host ends itself, also when a line below fails. Until 2026-12-27 the exit trap and the timed shutdown were set some
+# 90 lines down, and a failure above them (a helper that could not be written, say) left a host on that nothing ended. `finish` takes the trap
+# over once it exists. A MAX_RUN_MIN that shutdown does not take ends the host at once. After a reboot the deadline is set again from its file.
+trap 'shutdown -h now' EXIT
+shutdown -h +"${MAX_RUN_MIN:-600}"
 # cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
 export ROUND=${ROUND:-} PHASES=${PHASES:-2} ROUND_DIR
