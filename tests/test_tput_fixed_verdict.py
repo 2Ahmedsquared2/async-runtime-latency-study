@@ -467,11 +467,15 @@ def test_a_step_without_one_echo_does_not_hold_its_rate_and_refuses_no_file(tmp_
     o = score(host(tmp_path, 0), host(tmp_path, 1, change=silent))
     assert o.returncode == 0, o.stderr
     assert "does not hold this rate in 2 of 20" in o.stdout.split("# Host file")[2].split("## 650,000")[1].split("| tokio-joined |")[1].splitlines()[0], o.stdout
+    # a server that stops after the warm-up answers that half second, and all 4 s that are measured are lost
+    warm = once(650_000, "tokio-joined", {1, 2}, p99=0, achieved=0.0, echoes=325_000, lost=2_600_000)
+    assert score(host(tmp_path, 0), host(tmp_path, 1, change=warm)).stdout == o.stdout
     late = once(650_000, "tokio-joined", {1, 2}, p99=0, achieved=0.0, lost=2_925_000, valid=False)
     assert "late senders in 2" in score(host(tmp_path, 0), host(tmp_path, 1, change=late)).stdout
 
 
-@pytest.mark.parametrize("damage", [dict(achieved=300_000.0, lost=0), dict(valid=False, lost=0), dict(lost=1)])
+@pytest.mark.parametrize("damage", [dict(achieved=300_000.0, lost=0), dict(valid=False, lost=0), dict(lost=1),
+                                    dict(achieved=0.0, lost=0), dict(achieved=0.0, lost=1), dict(achieved=0.0, lost=2_599_999), dict(achieved=0.0, lost=1, lag_p99=None)])
 def test_a_p99_of_0_beside_echoes_that_came_back_is_refused(tmp_path, damage):
     o = score(host(tmp_path, 0), host(tmp_path, 1, change=once(650_000, "tokio-joined", {1}, p99=0, **damage)))
     assert o.returncode != 0 and o.stdout == "" and "p99 is 0" in o.stderr, o

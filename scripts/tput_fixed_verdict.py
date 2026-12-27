@@ -79,7 +79,7 @@ def check_step(s):
         raise ValueError(f"{s['trial']} has no settings (knobs)")
     if s["offered"] not in RATES:
         raise ValueError(f"{s['offered']:,} requests a second is not a registered rate")
-    if not s["p99"] and (s["achieved"] or not s["lost"]):   # only a step without one echo, every request lost, has a p99 of 0
+    if not s["p99"] and (s["achieved"] or s["lost"] < 4 * s["offered"]):   # only a step without one measured echo has a p99 of 0: all requests of its 4 s are lost then
         raise ValueError("p99 is 0")
     if s["wall_ms"] < STEP_MS:
         raise ValueError(f"wall_ms is {s['wall_ms']}, and a step takes at least {STEP_MS}")
