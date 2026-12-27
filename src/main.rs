@@ -68,6 +68,8 @@ macro_rules! workloads {
                     st.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1);
                     async_runtime_latency::x_wake::note_cpu(); }
                     async_runtime_latency::x_wake::notifier_done(); });
+                // Some timers first: smol's block_on then gets hold of its reactor and sleeps in epoll, not on a futex.
+                if async_runtime_latency::x_wake::is("X_PRE_TIMER", "1") { for _ in 0..20 { $sleep(Duration::from_millis(1)).await; } }
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
                     l.await; let now = base.elapsed().as_nanos() as u64;
                     // SAFETY: `stamp` or the static keeps it alive.

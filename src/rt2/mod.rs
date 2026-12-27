@@ -11,6 +11,7 @@ mod net;
 mod shutdown;
 mod task;
 mod timer;
+mod x_sleep;
 #[cfg(test)]
 mod fair_tests;
 
@@ -22,7 +23,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -150,7 +151,8 @@ pub(crate) fn with_local_if_present<R>(f: impl FnOnce(&mut Local) -> R) -> Optio
 struct Shared {
     inbox: Inbox,
     ready: ReadyFlag,
-    parked: AtomicBool,
+    parked: AtomicU32,
+    x_efd: OwnedFd,
     /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
     overflow: AtomicBool,
     idle: Idle,
@@ -202,6 +204,10 @@ fn unregister(id: u8) {
 /// the count and waits for `f` to finish. `f` must not block.
 fn with_shared(id: u8, f: impl FnOnce(&Shared)) {
     let entry = &REGISTRY[usize::from(id)];
+    if x_sleep::NOREG.load(Ordering::Relaxed) {
+        // SAFETY: only for the wake test, where the runtime outlives the notifier.
+        return f(unsafe { &*entry.ptr.load(Ordering::SeqCst) });
+    }
     entry.inflight.fetch_add(1, Ordering::SeqCst);
     let p = entry.ptr.load(Ordering::SeqCst);
     if !p.is_null() {
@@ -219,6 +225,7 @@ pub struct Runtime {
     local: RefCell<Local>,
     shared: Arc<Shared>,
     parks: Cell<u64>,
+    x_sleep: u32,
     #[cfg(target_os = "linux")]
     tfd: Option<OwnedFd>,
     /// The deadline the timerfd is set to, if it has not fired yet.
@@ -264,7 +271,9 @@ impl Runtime {
         let shared = Arc::new(Shared {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
-            parked: AtomicBool::new(false),
+            parked: AtomicU32::new(x_sleep::AWAKE),
+            // SAFETY: a plain syscall that returns a new descriptor or -1.
+            x_efd: owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).expect("eventfd"),
             overflow: AtomicBool::new(false),
             idle: cfg.idle,
             #[cfg(target_os = "linux")]
@@ -291,6 +300,7 @@ impl Runtime {
             }),
             shared,
             parks: Cell::new(0),
+            x_sleep: x_sleep::chosen(),
             #[cfg(target_os = "linux")]
             tfd,
             #[cfg(target_os = "linux")]
@@ -402,13 +412,18 @@ impl Runtime {
             // No epoll here, so a sleep would miss the sockets.
             return self.spin(io);
         }
-        self.shared.parked.store(true, Ordering::SeqCst);
+        let how = if park_until.is_some() || io.live() > 0 { x_sleep::EPOLL } else { self.x_sleep };
+        self.shared.parked.store(how, Ordering::SeqCst);
         let sleeps = !self.shared.ready.load() && !timer_due();
         if sleeps {
-            self.park(io, park_until);
+            match how {
+                x_sleep::FUTEX => x_sleep::futex_wait(&self.shared.parked),
+                x_sleep::READ => x_sleep::read(&self.shared.x_efd),
+                _ => self.park(io, park_until),
+            }
             self.parks.set(self.parks.get() + 1);
         }
-        self.shared.parked.store(false, Ordering::SeqCst);
+        self.shared.parked.store(x_sleep::AWAKE, Ordering::SeqCst);
         sleeps
     }
 
@@ -927,8 +942,18 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
             shared.overflow.store(true, Ordering::SeqCst);
         }
         shared.ready.set();
-        if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {
-            notify_parker(shared);
+        if idle_parks(shared.idle) {
+            match shared.parked.load(Ordering::SeqCst) {
+                x_sleep::AWAKE => {}
+                x_sleep::FUTEX => {
+                    // The word changes first, so an owner on its way into the wait does not sleep.
+                    if shared.parked.swap(x_sleep::AWAKE, Ordering::SeqCst) == x_sleep::FUTEX {
+                        x_sleep::futex_wake(&shared.parked);
+                    }
+                }
+                x_sleep::READ => x_sleep::write(&shared.x_efd),
+                _ => notify_parker(shared),
+            }
         }
     });
 }

@@ -17,6 +17,16 @@ EXE = "target/release/async-runtime-latency"
 PARK = {"ARL_KNOBS": '{"idle":"park","pin_core":3}'}
 SMOL = {"ARL_SMOL_PIN_CORE": "3"}
 
+def sibling():
+    """The other CPU of the core that CPU 3 is on."""
+    f = Path("/sys/devices/system/cpu/cpu3/topology/thread_siblings_list")
+    found = {int(x) for part in f.read_text().strip().split(",") for x in part.split("-")} - {3} if f.exists() else {2}
+    return str(min(found, default=2))
+
+
+SIB = sibling()
+FAR = "2" if SIB == "0" else "0"
+
 # name: runtime, environment (the first four as in scripts/rt2_trials.py)
 TRIALS = {
     "rt2-park": ("rt2", PARK),
@@ -25,12 +35,28 @@ TRIALS = {
     "tokio-base": ("tokio-knob", {"ARL_KNOBS": '{"flavor":"multi_thread"}'}),
     "rt2-park-aa": ("rt2", PARK),
     "smol-pin-aa": ("smol", SMOL),
-    "tokio-ct": ("tokio-knob", {"ARL_KNOBS": '{"flavor":"current_thread","pin_core":3}'}),
+    # Variants of rt2 (src/rt2/x_sleep.rs)
+    "rt2-futex": ("rt2", {**PARK, "X_RT2_SLEEP": "futex"}),
+    "rt2-read": ("rt2", {**PARK, "X_RT2_SLEEP": "read"}),
+    "rt2-noreg": ("rt2", {**PARK, "X_RT2_NOREG": "1"}),
+    # The other way round: smol after some timers sleeps in epoll. And the same timers for rt2.
+    "smol-pin-timers": ("smol", {**SMOL, "X_PRE_TIMER": "1"}),
+    "rt2-park-timers": ("rt2", {**PARK, "X_PRE_TIMER": "1"}),
+    # Both with the notifier on one CPU (far: another core; sib: the sibling of 3), and both with a stamp on its own lines.
+    "rt2-park@far": ("rt2", {**PARK, "X_NOTIFIER_CPU": FAR}),
+    "smol-pin@far": ("smol", {**SMOL, "X_NOTIFIER_CPU": FAR}),
+    "rt2-park@sib": ("rt2", {**PARK, "X_NOTIFIER_CPU": SIB}),
+    "smol-pin@sib": ("smol", {**SMOL, "X_NOTIFIER_CPU": SIB}),
+    "rt2-park+stamp": ("rt2", {**PARK, "X_STAMP": "own"}),
+    "smol-pin+stamp": ("smol", {**SMOL, "X_STAMP": "own"}),
 }
-COUNTED = [t for t in TRIALS if not t.endswith("-aa")]
+del TRIALS["smol-local"], TRIALS["tokio-base"]
+COUNTED = ["rt2-park", "rt2-futex", "rt2-read", "smol-pin", "smol-pin-timers"]
 # (a, b): a over b, paired by repetition
-PAIRS = [("rt2-park", "smol-pin"), ("rt2-park", "smol-local"), ("rt2-park", "tokio-base"), ("rt2-park", "tokio-ct"),
-         ("rt2-park", "rt2-park-aa"), ("smol-pin", "smol-pin-aa")]
+PAIRS = [("rt2-park", "smol-pin"), ("rt2-park", "rt2-park-aa"), ("smol-pin", "smol-pin-aa"),
+         ("rt2-futex", "smol-pin"), ("rt2-read", "smol-pin"), ("rt2-noreg", "smol-pin"),
+         ("smol-pin-timers", "smol-pin"), ("rt2-park", "smol-pin-timers"), ("rt2-park-timers", "smol-pin-timers"),
+         ("rt2-park@far", "smol-pin@far"), ("rt2-park@sib", "smol-pin@sib"), ("rt2-park+stamp", "smol-pin+stamp")]
 
 
 def run(trial, warm, measure, out, prefix=()):
@@ -142,11 +168,18 @@ def table():
     gap = statistics.median(base.values()) if base else 0
     print(f"\nRULE {TAG}: gap of rt2-park to smol-pin at p50 {gap:.0f} ns")
     for t in TRIALS:
-        if t.startswith("rt2-") and t != "rt2-park" and base:
+        if t in ("rt2-park-aa", "rt2-futex", "rt2-read", "rt2-noreg") and base:
             closed = [got["rt2-park"][i]["p50"] - got[t][i]["p50"] for i in base if i in got.get(t, {})]
             if closed:
                 share = statistics.median(closed) / gap if gap > 0 else float("nan")
                 print(f"  {t:22} saves {spread(closed, 0)} ns, {100 * share:.0f}% of the gap: {'STANDS' if share >= 0.5 else 'does not stand'}")
+    # Placement and the stamp change both sides, so what counts is how much smaller the gap is under the same condition.
+    for c in ("@far", "@sib", "+stamp"):
+        a, b = got.get("rt2-park" + c, {}), got.get("smol-pin" + c, {})
+        saved = [base[i] - (a[i]["p50"] - b[i]["p50"]) for i in base if i in a and i in b]
+        if saved and gap > 0:
+            share = statistics.median(saved) / gap
+            print(f"  both {c:17} gap smaller by {spread(saved, 0)} ns, {100 * share:.0f}%: {'STANDS' if share >= 0.5 else 'does not stand'}")
 
 
 if __name__ == "__main__":

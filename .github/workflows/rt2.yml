@@ -25,9 +25,9 @@ jobs:
         machine: [1, 2, 3, 4]
     env:
       X_MACHINE: ${{ matrix.machine }}
-      X_REPS: 10
-      X_WARM_S: 0.3
-      X_MEASURE_S: 2
+      X_REPS: 20
+      X_WARM_S: 0.2
+      X_MEASURE_S: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
