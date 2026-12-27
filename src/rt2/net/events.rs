@@ -128,6 +128,7 @@ mod tests {
     fn a_bad_descriptor_is_an_error() {
         let mut b = buf();
         let e = wait(-1, &mut b, 0).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EBADF));
+        // Miri has the error too, but as EINVAL.
+        assert_eq!(e.raw_os_error(), Some(if cfg!(miri) { libc::EINVAL } else { libc::EBADF }));
     }
 }
