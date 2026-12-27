@@ -1676,6 +1676,10 @@ def test_a_factor_from_a_bound_is_at_least_that(tmp_path):
     assert won((0.7, 0.7), (theirs, theirs)) == "tokio-joined: win, at least 1.43x"
     # The factor is the smaller one of the two hosts, so only a bound on that host makes it one.
     assert won((1.3, 1.5), (ours, ())) == "rt2-buffered: win, at least 1.30x" and won((1.3, 1.5), ((), ours)) == won((1.3, 1.5), ((), ())) == "rt2-buffered: win, 1.30x"
+    # With exactly the same factor on both hosts, the one without a bound has it as measured. Two made-up files never agree to the last digit.
+    free = {"ratio": 1.3, "lo": 1.2, "hi": 1.4, "ahead": "a", "cpu": (100, 100), "limits": {}}
+    bound = {**free, "limits": {"generator-limited": {"a": 6}}}
+    assert [scorer().reading(("a", "b"), rs, [], (1.0, 1.0)) for rs in ([bound, bound], [bound, free], [free, bound])] == ["a: win, at least 1.30x", "a: win, 1.30x", "a: win, 1.30x"]
 
 
 def test_a_lead_that_the_control_denies_is_named_before_the_bound_that_bars_level(tmp_path):
@@ -1688,6 +1692,9 @@ def test_a_lead_that_the_control_denies_is_named_before_the_bound_that_bars_leve
     one = [options_file(tmp_path, f"h{h}.jsonl", {"rt2-nagle": 1.3, "rt2-nagle-noahead": f}, ended("rt2-nagle")) for h, f in enumerate((1.0, 1.3))]
     assert like(fast(*one, "--options").stdout, "rt2-nagle", "tokio-nagle") == want.replace(" on host 0 and host 1", " on host 0")
     assert like(options(tmp_path, change=ended("rt2-nagle")), "rt2-nagle", "tokio-nagle") == f"NO RESULT ({bounds})"
+    # denied over one option of the rival and without a lead over the other: over both there is no lead to deny
+    o = options(tmp_path, {"rt2-nagle": 1.3, "tokio-joined": 1.3}, change=ended("rt2-nagle"))
+    assert like(o, "rt2-nagle", "tokio-nagle") == want and best(o, "tokio") == f"NO RESULT ({bounds})", o
 
 
 def test_what_else_voids_a_run_still_voids_it_beside_a_bound(tmp_path):
