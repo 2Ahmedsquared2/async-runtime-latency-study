@@ -120,7 +120,8 @@ t "check: a changed setting is refused" eval '! python3 scripts/rt2_trials.py ch
 finals() { grep -E '^(tokio|smol|glommio|monoio|compio)-(base|final)\|' "$1" | sort; }
 t "latency: defaults and tuned setups are the lines of the comparison" eval '[ "$(finals configs/rt2/latency.trials)" = "$(finals configs/comparison/trials | grep -v "^smol-final")" ]'
 t "throughput: defaults and tuned setups are lines of T1" eval '[ -z "$(finals configs/throughput/rt2.trials | grep -vxFf configs/throughput/t1.trials)" ]'
-t "TCP_NODELAY is off in no trial of the four launches" eval '! grep -Eq "NODELAY=0|nodelay" configs/rt2/*.trials configs/throughput/rt2.trials'
+# but for the stage helpers (A29), which repeats smol's tuned setup with it off: tests/rt2_helpers_test.py has its lines word for word
+t "TCP_NODELAY is off in no trial, but for the stage helpers" eval '! grep -Eq "NODELAY=0|nodelay" $(ls configs/rt2/*.trials | grep -v "/helpers") configs/throughput/rt2.trials'
 # The generator writes these lines, so its own check cannot see a mistake in them: here they stand as A22 point 2 has them.
 settings() { awk -F'|' '$1=="" || /^#/ {next} {sub(/;?ARL_T2O_CPU=2$/, "", $4); print $1, $3 ($4=="" ? "" : " " $4)}' "$1" | grep -Ev '^(tokio|smol|glommio|monoio|compio)-(base|final) ' || true; }
 cat > "$Q/want" <<'N'
