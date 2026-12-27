@@ -34,7 +34,12 @@ use std::task::{ready, Context, Poll, Waker};
 /// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
 const READ_AHEAD: usize = 32 * 1024;
 /// Socket calls and sleeps a task may complete in one poll before it has to let the others run.
-pub(crate) const CALLS_PER_POLL: u32 = 128;
+const CALLS_PER_POLL: u32 = 128;
+/// The share is kept in parts of a call. A read that takes bytes out of the runtime's buffer costs one part, since it
+/// does not enter the kernel, and all else costs a whole call. Such a read must not be free: the share is also what
+/// brings a task back to its other futures and the loop back to its timers.
+const PARTS_PER_CALL: u32 = 4;
+const SHARE: u32 = CALLS_PER_POLL * PARTS_PER_CALL;
 
 /// Token of the eventfd that wakes a parked runtime.
 pub(crate) const TOKEN_WAKE: u64 = u64::MAX;
@@ -105,8 +110,8 @@ pub(crate) struct Io {
     /// Calls that sockets made into the kernel.
     #[cfg(test)]
     pub(crate) kernel_calls: Cell<u64>,
-    /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
-    calls: Cell<u32>,
+    /// Parts of a call that the running poll has used. At most `SHARE`.
+    used: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
 }
@@ -210,7 +215,7 @@ impl Io {
             looks: Cell::new(0),
             #[cfg(test)]
             kernel_calls: Cell::new(0),
-            calls: Cell::new(0),
+            used: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
     }
@@ -222,29 +227,41 @@ impl Io {
     /// To be called when a task's poll has ended. Returns the units of work in what it completed: four calls are one.
     #[inline]
     pub(crate) fn end_of_poll(&self) -> usize {
-        usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
+        usize::try_from(self.used.replace(0) / (4 * PARTS_PER_CALL)).expect("at most SHARE")
     }
 
     /// False: the running task has had its share of this turn, and it is queued again behind the others.
     #[inline]
-    pub(crate) fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
-        if self.is_full() {
+    fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
+        self.may_use(PARTS_PER_CALL, cx)
+    }
+
+    /// As `may_go_on`, for something that costs `parts` of a call.
+    #[inline]
+    fn may_use(&self, parts: u32, cx: &mut Context<'_>) -> bool {
+        if self.used.get() + parts > SHARE {
             cx.waker().wake_by_ref();
             return false;
         }
         true
     }
 
+    /// No whole call is left. Up to three reads from a buffer may be.
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
-        self.calls.get() >= CALLS_PER_POLL
+        self.used.get() + PARTS_PER_CALL > SHARE
     }
 
     /// Count one call or sleep that is complete. One that has to wait is free: a task that waits for more sockets than
     /// a share has calls must still get to the last of them.
     #[inline]
     pub(crate) fn count(&self) {
-        self.calls.set(self.calls.get() + 1);
+        self.use_up(PARTS_PER_CALL);
+    }
+
+    #[inline]
+    fn use_up(&self, parts: u32) {
+        self.used.set(self.used.get() + parts);
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -795,10 +812,12 @@ impl TcpStream {
             ready!(count_call(cx));
             return Poll::Ready(Err(outside()));
         }
-        if !self.reg.io.may_go_on(cx) {
+        // An empty read leaves the buffer as it was, so nothing but the share would end a loop of them.
+        let parts = if b.is_empty() { PARTS_PER_CALL } else { 1 };
+        if !self.reg.io.may_use(parts, cx) {
             return Poll::Pending;
         }
-        self.reg.io.count();
+        self.reg.io.use_up(parts);
         let n = b.len().min(self.buffered());
         b[..n].copy_from_slice(&self.ahead[self.from..self.from + n]);
         self.from += n;
