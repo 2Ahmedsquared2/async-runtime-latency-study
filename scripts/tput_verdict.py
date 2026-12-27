@@ -65,6 +65,7 @@ RT2_NOTES = f"{A22_READING['tput']}{A22_RULE['tput']}\n\n{RT2_PINNED}\n\n{a22_no
 LADDER = ("ladder1", "ladder2", "ladder3", "ladder4")
 # A26: two options of rt2, TCP_NODELAY off and joined writes, over the same two of each runtime, all pairs.
 OPTIONS_OURS, OPTIONS_CONTROL = ("rt2-nagle", "rt2-buffered"), "rt2-nagle-noahead"
+DENIED = f"not ahead: {OPTIONS_CONTROL} does not have this lead"
 OPTIONS_THEIRS = {"smol": ("smol-final", "smol-buffered"), "tokio": ("tokio-nagle", "tokio-joined"),
                   **{r: (f"{r}-nagle", f"{r}-buffered") for r in ("glommio", "monoio", "compio")}}   # in the order of OPTIONS_OURS
 OPTIONS_PAIRS = tuple(itertools.product(("rt2-nagle", OPTIONS_CONTROL, "rt2-buffered"), itertools.chain(*OPTIONS_THEIRS.values())))
@@ -469,7 +470,7 @@ class Cell:
                 n = self.limited["generator-limited"].get(OPTIONS_CONTROL)
                 why = self.undecided(OPTIONS_CONTROL, b, other) or (f"generator-limited runs: {OPTIONS_CONTROL} {n}" if n else "")   # point 10
                 c["ahead"], c["no_control"] = None, True
-                c["held"] = f"NO RESULT ({why}, so the control cannot deny this lead)" if why else f"not ahead: {OPTIONS_CONTROL} does not have this lead"
+                c["held"] = f"NO RESULT ({why}, so the control cannot deny this lead)" if why else DENIED
 
     def cost(self, *what):
         """A26, point 7: a latency of a trial over that of rt2-base at one point: (ratio, low, high), or why there is none."""
@@ -831,7 +832,18 @@ def stand(hosts, ours, theirs, bounds=True):
     if down := [b for b in theirs if leads(b, [(a, b) for a in ours])]:
         return "behind", down, ""
     bounds = bounds and ended(hosts, (*ours, *((OPTIONS_CONTROL,) if "rt2-nagle" in ours else ()), *theirs))
+    if denied := bounds and denied_leads(hosts, ours, theirs):
+        bounds = f"{denied}; not level: {bounds}"
     return ("NO RESULT", [], bounds) if bounds else ("level", [], "")
+
+
+def denied_leads(hosts, ours, theirs):
+    """The hosts on which only the control keeps rt2-nagle from a lead over all of theirs, as text, or "". Then that and no bound is why it is not ahead."""
+    rows = [[s["rt2-nagle", b] for b in theirs] for _, s in hosts] if "rt2-nagle" in ours else []
+    if not rows or not all(r["ahead"] == "rt2-nagle" or r.get("no_control") for host in rows for r in host):
+        return ""
+    here = [f"host {i}" for i, host in enumerate(rows) if any(r.get("held") == DENIED for r in host)]
+    return f"{DENIED} on {' and '.join(here)}" if here else ""
 
 
 def ended(hosts, trials):
@@ -948,9 +960,11 @@ def reading(pair, rs, untested, floors):
         kind = "win, server CPU not compared"
     else:
         kind = "win"
+    # A26, point 10: the factor is that of the host with the smaller one, and a search that the generator ended makes it a lower bound.
+    bound = all(who in r["limits"].get("generator-limited", ()) for f, r in zip(factors, rs) if f == min(factors))
     if kind.startswith("win") and low < max(SMALL, *(1 + 2 * (f - 1) for f in floors)):
         kind = "small " + kind
-    return f"{who}: {kind}, {format_factor(min(factors), low)}"
+    return f"{who}: {kind}, {'at least ' * bound}{format_factor(min(factors), low)}"
 
 
 def report_t0(path, rows, want):
