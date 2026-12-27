@@ -32,7 +32,7 @@ Every kind of work has a bounded share of a trip, in all three idle modes, so no
 
 Within one poll a task may complete 128 socket calls, sleeps, channel receives and children that ran inside it. After that it goes to the back of the queue, also if its socket has more to give or its sleeps are over at once. Code that never waits for anything of `rt2` still keeps the core for as long as it runs, as on every cooperative runtime.
 
-`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
+`ARL_KNOBS` for the harness arm: `{"idle":"never_park"|"park"|"prewake","pin_core":N,"prewake_us":N,"direct_sockets":N,"read_ahead":true|false,"join_replies":true|false}`. Unknown keys exit 2. Default idle is `never_park`. `prewake_us` goes only with `idle: "prewake"` (default 300, range 1..=100000), `direct_sockets` only with `never_park` (default 8).
 
 ## Slab
 
@@ -130,13 +130,41 @@ A socket belongs to the runtime that opened it. A read, a write or an accept on 
 
 Wakers are cloned, woken and dropped only while no state of the runtime is borrowed, because a waker that is not `rt2`'s own can run any code when that happens.
 
+### `join_replies`
+
+Off by default, and then nothing below applies: a write reaches the kernel before it returns.
+
+`TcpStream::set_join_replies(true)` turns it on for one stream, the setting `join_replies` for every new stream of a runtime. With `read_ahead` one read brings many small requests, and each reply was still a call of its own. A stream that joins its replies keeps a write while it still holds bytes that were read ahead: more requests of the same peer are already here, so their replies can leave together. Kept bytes go to the kernel in one call, at the first of these:
+
+- the next write to the stream that finds nothing read ahead. It takes the kept bytes with it, in front of its own, so the last reply of a batch costs no extra call;
+- the next read of the stream that has to ask the kernel;
+- a `flush`, a `close`, a `shutdown`, the drop of the stream;
+- 32 KB of them: the write that would pass that sends;
+- the end of the task's poll. The loop sends what was kept in a poll before it runs anything else.
+
+What it does not change, and what it costs:
+
+- **A write to another stream is not held.** Only the stream that has the bytes read ahead keeps anything. A task that reads a burst from a feed and writes an order to a second connection sends that order in the call, as before.
+- **It is a choice because a reply can wait.** Reply i of a batch leaves after the program's work on the requests behind it in that poll, 63 at most. It no longer waits for the sends of the replies before it. If the work on one request takes longer than a send, the first replies of a batch leave later than they did. On a connection that carries both a feed and orders, call `flush` after the order: it sends at once, behind what was kept before it.
+- **One request at a time costs what it did.** Nothing is read ahead then, so the write goes to the kernel.
+- **Fair share.** A kept write is one of the 128 calls of a poll, as a write is.
+- **Order.** A stream has one queue. A write that goes to the kernel sends the kept bytes first in the same call, so the kernel gets the bytes in the order of the writes, also from the two halves of `split`. A vectored write is never kept; it sends what was kept first, in a call of its own.
+- **A full socket.** Kept bytes stay in order and the runtime sends them when the socket has room, without a task. Up to 32 KB can be kept; a write beyond that waits like any write to a full socket.
+- **An error can come after its write.** A send that the runtime makes can fail when the write has long returned. The next write or flush of the stream returns that error once, and the kept bytes are dropped.
+- **Drop, close, shutdown.** Kept bytes go first. If the socket is full when the stream is dropped, the runtime keeps a duplicate of the socket, sends the rest and closes it, as the kernel does for a socket that is closed with bytes unsent. If the write side is to end while the socket is full, it ends when the bytes are out, and a write after that is an error. Only when the runtime itself is dropped are bytes lost that a full socket still refuses.
+- **TCP_NODELAY** is not touched. With Nagle's algorithm on, a short joined write can wait in the kernel like any short write.
+- **Without `read_ahead`** nothing is ever kept.
+- **Memory**: what a stream kept at most, up to 32 KB, stays with it until it is dropped.
+
+The program can do the same itself with a large buffer and one `write_all` per read ([guide](rt2-guide.md)). That saves the copy into the kept bytes, and needs a program that knows where a message ends. How much either gains is not measured for the runtime's version.
+
 ### Standard read and write traits
 
 With the feature `rt2-io` (which turns on `rt2`), `TcpStream` implements `AsyncRead` and `AsyncWrite` from `futures-io`. Libraries written against `futures-io`, for example `async-tungstenite` and `futures-rustls`, can then take an `rt2` socket as it is, if they do not ask for `Send`. Libraries written against Tokio's own traits (`tokio-tungstenite`, `tokio-rustls`) and `hyper`, which has traits of its own, need an adapter. The one for `hyper` is `rt2::hyper_io::HyperIo`, described below; there is none here for Tokio's traits. Without the feature nothing here is compiled.
 
 - **Read** returns what is there, and 0 at the end of the stream. A read into an empty buffer returns 0 at once and does not touch the socket.
 - **Write** may take only a part of the bytes. A vectored write is one `writev`, of at most 1024 slices. An empty write on a socket that the runtime believes full returns `Pending`, unlike the empty read.
-- **Flush** is always ready: the stream keeps no written bytes back, so the kernel has them when the write returns.
+- **Flush** is always ready, except on a stream that joins its replies and has kept some: then it sends them, and waits while the socket is full. Every other stream keeps no written bytes back, so the kernel has them when the write returns.
 - **Close** ends the write side. The peer sees the end of the stream after everything written before, and what it still sends can be read. Read it to the end before the stream is dropped: as with every TCP socket, one that goes away with unread input resets the connection, and the peer can then lose bytes that it had not read yet. A second close does nothing, and a close after the peer has reset the connection is no error. A write through the traits after a close is a `BrokenPipe` error. The stream's own write methods, which are called on a `TcpStream` that is not behind the traits, do not look at the close and leave the answer to the kernel.
 - **Split**: `split` gives a `ReadHalf` and a `WriteHalf` for two tasks of the same runtime. Dropping the write half ends the write side, except when a waker drops it while the read half is being polled: then the write side ends with the read half. The wakers of `rt2` never do that. The socket closes when both halves are gone. `ReadHalf::reunite` makes them one stream again. Neither half is `Send`.
 - **Share**: a read or write through the traits that completes, with bytes or with an error, counts toward the 128 calls of a poll, as it does without them. After that the next one returns `Pending` and the task is queued again, also if there is more to read. An empty read, a write that is refused after a close, a flush and a close are not counted and do not wait for a new share; they never wait at all, and they do not check which runtime calls them. The share comes back only when the poll of the task ends. So do not run a blocking executor of another library inside a task, around code that uses a stream: once the 128 calls are used, every call answers `Pending` and wakes it at once, and it spins without ever returning to the runtime.

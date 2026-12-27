@@ -79,7 +79,7 @@ pub struct Config {
     /// every idle turn. One socket more and the runtime uses epoll from then on.
     pub direct_sockets: usize,
     /// Take all that a socket holds with one call, up to 32 KB more than the task asked for. On by default. Each write
-    /// is still a call of its own.
+    /// is still a call of its own, unless `join_replies` is on.
     pub read_ahead: bool,
     /// Every new stream starts with [`TcpStream::set_join_replies`] on. Off by default: a write then reaches the kernel
     /// before it returns.
