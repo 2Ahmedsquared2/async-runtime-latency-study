@@ -421,7 +421,8 @@ order_stages() { order_estimate <(scripts/order_run.sh first "$TRIALS")
   echo "STAGES idle states on, then first: trials=$T est_s_per_host=$S est_cost_usd=$(awk -v s="$S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}'); the other $((N-T)) trials run only if plain is within 1.5 times its control"
   WARMUP_S=1 MEASURE_S=0 order_estimate "$TRIALS"
   echo "RUNS a host: $S, of these $A with the idle states on; expected_min=$(((EST_S + S*21/10 + 1800 + 59) / 60)) with the build, max_run_min=$MAX_RUN_MIN"; }
-# One host whose plain is not within its limit decides the run, so the other one is not paid for any longer. Only when the first has sent everything (DONE)
+# One host that stops decides the run, because plain is not within its limit, had no queue or no figure, or because of its idle states or its order of runs. So the
+# other one is not paid for any longer. Only when the first has sent everything (DONE)
 # and the other has its own answer (STAGE1), or has ended.
 order_stopped() { local i s d stop=0 wait=0
   for ((i=0; i<HOSTS; i++)); do
