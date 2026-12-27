@@ -46,6 +46,21 @@ run plan ROUND=rt2 RT2_STAGE=latency BUDGET_USD=16.91; t "plan latency: more tha
 run plan ROUND=rt2 RT2_STAGE=t2o BUDGET_USD=8.01; t "plan t2o: more than 8 dollars are refused" eval 'refused && grep -q "above the registered 8" "$Q/err"'
 run plan ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r BUDGET_USD=12.51; t "plan throughput: more than 12.50 are refused" eval 'refused && grep -q "above the registered 12.50" "$Q/err"'
 run plan ROUND=rt2 RT2_STAGE=t2o RUNS=10; t "plan t2o: other runs are named a deviation" grep -qxF "DEVIATION from the registration, round rt2: RUNS=10 (registered: 20)" "$Q/err"
+while IFS='|' read -r s wl; do
+  w=(); [ -z "$wl" ] || w=("WORKLOADS=$wl")
+  # rivals and helpers take another seed for a repeat; their own tests have that
+  case $s in latency|t2o|main) run plan ROUND=rt2 RT2_STAGE=$s SEED=2 ${w[@]+"${w[@]}"}
+    t "plan $s${wl:+, $wl}: another seed is named a deviation" eval '[ $rc = 0 ] && grep -qxF "DEVIATION from the registration, round rt2: SEED=2 (registered: 1)" "$Q/err"' ;; esac
+  for n in 150 999999; do run plan ROUND=rt2 RT2_STAGE=$s MEASURE_S_timer100us=$n ${w[@]+"${w[@]}"}
+    t "plan $s${wl:+, $wl}: MEASURE_S_timer100us=$n is refused" eval 'refused && grep -q "MEASURE_S_timer100us" "$Q/err"'; done
+done <<'D'
+latency|
+t2o|
+main|wake
+main|spawn timer1ms echo64 t2o-steady t2o-burst
+rivals|
+helpers|
+D
 run plan ROUND=rt2 RT2_STAGE=t2o INSTANCE_TYPE=c7i.4xlarge; t "plan rt2: another machine type is refused" refused
 
 # ---- the stage main, two commits of rt2 on one host, with the numbers of A27: those of A24 with 24 runs of wake ----
@@ -244,6 +259,8 @@ launch ROUND=rt2 RT2_STAGE=t2o RUNS=10
 t "launch t2o: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=10 (registered: 20)"
 launch ROUND=rt2 RT2_STAGE=latency RUNS=14
 t "launch latency: 14 runs start no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUNS=14 (registered: 15)"
+launch ROUND=rt2 RT2_STAGE=latency MEASURE_S_timer100us=999999
+t "launch latency: MEASURE_S_timer100us starts no host" no_host "MEASURE_S_timer100us"
 launch ROUND=tput TPUT_STAGE=rt2 WORKLOADS=echo64r RUNS=10
 t "launch throughput: 10 runs start no host" no_host "does not name this: DEVIATION from the registration, round tput: RUNS=10 (registered: 20)"
 for f in scripts/knob_sweep.sh scripts/round2_verdict.py scripts/round2_tput_run.sh; do
