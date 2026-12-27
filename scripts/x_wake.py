@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
-"""Scratch: why a wake of a sleeping runtime costs what it costs.
+"""Scratch: does the CPU of the waking thread (the notifier) explain the slow tail of an awake wake, and the gap of a sleeping rt2
+to a sleeping smol when the notifier is on the sibling CPU?
 
 Usage: x_wake.py times | counts | table
-Env: X_MACHINE (a tag), X_REPS (12), X_WARM_S (0.5), X_MEASURE_S (3), X_OUT (target/x-wake)
+Env: X_MACHINE (a tag), X_REPS (10), X_WARM_S (0.2), X_MEASURE_S (1), X_OUT (target/x-wake)
 Times and counts come from separate runs: counting kernel calls slows the program.
+
+Every trial runs with the notifier free, on the sibling of the runtime's CPU 3 (@sib) and on another core (@far), in mixed order.
+
+RULES, fixed before the first run.
+(a) Placement stands on a machine if p99 of rt2-base@sib is at least 1.3 times that of rt2-base@far (median of the ratios paired by
+    repetition). The copy and the two rivals are printed beside it and do not decide. If the sibling is the faster place, the rule fails.
+(b) The kind of sleep explains the gap on the sibling if rt2-futex@sib closes at least half of the paired p50 gap of rt2-park@sib to
+    smol-pin@sib. The same measure for rt2-read@sib. A machine with no gap (0 or less) has nothing to explain and does not count for (b).
+Each needs three of four machines. With fewer that count: all but one of them, and at least two must count.
+A machine where CPU 3 has no sibling is reported as such and does not count.
 """
 import json, os, random, re, statistics, subprocess, sys
 from collections import Counter
@@ -11,52 +22,55 @@ from pathlib import Path
 
 OUT = Path(os.environ.get("X_OUT", "target/x-wake"))
 TAG = "m" + os.environ.get("X_MACHINE", "0")
-REPS = int(os.environ.get("X_REPS", "12"))
-WARM, MEASURE = os.environ.get("X_WARM_S", "0.5"), os.environ.get("X_MEASURE_S", "3")
+REPS = int(os.environ.get("X_REPS", "10"))
+WARM, MEASURE = os.environ.get("X_WARM_S", "0.2"), os.environ.get("X_MEASURE_S", "1")
 EXE = "target/release/async-runtime-latency"
 PARK = {"ARL_KNOBS": '{"idle":"park","pin_core":3}'}
+BASE = {"ARL_KNOBS": '{"pin_core":3}'}
 SMOL = {"ARL_SMOL_PIN_CORE": "3"}
 
+
 def sibling():
-    """The other CPU of the core that CPU 3 is on."""
+    """The other CPU of the core that CPU 3 is on, or None."""
     f = Path("/sys/devices/system/cpu/cpu3/topology/thread_siblings_list")
-    found = {int(x) for part in f.read_text().strip().split(",") for x in part.split("-")} - {3} if f.exists() else {2}
-    return str(min(found, default=2))
+    if not f.exists():
+        return None
+    found = set()
+    for part in f.read_text().strip().split(","):
+        a, _, b = part.partition("-")
+        found |= set(range(int(a), int(b or a) + 1))
+    return min(found - {3}, default=None)
 
 
 SIB = sibling()
-FAR = "2" if SIB == "0" else "0"
+FAR = 2 if SIB == 0 else 0
+PLACES = {"": None, "@far": FAR} | ({"@sib": SIB} if SIB is not None else {})
 
-# name: runtime, environment (the first four as in scripts/rt2_trials.py)
-TRIALS = {
+# name: runtime, environment (as in scripts/rt2_trials.py; X_* chooses a scratch variant)
+AWAKE = {
+    "rt2-base": ("rt2", BASE),
+    "rt2-base-aa": ("rt2", BASE),
+    "tokio-ct-awake": ("tokio-knob", {"ARL_KNOBS": '{"flavor":"current_thread","pin_core":3,"spinner_us":"forever"}'}),
+    "smol-spin-helper": ("smol", {**SMOL, "ARL_KNOBS": '{"local_executor":true,"awake":"helper"}'}),
+}
+ASLEEP = {
     "rt2-park": ("rt2", PARK),
-    "smol-pin": ("smol", SMOL),
-    "smol-local": ("smol", {**SMOL, "ARL_KNOBS": '{"local_executor":true}'}),
-    "tokio-base": ("tokio-knob", {"ARL_KNOBS": '{"flavor":"multi_thread"}'}),
     "rt2-park-aa": ("rt2", PARK),
+    "smol-pin": ("smol", SMOL),
     "smol-pin-aa": ("smol", SMOL),
-    # Variants of rt2 (src/rt2/x_sleep.rs)
     "rt2-futex": ("rt2", {**PARK, "X_RT2_SLEEP": "futex"}),
     "rt2-read": ("rt2", {**PARK, "X_RT2_SLEEP": "read"}),
-    "rt2-noreg": ("rt2", {**PARK, "X_RT2_NOREG": "1"}),
-    # The other way round: smol after some timers sleeps in epoll. And the same timers for rt2.
     "smol-pin-timers": ("smol", {**SMOL, "X_PRE_TIMER": "1"}),
-    "rt2-park-timers": ("rt2", {**PARK, "X_PRE_TIMER": "1"}),
-    # Both with the notifier on one CPU (far: another core; sib: the sibling of 3), and both with a stamp on its own lines.
-    "rt2-park@far": ("rt2", {**PARK, "X_NOTIFIER_CPU": FAR}),
-    "smol-pin@far": ("smol", {**SMOL, "X_NOTIFIER_CPU": FAR}),
-    "rt2-park@sib": ("rt2", {**PARK, "X_NOTIFIER_CPU": SIB}),
-    "smol-pin@sib": ("smol", {**SMOL, "X_NOTIFIER_CPU": SIB}),
-    "rt2-park+stamp": ("rt2", {**PARK, "X_STAMP": "own"}),
-    "smol-pin+stamp": ("smol", {**SMOL, "X_STAMP": "own"}),
 }
-del TRIALS["smol-local"], TRIALS["tokio-base"]
-COUNTED = ["rt2-park", "rt2-futex", "rt2-read", "smol-pin", "smol-pin-timers"]
+TRIALS = {t + p: (rt, env if cpu is None else {**env, "X_NOTIFIER_CPU": str(cpu)})
+          for t, (rt, env) in (AWAKE | ASLEEP).items() for p, cpu in PLACES.items()}
+COUNTED = [t + "@sib" for t in ("rt2-park", "rt2-futex", "rt2-read", "smol-pin", "smol-pin-timers") if SIB is not None]
 # (a, b): a over b, paired by repetition
-PAIRS = [("rt2-park", "smol-pin"), ("rt2-park", "rt2-park-aa"), ("smol-pin", "smol-pin-aa"),
-         ("rt2-futex", "smol-pin"), ("rt2-read", "smol-pin"), ("rt2-noreg", "smol-pin"),
-         ("smol-pin-timers", "smol-pin"), ("rt2-park", "smol-pin-timers"), ("rt2-park-timers", "smol-pin-timers"),
-         ("rt2-park@far", "smol-pin@far"), ("rt2-park@sib", "smol-pin@sib"), ("rt2-park+stamp", "smol-pin+stamp")]
+PAIRS = [(t + "@sib", t + "@far") for t in (*AWAKE, *ASLEEP)]
+PAIRS += [(a + p, b + p) for p in PLACES for a, b in (
+    ("rt2-base", "rt2-base-aa"), ("rt2-base", "tokio-ct-awake"), ("rt2-base", "smol-spin-helper"),
+    ("rt2-park", "rt2-park-aa"), ("smol-pin", "smol-pin-aa"), ("rt2-park", "smol-pin"), ("rt2-futex", "smol-pin"),
+    ("rt2-read", "smol-pin"), ("rt2-park", "smol-pin-timers"))]
 
 
 def run(trial, warm, measure, out, prefix=()):
@@ -74,6 +88,7 @@ def run(trial, warm, measure, out, prefix=()):
 
 
 def times():
+    print(f"PLACES {TAG}: runtime on 3, sibling {SIB if SIB is not None else 'NONE: this machine does not count'}, other core {FAR}", flush=True)
     for rep in range(1, REPS + 1):
         todo = list(TRIALS)
         random.Random(f"{TAG}-{rep}").shuffle(todo)
@@ -83,12 +98,14 @@ def times():
             if r:
                 f.write_text(json.dumps(r))
                 n, o = r["notifier"], r["owner"]
-                print(f"RUN {TAG} {t} rep {rep} p50 {r['p50']} p99 {r['p99']} p999 {r['p999']} n {r['count']} slept {int(o['vcsw']) / int(o['wakes']):.3f} "
-                      f"parks {int(o['parks']) / int(o['wakes']):.3f} cpu_ms {r['cpu_ms']} notifier cpu {int(n['cpu_us']) * 1000 / int(o['wakes']):.0f} ns/wake on {n['cpus']}", flush=True)
+                print(f"RUN {TAG} {t} rep {rep} p10 {o['p10']} p25 {o['p25']} p50 {r['p50']} p75 {o['p75']} p90 {o['p90']} p99 {r['p99']} p999 {r['p999']} "
+                      f"over1400 {100 * float(o['over']):.3f}% n {r['count']} slept {int(o['vcsw']) / int(o['wakes']):.3f} owner on {o['cpu']} "
+                      f"notifier {int(n['cpu_us']) * 1000 / int(o['wakes']):.0f} ns/wake vcsw {int(n['vcsw']) / int(o['wakes']):.3f} "
+                      f"on {n['cpus']} first {n['first']} last {n['last']} moves {n['moves']}", flush=True)
 
 
 def counts():
-    """Kernel calls by thread: strace, one file per thread. Then perf trace as a second count, if it is there."""
+    """Kernel calls by thread, notifier on the sibling: strace, one file per thread. Then perf trace as a second count, if it is there."""
     for t in COUNTED:
         d = OUT / f"strace.{t}"
         d.mkdir(parents=True, exist_ok=True)
@@ -140,9 +157,13 @@ def table():
     for f in OUT.glob("run.*.json"):
         t, rep = f.name.removeprefix("run.").removesuffix(".json").rsplit(".", 1)
         got.setdefault(t, {})[int(rep)] = json.loads(f.read_text())
-    print(f"TABLE {TAG}: us, median of the runs (lowest-highest); slept = times the owner gave up its CPU over wakes")
+
+    def paired(a, b, how):
+        return [how(got[a][i], got[b][i]) for i in sorted(set(got.get(a, {})) & set(got.get(b, {})))]
+
+    print(f"TABLE {TAG}: us, median of the runs (lowest-highest); over = share of samples above 1.4 us; high = runs with a p99 above 1.4 us")
     for t in TRIALS:
-        rows = got.get(t, {}).values()
+        rows = list(got.get(t, {}).values())
         if not rows:
             continue
         cpus = Counter()
@@ -151,35 +172,46 @@ def table():
                 c, n = x.split(":")
                 cpus[c] += int(n)
         total = sum(cpus.values())
-        slept = [int(r["owner"]["vcsw"]) / int(r["owner"]["wakes"]) for r in rows]
-        parks = [int(r["owner"]["parks"]) / int(r["owner"]["wakes"]) for r in rows]
-        ncpu = [int(r["notifier"]["cpu_us"]) / int(r["owner"]["wakes"]) for r in rows]
-        print(f"{t:22} n {len(rows):2} p50 {spread([r['p50'] / 1000 for r in rows]):22} p99 {spread([r['p99'] / 1000 for r in rows], 2):22} slept {spread(slept, 2):18}"
-              f" parks {statistics.median(parks):.2f} notifier {statistics.median(ncpu):.2f} us/wake, on " + " ".join(f"{c}:{100 * n / total:.0f}%" for c, n in sorted(cpus.items())))
+        slept = statistics.median(int(r["owner"]["vcsw"]) / int(r["owner"]["wakes"]) for r in rows)
+        ncpu = statistics.median(int(r["notifier"]["cpu_us"]) / int(r["owner"]["wakes"]) for r in rows)
+        over = [100 * float(r["owner"]["over"]) for r in rows]
+        print(f"{t:22} n {len(rows):2} p50 {spread([r['p50'] / 1000 for r in rows]):22} p99 {spread([r['p99'] / 1000 for r in rows], 2):20} over% {spread(over, 2):22}"
+              f" high {sum(r['p99'] > 1400 for r in rows):2} slept {slept:.2f} notifier {ncpu:.2f} us/wake, on " + " ".join(f"{c}:{100 * n / total:.0f}%" for c, n in sorted(cpus.items())))
+    print(f"\nFREE {TAG}: the awake runs with a free notifier, by p99: most used CPU and its share, first and last CPU, moves")
+    for t in AWAKE:
+        for i, r in sorted(got.get(t, {}).items(), key=lambda x: x[1]["p99"]):
+            n = r["notifier"]
+            seen = {int(c): int(k) for c, k in (x.split(":") for x in n["cpus"].split(","))}
+            top = max(seen, key=seen.get)
+            print(f"  {t:18} rep {i:2} p50 {r['p50']:5} p99 {r['p99']:5} over {100 * float(r['owner']['over']):6.3f}% sibling {100 * seen.get(SIB, 0) / sum(seen.values()):5.1f}%"
+                  f" top {top}:{100 * seen[top] / sum(seen.values()):.0f}% first {n['first']} last {n['last']} moves {n['moves']}")
     print(f"\nPAIRED {TAG}: by repetition, median (lowest-highest)")
     for a, b in PAIRS:
-        both = sorted(set(got.get(a, {})) & set(got.get(b, {})))
-        line = f"{a + ' / ' + b:44}"
+        line = f"{a + ' / ' + b:40}"
         for k in ("p50", "p99"):
-            line += f" {k} ratio {spread([got[a][i][k] / got[b][i][k] for i in both]):22} diff ns {spread([got[a][i][k] - got[b][i][k] for i in both], 0):20}"
+            line += f" {k} ratio {spread(paired(a, b, lambda x, y: x[k] / y[k])):22} diff ns {spread(paired(a, b, lambda x, y: x[k] - y[k]), 0):22}"
         print(line)
-    # The rule: a variant stands on this machine if it closes at least half of the paired p50 gap.
-    base = {i: got["rt2-park"][i]["p50"] - got["smol-pin"][i]["p50"] for i in got.get("rt2-park", {}) if i in got.get("smol-pin", {})}
-    gap = statistics.median(base.values()) if base else 0
-    print(f"\nRULE {TAG}: gap of rt2-park to smol-pin at p50 {gap:.0f} ns")
-    for t in TRIALS:
-        if t in ("rt2-park-aa", "rt2-futex", "rt2-read", "rt2-noreg") and base:
-            closed = [got["rt2-park"][i]["p50"] - got[t][i]["p50"] for i in base if i in got.get(t, {})]
-            if closed:
-                share = statistics.median(closed) / gap if gap > 0 else float("nan")
-                print(f"  {t:22} saves {spread(closed, 0)} ns, {100 * share:.0f}% of the gap: {'STANDS' if share >= 0.5 else 'does not stand'}")
-    # Placement and the stamp change both sides, so what counts is how much smaller the gap is under the same condition.
-    for c in ("@far", "@sib", "+stamp"):
-        a, b = got.get("rt2-park" + c, {}), got.get("smol-pin" + c, {})
-        saved = [base[i] - (a[i]["p50"] - b[i]["p50"]) for i in base if i in a and i in b]
-        if saved and gap > 0:
-            share = statistics.median(saved) / gap
-            print(f"  both {c:17} gap smaller by {spread(saved, 0)} ns, {100 * share:.0f}%: {'STANDS' if share >= 0.5 else 'does not stand'}")
+    if SIB is None:
+        print(f"\nRULE {TAG}: CPU 3 has no sibling, this machine does not count")
+        return
+    print()
+    for t in AWAKE:
+        v = paired(t + "@sib", t + "@far", lambda x, y: x["p99"] / y["p99"])
+        if v:
+            m = statistics.median(v)
+            says = "PLACEMENT STANDS" if m >= 1.3 else "does not stand, the sibling is the faster place" if m < 1 else "does not stand"
+            print(f"RULE A {TAG} {t:18} p99 sibling over other core {spread(v)}: {says}{' (decides)' if t == 'rt2-base' else ''}")
+    for p in PLACES:
+        gaps = paired("rt2-park" + p, "smol-pin" + p, lambda x, y: x["p50"] - y["p50"])
+        if not gaps:
+            continue
+        gap = statistics.median(gaps)
+        print(f"RULE B {TAG} {p or 'free'}: gap of rt2-park to smol-pin at p50 {spread(gaps, 0)} ns{' (decides)' if p == '@sib' else ''}{'' if gap > 0 else ': no gap, does not count'}")
+        for t in ("rt2-park-aa", "rt2-futex", "rt2-read"):
+            closed = paired("rt2-park" + p, t + p, lambda x, y: x["p50"] - y["p50"])
+            if closed and gap > 0:
+                share = statistics.median(closed) / gap
+                print(f"  {t:14} saves {spread(closed, 0)} ns, {100 * share:.0f}% of the gap: {'STANDS' if share >= 0.5 else 'does not stand'}")
 
 
 if __name__ == "__main__":

@@ -421,7 +421,7 @@ fn main() {
         }
         (other, _) => panic!("unknown runtime {other}"),
     };
-    if wl == "wake" { async_runtime_latency::x_wake::owner_done(h.len()); }
+    if wl == "wake" { async_runtime_latency::x_wake::owner_done(&h); }
     if std::env::var_os("ARL_REPORT_THREADS").is_some() { eprintln!("notifier_threads={}", NOTIFIER_THREADS.load(std::sync::atomic::Ordering::Relaxed)); }
     let mut o = match cens {
         Some(c) => serde_json::to_value(async_runtime_latency::summarize_uneven(rt, wl, &wl_lib::Uneven { measured: h, censored: c })).unwrap(),
