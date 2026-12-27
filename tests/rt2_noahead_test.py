@@ -438,5 +438,8 @@ def earlier(tmp_path, how):
 
 @pytest.mark.parametrize("how", ["t1", "nagle", "rounds"])
 def test_throughput_reports_of_earlier_rounds_are_as_before_the_rule(tmp_path, how):
-    """The files are what the script printed at 647373ad."""
-    assert earlier(tmp_path, how) == old(f"tput/before_read_ahead_{how}.md")
+    """The files are what the script printed at 647373ad. Since then it also says what it could not check in such old records: a line for each host, and one for both."""
+    now = earlier(tmp_path, how).split("\n\n")
+    said = [x for x in now if x.startswith("Not checked")]
+    assert [x.split(",")[0] for x in said] == ["Not checked"] * 2 + ["Not checked in full"], said
+    assert "\n\n".join(x for x in now if x not in said) == old(f"tput/before_read_ahead_{how}.md")

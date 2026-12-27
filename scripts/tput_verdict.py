@@ -15,7 +15,9 @@ final over its base, base over base, and final over final (mini-knob, which has 
 The twin floor is the largest one on that host and workload; with a base or twin of the trials file absent there is none. A win needs all
 registered runs (10 or 20) a side, Holm p < 0.05, and the low end above 1.05 and above the floor, on both hosts, and no capped or
 generator-limited run on either side, dropped ones included: there MST1ms is only a lower bound.
-A record that stands twice, in one file or in two, is refused: it is one run. So is a run with other settings than its line in the trials file.
+A record that stands twice, in one file or in two, is refused: it is one run. So is a second record of one round (rep) of a trial and workload, and a run
+with other settings than its line in the trials file. Two files that are read together are refused when the env.txt beside each names another launch or
+commit, or the same host. What the records or env.txt do not name is not refused: the report says that it was not checked.
 A twin trial is named -twin (configs/throughput) or -aa (older rounds).
 With --options, status.txt beside a host file says whether the deadline cut that host off (exit=143): then only its whole rounds count, 18 at least.
 There a record without its settings or its round is refused with exit 2."""
@@ -205,6 +207,25 @@ def check_settings(path, rows, want):
             sys.exit(f"error: {path}:{r['line']}: {r['trial']} ran with {r['runtime']} {text(r.get('knobs'))}, its line in the trials file says {runtime} {text(knobs)}")
 
 
+def names_round(r):
+    return type(r.get("rep")) is int
+
+
+def check_rounds(path, rows):
+    """Stop at a second record of the same round (rep) of a trial and workload: the round is one run, whatever the two records say."""
+    first = {}
+    for r in filter(names_round, rows):
+        line = first.setdefault((r["trial"], r["workload"], r["rep"]), r["line"])
+        if line != r["line"]:
+            sys.exit(f"error: {path}:{r['line']}: a second record of round {r['rep']} of {r['trial']} on {r['workload']}, after line {line}")
+
+
+def print_rounds(rows):
+    """Older host files do not name the round, and then two records of one round look like two runs."""
+    if gone := sum(not names_round(r) for r in rows):
+        print(f"Not checked, whether a run stands twice with other figures: {gone} of the {len(rows)} records do not name their round (rep).\n")
+
+
 def check_options(path, rows):
     """A26: the setting is what is measured, and the round decides what a cut-off host counts for. A record without either ends the scorer with 2."""
     seen = set()
@@ -221,6 +242,15 @@ def check_options(path, rows):
             continue
         print(f"error: {path}:{r['line']}: {t} {why}", file=sys.stderr)
         sys.exit(2)
+
+
+def check_hosts(paths):
+    """Stop when the env.txt beside each host file says that the files are not two hosts of one launch and commit. Gives the line on what it does not say."""
+    import one_launch   # here: scripts that take their functions from this file have a check of their own
+    wrong, unchecked = one_launch.compare({f"host {i}": os.path.join(os.path.dirname(os.path.abspath(p)), "env.txt") for i, p in enumerate(paths)})
+    if wrong:
+        sys.exit("\n".join(f"error: {w}" for w in wrong))
+    return one_launch.note(unchecked)
 
 
 def whole_rounds(path, rows, trials):
@@ -750,6 +780,7 @@ def report_host(path, rows, want, runs, fixed=(), cut=""):
     if cut:
         print(f"This host was {cut}.\n")
     out = {}
+    print_rounds(rows)
     if unknown := not_recorded(rows, want):
         print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want, runs, fixed).items():
@@ -771,8 +802,10 @@ def report_host(path, rows, want, runs, fixed=(), cut=""):
     return out
 
 
-def report_both(one, two, cuts=()):
+def report_both(one, two, cuts=(), note=""):
     print("# Both hosts\n")
+    if note:
+        print(f"{note}\n")
     if any(c.fixed == RT2_PAIRS for c, _ in one.values()):
         print(RT2_NOTES)
     if any(c.options for c, _ in one.values()):
@@ -969,6 +1002,7 @@ def reading(pair, rs, untested, floors):
 
 def report_t0(path, rows, want):
     print(f"# T0, host file {from_run(path)}: floors and ladder, no claim\n\n{CPU_NOTE}\n{RATE_NOTE}\n{LAG_NOTE}\n")
+    print_rounds(rows)
     if unknown := not_recorded(rows, want):
         print(f"Not recorded by the binary, so not checked against the trials file: {', '.join(unknown)}\n")
     for w, c in cells(rows, want).items():
@@ -1004,6 +1038,7 @@ def report_cal(path, rows):
     """A14, point 6: on both workloads the null server and at least four of the five bases are neither capped nor generator-limited,
     and have an MST1ms above 0."""
     print(f"# Calibration, host file {from_run(path)}: no claim, sets nothing\n\n{CPU_NOTE}\n{RATE_NOTE}\n")
+    print_rounds(rows)
     print("Blocked ms (time the senders waited on a full socket) and receiver busy (0 to 1) are at the lowest step that did not pass. After such")
     print("a wait the senders catch up, which counts as their lag: with much blocked time a generator-limited run may be a slow server.")
     print("The blocked time of a step that timed out is not known, and no median counts it.\n")
@@ -1057,6 +1092,8 @@ def main():
     hosts = [(p, read(p, seen)) for p in a.hosts]
     for path, rows in hosts:
         check_settings(path, rows, want)
+        if not a.options:   # check_options() looks at the round itself
+            check_rounds(path, rows)
     if a.cal:
         report_cal(*hosts[0])
         return
@@ -1072,9 +1109,10 @@ def main():
         for path, rows in hosts:
             check_options(path, rows)
         ready = [(path, *whole_rounds(path, rows, want)) for path, rows in hosts]
+    note = check_hosts(a.hosts) if len(a.hosts) == 2 else ""
     done = [report_host(path, rows, want, n, fixed, cut) for path, rows, n, cut in ready]
     if len(done) == 2:
-        report_both(*done, [cut for *_, cut in ready])
+        report_both(*done, [cut for *_, cut in ready], note)
     elif a.options:
         print("NO RESULT: A26 needs two hosts, and this is one.")
 
