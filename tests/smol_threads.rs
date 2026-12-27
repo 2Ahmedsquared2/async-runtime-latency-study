@@ -34,6 +34,116 @@ fn smol_pin_core_leaves_the_pool_unpinned() {
     }
 }
 
+/// The CPUs that a process started from here may use.
+fn own_cpus() -> Vec<usize> {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap();
+    cpus(s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim())
+}
+
+/// The real binary with exactly these ARL_* settings.
+fn binary(args: &[&str], out: &std::path::Path, env: &[(&str, &str)]) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"));
+    for (k, _) in std::env::vars_os() { if k.to_string_lossy().starts_with("ARL_") { c.env_remove(k); } }
+    c.args(args).envs(env.iter().copied());
+    if args[1] != "echo64r" { c.args(["0", "1.2"]).arg(out); } // the throughput harness takes no times
+    c
+}
+
+/// The CPUs of the main thread, and of each of smol's own threads by name, 700 ms into a run that must succeed.
+fn places(runtime: &str, workload: &str, env: &[(&str, &str)]) -> (Vec<usize>, Vec<(String, Vec<usize>)>) {
+    let f = std::env::temp_dir().join(format!("smolplaces-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&f);
+    let mut c = binary(&[runtime, workload], &f, env).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let status = std::fs::read_to_string(format!("/proc/{0}/task/{0}/status", c.id())).unwrap();
+    let main = cpus(status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim());
+    let mut own: Vec<_> = threads_of(c.id()).into_iter().filter(|t| t.0.starts_with("smol-") || t.0 == "async-io").map(|t| (t.0, t.1)).collect();
+    own.sort();
+    assert!(c.wait().unwrap().success(), "{workload} {env:?}");
+    assert!(std::fs::remove_file(&f).is_ok(), "{workload} {env:?}: no result file");
+    // With a pin both are started before the run. Without one smol starts them when it needs them, and `wake` spawns nothing, so it has no pool.
+    let pool = own.iter().any(|t| t.0.starts_with("smol-")) || !env.iter().any(|e| e.0 == "ARL_SMOL_PIN_CORE");
+    assert!(pool && own.iter().any(|t| t.0 == "async-io"), "{workload} {env:?}: {own:?}");
+    (main, own)
+}
+
+/// ARL_SMOL_HELPERS: `same` starts smol's threads on the main thread before its pin, so they may use every CPU, the pinned one too.
+/// `away` keeps them off that core, and so does a run without the variable. With ARL_KNOBS the start is in another place, so both are run.
+#[test]
+fn smol_helpers_says_whether_the_pool_may_use_the_pinned_core() {
+    let _turn = core_1();
+    let all = own_cpus();
+    let others: Vec<usize> = all.iter().copied().filter(|&c| c != 1).collect();
+    assert!(all.contains(&1) && !others.is_empty(), "needs core 1 and another: {all:?}");
+    for (runtime, knobs) in [("smol", None), ("smol", Some("{}")), ("smol-knob", None)] {
+        for (set, want) in [(Some("same"), &all), (Some("away"), &others), (None, &others)] {
+            let mut env = vec![("ARL_SMOL_PIN_CORE", "1")];
+            env.extend(set.map(|v| ("ARL_SMOL_HELPERS", v)));
+            env.extend(knobs.map(|v| ("ARL_KNOBS", v)));
+            let (main, own) = places(runtime, "spawn", &env);
+            assert_eq!(main, [1], "{runtime} {env:?}");
+            for (name, on) in &own { assert_eq!(on, want, "{runtime} {env:?}: {name}"); }
+        }
+    }
+}
+
+/// A setting that would not be used, or not as it reads, ends the run before it measures.
+#[test]
+fn smol_helpers_is_refused_where_it_means_nothing() {
+    const PIN: (&str, &str) = ("ARL_SMOL_PIN_CORE", "1");
+    let helpers = |v| ("ARL_SMOL_HELPERS", v);
+    let mut bad = Vec::new();
+    for (what, args, env) in [
+        ("another word", ["smol", "spawn"], vec![PIN, helpers("off")]),
+        ("an empty word", ["smol", "spawn"], vec![PIN, helpers("")]),
+        ("a capital", ["smol", "spawn"], vec![PIN, helpers("Same")]),
+        ("another word, with ARL_KNOBS", ["smol", "spawn"], vec![PIN, helpers("off"), ("ARL_KNOBS", "{}")]),
+        ("same without a pin", ["smol", "spawn"], vec![helpers("same")]),
+        ("away without a pin", ["smol", "spawn"], vec![helpers("away")]),
+        ("same without a pin, with ARL_KNOBS", ["smol", "spawn"], vec![helpers("same"), ("ARL_KNOBS", "{}")]),
+        ("tokio", ["tokio-ct", "spawn"], vec![PIN, helpers("same")]),
+        ("mini", ["mini", "spawn"], vec![PIN, helpers("away")]),
+        ("the throughput harness", ["smol", "echo64r"], vec![PIN, helpers("same")]),
+    ] {
+        let f = std::env::temp_dir().join(format!("smolrefused-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let o = binary(&args, &f, &env).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        // "unsupported environment variable" is what a binary without the switch says
+        if o.status.code() != Some(2) || !said.contains("ARL_SMOL_HELPERS") || said.contains("unsupported") || f.exists() {
+            bad.push(format!("{what}: {:?}, result file {}: {said}", o.status.code(), f.exists()));
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Every line of the stage helpers, as the sweep runs it, in the three tests of the stage.
+#[test]
+fn every_trial_of_the_stage_helpers_runs_with_its_threads_where_it_says() {
+    let _turn = core_1();
+    let all = own_cpus();
+    let others: Vec<usize> = all.iter().copied().filter(|&c| c != 3).collect();
+    assert!(all.contains(&3), "needs core 3: {all:?}");
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/configs/rt2/helpers.trials")).unwrap();
+    let lines: Vec<Vec<&str>> = file.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('|').collect()).collect();
+    assert_eq!(lines.len(), 5);
+    for l in &lines {
+        let env: Vec<(&str, &str)> = l[3].split(';').filter(|s| !s.is_empty()).map(|s| s.split_once('=').unwrap()).collect();
+        let (want_main, want_own) = match l[0] {
+            "smol-base" => (&all[..], &all),
+            "smol-old" | "smol-old-aa" => (&[3][..], &all),
+            "smol-new" | "smol-new-aa" => (&[3][..], &others),
+            t => panic!("a trial that is not of the stage: {t}"),
+        };
+        for workload in ["spawn", "wake", "echo64"] {
+            let (main, own) = places(l[2], workload, &env);
+            assert_eq!(main, want_main, "{} {workload}", l[0]);
+            for (name, on) in &own { assert_eq!(on, want_own, "{} {workload}: {name}", l[0]); }
+        }
+    }
+}
+
 /// Of each thread of process `pid`: its name, the CPUs it may use, and how often it has gone to sleep.
 fn threads_of(pid: u32) -> Vec<(String, Vec<usize>, u64)> {
     std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten().map(|e| {
