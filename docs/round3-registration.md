@@ -1616,18 +1616,32 @@ No run of this stage has happened when this is written.
 3. **The rule.** For each host, pass and test, over the p50 and the p99 of the runs: ratio = exp(median log A - median log B), with a 95% bootstrap interval and a fixed seed.
    - **Same:** the interval of new over old is inside 5% for the p50 and inside 10% for the p99, on all three hosts. An interval that touches a limit is not inside it.
    - **Win:** the p99 of new over `smol-base` is BETTER by the rule of the comparison (Holm p under 0.05, ratio 0.90 or less, interval below 1) on all three hosts. The Holm family is the three tests of one pass on one host.
-   - A stated gain is judged on every pass and test that it rests on. `echo64` was said to have stayed as it was, so it has to be the same and needs no win. A statement without a figure of its own rests on the win alone.
+   - A stated gain is judged on every pass and test that it rests on. `echo64` was said to have stayed as it was, so it has to be the same and needs no win; when it is not the same, what rests on it is corrected. The two statements without a figure of their own rest on the win alone.
+   - What is judged, in 10 rows. The figures of single tests have a row for each test, so one test can be corrected while another is confirmed:
+
+| statement | pass | has to be the same | has to be a win |
+|---|---|---|---|
+| round 1 | ordinary | `wake`, `spawn` | `wake`, `spawn` |
+| round 2 | both | `wake`, `spawn`, `echo64` | `wake`, `spawn` |
+| final comparison | quiet | `wake`, `spawn` | `wake`, `spawn` |
+| latency gains, a row for `wake` and one for `spawn` | quiet | that test | that test |
+| p99 after tuning, a row for `wake` and one for `spawn` | quiet | that test | that test |
+| p99 after tuning, `echo64` | quiet | `echo64` | none |
+| how many of the gains are in `spawn` and `wake`: the two of smol | quiet | none | `wake`, `spawn` |
+| staying in one place | quiet | none | `wake` |
+
+   - The outcomes:
 
 | outcome | when | what happens |
 |---|---|---|
 | confirmed | same and win | the gain keeps its figures, all from the old runs |
-| corrected | win, not same; an effect and too much spread are treated alike | before and after are both replaced by `smol-base` and new of this run, host 0, same pass. When the runs fall in two groups, both are given |
+| corrected | win, not same; an effect and too much spread are treated alike | before and after are both replaced by `smol-base` and new of this run, host 0, same pass; new is pooled with its twin. The scorer prints the p99 of every run in order. Whether they fall in two groups is judged by eye from that list, and then both are given |
 | dropped | no win | the claim goes, and a count that included it is made again |
 
    - No pair of before and after holds an old and a new figure.
    - In the chart that orders the runtimes, smol's place after a correction is stated only if the old and the new figure give the same one. Otherwise it is a tie.
-4. **No result.** When a host, a pass, a test or a trial is missing, or a trial has under 25 good runs in a test, pass and host, the run has no result for any gain. It is launched again as a whole from the same commit with `SEED=4`, because the hosts of the first launch have the seeds 1, 2 and 3. Two launches are never pooled.
-5. **The scorer** is `scripts/helpers_verdict.py`. The launcher refuses to start when it is not in the launched commit, so the rule is fixed before the first run. Another commit, trial or rule needs a dated note here before the run.
+4. **No result.** When a host, a pass, a test or a trial is missing, or a trial has under 25 good runs in a test, pass and host, the run has no result for any gain, also not for those whose own runs are all there, and no figure of it is given. It is launched again as a whole from the same commit with `SEED=4`, because the hosts of the first launch have the seeds 1, 2 and 3. Two launches are never pooled. The scorer refuses records with other settings than those of point 1, and records of more than one commit, binary or launch.
+5. **The scorer** is `scripts/helpers_verdict.py`; `scripts/round2_all.sh` runs it on the collected run. It ends with 0 when every row has an outcome, and with 1 for no result or refused records. The launcher refuses to start when the scorer is not in the launched commit, so the rule is fixed before the first run. Another commit, trial or rule needs a dated note here before the run.
 
 ## How the article departs from this page (2026-12-24, written after every result was read)
 Added after an audit of the article; the author has not reviewed this note yet. No test, number or verdict changes.
