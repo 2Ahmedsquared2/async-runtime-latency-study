@@ -111,7 +111,22 @@ A task may complete 128 socket calls in one poll; sleeps, receives from an `rt2:
 
 A read that takes bytes out of the runtime's own buffer (`read_ahead`, below) counts as a quarter of a call, because it does not enter the kernel. So a poll takes up to 512 small messages that are already here, where whole calls would stop it at 128 and have the task queued again in the middle of them. A whole call is made only if a whole one is left, so no mix of the two passes 128. A read into an empty slice counts in full: it takes nothing out of the buffer, and a loop of them would never end.
 
-What that can cost the others: a task that is ready may wait for 512 such reads of another task, and for what that task does with each message, before its turn. A due timer waits for the end of the loop's trip, which two such polls fill, so for up to 1,024 of them, and the task it wakes may be queued behind 512 more. With whole calls each of these numbers was a quarter of that. In `select` the first future is asked again after at most 512. Tokio's `BufReader` does not count such reads at all.
+What that can cost the others: a task that is ready may wait for 512 such reads of each task in front of it. A task that waits for a timer or for a socket waits longer. The loop looks at both only between trips, and a trip is two such polls of tasks and one more of the main future, if that reads too. The woken task then goes behind all the tasks that read. So the wait grows with the number of tasks that read from full buffers. This many messages are read between the moment the timer is due, or the byte is in the socket, and the poll of the task that waits for it:
+
+| tasks that read | main future does not read | main future reads too |
+|---|---|---|
+| 1 | 1,536 | 2,048 |
+| 2 | 2,048 | 3,072 |
+| 4 | 3,072 | 4,608 |
+
+For an even number K of them it is (K + 2) x 512, or 3 x (K / 2 + 1) x 512 if the main future reads too. `src/rt2/fair_tests.rs` checks the table in all idle modes, for one `read_exact` per message.
+
+- **The table is for polls that use their whole share.** Units are rounded down, so polls that end just before a full unit fit more into a trip: up to 1,518 messages in place of 1,024, and 2,030 in place of 1,536 if the main future reads too (arithmetic).
+- **In `select`** the first future is asked again after at most 512 reads of the second. If it waits for a socket it is served only after up to 1,024: asked after 512, it still says `Pending` when the loop has not looked at the sockets yet.
+- **These waits are four times those with whole calls**, when a poll ended after 128 reads. That is arithmetic, the loop is the same; the old numbers were not run.
+- **The bound counts reads, not messages and not time.** What the tasks do with each message comes on top: at 5 µs a message, 1,536 of them are 7.7 ms and 4,608 are 23 ms. A message that is read as header and body costs two reads, so a poll takes 256 of those. With a buffer of the caller's own in front of the stream, only the reads that fill it count: with one of 8 KB a poll can fill it 320 times (one call into the kernel brings 40 KB, for five fills), about 2.6 MB, however many messages that is.
+
+Tokio's `BufReader` does not count such reads at all.
 
 The 128 calls are one share for the whole task, not one for each socket or future in it. **A task that waits for several things and polls a busy socket first can starve the others.** Take a hand-written `select` in a loop that polls the socket first, and a socket that always has more to read. As long as the socket has something, the `select` returns with that and does not reach the rest. When the share is used up it does reach them, but then a second socket that is ready and a sleep that is due say `Pending` too. The next poll starts with the busy socket again, so a timeout may never fire. Two ways out:
 
