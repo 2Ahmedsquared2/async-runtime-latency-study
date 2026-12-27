@@ -85,7 +85,7 @@ pub fn owner_done(h: &hdrhistogram::Histogram<u64>) {
     let over = h.count_between(1_401, h.high()) as f64 / h.len().max(1) as f64;
     let fast = h.count_between(0, 3_500) as f64 / h.len().max(1) as f64;
     eprintln!(
-        "x-owner tid={} vcsw={} wakes={} parks={} cpu={cpu} over={over:.6} fast={fast:.6}p10={} p25={} p75={} p90={}",
+        "x-owner tid={} vcsw={} wakes={} parks={} cpu={cpu} over={over:.6} fast={fast:.6} p10={} p25={} p75={} p90={}",
         tid(), crate::thread_vcsw(), h.len() + WARM_WAKES.load(Relaxed), PARKS.load(Relaxed),
         h.value_at_quantile(0.10), h.value_at_quantile(0.25), h.value_at_quantile(0.75), h.value_at_quantile(0.90)
     );
