@@ -81,11 +81,14 @@ pub struct Config {
     /// Take all that a socket holds with one call, up to 32 KB more than the task asked for. On by default. Each write
     /// is still a call of its own.
     pub read_ahead: bool,
+    /// Every new stream starts with [`TcpStream::set_join_replies`] on. Off by default: a write then reaches the kernel
+    /// before it returns.
+    pub join_replies: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true }
+        Config { idle: Idle::NeverPark, pin_core: None, prewake_us: DEFAULT_PREWAKE_US, direct_sockets: DEFAULT_DIRECT_SOCKETS, read_ahead: true, join_replies: false }
     }
 }
 
@@ -275,7 +278,7 @@ impl Runtime {
         let runtime_id = register(Arc::as_ptr(&shared));
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
         task::expect_handles(uid);
-        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, epoll));
+        let io = Rc::new(net::Io::new(uid, cfg.direct_sockets, cfg.read_ahead, cfg.join_replies, epoll));
         Runtime {
             cfg,
             local: RefCell::new(Local {
@@ -989,6 +992,7 @@ pub fn config_from_knobs(k: &serde_json::Map<String, serde_json::Value>) -> Resu
                 cfg.direct_sockets = usize::try_from(n).map_err(|_| "direct_sockets does not fit in usize".to_string())?;
             }
             "read_ahead" => cfg.read_ahead = val.as_bool().ok_or_else(|| "read_ahead must be true or false".to_string())?,
+            "join_replies" => cfg.join_replies = val.as_bool().ok_or_else(|| "join_replies must be true or false".to_string())?,
             other => return Err(format!("unsupported setting {other}")),
         }
     }

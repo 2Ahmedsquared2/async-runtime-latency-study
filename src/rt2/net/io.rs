@@ -145,6 +145,11 @@ impl WriteHalf {
         self.shared.stream.borrow().set_nodelay(v)
     }
 
+    /// As [`TcpStream::set_join_replies`].
+    pub fn set_join_replies(&self, on: bool) {
+        self.shared.stream.borrow_mut().set_join_replies(on);
+    }
+
     /// Whether Nagle's algorithm is off on the socket, read from the socket itself.
     pub fn nodelay(&self) -> io::Result<bool> {
         self.shared.stream.borrow().inner.nodelay()

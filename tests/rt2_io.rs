@@ -1045,3 +1045,59 @@ fn set_nodelay_through_the_write_half_reaches_the_socket() {
         drop((r, w));
     });
 }
+
+/// A joined stream as two halves in two tasks: the replies arrive in order, and dropping the write half ends the stream
+/// behind the last of them.
+#[test]
+fn the_halves_of_a_joined_stream_answer_in_order_and_end_behind_the_last_reply() {
+    in_every_mode(20, || async {
+        const N: usize = 64 * 3000;
+        let (mut s, peer) = connect(|mut p| {
+            p.write_all(&pattern(N, 5)).unwrap();
+            p.shutdown(std::net::Shutdown::Write).unwrap();
+            read_all(&p)
+        })
+        .await;
+        s.set_join_replies(true);
+        let (mut r, mut w) = s.split();
+        let (tx, mut rx) = rt2::channel::<[u8; 64]>(8);
+        let writer = rt2::spawn(async move {
+            while let Some(b) = rx.recv().await {
+                w.write_all(&b).await.unwrap();
+            }
+        });
+        let mut b = [0u8; 64];
+        while r.read_exact(&mut b).await.is_ok() {
+            let mut next = b;
+            while let Err(rt2::TrySendError::Full(back)) = tx.try_send(next) {
+                next = back;
+                rt2::yield_now().await;
+            }
+        }
+        drop(tx);
+        writer.await;
+        assert!(peer.join().unwrap() == pattern(N, 5));
+    });
+}
+
+/// `close` through the trait sends what a joined stream kept, then ends the write side.
+#[test]
+fn close_sends_the_kept_replies_of_a_joined_stream_first() {
+    in_every_mode(10, || async {
+        let (mut s, peer) = connect(|mut p| {
+            p.write_all(&pattern(8 * 64, 3)).unwrap();
+            read_all(&p)
+        })
+        .await;
+        s.set_join_replies(true);
+        rt2::sleep(Duration::from_millis(50)).await;
+        let mut s = traits_only(s);
+        let mut b = [0u8; 64];
+        for _ in 0..3 {
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        }
+        s.close().await.unwrap();
+        assert!(peer.join().unwrap() == pattern(3 * 64, 3));
+    });
+}

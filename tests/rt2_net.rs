@@ -1165,3 +1165,173 @@ fn bytes_behind_urgent_data_are_read() {
         assert_eq!(&got, b"abcdef");
     });
 }
+
+/// What a thread at the far end of a joined stream got back.
+type Far = std::thread::JoinHandle<Vec<u8>>;
+
+/// A stream that joins its replies, with a send buffer as small as the kernel allows, so that it is full early. The
+/// thread at its far end sends `requests`, ends its side and reads to the end, slowly at first.
+async fn joined_with_a_slow_peer(requests: Vec<u8>) -> (TcpStream, Far) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let far = std::thread::spawn(move || {
+        let s = std::net::TcpStream::connect(addr).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            w.write_all(&requests).unwrap();
+            w.shutdown(Shutdown::Write).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (mut s, mut back, mut part) = (s, Vec::new(), [0u8; 997]);
+        loop {
+            match s.read(&mut part).unwrap() {
+                0 => break,
+                n => back.extend_from_slice(&part[..n]),
+            }
+            if back.len() < 100_000 {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        writer.join().unwrap();
+        back
+    });
+    let (mut near, _) = listener.accept().await.unwrap();
+    near.set_join_replies(true);
+    let small: libc::c_int = 1;
+    // SAFETY: a live socket, and an option value of the size that is given.
+    let rc = unsafe {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&near));
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, std::ptr::from_ref(&small).cast(), 4)
+    };
+    assert_eq!(rc, 0);
+    (near, far)
+}
+
+/// The far end's thread, without stopping the runtime while it runs.
+async fn joined(far: Far) -> Vec<u8> {
+    while !far.is_finished() {
+        rt2::sleep(Duration::from_millis(2)).await;
+    }
+    far.join().unwrap()
+}
+
+fn requests_of(bytes: usize, n: usize) -> Vec<u8> {
+    (0..n).flat_map(|i| (0..bytes).map(move |j| u8::try_from((i * 31 + j) % 251).unwrap())).collect()
+}
+
+/// Joined replies through a socket that is full most of the time: every byte arrives once and in order, whether the
+/// program flushes at the end or just drops the stream.
+#[test]
+fn joined_replies_arrive_whole_and_in_order_through_a_full_socket() {
+    for flush in [true, false] {
+        in_every_mode(30, move || async move {
+            let sent = requests_of(64, 20_000);
+            let (mut near, far) = joined_with_a_slow_peer(sent.clone()).await;
+            let mut b = [0u8; 64];
+            while near.read_exact(&mut b).await.is_ok() {
+                near.write_all(&b).await.unwrap();
+            }
+            if flush {
+                near.flush().await.unwrap();
+                assert_eq!(near.kept(), 0);
+            }
+            drop(near);
+            let back = joined(far).await;
+            assert_eq!(back.len(), sent.len(), "flush {flush}");
+            assert!(back == sent, "flush {flush}");
+        });
+    }
+}
+
+/// The same with replies of 4 KB, of which eight fill what a stream may keep.
+#[test]
+fn large_joined_replies_arrive_whole_and_in_order_through_a_full_socket() {
+    in_every_mode(30, || async {
+        let sent = requests_of(4096, 500);
+        let (mut near, far) = joined_with_a_slow_peer(sent.clone()).await;
+        let mut b = vec![0u8; 4096];
+        while near.read_exact(&mut b).await.is_ok() {
+            near.write_all(&b).await.unwrap();
+        }
+        drop(near);
+        assert!(joined(far).await == sent);
+    });
+}
+
+/// A joined stream and requests that all wait in it. `None` where the runtime does not read ahead: nothing is kept there.
+async fn joined_with_requests_read_ahead(n: usize) -> Option<(TcpStream, std::net::TcpStream, Vec<u8>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut far = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut near, _) = listener.accept().await.unwrap();
+    near.set_join_replies(true);
+    let sent = requests_of(64, n);
+    far.write_all(&sent).unwrap();
+    rt2::sleep(Duration::from_millis(50)).await;
+    let mut b = [0u8; 64];
+    near.read_exact(&mut b).await.unwrap();
+    near.write_all(&b).await.unwrap();
+    (near.buffered() == (n - 1) * 64).then_some((near, far, sent))
+}
+
+/// A stream that is dropped with replies it kept sends them first, and the peer sees a clean end behind them.
+#[test]
+fn a_stream_dropped_with_kept_replies_sends_them_first() {
+    in_every_mode(10, || async {
+        let Some((mut near, mut far, sent)) = joined_with_requests_read_ahead(8).await else { return };
+        let mut b = [0u8; 64];
+        for _ in 0..2 {
+            near.read_exact(&mut b).await.unwrap();
+            near.write_all(&b).await.unwrap();
+        }
+        assert_eq!(near.kept(), 3 * 64);
+        drop(near);
+        let mut back = Vec::new();
+        far.read_to_end(&mut back).unwrap();
+        assert!(back == sent[..3 * 64]);
+    });
+}
+
+/// Ending the write side sends the kept replies first.
+#[test]
+fn a_shutdown_sends_the_kept_replies_first() {
+    in_every_mode(10, || async {
+        let Some((near, mut far, sent)) = joined_with_requests_read_ahead(8).await else { return };
+        assert_eq!(near.kept(), 64);
+        near.shutdown(Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        far.read_to_end(&mut back).unwrap();
+        assert!(back == sent[..64]);
+        drop(near);
+    });
+}
+
+/// A send that the runtime makes after the write returned can fail. The next write or flush says so, once.
+#[test]
+fn an_error_of_a_later_send_shows_at_the_next_call() {
+    in_every_mode(10, || async {
+        let Some((mut near, far, _)) = joined_with_requests_read_ahead(8).await else { return };
+        assert_eq!(near.kept(), 64);
+        // The far end goes away with a reply in its socket that it never read, which resets the connection.
+        near.flush().await.unwrap();
+        drop(far);
+        rt2::sleep(Duration::from_millis(20)).await; // the reset is here
+        let mut b = [0u8; 64];
+        let mut failed = None;
+        for _ in 0..3 {
+            near.read_exact(&mut b).await.unwrap();
+            // Kept: the requests behind it are read ahead. The send at the end of the poll is refused.
+            if let Err(e) = near.write_all(&b).await {
+                failed = Some(e);
+                break;
+            }
+            rt2::yield_now().await;
+        }
+        let e = match failed {
+            Some(e) => e,
+            None => near.flush().await.expect_err("the send failed and nothing said so"),
+        };
+        assert!(matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe), "{e}");
+        assert_eq!(near.kept(), 0, "bytes for a connection that is gone are not kept");
+    });
+}

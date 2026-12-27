@@ -97,6 +97,8 @@ pub(crate) struct Io {
     /// Stored wakers.
     waiting: Cell<usize>,
     read_ahead: bool,
+    /// New streams join their replies: see `TcpStream::set_join_replies`.
+    join_replies: bool,
     /// Read-ahead buffers that no stream holds. Never more than one above the most streams that had unread bytes at one time.
     spare: RefCell<Vec<Box<[u8]>>>,
     /// Times the loop looked at the sockets.
@@ -198,13 +200,14 @@ impl Drop for Events<'_> {
 }
 
 impl Io {
-    pub(crate) fn new(uid: u64, direct_max: usize, read_ahead: bool, epoll: Option<OwnedFd>) -> Self {
+    pub(crate) fn new(uid: u64, direct_max: usize, read_ahead: bool, join_replies: bool, epoll: Option<OwnedFd>) -> Self {
         Io {
             uid,
             direct_max,
             inner: RefCell::new(Inner { sources: Vec::new(), free: Vec::new(), live: 0, epoll }),
             waiting: Cell::new(0),
             read_ahead,
+            join_replies,
             spare: RefCell::new(Vec::new()),
             #[cfg(test)]
             looks: Cell::new(0),
@@ -695,6 +698,7 @@ pub struct TcpStream {
     ahead: Box<[u8]>,
     from: usize,
     to: usize,
+    join_stub: bool,
     /// The write side was ended through `AsyncWrite::poll_close`.
     #[cfg(feature = "rt2-io")]
     write_closed: bool,
@@ -709,6 +713,7 @@ impl TcpStream {
             ahead: Box::default(),
             from: 0,
             to: 0,
+            join_stub: false,
             #[cfg(feature = "rt2-io")]
             write_closed: false,
         })
@@ -750,6 +755,18 @@ impl TcpStream {
     /// Close one or both directions. The peer sees the end of the stream after the data written so far.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.inner.shutdown(how)
+    }
+
+    pub fn set_join_replies(&mut self, on: bool) {
+        self.join_stub = on;
+    }
+
+    pub fn join_replies(&self) -> bool {
+        self.join_stub
+    }
+
+    pub fn kept(&self) -> usize {
+        0
     }
 
     /// Bytes that have been read ahead and can be taken without a call into the kernel.

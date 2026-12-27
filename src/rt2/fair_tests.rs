@@ -5,6 +5,7 @@ use super::{sleep, sleep_until, spawn, with_local_if_present, yield_now, Config,
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -277,4 +278,162 @@ fn reading_ahead_takes_all_that_waits_with_one_call() {
             assert_eq!(calls() - before, want, "read_ahead {read_ahead}");
         });
     }
+}
+
+/// A connection with the choice to join replies set to `join`, and `requests` messages of 64 bytes that wait on it.
+/// Returns what was sent too.
+async fn with_requests_waiting(requests: usize, join: bool) -> (TcpStream, std::net::TcpStream, Vec<u8>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut near, _) = l.accept().await.unwrap();
+    near.set_join_replies(join);
+    let sent: Vec<u8> = (0..requests).flat_map(|i| [u8::try_from(i % 251).unwrap(); 64]).collect();
+    std::io::Write::write_all(&mut far, &sent).unwrap();
+    sleep(Duration::from_millis(50)).await;
+    (near, far, sent)
+}
+
+fn kernel_calls() -> u64 {
+    with_local_if_present(|l| l.io.kernel_calls.get()).unwrap()
+}
+
+/// Read `n` requests and answer each with a write of its own.
+async fn answer(s: &mut TcpStream, n: usize) {
+    let mut b = [0; 64];
+    for _ in 0..n {
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(&b).await.unwrap();
+    }
+}
+
+/// What the far end can read now, without the runtime doing anything more.
+fn arrived(far: &mut std::net::TcpStream, n: usize) -> Vec<u8> {
+    let mut back = vec![0; n];
+    std::io::Read::read_exact(far, &mut back).expect("the bytes are in the kernel");
+    back
+}
+
+/// Eight requests that came together are answered with one call when the stream joins its replies: one read, one write.
+/// Without the choice every reply is a call, as it was.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn replies_to_requests_that_came_together_leave_with_one_call() {
+    for (join, want) in [(true, 2), (false, 9)] {
+        Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async move {
+            let (mut near, mut far, sent) = with_requests_waiting(8, join).await;
+            assert_eq!(near.join_replies(), join);
+            let before = kernel_calls();
+            answer(&mut near, 8).await;
+            assert_eq!(near.kept(), 0, "the last reply finds nothing read ahead and takes the kept ones with it");
+            assert_eq!(kernel_calls() - before, want, "join {join}");
+            assert!(arrived(&mut far, sent.len()) == sent, "join {join}");
+        });
+    }
+}
+
+/// The setting turns the choice on for every new stream, and it is off by default.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn the_setting_turns_the_choice_on_for_new_streams() {
+    assert!(!Config::default().join_replies);
+    let knobs = serde_json::json!({"join_replies": true});
+    let cfg = super::config_from_knobs(knobs.as_object().unwrap()).unwrap();
+    assert!(cfg.join_replies);
+    assert!(super::config_from_knobs(serde_json::json!({"join_replies": 1}).as_object().unwrap()).is_err());
+    Runtime::with_config(cfg).block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connected = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = l.accept().await.unwrap();
+        assert!(connected.join_replies() && accepted.join_replies());
+    });
+}
+
+/// Replies that are kept leave when the poll of their task ends, and not later.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn kept_replies_leave_when_the_poll_ends() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, mut far, sent) = with_requests_waiting(8, true).await;
+        let before = kernel_calls();
+        answer(&mut near, 3).await;
+        assert_eq!((near.kept(), kernel_calls() - before), (3 * 64, 1), "three replies wait for the five requests behind them");
+        yield_now().await;
+        assert_eq!((near.kept(), kernel_calls() - before), (0, 2), "one call at the end of the poll");
+        assert!(arrived(&mut far, 3 * 64) == sent[..3 * 64]);
+    });
+}
+
+/// The order: a write to a stream that has nothing read ahead goes to the kernel in the call, whatever its task holds
+/// back on another stream. Both streams have the choice on.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_write_to_another_stream_does_not_wait_for_kept_replies() {
+    Runtime::with_config(Config { idle: Idle::Park, join_replies: true, ..Config::default() }).block_on(async {
+        let (mut feed, _far_feed, _) = with_requests_waiting(8, true).await;
+        let (mut orders, mut far_orders, _) = with_requests_waiting(0, true).await;
+        let before = kernel_calls();
+        answer(&mut feed, 2).await;
+        orders.write_all(b"order").await.unwrap();
+        assert_eq!((feed.kept(), orders.kept(), kernel_calls() - before), (2 * 64, 0, 2), "a read and the order");
+        assert_eq!(arrived(&mut far_orders, 5), b"order", "before the poll ends");
+    });
+}
+
+/// The urgent message on a joined stream: a flush sends it at once, behind what was kept before it.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_flush_sends_what_is_kept_at_once() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, mut far, sent) = with_requests_waiting(8, true).await;
+        let before = kernel_calls();
+        answer(&mut near, 3).await;
+        near.flush().await.unwrap();
+        assert_eq!((near.kept(), kernel_calls() - before), (0, 2));
+        assert!(arrived(&mut far, 3 * 64) == sent[..3 * 64], "before the poll ends");
+        near.flush().await.unwrap();
+        assert_eq!(kernel_calls() - before, 2, "a flush with nothing kept asks nothing");
+    });
+}
+
+/// A kept write is one of the 128 calls of a poll, so a long burst is cut as before and each share leaves at its end.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_long_burst_of_joined_replies_is_cut_by_the_share_of_a_poll() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, mut far, sent) = with_requests_waiting(300, true).await;
+        let before = kernel_calls();
+        let others = Rc::new(Cell::new(0));
+        let ran = others.clone();
+        let other = spawn(async move {
+            loop {
+                ran.set(ran.get() + 1);
+                yield_now().await;
+            }
+        });
+        answer(&mut near, 300).await;
+        let made = kernel_calls() - before;
+        // One read. 300 writes at 128 calls a poll at most are three polls or more, and each ends with one send.
+        assert!((4..=12).contains(&made), "{made} calls for 300 replies");
+        assert!(others.get() >= 3, "the other task ran {} times", others.get());
+        assert!(arrived(&mut far, sent.len()) == sent);
+        drop(other);
+    });
+}
+
+/// A write too large to keep goes to the kernel with the kept bytes in front of it, in one call.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_large_write_takes_the_kept_bytes_with_it() {
+    Runtime::with_config(Config { idle: Idle::Park, ..Config::default() }).block_on(async {
+        let (mut near, mut far, sent) = with_requests_waiting(8, true).await;
+        let before = kernel_calls();
+        answer(&mut near, 2).await;
+        let large = vec![9u8; 40_000];
+        let took = std::future::poll_fn(|cx| near.poll_write(cx, &large)).await.unwrap();
+        assert!(took > 0, "a write of a full buffer never reports nothing");
+        assert_eq!((near.kept(), kernel_calls() - before), (0, 2));
+        let back = arrived(&mut far, 2 * 64 + took);
+        assert!(back[..128] == sent[..128] && back[128..] == large[..took]);
+    });
 }
