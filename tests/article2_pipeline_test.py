@@ -75,6 +75,40 @@ class T(unittest.TestCase):
         w = analyze.winners(self._rows(100.0, 70.0, 10), 30)
         self.assertTrue(w[0]["verdict"].startswith("PLACEHOLDER"))
 
+    def _short(self):
+        """smol-x is no better than its base over 30 runs, and only its 6 fastest are left. smol-y has all 30."""
+        R = [{"runtime": t, "workload": "w", "p99": m * ((86 if i < 6 else 100) + i / 10)} for t, m in (("smol-base", 1), ("smol-x", 1.016), ("smol-y", 1.0)) for i in range(30)]
+        return R, [r for i, r in enumerate(R) if not 36 <= i < 60]
+
+    def test_a_trial_with_missing_runs_keeps_its_verdict_and_gets_a_warning(self):
+        whole, left = self._short()
+        self.assertEqual([(w["verdict"], "warning" in w) for w in analyze.winners(whole, 30)], [("NOT A WINNER", False)] * 2)
+        x, y = sorted(analyze.winners(left, 30), key=lambda w: w["trial"])
+        self.assertEqual((x["verdict"], x["n"], x["warning"]), ("WINNER", (6, 30), "6 runs against 30: the missing ones may be the slow ones"))
+        self.assertNotIn("warning", y)
+
+    def test_missing_runs_stand_on_stdout_and_beside_the_row_of_the_figure(self):
+        from unittest import mock
+        whole, left = self._short()
+        for rows, n in ((whole, 0), (left, 1)):
+            with tempfile.TemporaryDirectory() as d:
+                data = os.path.join(d, "data"); out = os.path.join(d, "out"); os.mkdir(data); k = {}
+                for r in rows: k[r["runtime"]] = i = k.get(r["runtime"], 0) + 1; mk(data, r["runtime"], "spawn", i, r["p99"])
+                p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "article2", "analyze.py"), data, "--out", out], capture_output=True, text=True, check=True)
+                self.assertEqual([l for l in p.stdout.splitlines() if "WARNING" in l], ["WARNING: smol-x in spawn: 6 runs against 30: the missing ones may be the slow ones"][:n])
+                fig = mock.Mock(); ax = mock.Mock()
+                with mock.patch.object(analyze.plt, "subplots", return_value=(fig, ax)), mock.patch.object(analyze.plt, "close"):
+                    analyze.winners_figure(json.load(open(os.path.join(out, "winners.json"))), d)
+                self.assertEqual(sorted(ax.set_yticklabels.call_args[0][0]), ["smol-x / spawn" + " (6 runs against 30)" * n, "smol-y / spawn"])
+
+    def test_a_trial_that_is_missing_in_one_workload_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = os.path.join(d, "data"); os.mkdir(data)
+            for t, wl in (("smol-base", "spawn"), ("smol-x", "spawn"), ("smol-base", "wake")):
+                for i in range(1, 7): mk(data, t, wl, i, 1000 + i)
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "article2", "analyze.py"), data, "--out", os.path.join(d, "out")], capture_output=True, text=True, check=True)
+            self.assertEqual([l.split(". ")[0] for l in p.stdout.splitlines() if "WARNING" in l], ["WARNING: no runs of smol-x in wake"])
+
 
 class FigPlan(unittest.TestCase):
     def test_winners_forest_figure(self):

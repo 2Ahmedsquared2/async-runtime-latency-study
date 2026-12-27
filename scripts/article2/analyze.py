@@ -216,6 +216,10 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
             lo, hi = r["ci"]; big = abs(r["ratio"] - 1) > thr; sig = r["p_holm"] < v.ALPHA
             w = ("WINNER" if sig and big and hi < 1 else "LOSER" if sig and big and lo > 1 else "NOT A WINNER")
         d["verdict"] = ("PLACEHOLDER " + w) if d["placeholder"] else w
+        most = max(len(x) for (_, wl), x in g.items() if wl == d["workload"])
+        if min(r["n"]) < most:
+            others = f", and another trial has {most}" if max(r["n"]) < most else ""
+            d["warning"] = f"{len(a)} runs against {len(b)}{others}: the missing ones may be the slow ones"
         out.append(d)
     return sorted(out, key=lambda d: (d["workload"], d["ratio"] or 1))
 
@@ -228,7 +232,7 @@ def winners_figure(W, out):
         ax.errorbar(d["ratio"], i, xerr=[[d["ratio"] - lo], [hi - d["ratio"]]], fmt="o",
                     color="#1b9e77" if d["verdict"].endswith("WINNER") and "NOT" not in d["verdict"] else "#777")
     ax.axvline(1, color="k", lw=.8); ax.set_yticks(range(len(W)))
-    ax.set_yticklabels([f"{d['trial']} / {d['workload']}" for d in W], fontsize=7)
+    ax.set_yticklabels([f"{d['trial']} / {d['workload']}" + (f" ({d['n'][0]} runs against {d['n'][1]})" if "warning" in d else "") for d in W], fontsize=7)
     ax.set_xlabel("p99 ratio vs runtime baseline (<1 = better), 95% CI")
     ph = not W or any(d["placeholder"] for d in W); stamp(ax, ph)
     fig.tight_layout(); fig.savefig(os.path.join(out, "winners_forest.png"), dpi=150); plt.close(fig); return ph
@@ -260,5 +264,9 @@ def main():
     quickack_figure(json.load(open(qp)) if os.path.exists(qp) else None, o.out)
     kd = knob_deltas(s); json.dump(kd, open(os.path.join(o.out, "knob_deltas.json"), "w"), indent=1)
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
+    for d in W:
+        if "warning" in d: print(f"WARNING: {d['trial']} in {d['workload']}: {d['warning']}")
+    gone = [f"{t} in {w}" for w in sorted({w for _, w in s}) for t in sorted({t for t, _ in s if "-" in t}) if (t, w) not in s]
+    if gone: print(f"WARNING: no runs of {', '.join(gone)}. Holm in such a workload is over fewer pairs, which makes a winner easier")
 
 if __name__ == "__main__": main()
