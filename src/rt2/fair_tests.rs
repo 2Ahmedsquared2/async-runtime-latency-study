@@ -502,7 +502,7 @@ fn reads_from_the_buffer_and_from_the_kernel_share_the_128_calls() {
             .await;
             assert_eq!(made() - calls_before, u64::try_from(kernel).unwrap(), "a read that was refused made no call");
             assert_eq!(kernel, 128 - usize::div_ceil(before, 4), "whole calls after {before} reads from the buffer");
-            assert_eq!(before + 4 * kernel + after, 4 * 128, "quarters of a call, {before} reads from the buffer first");
+            assert_eq!(after, 0, "reads from the buffer after a whole call was refused, {before} reads from it first");
         }
     });
 }
@@ -538,10 +538,67 @@ fn sleeps_values_and_children_share_the_128_calls_with_reads_from_the_buffer() {
                     })
                     .await;
                     assert_eq!(whole, 128 - usize::div_ceil(before, 4), "{mode}, {kind}: whole calls after {before} reads from the buffer");
-                    assert_eq!(before + 4 * whole + after, 4 * 128, "{mode}, {kind}: quarters of a call, {before} reads from the buffer first");
+                    assert_eq!(after, 0, "{mode}, {kind}: reads from the buffer after one was refused, {before} reads from it first");
                 }
             }
         });
+    }
+}
+
+/// The caller starts with a whole share, 32,000 bytes in the buffer, and a peer that sends without end.
+async fn flooded() -> TcpStream {
+    let (mut far, near) = with_buffered(32_000).await;
+    // Ends when the reader drops its stream.
+    std::thread::spawn(move || while std::io::Write::write_all(&mut far, &[7; 65_536]).is_ok() {});
+    near
+}
+
+/// A loop that reads some messages and then waits for something that is there already, asked first, or for the next
+/// message. If the share ends just before the `select`, the first future is refused. The read must not go through then,
+/// or the loop comes round to the same place and passes the first one over again and again.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_due_sleep_or_a_value_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+    for (mode, cfg) in modes() {
+        for kind in ["sleep", "value"] {
+            for size in [1, 128] {
+                for before in [507, 508, 509, 510, 511, 512, 1023] {
+                    in_time(cfg.clone(), mode, async move || {
+                        let mut near = flooded().await;
+                        let (tx, mut rx) = channel::<()>(1);
+                        let polls = Cell::new(0_usize);
+                        let mut work = pin!(async {
+                            let mut message = vec![0; size];
+                            for round in 1..=100 {
+                                for _ in 0..before {
+                                    near.read_exact(&mut message).await.unwrap();
+                                }
+                                let first = async {
+                                    if kind == "sleep" {
+                                        sleep(Duration::ZERO).await;
+                                    } else {
+                                        assert_eq!(rx.recv().await, Some(()));
+                                    }
+                                };
+                                if kind == "value" {
+                                    assert!(tx.try_send(()).is_ok());
+                                }
+                                let asked = polls.get();
+                                let first_won = matches!(select(first, near.read_exact(&mut message)).await, Either::Left(()));
+                                assert!(first_won, "{mode}: the {kind} was passed over in round {round}, {before} messages of {size} bytes in each");
+                                let later = polls.get() - asked;
+                                assert!(later <= 1, "{mode}: the {kind} was served {later} polls later in round {round}, {before} messages of {size} bytes in each");
+                            }
+                        });
+                        poll_fn(|cx| {
+                            polls.set(polls.get() + 1);
+                            work.as_mut().poll(cx)
+                        })
+                        .await;
+                    });
+                }
+            }
+        }
     }
 }
 
