@@ -533,6 +533,22 @@ def test_the_count_of_near_losses_reads_the_median(drawn):
     assert "not called behind" not in v.report(v.score(made(rt2=1.0)))
 
 
+def test_the_report_says_what_one_machine_needs_and_that_one_build_was_measured(drawn):
+    drawn()
+    def said_at(k, name, metric):
+        data = made(rt2=1.0)
+        for b in range(1, k + 1):
+            data[4, ORD, name, "wake"][b][metric] *= 0.8
+        return v.score(data).word(v.Cell("rt2-base", name, "wake", metric, ORD), "6975P")
+    # what the sentence says is what the script does, on a machine that sees the wait
+    assert [said_at(k, "monoio-spin-op", "p99") == "behind" for k in (13, 14)] == [False, True]
+    assert [said_at(k, "smol-spin", "p50") == "behind" for k in (15, 16)] == [False, True]
+    got = v.score(made())
+    one = "One machine: with 16 blocks, a cell against a rival is ahead or behind only when all 16 agree, and a named test when 14 do. The pooled p99.9 has its own test."
+    assert [one in section(got, where) for where in v.SETS] == [False, True, True]
+    assert v.report(got).count("One build of rt2 was measured. A change to the harness alone moved rt2 by up to 4.6%") == 1
+
+
 def test_copies_that_differ_on_a_host_that_missed_the_wait_are_said(drawn):
     drawn()
     got = v.score(made({(4, QUIET, "rt2-aa", "wake", "p50"): 1.2, (4, None, "smol-spin", "wake", "p50"): 0.6}))      # with such copies the wait is not seen either
