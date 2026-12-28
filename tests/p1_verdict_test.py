@@ -467,15 +467,70 @@ def test_a_loss_in_wake_on_a_host_that_missed_the_wait_is_printed(drawn, h, wher
     # the rows say what the other hosts of the set say, and without the loss the sentence is theirs again
     assert {r.word for r in rows(got, where, test="wake")} == ({"ahead"} if where == "Intel" else {"no result"})
     assert v.everywhere(v.score(made(blind(h))), where) == (where == "Intel")
-    # 15 of 16 blocks are not enough on one host, for a named cell too
-    data = made(slow | blind(h))
-    data[h, ORD, "monoio-spin-op", "wake"][7]["p99"] = 2000
-    assert behind_there(v.score(data), where) == []
     # a pass with 11 blocks is lost as for any host
     data = made(slow | blind(h))
     for b in range(12, 17):
         del data[h, ORD, "rt2-base", "spawn"][b]
     assert behind_there(v.score(data), where) == []
+
+
+def off(k, h, name, when, metric, x):
+    """A run in which rt2 is level in wake, but for one line, which is at x times itself in k blocks of a host that did not see the wait there."""
+    data = made(blind(h), rt2=1.0)
+    for b in range(1, k + 1):
+        data[h, when, name, "wake"][b][metric] *= x
+    return v.score(data)
+
+
+def near_there(got, where):
+    """How many cells the report counts as higher for rt2 and not called behind, for the one host of a set that is lost for wake alone."""
+    found, = re.findall(r"cells with a median more than 5% higher for rt2 that are not called behind: (\d+) of 180\.", section(got, where))
+    return int(found)
+
+
+HERE_NAMED = [(4, "6975P", "monoio-spin-op", ORD, "p99"), (4, "6975P", "monoio-spin-op", QUIET, "p99"), (1, "Intel", "monoio-spin-op", QUIET, "p99"),
+              (3, "AMD", "smol-spin", ORD, "p50"), (3, "AMD", "tokio-ct-awake", ORD, "p50")]
+# never named, named in another pass, and named for another set
+NOT_NAMED = [(4, "6975P", "monoio-spin-null", ORD, "p99"), (3, "AMD", "smol-spin", QUIET, "p50"), (3, "AMD", "monoio-spin-op", ORD, "p99"),
+             (4, "6975P", "smol-spin", ORD, "p50"), (1, "Intel", "tokio-ct-awake", ORD, "p50")]
+
+
+@pytest.mark.parametrize("h, where, name, when, metric, least", [(*c, 14) for c in HERE_NAMED] + [(*c, 16) for c in NOT_NAMED])
+def test_a_named_cell_needs_14_blocks_on_a_host_that_missed_the_wait_and_any_other_16(drawn, h, where, name, when, metric, least):
+    drawn()
+    for k in (13, 14, 15, 16):
+        got = off(k, h, name, when, metric, 0.8)      # rt2 / rival is 1.25
+        said = [f"- host-{h}, {when} pass: rt2-base / {name}, wake {metric}: behind, on a host that did not see the planted wait (1.250; {k} of 16 blocks over 1.05)"]
+        assert behind_there(got, where) == (said if k >= least else []), k
+        assert v.everywhere(got, where) == (where == "Intel" and k < least), k
+        # what is not called is in the count, and what is called is not
+        assert near_there(got, where) == (k < least), k
+
+
+@pytest.mark.parametrize("h, where, name, when, metric", HERE_NAMED + NOT_NAMED)
+def test_swapping_rt2_and_a_rival_on_a_host_that_missed_the_wait_never_helps_rt2(drawn, h, where, name, when, metric):
+    drawn()
+    level = off(0, h, name, when, metric, 1.0)
+    assert near_there(level, where) == 0 and v.everywhere(level, where) == (where == "Intel")
+    for k in (13, 14, 16):
+        assert v.report(off(k, h, name, when, metric, 1.25)) == v.report(level)
+
+
+def test_the_count_of_near_losses_reads_the_median(drawn):
+    drawn()
+    at = lambda k, x: near_there(off(k, 4, "smol-spin", ORD, "p50", x), "6975P")
+    # 8 blocks of 16 at 1 / 0.92 put the median under 1.05, and 9 over it. A gap under 5% is not counted, however steady
+    assert at(8, 0.92) == 0 and at(9, 0.92) == 1 and at(16, 0.96) == 0
+    # a cell without a result is counted too, by the blocks that it has
+    data = made(blind(4), rt2=1.0)
+    for b in range(1, 17):
+        data[4, ORD, "smol-spin", "wake"][b]["p50"] *= 0.8
+    for b in range(1, 6):
+        del data[4, ORD, "smol-spin", "wake"][b]
+    got = v.score(data)
+    assert behind_there(got, "6975P") == [] and near_there(got, "6975P") == 1 and "host-4: 3 of its 180 cells have no result" in section(got, "6975P")
+    # a host that sees the wait has no such line
+    assert "not called behind" not in v.report(v.score(made(rt2=1.0)))
 
 
 def test_copies_that_differ_on_a_host_that_missed_the_wait_are_said(drawn):
@@ -1428,10 +1483,16 @@ def test_the_page_says_when_a_host_is_lost_for_missing_data():
 def test_the_page_says_that_the_planted_wait_is_judged_for_each_test():
     text = page()
     for said in ("**The planted fault is judged for each test.**", "Changed on 2026-12-28, after run 52361918550 and before any run of P1", "lost for `wake` alone", "lost for both passes in every test",
-                 "\"behind, on a host that did not see the planted wait\"", "leans against `rt2` on purpose", "no *ahead* and no *level*", "all 16 of its blocks"):
+                 "\"behind, on a host that did not see the planted wait\"", "leans against `rt2` on purpose", "no *ahead* and no *level*", "all 16 of its blocks",
+                 "Corrected on 2026-12-28, before any run of P1", "14 of 16 blocks", "on one more host than the family was sized for", "without being called behind", "4.6%", "1.6 to 7.3%"):
         assert said in text, said
     cells = sum(c.test == "wake" for c in v.f_cells())
-    assert f"its {cells} cells of F in `wake`" in text and f"{100 * cells / 2 ** 16:.1f}%" in text
+    assert f"its {cells} cells of F in `wake`" in text
+    # the chance that a host prints a line though nothing differs: the sum over its cells, with all 16 blocks and with whatever number is worst
+    chance = lambda n, m: 0 if (k := v.called_at(n, m)) is None else sum(math.comb(n, i) for i in range(k, n + 1)) / 2 ** n
+    for named in v.NAMED.values():
+        full, worst = (sum(count * max(chance(n, m) for n in ns) for count, m in ((cells - len(named), 906), (len(named), 6))) for ns in ((16,), range(v.LEAST, 17)))
+        assert f"at most {100 * full:.1f}% of cases" in text and f"at most {100 * worst:.1f}% with" in text
 
 
 def test_the_page_has_the_seeds_and_what_a_damaged_file_does():

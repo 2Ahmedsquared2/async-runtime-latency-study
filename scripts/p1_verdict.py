@@ -396,10 +396,11 @@ class Score:
         return hs if len(hs) >= FEWEST[where] else []
 
     def _alone(self, where):
-        """{host that is lost for wake alone: {each cell of F in wake: its word on that host by itself}}. Only what is behind may be printed of it."""
+        """{host that is lost for wake alone: {each cell of F in wake: its word on that host by itself}}, a named cell of the set at the count of N.
+        Only what is behind may be printed of it, and how many cells are near that."""
         lost = {h: [when for when in PASSES if h in self.hosts[where][when]] for h in SETS[where] if h in self.seen and self.seen[h]["timer1ms"] and not self.seen[h]["wake"]}
-        return {h: {c: word({h: self.ratios(c, h)}, {h: self.floor(c, h, ("tokio-aa", "rt2-aa"))}, FAMILY["F"]) for c in f_cells() if c.test == "wake" and c.when in passes}
-                for h, passes in lost.items()}
+        return {h: {c: word({h: self.ratios(c, h)}, {h: self.floor(c, h, ("tokio-aa", "rt2-aa"))}, FAMILY["N" if c in NAMED[where] else "F"])
+                    for c in f_cells() if c.test == "wake" and c.when in passes} for h, passes in lost.items()}
 
     def behind_alone(self, where):
         """[(host, cell)]: where rt2 is behind in wake on a host that did not see the planted wait there."""
@@ -986,6 +987,8 @@ def _wake_report(got, where):
         L.append(f"- host-{h}, {c.when} pass: {c.row} / {c.other}, {c.test} {c.metric}: behind, on a host that did not see the planted wait ({median(rs):.3f}; {sum(r > MARGIN for r in rs)} of {len(rs)} blocks over {MARGIN})")
     L += ["", "While a line stands here, that rt2 is level or ahead of every rival may not be written for this set."] if behind else ["No cell."]
     for h, cells in got.alone[where].items():
+        near = sum(w != "behind" and median(got.ratios(c, h) or [1.0]) > MARGIN for c, w in cells.items())
+        L.append(f"host-{h}, cells with a median more than 5% higher for rt2 that are not called behind: {near} of {len(cells)}. This is a count and no word.")
         if none := sum(w == "no result" for w in cells.values()):
             L.append(f"host-{h}: {none} of its {len(cells)} cells have no result, so a loss there would not be seen.")
     return L
