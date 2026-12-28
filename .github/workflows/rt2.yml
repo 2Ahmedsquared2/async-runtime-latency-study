@@ -31,7 +31,7 @@ jobs:
       - run: bash scripts/ci/piece.sh a
 
   a-miri:
-    name: "a-miri: task core and timers under Miri"
+    name: "a-miri: task core, timers and event buffer under Miri"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
