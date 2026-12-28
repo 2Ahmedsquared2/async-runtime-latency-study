@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 t=$(mktemp -d "${TMPDIR:-/tmp}/host-state.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 sys="$t/sys/cpu"; clock="$t/sys/clocksource/clocksource0"
-for c in 0 1 10; do mkdir -p "$sys/cpu$c/cpufreq" "$sys/cpu$c/cpuidle/state1"; echo powersave > "$sys/cpu$c/cpufreq/scaling_governor"
+for c in 0 2 10; do mkdir -p "$sys/cpu$c/cpufreq" "$sys/cpu$c/cpuidle/state1"; echo powersave > "$sys/cpu$c/cpufreq/scaling_governor"
   echo C1 > "$sys/cpu$c/cpuidle/state1/name"; echo 0 > "$sys/cpu$c/cpuidle/state1/disable"; done
 mkdir -p "$clock" "$sys/intel_pstate" "$sys/cpufreq"; echo tsc > "$clock/current_clocksource"; echo 0 > "$sys/intel_pstate/no_turbo"
 printf 'model name\t: Made Up CPU\n' > "$t/cpuinfo"
@@ -16,7 +16,7 @@ no_turbo=0
 boost=none
 cpu_model=Made Up CPU
 cpu0 governor=powersave idle_off=C1:0
-cpu1 governor=powersave idle_off=C1:0
+cpu2 governor=powersave idle_off=C1:0
 cpu10 governor=powersave idle_off=C1:0"
 [ "$(scripts/host_state.sh here)" = "$want" ] || fail "the state is: $(scripts/host_state.sh here)"
 [ "$(SYSFS_CPU=$t/none scripts/host_state.sh here | tr '\n' ' ')" = "host_state=here clocksource=none no_turbo=none boost=none cpu_model=Made Up CPU " ] || fail "a host that shows nothing: $(SYSFS_CPU=$t/none scripts/host_state.sh here)"
@@ -28,6 +28,14 @@ sweep aws-unpinned; [ ! -e "$t/r/v/env.txt" ] || fail "an env.txt out of nothing
 echo sha=x > "$t/r/v/env.txt"; sweep aws-pinned; [ "$(cat "$t/r/v/env.txt")" = sha=x ] || fail "the pinned pass changed env.txt"
 sweep aws-unpinned; [ "$(cat "$t/r/v/env.txt")" = "sha=x
 ${want/here/aws-unpinned}" ] || fail "env.txt after the unpinned pass: $(cat "$t/r/v/env.txt")"
+# The passes of ROUND=next run one after the other on a host, each under a label of its own.
+echo sha=x > "$t/r/v/env.txt"; sweep aws-tokio-r4; sweep aws-smol-r4; [ "$(cat "$t/r/v/env.txt")" = "sha=x
+${want/here/aws-tokio-r4}
+${want/here/aws-smol-r4}" ] || fail "env.txt after two passes of ROUND=next: $(cat "$t/r/v/env.txt")"
+# A state that cannot be saved ends no pass.
+rm -r "$t/r"; mkdir -p "$t/r/v"; echo sha=x > "$t/r/v/env.txt"; chmod 444 "$t/r/v/env.txt"
+sweep aws-unpinned || fail "the pass ended because its state was not saved"
+[ "$(wc -l < "$t/r/v/index.csv")" -eq 2 ] || fail "no run without the state"
 
 # A throughput stage: the state is there also when no run was good, and a host without the script still runs.
 h="$t/host"; mkdir -p "$h/scripts" "$h/configs/throughput" "$h/results/throughput" "$h/bin"; cp scripts/round2_tput_run.sh scripts/host_state.sh scripts/cpu_state.sh "$h/scripts/"

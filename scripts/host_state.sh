@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# host_state.sh <label>: clock source, turbo, CPU model, and governor and idle states of every CPU, for the reader of env.txt. It reads and sets nothing.
+# host_state.sh <label>: clock source, turbo, CPU model, and governor and idle states of every CPU, for the reader of env.txt. It only reads.
 # no_turbo=0 or boost=1 means that turbo is allowed; a host shows one of the two files, or none. A pinned pass has tune.txt instead.
 set -euo pipefail
 sys=${SYSFS_CPU:-/sys/devices/system/cpu}
