@@ -225,6 +225,7 @@ fn many_timers_due_at_once_do_not_keep_the_loop_from_its_sockets() {
 /// An event for urgent data costs a call or two that find nothing. It does not leave the reader trying again and again.
 #[test]
 #[cfg(target_os = "linux")] // epoll
+#[cfg_attr(miri, ignore)] // sockets
 fn urgent_data_with_nothing_behind_it_does_not_keep_the_reader_busy() {
     const BYTES: u64 = 20;
     for idle in [Idle::NeverPark, Idle::Park] {
