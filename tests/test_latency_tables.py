@@ -140,6 +140,26 @@ def test_cells_with_fewer_runs_than_the_others_are_named(repo):
     assert "host-1 x-new wake 0." in table("cpu", raw).stderr
 
 
+def test_a_cell_that_no_host_has_is_not_called_missing(repo):
+    """x-new may never have been planned in wake, or it was lost on both hosts: the run files do not tell."""
+    raw = repo / "raw/run-1"
+    for host in ("host-0", "host-1"):
+        shutil.rmtree(raw / host / "phase1/lab/x-new/wake")
+    warned = lambda: lt.cpu_warnings(lt.cpu_table(str(raw)))
+    unknown = "Not checked, whether runs are missing: no host has one of x-new wake. The run files do not say whether these were never planned or are all lost."
+    assert warned() == [unknown]
+    (raw / "host-1/phase1/lab/x-new/spawn/rep1.json").unlink()
+    first, second = warned()
+    assert "which has 3: host-1 x-new spawn 2. " in first and second == unknown
+
+
+def test_a_host_without_any_run_of_a_label_is_named(repo):
+    raw = repo / "raw/run-1"
+    shutil.copytree(raw / "host-0/phase1/lab", raw / "host-0/phase1/lab-2")
+    line, = lt.cpu_warnings(lt.cpu_table(str(raw)))
+    assert line.startswith("WARNING: lab-2: ") and "host-1 x-base spawn 0, " in line and "host-0" not in line
+
+
 def test_a_search_run_that_is_not_there_is_named(repo):
     for args in (["--percentiles"], ["--percentiles", "repo"]):
         p = reproduce(repo, *args)

@@ -57,11 +57,18 @@ def uneven(name, counts):
 
 
 def cpu_warnings(rows):
-    """uneven() for each label of cpu_table(). A trial that ran in one workload or on one host only has a cell with 0 runs in the others."""
-    out = []
-    for label in dict.fromkeys(r[1] for r in rows[1:]):
-        runs = {(r[0], r[2], r[3]): r[4] for r in rows[1:] if r[1] == label}
-        out += uneven(label, {" ".join(k): runs.get(k, 0) for k in itertools.product(*(dict.fromkeys(x) for x in zip(*runs)))})
+    """uneven() for each label of cpu_table(). A trial that ran on one host only has a cell with 0 runs on the others. One that ran in no
+    workload but some may never have been planned in the rest, so these cells are named apart."""
+    rows, out, nowhere = rows[1:], [], {}
+    hosts, ran = dict.fromkeys(r[0] for r in rows), {(r[2], r[3]) for r in rows}
+    for label in dict.fromkeys(r[1] for r in rows):
+        runs = {(r[0], r[2], r[3]): r[4] for r in rows if r[1] == label}
+        cells = list(itertools.product(dict.fromkeys(t for _, t, _ in runs), dict.fromkeys(w for *_, w in runs)))
+        out += uneven(label, {" ".join((h, *c)): runs.get((h, *c), 0) for h in hosts for c in cells if c in ran})
+        nowhere |= dict.fromkeys(" ".join(c) for c in cells if c not in ran)
+    if nowhere:
+        out.append(f"Not checked, whether runs are missing: no host has one of {', '.join(nowhere)}. "
+                   "The run files do not say whether these were never planned or are all lost.")
     return out
 
 
