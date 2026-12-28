@@ -349,9 +349,16 @@ class Private(Case):
     def test_a_password_with_its_name_in_quotes(self):
         self.assertEqual(script.findings({"report/x.json": ('{"pass' + 'word": "x9"}').encode()}, script.RULES), ["report/x.json:1: password"])
 
+    def test_a_home_folder_in_another_letter_case(self):
+        """macOS keeps the case that a person typed in $PWD, Windows does not look at it, and some clusters have their home folders in /users/."""
+        for folder in ("/users/", "/USERS/", "/uSeRs/", "/Home/", "/HOME/", "C:/users/", "file:///users/", "%2Fusers%2F", "\\/users\\/"):
+            for name in ("report/x.md", "report/x.json"):
+                with self.subTest(folder, name=name): self.assertEqual(script.findings({name: f'"{folder}madeup"'.encode()}, script.RULES), [f"{name}:1: home folder"])
+        self.put("report/VERDICTS.md", "made up " + "/users/" + "madeup, x\n"); self.refused("report/VERDICTS.md:1", "home folder", secret="madeup")
+
     def test_the_text_of_a_histogram_is_no_home_folder_and_no_id(self):
-        """Base64 has slashes and both cases. A folder is written /home/ or /Users/, and an id has 21 characters and no more."""
-        for text in ("bQU/hOME/wS6h", "bQU/uSERS/wS6h", "AIPA" + "Q7" * 9):
+        """Base64 has slashes and both cases. Nobody writes /hOME/, and an id has 21 characters and no more."""
+        for text in ("bQU/hOME/wS6h", "AIPA" + "Q7" * 9):
             with self.subTest(text): self.assertEqual(script.findings({"report/x.json": json.dumps({"histogram": text}).encode()}, script.RULES), [])
 
     def test_text_that_only_looks_like_one_of_those_shapes(self):
