@@ -11,6 +11,7 @@ What counts as worse: on one machine, the median of after / before lies outside 
 slow side. A figure got worse if that holds on at least three of four machines. Better is the same the other way round. The range
 of again / before is printed beside it: a loss smaller than that range cannot be seen here.
 `table` leaves out a group that was not measured on this machine, and says so.
+A run that fails or takes over 90 s leaves no result. The others go on, and the exit code is 1 at the end.
 """
 import json, os, random, statistics, subprocess, sys
 from pathlib import Path
@@ -77,18 +78,20 @@ def one(group, workload, setup, rt, settings, rep):
         cmd = [program(group, setup), rt, workload, "1", str(SECONDS[group]), str(out)]
     try:
         p = subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True, timeout=90)
-    except subprocess.TimeoutExpired:
-        print(f"FAILED {TAG} {setup} {workload} {rep}: over 90 s", flush=True)
-        return
-    if p.returncode != 0:
-        print(f"FAILED {TAG} {setup} {workload} {rep}: exit {p.returncode}: {p.stderr.strip()[-300:]}", flush=True)
-        out.unlink(missing_ok=True)
-        return
-    if group == "tput":
-        out.write_text(p.stdout.strip().splitlines()[-1])
-    r = json.loads(out.read_text())
-    figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, by, _ in FIGURES[group])
-    print(f"RUN {TAG} {setup} {workload} {rep} {figures} {mark(group, r)}", flush=True)
+        if p.returncode != 0:
+            raise ValueError(f"exit {p.returncode}: {p.stderr.strip()[-300:]}")
+        if group == "tput":
+            out.write_text((p.stdout.strip().splitlines() or [""])[-1])
+        r = json.loads(out.read_text())
+        figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, by, _ in FIGURES[group])
+        line = f"RUN {TAG} {setup} {workload} {rep} {figures} {mark(group, r)}"
+    except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as e:
+        out.unlink(missing_ok=True)   # a program that was stopped or failed may have written its file before that
+        why = "over 90 s" if isinstance(e, subprocess.TimeoutExpired) else f"{type(e).__name__}: {e}"
+        print(f"FAILED {TAG} {setup} {workload} {rep}: {why}", flush=True)
+        return False
+    print(line, flush=True)
+    return True
 
 
 def mark(group, r):
@@ -105,11 +108,14 @@ def mark(group, r):
 
 
 def runs(group):
+    """Returns how many runs failed. The others go on."""
+    failed = 0
     for rep in range(1, (TPUT_REPS if group == "tput" else REPS) + 1):
         todo = PLAN[group][:]
         random.Random(f"{TAG}-{group}-{rep}").shuffle(todo)
         for job in todo:
-            one(group, *job, rep)
+            failed += not one(group, *job, rep)
+    return failed
 
 
 def spread(v, digits):
@@ -150,14 +156,21 @@ def table():
     print(f"\nMISSING {TAG} {missing} runs")
 
 
-if __name__ == "__main__":
+def main(args):
     OUT.mkdir(parents=True, exist_ok=True)
-    what = sys.argv[1] if len(sys.argv) == 2 else ""
+    what = args[0] if len(args) == 1 else ""
     if what == "cpus":
         print("exchange or generator CPUs {} and {}, runtime CPU {}".format(*cpus()))
     elif what in PLAN:
-        runs(what)
+        failed = runs(what)
+        print(f"{failed} runs of {what} failed", flush=True)
+        return int(failed > 0)
     elif what == "table":
         table()
     else:
-        sys.exit(__doc__)
+        return __doc__
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

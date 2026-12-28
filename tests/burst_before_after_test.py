@@ -1,4 +1,5 @@
-"""scripts/burst_before_after.py on made-up runs: its table, and which program each setup starts. The programs here are shell scripts."""
+"""scripts/burst_before_after.py on made-up runs: its table, which program each setup starts, and what becomes of a run that fails.
+The programs here are shell scripts."""
 import importlib.util, json, os, subprocess, sys
 from pathlib import Path
 
@@ -84,3 +85,42 @@ def test_again_is_the_old_program_and_after_the_new_one(script):
     script.runs("basics")
     ran = {s: json.loads(Path(f"out/basics.spawn.{s}.1.json").read_text())["p50"] for s in SETUPS}
     assert ran == {"before": 1, "again": 1, "after": 2}
+
+
+TPUT = """echo '{"mst1ms": 1, "closed_ops_s": 1, "mst_capped": false, "gen_limited": false}'"""
+
+
+def results():
+    return sorted(f.name for f in Path("out").iterdir())
+
+
+def test_a_run_stopped_at_the_time_limit_leaves_no_result(script, monkeypatch, capsys):
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: run(*a, **{**k, "timeout": 2}))
+    monkeypatch.setitem(script.PLAN, "basics", [("spawn", "before", "rt2", {}), ("spawn", "after", "rt2", {})])
+    programs(before=basics(1), after=basics(2) + "\nexec sleep 30")
+    script.runs("basics")
+    assert results() == ["basics.spawn.before.1.json"]
+    assert "after spawn 1: over " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["", "echo", "echo not json", "echo '{}'", "echo '[]'", "exit 3"])
+def test_a_throughput_run_without_figures_fails_and_the_others_still_run(script, capsys, bad):
+    programs(before=TPUT, after=bad)
+    script.runs("tput")
+    assert results() == ["tput.echo64r.again.1.json", "tput.echo64r.before.1.json"]
+    assert capsys.readouterr().out.count("FAILED") == 1
+
+
+def test_a_run_that_ends_well_but_writes_no_file_fails(script, capsys):
+    programs(before=basics(1), after="exit 0")
+    script.runs("basics")
+    assert len(results()) == 8
+    assert capsys.readouterr().out.count("FAILED") == 4
+
+
+def test_a_failed_run_makes_the_exit_code_1(script):
+    programs(before=TPUT, after="exit 3")
+    assert script.main(["tput"]) == 1
+    Path("target/burst-bin/async-runtime-latency.after").write_text(f"#!/bin/sh\n{TPUT}\n")
+    assert script.main(["tput"]) == 0
