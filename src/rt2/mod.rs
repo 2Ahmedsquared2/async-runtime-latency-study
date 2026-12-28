@@ -13,6 +13,8 @@ mod task;
 mod timer;
 #[cfg(test)]
 mod fair_tests;
+#[cfg(test)]
+mod wake_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
