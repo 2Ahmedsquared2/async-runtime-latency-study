@@ -99,7 +99,7 @@ pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl F
     })
 }
 
-fn empty_eventfd()-> std::os::fd::OwnedFd {
+fn empty_eventfd() -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
     // SAFETY: no pointers; the descriptor is new, and nothing else owns it.
     unsafe {

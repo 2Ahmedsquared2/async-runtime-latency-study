@@ -160,7 +160,7 @@ fn pin_core_is_refused_where_the_measured_thread_would_not_be_pinned() {
     }
 }
 
-/// smol, compio and monoio with `awake`:the measured thread does not sleep, and it is the pinned one.
+/// smol, compio and monoio with `awake`: the measured thread does not sleep, and it is the pinned one.
 #[test]
 fn awake_on_every_turn_does_not_sleep() {
     let core = core();
