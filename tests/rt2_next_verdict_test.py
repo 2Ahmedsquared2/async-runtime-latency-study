@@ -199,7 +199,133 @@ def test_ahead_behind_even_and_open():
     assert v.pair({"host-0": [0.7] * 10}, family=38, floors=f)["word"] == "no result"
 
 
+def test_each_side_of_a_margin_by_itself():
+    # better: 31 blocks of 34 are below, which is more than the count asks for, and one host points the other way
+    split = {"host-0": [0.9] * 30, "host-1": [1.03, 1.03, 1.03, 0.9]}
+    assert v.judge(split, limit=0.10, family=FAMILY, least=4)["word"] != "better"
+    assert v.judge({"host-0": [0.9] * 30, "host-1": [0.9] * 4}, limit=0.10, family=FAMILY, least=4)["word"] == "better"
+    # as far from 1 as the copies is not further
+    worse = TWO([1.05] * 10, [1.05] * 10)
+    assert v.judge(worse, limit=0.10, family=FAMILY, floor=1.05 - 1)["word"] == "within" and v.judge(worse, limit=0.10, family=FAMILY, floor=0.049)["word"] == "worse"
+    # within: 27 blocks of 40 for a chance of 2.5%. 26 would do for 5%
+    at = lambda under: {"host-0": [1.0] * 14 + [1.2] * 6, "host-1": [1.0] * (under - 14) + [1.2] * (34 - under)}
+    assert v.judge(at(27), limit=0.10, family=18)["word"] == "within" and v.judge(at(26), limit=0.10, family=18)["word"] == "open"
+    # eight blocks on each host are enough
+    eight = TWO([1.0] * 8, [1.0] * 8)
+    assert v.judge(eight, limit=0.10, family=FAMILY)["word"] == "within" and v.floor(eight, FAMILY) == 0
+
+
+def test_behind_and_even_need_all_that_ahead_needs():
+    f = {"host-0": 0.02, "host-1": 0.03}
+    # behind: the copies are 12% apart on one host, and the lag there is 10%
+    late = TWO([1.10] * 10, [1.10] * 10)
+    assert v.pair(late, family=38, floors=f)["word"] == "behind" and v.pair(late, family=38, floors={**f, "host-1": 0.12})["word"] == "open"
+    # behind: 31 blocks of 34 are above, and one host's median is level
+    split = {"host-0": [1.4] * 30, "host-1": [1.0, 1.0, 1.0, 1.4]}
+    assert v.pair(split, family=38, floors=f, least=4)["word"] == "open"
+    assert v.pair({"host-0": [1.4] * 30, "host-1": [1.4] * 4}, family=38, floors=f, least=4)["word"] == "behind"
+    # even: 15 level blocks of 20, and the other five on one side only, 13 to 15% away
+    side = lambda r: TWO([1.0] * 7 + [r] * 3, [1.0] * 8 + [r] * 2)
+    assert v.pair(side(1.0), family=38, floors=f)["word"] == "even"
+    assert v.pair(side(1.15), family=38, floors=f)["word"] == "open" and v.pair(side(0.87), family=38, floors=f)["word"] == "open"
+
+
+def test_worse_anywhere_comes_before_a_target_without_a_result():
+    lost = {GOAL[0]: {"word": "no result", "no_gain": False}}
+    assert v.change({**cells(spawn_p50="worse"), **lost}, GOAL, GUARD)[0] == "DROP"
+    # and a target without a result before one that is shown to have no gain
+    assert v.change({**cells(), **lost, GOAL[1]: {"word": "within", "no_gain": True}}, GOAL, GUARD)[0] == "NO VERDICT"
+
+
 # --- the page, the trials file and the rules say the same
+
+def table():
+    """{row of the trials file: (binary, runtime, settings, the other variables)}"""
+    with open(os.path.join(ROOT, "configs", "rt2", "next-order.trials")) as f:
+        rows = [ln.split("|") for ln in f.read().splitlines() if ln and not ln.startswith("#")]
+    out = {}
+    for name, binary, runtime, env in rows:
+        given = dict(e.split("=", 1) for e in env.split(";"))
+        assert name not in out, name
+        out[name] = (binary, runtime, json.loads(given.pop("ARL_KNOBS")), given)
+    return out
+
+
+def test_every_row_runs_the_binary_and_the_settings_of_its_name():
+    first = {"urgent": "biased", "turn": True}
+    forms = {"": {}, "-s1": {}, "-base": {}, "-first": first, "-biased": {"urgent": "biased"}, "-park": {"idle": "park"}, "-noahead": {"read_ahead": False},
+             "-s1-planted": {"plant_order_ns": 1000}, "-planted-small": {"plant_order_ns": 300}, "-planted-small-10": {"plant_order_ns": 300},
+             "-buffered": {"buffered": True}, "-buffered-first": {"buffered": True, **first}, "-buffered-first-ev1": {"buffered": True, **first, "event_interval": 1}}
+    seen = set()
+    for name, row in table().items():
+        who, form = re.fullmatch(r"(plain-held|[a-z0-9]+)(.*?)(?:-aa)?", name).groups()
+        build = f"-{who}" if who in ("c0", "c1", "c2") else ""
+        want = (f"target/release{build}/order_burst", "rt2" if build else who, {"pin_core": 3, **forms[form]}, {"ARL_ORDER_CPUS": "2,4"})
+        assert row == want, name
+        seen.add(who)
+    assert seen == {"plain", "plain-held", "tokio", "smol", "glommio", "monoio", "compio", "rt2", "c0", "c1", "c2"}
+
+
+def test_a_row_and_the_one_it_is_set_against_differ_in_one_thing():
+    rows, (_, _, against) = table(), TRIALS
+    for row, other in against:
+        (b1, r1, s1, e1), (b2, r2, s2, e2) = rows[row], rows[other]
+        assert e1 == e2, row
+        if row.endswith("-aa"):
+            assert rows[row] == rows[other], row
+        elif "planted" in row:
+            assert (b1, r1, {k: x for k, x in s1.items() if k != "plant_order_ns"}) == (b2, r2, s2) and s1["plant_order_ns"] > 0, row
+        elif row == "c0-base":
+            assert b1 != b2 and (r1, s1) == (r2, s2), row
+        else:   # a rival, which has to be told to read ahead and how often to look at its sockets
+            assert b1 == b2 and r1 == "rt2" != r2 and s2["buffered"] is True and s2.get("event_interval", 1) == 1, row
+            assert {k: x for k, x in s1.items() if k != "idle"} == {k: x for k, x in s2.items() if k not in ("buffered", "event_interval")}, row
+    # the rows of a change are those of main in another binary, and no two versions share one
+    for name in ("c1", "c2"):
+        for cell, c in v.registered(name, TRIALS).items():
+            row, other = cell.split(" ")[0].split("/")
+            if c["launch"] == "order":
+                assert rows[row][0] == f"target/release-{name}/order_burst" and rows[other][0] == "target/release/order_burst" and rows[row][1:] == rows[other][1:], row
+
+
+def test_the_page_has_the_margins_and_the_counts_of_the_rules():
+    pct = lambda x: f"{round(x * 100)}%"
+    call, ahead, p50, p99, wake = pct(v.CALL - 1), pct(v.AHEAD - 1), pct(v._limit("p50")), pct(v._limit("p99")), pct(v._limit("p50", True))
+    assert v._limit("peak") == v._limit("p50") and v._limit("p99", True) == v._limit("p50", True) and v._limit("feeds p99") == v._limit("p99")
+    for said in (f"| **worse** | enough blocks are more than {call} worse (the count above), every host's median is more than {call} worse, and",
+                 f"The limit is **{p50} for a p50 and for the peak, {p99} for a p99, and {wake} for both figures of `wake`**.",
+                 f"a host with fewer than {v.LEAST} valid blocks, or no floor |", f"with two hosts and at least {v.LEAST} blocks on each",
+                 f"at or above 1 / {v.CALL:.2f}, and so is every host's median",
+                 f"| **ahead** | enough blocks are more than {ahead} sooner, and on every host the median is more than {ahead} sooner and further from 1 than both copies differ by there |",
+                 f"| **even** | enough blocks are under {v.EVEN:.2f} and enough are over 1 / {v.EVEN:.2f}, and on every host the median is within {ahead} either way and so are both copies |",
+                 f"{v.needed(10, 0.05 / 2 / 2)} of 10 blocks and the median more than {call} worse"):
+        assert said in PAGE, said
+    # the table of the families, every count worked out again
+    blocks = {launch: hosts * n for launch, (hosts, n) in v.LAUNCHES.items()}
+    family = {(name, c["launch"]): c["family"] for name in ("c1", "c2") for c in v.registered(name, TRIALS).values()}
+    pairs = {f: len(c) for f, c in v.registered_pairs("rt2", TRIALS).items()}
+    k = lambda launch, m: v.needed(blocks[launch], 0.05 / m / 2)
+    within = lambda launch: v.needed(blocks[launch], 0.025)
+    assert k("order", family["c1", "order"]) == k("order", family["c2", "order"]) and pairs["p50"] == pairs["p99"]
+    lat, tput = family["c1", "latency"], family["c1", "throughput"]
+    for row in (f"| a change, order launch | {family['c1', 'order']} cells for `c1` and {family['c2', 'order']} for `c2` | {blocks['order']} | {k('order', family['c1', 'order'])} | {within('order')} |",
+                f"| a change, latency launch | {lat} cells | {blocks['latency']}, `wake` {blocks['wake']} | {k('latency', lat)}, `wake` {k('wake', lat)} | {within('latency')}, `wake` {within('wake')} |",
+                f"| a change, throughput launch | {tput} cells | {blocks['throughput']} | {k('throughput', tput)} | {within('throughput')} |",
+                f"and the same for its p99 | {pairs['p99']} pairs each | {blocks['order']} | {k('order', pairs['p99'])} | {k('order', pairs['p99'])} |",
+                f"the feeds' delay | {pairs['feeds p99']} pairs | {blocks['order']} | {k('order', pairs['feeds p99'])} | {k('order', pairs['feeds p99'])} |",
+                f"| the planted fault, on each host by itself | {len(v.PLANTED)} cells | {v.LAUNCHES['order'][1]} | {v.needed(10, 0.05 / 2 / 2)} | |"):
+        assert row in PAGE, row
+    # the hosts and the blocks of each launch, and the limit of each guard
+    row = {ln.split(" | ")[0][2:]: ln.split(" | ") for ln in PAGE.splitlines() if re.match(r"\| (order|latency|throughput) \| \d x ", ln)}
+    n = {launch: (int(r[1].split(" x ")[0]), r[3]) for launch, r in row.items()}
+    want = {launch: (hosts, str(b)) for launch, (hosts, b) in v.LAUNCHES.items() if launch != "wake"}
+    want["latency"] = (3, f"{v.LAUNCHES['latency'][1]}, `wake` {v.LAUNCHES['wake'][1]}")
+    assert n == want and v.LAUNCHES["wake"][0] == 3
+    for name in ("c1", "c2"):
+        for g in v.GUARDS[name]:
+            line = [ln for ln in PAGE.splitlines() if ln.startswith(f"| `{g.replace(name, 'cX')}`") and re.search(r"\| \d+% \| \d+% \|", ln)]
+            assert len(line) == 1 and f"| {pct(v.registered(name, TRIALS)[g]['limit'])} |" == re.search(r"\| \d+% \|", line[0]).group(), g
+
 
 def test_the_cells_of_a_change_come_from_the_trials_file():
     for name, order in (("c1", 53), ("c2", 36)):
