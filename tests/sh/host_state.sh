@@ -26,6 +26,7 @@ printf '#!/bin/sh\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" >
 sweep() { TRIALS="$t/trials" WORKLOADS=spawn REPS=1 SEED=1 RESULTS="$t/r" VERSION=v LABEL=$1 WARMUP_S=0 MEASURE_S=0 scripts/knob_sweep.sh > /dev/null; }
 sweep aws-unpinned; [ ! -e "$t/r/v/env.txt" ] || fail "an env.txt out of nothing"
 echo sha=x > "$t/r/v/env.txt"; sweep aws-pinned; [ "$(cat "$t/r/v/env.txt")" = sha=x ] || fail "the pinned pass changed env.txt"
+sweep aws; [ "$(cat "$t/r/v/env.txt")" = sha=x ] || fail "a round that keeps its own record of the host got a second one"
 sweep aws-unpinned; [ "$(cat "$t/r/v/env.txt")" = "sha=x
 ${want/here/aws-unpinned}" ] || fail "env.txt after the unpinned pass: $(cat "$t/r/v/env.txt")"
 # The passes of ROUND=next run one after the other on a host, each under a label of its own.
