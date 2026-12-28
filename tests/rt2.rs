@@ -1039,6 +1039,37 @@ fn a_trip_ends_when_its_last_task_is_awaited_by_an_earlier_one() {
     });
 }
 
+/// A child that was spawned in this trip and runs inside its spawner must leave the end of the trip where it was.
+#[test]
+fn a_child_that_runs_in_its_spawner_does_not_lengthen_the_trip() {
+    with_timeout(5, || {
+        rt().block_on(async {
+            let stop = Rc::new(Cell::new(false));
+            let polls = Rc::new(RefCell::new([0usize; 3]));
+            for who in 0..3 {
+                let (stop, polls) = (stop.clone(), polls.clone());
+                drop(rt2::spawn(async move {
+                    while !stop.get() {
+                        polls.borrow_mut()[who] += 1;
+                        if who > 0 {
+                            rt2::spawn(async {}).await;
+                        }
+                        rt2::yield_now().await;
+                    }
+                }));
+            }
+            for round in 0..20 {
+                let before = *polls.borrow();
+                rt2::yield_now().await;
+                let now = *polls.borrow();
+                let ran = [now[0] - before[0], now[1] - before[1], now[2] - before[2]];
+                assert_eq!(ran, [1; 3], "round {round}: polls of each task between two of the main future");
+            }
+            stop.set(true);
+        });
+    });
+}
+
 /// More remote wakes than one trip of the loop takes, nearly all for a task that has ended: they queue nothing, so the
 /// runtime looks idle while the one that matters is still in the inbox.
 #[test]
