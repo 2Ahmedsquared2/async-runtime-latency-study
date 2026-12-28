@@ -625,6 +625,12 @@ class Refused(Case):
             for line, says in ((f"sha={'d' * 40}", "do not give one commit"), ("run_id=art2-r1-9-9", "another run")):
                 with self.subTest(before, line=line): self.add(self.at("env.txt"), before + line + "\n"); self.refused(says); self.phase(1, 1)
 
+    def test_what_follows_an_odd_line_break_belongs_to_the_value(self):
+        """Python ends a line at each of these, so -dirty behind one of them was not seen."""
+        for odd in ("\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(odd, key="sha"): self.change(self.at("env.txt"), f"sha={SHA}", f"sha={SHA}{odd}-dirty"); self.refused("do not give one commit"); self.phase(1, 1)
+            with self.subTest(odd, key="run_id"): self.add(self.at("env.txt"), f"run_id={self.id}{odd}-9\n"); self.refused("another run"); self.phase(1, 1)
+
     def test_the_note_says_which_env_txt_names_no_run(self):
         """Hosts write run_id since December 2026, so an older run is published, and what was not checked is said."""
         def said():
