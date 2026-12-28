@@ -495,8 +495,12 @@ def test_pairs_that_a_missing_trial_takes_out_of_the_correction_are_counted(tmp_
         o = run(path).stdout
         who = "smol-final" if m and "h.jsonl" in path else "smol-base" if m else "tokio-base, tokio-final, smol-base, smol-final"
         assert warned(o) == [f"WARNING: no result for pairs with {who}, so the correction is over {m} of the 4 pairs. Fewer pairs make a win easier."], o
-    # A run that passed no rate is a result of the trial, and the runs are all there.
-    assert not warned(run(rewrite(tmp_path, "z.jsonl", lambda r: r.update(mst1ms=0) if r["trial"] == "smol-final" else None)).stdout)
+    # The runs are all there, but one that passed no rate leaves its trial untested, and that takes the pairs out just the same.
+    first = []
+    zero = lambda r: (first.append(r), r.update(mst1ms=0)) if r["trial"] == "smol-final" and not first else None
+    o = run(rewrite(tmp_path, "z.jsonl", zero)).stdout
+    assert "Holm over 2 tests" in o and len(first) == 1, o
+    assert warned(o) == ["WARNING: no result for pairs with smol-final, so the correction is over 2 of the 4 pairs. Fewer pairs make a win easier."], o
 
 
 def test_the_warning_about_missing_pairs_changes_no_row(tmp_path):
