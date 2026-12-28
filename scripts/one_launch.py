@@ -8,15 +8,25 @@ import itertools, os
 KEYS = ("run_id", "sha", "host_index")
 
 
+def values(text, key):
+    """Every value that the text of an env.txt has for a key, as it stands there. Space or a byte order mark before the key must not hide a second one."""
+    pairs = [ln.split("=", 1) for ln in text.splitlines() if "=" in ln]
+    return [v for k, v in pairs if k.replace("\ufeff", "").strip() == key]
+
+
 def facts(path):
     """{key: its values in env.txt, each once}, or None when there is no such file that can be read."""
     try:
         with open(path or "", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            text = f.read()
     except (OSError, UnicodeDecodeError):
         return None
-    pairs = [ln.split("=", 1) for ln in lines if "=" in ln]
-    return {key: list(dict.fromkeys(v.strip() for k, v in pairs if k.strip() == key and v.strip())) for key in KEYS}
+    return {key: list(dict.fromkeys(v.strip() for v in values(text, key) if v.strip())) for key in KEYS}
+
+
+def shown(value):
+    """A value for a message: it can hold anything, and the message goes to a terminal."""
+    return ascii(value)[1:-1][:80]
 
 
 def compare(hosts):
@@ -32,14 +42,14 @@ def compare(hosts):
             unchecked.append(f"{first} and {name} have the same env.txt file")
             continue
         found[name] = env
-        wrong += [f"the env.txt of {name} has {len(v)} values of {k}: {', '.join(v)}" for k, v in env.items() if len(v) > 1]
+        wrong += [f"the env.txt of {name} has {len(v)} values of {k}: {', '.join(map(shown, v))}" for k, v in env.items() if len(v) > 1]
         if len(hosts) > 1:
             unchecked += [f"the env.txt of {name} has no {k}" for k, v in env.items() if not v]
     one = {k: {name: env[k][0] for name, env in found.items() if len(env[k]) == 1} for k in KEYS}
     for k, what in (("run_id", "launches"), ("sha", "commits")):
-        if len(values := list(dict.fromkeys(one[k].values()))) > 1:
-            wrong.append(f"the hosts are of {len(values)} {what} ({k}): {', '.join(values)}")
-    wrong += [f"{a} and {b} have the same host_index {x}" for (a, x), (b, y) in itertools.combinations(one["host_index"].items(), 2) if x == y]
+        if len(found := list(dict.fromkeys(one[k].values()))) > 1:
+            wrong.append(f"the hosts are of {len(found)} {what} ({k}): {', '.join(map(shown, found))}")
+    wrong += [f"{a} and {b} have the same host_index {shown(x)}" for (a, x), (b, y) in itertools.combinations(one["host_index"].items(), 2) if x == y]
     return wrong, unchecked
 
 

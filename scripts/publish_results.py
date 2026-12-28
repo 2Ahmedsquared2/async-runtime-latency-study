@@ -39,6 +39,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
+import one_launch
 from check_no_addresses import has_address
 
 ROUNDS = {"r1": "round1", "r2": "round2", "r3": "round3", "r4": "round4", "r5": "round5", "rcmp": "comparison", "rnext": "screening-next"}   # as round_files in round2_launch.sh
@@ -348,14 +349,14 @@ def differs(row: dict[str, str], data: bytes) -> list[str]:
         try:
             if float(row[column]) != float(run[name]):
                 out.append(name)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):   # the last: a whole number of over 308 digits
             out.append(name)
     return out
 
 
-def said(env: bytes, key: bytes) -> list[bytes]:
-    """Every value that an env.txt has for a key, as it stands there. A line with spaces around the key counts too: it must not hide a second value."""
-    return re.findall(rb"^[ \t]*" + key + rb"[ \t]*=(.*)$", env, re.MULTILINE)
+def said(env: bytes, key: str) -> list[str]:
+    """Every value that an env.txt has for a key, as it stands there."""
+    return one_launch.values(env.decode("utf-8", "surrogateescape"), key)
 
 
 class Run:
@@ -467,10 +468,10 @@ class Run:
             self.take(partial, partial, KEEP_PARTIAL.fullmatch)
 
     def commit(self) -> str:
-        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name) for sha in said(data, b"sha") or [b""]}
-        if len(found) != 1 or not re.fullmatch(rb"[0-9a-f]{40}", sha := next(iter(found))):
+        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name) for sha in said(data, "sha") or [""]}
+        if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{40}", sha := next(iter(found))):
             raise Refused("the env.txt files do not give one commit (sha=) for the whole run")
-        return sha.decode()
+        return sha
 
     def check_rows(self) -> None:
         """Each row of an index.csv belongs to this run and has the figures of its JSON file. The messages give the line of a row and nothing that stands
@@ -478,8 +479,8 @@ class Run:
         sha = self.commit()
         written = Counter("/".join(name.split("/")[:2]) for name in self.files if name.endswith(".json"))
         for at in [f"{host}/{phase}" for host, phases in self.phases.items() for phase in phases]:
-            runs = said(self.files[f"{at}/env.txt"], b"run_id")
-            if any(run.decode().strip() != self.id for run in runs):
+            runs = said(self.files[f"{at}/env.txt"], "run_id")
+            if any(run.strip() != self.id for run in runs):
                 raise Refused(f"{at}/env.txt is of another run")
             if not runs:   # the hosts write it since December 2026
                 self.no_run_id.append(at)

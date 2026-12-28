@@ -9,7 +9,7 @@ SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import latency_tables
 import publish_results as script
-OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
+OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py"), os.path.join(ROOT, "scripts", "one_launch.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
 KINDS = {"round1": "r1", "round2": "r2", "round5": "r5", "comparison": "rcmp", "screening-next": "rnext"}
 # A run's histogram: hex in the made-up runs of round1_report_test.py, base64 in the real ones. Both hold runs of 8, 12 and 17
@@ -577,8 +577,8 @@ class Refused(Case):
             with self.subTest(what=what, new=new):
                 self.change(self.at("index.csv"), old, new); self.refused("host-1/phase1/index.csv", f"line 2 differs from its JSON file in {what}\n"); self.phase(1, 1)
         run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
-        for text in ("{}", "[]", "not json"):
-            with self.subTest(text): self.put(run, text); self.refused("host-1/phase1/index.csv", "line 2 differs from its JSON file"); self.phase(1, 1)
+        for text in ("{}", "[]", "not json", '{"p50": 1%s}' % ("0" * 400)):
+            with self.subTest(text[:12]): self.put(run, text); self.refused("host-1/phase1/index.csv", "line 2 differs from its JSON file"); self.phase(1, 1)
 
     def test_a_row_without_its_json_file(self):
         os.remove(os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep2.json"))); self.refused("host-1/phase1/index.csv", "line 3 has no JSON file")
@@ -608,6 +608,12 @@ class Refused(Case):
             with self.subTest(line): self.add(self.at("env.txt"), f"run_id={self.id}\n{line}\n"); self.refused("host-1/phase1/env.txt", "another run"); self.phase(1, 1)
         for line in (f"sha={'d' * 40}", f"sha={'d' * 40}-dirty", f"sha={SHA}-dirty", f" sha={'d' * 40}", f"sha ={'d' * 40}", "sha="):
             with self.subTest(line): self.add(self.at("env.txt"), line + "\n"); self.refused("do not give one commit"); self.phase(1, 1)
+
+    def test_a_second_value_behind_an_odd_character_counts(self):
+        """One reader for this script and the scorers, scripts/one_launch.py."""
+        for before in ("\ufeff", "\f", "\r", "\u00a0", "\x1c"):
+            for line, says in ((f"sha={'d' * 40}", "do not give one commit"), ("run_id=art2-r1-9-9", "another run")):
+                with self.subTest(before, line=line): self.add(self.at("env.txt"), before + line + "\n"); self.refused(says); self.phase(1, 1)
 
     def test_the_note_says_which_env_txt_names_no_run(self):
         """Hosts write run_id since December 2026, so an older run is published, and what was not checked is said."""
