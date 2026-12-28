@@ -118,6 +118,7 @@ t "a run that hangs or is killed is a failure, and an old record in its place is
   [ "$(failed "rt2[a-z-]*/timers-10000-[a-z]*/rep1 (exit 4, no whole record)")" = 4 ] && [ "$(failed "smol/timers-10000-[a-z]*/rep1 (exit 137, no whole record)")" = 2 ]'
 rc=0; python3 scripts/many_timers_table.py --runs 1 --hosts 1 "$O/host-0" > "$q/table" 2> "$q/err" || rc=$?
 t "and the scorer sees that it is missing" eval '[ $rc = 1 ] && grep -q "^DECISION host-0, mixed: NO RESULT: .*smol is missing.*rt2 is missing" "$q/table"'
+t "it names the commit, from the env.txt that the host wrote beside the folder" grep -qx "Commit: abc" "$q/table"
 mkdir -p "$q/clone/results/many-timers/host-0"; host 1 0; rm -rf "$q/clone/results"
 t "a folder that holds records already ends the host before the paid runs" eval 'ends 64 && [ "$(wc -l < "$q/host/runs")" -eq 1 ]'
 

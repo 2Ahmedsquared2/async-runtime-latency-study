@@ -3,7 +3,8 @@
 
 Usage: many_timers_table.py --runs N --hosts M HOST_FOLDER...
 N and M are what was planned, not what came back: N runs of each runtime, size and order on each of M hosts. Each folder holds the records of one host, at any
-depth, and nothing else that ends in .json.
+depth, and nothing else that ends in .json. The env.txt of the host is in that folder or beside it. Hosts whose env.txt names another launch or commit, or the
+same host, are refused; what it does not name is said in the report.
 
 Cost of a re-arm: mean time per message with a timeout that is cancelled and set again, less the same without one (`rearm_ns`). A figure of a trial is the
 median over its runs. Hosts and orders are never pooled. A run counts only when `failed` is null.
@@ -20,6 +21,7 @@ Longest time inside a poll: from the moment a paced message was taken to the end
 Exit code: 0 with a decision, 1 without a result, 2 for input that is refused."""
 import argparse, collections, json, math, os, random, statistics, sys
 
+import one_launch
 from round2_verdict import MIN_RUNS, NBOOT, SEED
 
 SIX, SIZES, ORDERS, LIMIT = ("tokio", "smol", "glommio", "monoio", "compio", "rt2"), (100, 1000, 10_000), ("usual", "mixed"), 1.1
@@ -71,6 +73,27 @@ def read(folder, seen):
         seen[content] = path
         cells[r["order"], r["timers"]][trial].append(r)
     return cells or refuse(f"error: no record in {folder}")
+
+
+def commit_of(hosts, folders):
+    """The line on the commit of the runs, or on what could not be checked. Stops when the hosts are not of one launch and commit.
+    The records name neither: the host writes them into env.txt, which is in the folder of its records or beside it."""
+    files, many = {}, []
+    for host, folder in zip(hosts, folders):
+        inside = [os.path.join(d, "env.txt") for d, _, names in os.walk(folder) if "env.txt" in names]
+        if len(inside) > 1:
+            many.append(f"{host} has {len(inside)} env.txt files")
+        else:
+            files[host] = inside[0] if inside else os.path.join(os.path.dirname(os.path.abspath(folder)), "env.txt")
+    wrong, unchecked = one_launch.compare(files)
+    if wrong:
+        refuse("\n".join(f"error: {w}" for w in wrong))
+    unchecked = many + unchecked
+    if len(hosts) == 1 and not unchecked:   # nothing to compare it with, so only the commit counts
+        unchecked = [f"the env.txt of {h} has no sha" for h, f in files.items() if not one_launch.facts(f)["sha"]]
+    if unchecked:
+        return one_launch.note(unchecked) if len(hosts) > 1 else f"Not checked, of which commit the runs are: {'; '.join(unchecked)}."
+    return f"Commit: {one_launch.facts(files[hosts[0]])['sha'][0]}"
 
 
 def arguments(r):
@@ -180,7 +203,9 @@ def main():
     hosts = [os.path.basename(os.path.abspath(f)) for f in folders]
     if twice := [h for h in hosts if hosts.count(h) > 1]:
         refuse(f"error: {twice[0]} is given twice")
+    commit = commit_of(hosts, folders)
     print("# Many timers\n\n" + __doc__.split("\n\n", 2)[2] + "\n")
+    print(commit + "\n")
     said, seen, times = {}, {}, set()
     for host, folder in zip(hosts, folders):
         cells = read(folder, seen)

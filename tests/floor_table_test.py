@@ -1,6 +1,7 @@
 """scripts/floor_table.py: what the two hosts of TPUT_STAGE=floor say. Every expected figure is worked out by hand from the numbers in `host`."""
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -18,7 +19,8 @@ def host(d, rates=RATES, runs=20, outside=20, unknown=2, limited=(), valid=True,
     with open(d / "host-0.jsonl", "w") as f:
         for t, m in rates.items():
             for i in range(runs):
-                f.write(json.dumps({"trial": t, "mst1ms": m and m + (i - (runs - 1) / 2) * 10, "mst_capped": False, "gen_limited": t in limited}) + "\n")
+                f.write(json.dumps({"trial": t, "mst1ms": m and m + (i - (runs - 1) / 2) * 10, "mst_capped": False, "gen_limited": t in limited,
+                                    "closed_ops_s": f"{d.name}, run {i}"}) + "\n")   # not read; the figures of two real runs are never all the same
     for rate, out in zip(profiled, (90, outside)):
         for r in range(1, reps + 1):
             p = d / "floor" / f"profile-{rate}-{r}"
@@ -361,9 +363,105 @@ def test_what_failed_on_a_host_is_in_the_report(tmp_path):
 def test_missing_counts_are_an_error_after_the_other_tables(tmp_path):
     d = host(tmp_path / "a")
     (d / "floor" / "counts.jsonl").unlink()
-    r = run("report", d, d)
+    r = run("report", d, host(tmp_path / "b"))
     assert r.returncode != 0 and "counts.jsonl" in r.stderr
     assert "| null-et | 330,000 | 20 | 1.10 | 330,000 | 20 | 1.10 |" in r.stdout
+    assert rules(r.stdout) == ["no", "no", "stands", "no"]
+
+
+# ---- the same runs twice, and hosts that do not belong together ----
+
+NO_ENV = "Not checked in full, whether the hosts are of one launch and commit: host 0 has no env.txt that can be read; host 1 has no env.txt that can be read.\n\n"
+RULES = """ of docs/floor-profile.md
+
+- null-et at 1.2 times rt2-base or more, on both hosts: no
+  null-et over rt2-park, which sleeps as null-et does: 1.14 and 1.14
+- rt2-park over 25% outside the kernel at 90% of the lower maximum, in every repetition on both hosts: no
+- so "the kernel, and not rt2, limits the echo rate": stands
+- null-batch at 1.5 times null-et or more, on both hosts (joined writes are worth building): no
+"""
+
+
+def with_env(d, **env):
+    """What the host writes into env.txt before its first run. None leaves a key out."""
+    env = {"sha": "a" * 40, "host_index": d.name, "run_id": "run-1"} | env
+    (d / "env.txt").write_text("".join(f"{k}={v}\n" for k, v in env.items() if v is not None) + "rustc 1.88.0\n")
+    return d
+
+
+def two(tmp_path, **env):
+    """Two sound hosts, and what is another in the env.txt of the second."""
+    return with_env(host(tmp_path / "0")), with_env(host(tmp_path / "1"), **env)
+
+
+def test_the_answers_are_those_of_before_the_checks(tmp_path):
+    """RULES is what the script printed for these two hosts at 7ba00be8. An env.txt adds nothing to the report, and without one it has a line more."""
+    dirs = host(tmp_path / "0"), host(tmp_path / "1")
+    without = run("report", *dirs)
+    assert (without.returncode, without.stderr) == (0, "") and without.stdout.split("## The rules")[1] == RULES
+    whole = run("report", *map(with_env, dirs))
+    assert (whole.returncode, whole.stderr) == (0, "") and without.stdout == NO_ENV + whole.stdout
+
+
+@pytest.mark.parametrize("env, says", [
+    ({"run_id": "run-2"}, "2 launches (run_id): run-1, run-2"), ({"sha": "b" * 40}, "2 commits (sha): "), ({"host_index": "0"}, "host 0 and host 1 have the same host_index 0")])
+def test_hosts_that_do_not_belong_together_are_refused(tmp_path, env, says):
+    r = run("report", *two(tmp_path, **env))
+    assert r.returncode == 1 and says in r.stderr and r.stderr.startswith("error: ") and r.stdout == ""
+
+
+def test_an_older_env_without_a_run_id_is_said_and_scored(tmp_path):
+    r = run("report", *two(tmp_path, run_id=None))
+    assert r.returncode == 0 and r.stdout.startswith("Not checked in full, whether the hosts are of one launch and commit: the env.txt of host 1 has no run_id.\n\n")
+    assert r.stdout.split("## The rules")[1] == RULES
+
+
+def test_one_folder_as_both_hosts_is_refused(tmp_path):
+    d = host(tmp_path / "a")
+    (tmp_path / "link").symlink_to(d)
+    for other in (d, f"{d}/", tmp_path / "link"):
+        r = run("report", d, other)
+        assert r.returncode == 1 and "the same folder" in r.stderr and r.stdout == ""
+
+
+def test_a_copy_of_a_host_counts_once(tmp_path):
+    d = host(tmp_path / "a")
+    shutil.copytree(d, tmp_path / "b")
+    r = run("report", d, tmp_path / "b")
+    assert r.returncode == 1 and f"{tmp_path / 'b' / 'host-0.jsonl'}: ValueError: line 1 is the same record as {d / 'host-0.jsonl'}, line 1" in r.stderr
+    assert "| null-et | 330,000 | 20 | 1.10 | NO RESULT | 0 | - |" in r.stdout and rules(r.stdout) == ["NO RESULT"] * 4
+
+
+@pytest.mark.parametrize("again", [lambda r: r, lambda r: r | {"rep": 9}, lambda r: dict(reversed(r.items()))], ids=["as it is", "another round", "another order"])
+def test_ten_runs_written_twice_are_not_twenty(tmp_path, again):
+    d = host(tmp_path / "a", runs=10)
+    path = d / "host-0.jsonl"
+    path.write_text(path.read_text() + "".join(json.dumps(again(json.loads(l))) + "\n" for l in path.read_text().splitlines()))
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode == 1 and "host-0.jsonl: ValueError: line 51 is the same record as " in r.stderr and "Traceback" not in r.stderr
+    assert "| null-et | NO RESULT | 0 | - | 330,000 | 20 | 1.10 |" in r.stdout and rules(r.stdout) == ["NO RESULT"] * 4
+    m = run("medians", path)
+    assert m.returncode != 0 and not m.stdout and "the same record" in m.stderr
+
+
+def test_medians_need_no_other_file(tmp_path):
+    """scripts/floor_run.sh has only this script beside it on the host."""
+    alone = tmp_path / "scripts" / "floor_table.py"
+    alone.parent.mkdir()
+    shutil.copy(ROOT / "scripts/floor_table.py", alone)
+    r = subprocess.run([sys.executable, str(alone), "medians", str(host(tmp_path / "a") / "host-0.jsonl")], capture_output=True, text=True)
+    assert (r.returncode, r.stderr) == (0, "") and r.stdout.splitlines() == [f"{t} {m}" for t, m in RATES.items()]
+
+
+@pytest.mark.parametrize("change", [{}, {"echoes": 101}], ids=["the same", "other figures"])
+def test_a_repetition_that_was_counted_twice_costs_its_second_line(tmp_path, change):
+    d = host(tmp_path / "a")
+    path = d / "floor" / "counts.jsonl"
+    first = json.loads(path.read_text().splitlines()[0])
+    path.write_text(path.read_text() + json.dumps(first | {"run": first["run"] | change}) + "\n")
+    r = run("report", d, host(tmp_path / "b"))
+    assert r.returncode == 1 and "counts.jsonl, line 3: ValueError: rt2-park at 90% has two counts of repetition 1" in r.stderr
+    assert "| 0 | rt2-park | 90% | 60.0 | 20.0 | 10.0 | 10.0 | 1.80 | 0.60 | 0.40 | 3.0 | **1 of 3** |" in r.stdout
     assert rules(r.stdout) == ["no", "no", "stands", "no"]
 
 

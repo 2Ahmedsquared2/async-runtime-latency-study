@@ -203,7 +203,8 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
         if "-" not in t or t.endswith("-base"): continue
         b = g.get((t.split("-")[0] + "-base", wl))
         if b: fam[("wl:" + wl, t, wl)] = (a, b)
-    out = []
+    out, fullest = [], {}
+    for (_, wl), x in g.items(): fullest[wl] = max(len(x), fullest.get(wl, 0))
     for r in v.verdicts(fam, seed):
         a, b = fam[r["key"]]
         cv = statistics.stdev(b) / statistics.mean(b) if len(b) > 1 else None
@@ -216,8 +217,21 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
             lo, hi = r["ci"]; big = abs(r["ratio"] - 1) > thr; sig = r["p_holm"] < v.ALPHA
             w = ("WINNER" if sig and big and hi < 1 else "LOSER" if sig and big and lo > 1 else "NOT A WINNER")
         d["verdict"] = ("PLACEHOLDER " + w) if d["placeholder"] else w
+        most = fullest[d["workload"]]
+        if min(r["n"]) < most:
+            others = f", and another trial has {most}" if max(r["n"]) < most else ""
+            d["warning"] = f"{len(a)} runs against {len(b)}{others}: the missing ones may be the slow ones"
         out.append(d)
     return sorted(out, key=lambda d: (d["workload"], d["ratio"] or 1))
+
+def missing(s, ran):
+    """The cells without a run that take a pair of winners() out of a workload: (those that another host or label has, those that nothing in the input has).
+    s: the scored cells. ran: every (trial, workload) of the input. A trial whose base ran nowhere, or a base without a trial, has no pair to lose."""
+    trials, gone = {t for t, _ in s}, {}
+    pairs = [(b, t) for t in sorted(trials) if "-" in t and not t.endswith("-base") and (b := t.split("-")[0] + "-base") in trials]
+    for w in sorted({w for _, w in s}):
+        for pair in pairs: gone.update({(t, w): None for t in pair if (t, w) not in s})
+    return [f"{t} in {w}" for t, w in gone if (t, w) in ran], [f"{t} in {w}" for t, w in gone if (t, w) not in ran]
 
 def winners_figure(W, out):
     """Forest plot: p99 ratio (knob / base) with 95% CI per trial; stamped PLACEHOLDER if any row is."""
@@ -228,7 +242,7 @@ def winners_figure(W, out):
         ax.errorbar(d["ratio"], i, xerr=[[d["ratio"] - lo], [hi - d["ratio"]]], fmt="o",
                     color="#1b9e77" if d["verdict"].endswith("WINNER") and "NOT" not in d["verdict"] else "#777")
     ax.axvline(1, color="k", lw=.8); ax.set_yticks(range(len(W)))
-    ax.set_yticklabels([f"{d['trial']} / {d['workload']}" for d in W], fontsize=7)
+    ax.set_yticklabels([f"{d['trial']} / {d['workload']}" + (f" ({d['n'][0]} runs against {d['n'][1]})" if "warning" in d else "") for d in W], fontsize=7)
     ax.set_xlabel("p99 ratio vs runtime baseline (<1 = better), 95% CI")
     ph = not W or any(d["placeholder"] for d in W); stamp(ax, ph)
     fig.tight_layout(); fig.savefig(os.path.join(out, "winners_forest.png"), dpi=150); plt.close(fig); return ph
@@ -251,6 +265,7 @@ def main():
     a.add_argument("--label"); a.add_argument("--host"); o = a.parse_args()
     rows = load(o.dirs)
     if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
+    ran = {(r["runtime"], r["workload"]) for r in rows}   # on any host and under any label
     rows = select(rows, o.label, o.host); s = summarise(rows, o.final_reps, o.seed); os.makedirs(o.out, exist_ok=True)
     picked = [f"{k} {v}" for k, v in (("label", o.label), ("host", o.host)) if v is not None]
     write(s, o.out, o.final_reps, f" Only {', '.join(picked)}." if picked else ""); figures(s, o.out)
@@ -260,5 +275,11 @@ def main():
     quickack_figure(json.load(open(qp)) if os.path.exists(qp) else None, o.out)
     kd = knob_deltas(s); json.dump(kd, open(os.path.join(o.out, "knob_deltas.json"), "w"), indent=1)
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
+    for d in W:
+        if "warning" in d: print(f"WARNING: {d['trial']} in {d['workload']}: {d['warning']}")
+    lost, unknown = missing(s, ran)
+    if lost: print(f"WARNING: no runs of {', '.join(lost)}. Holm in such a workload is over fewer pairs, which makes a winner easier")
+    if unknown: print(f"Not checked, whether runs are missing: the input has none of {', '.join(unknown)}. It does not say whether they were never planned or are all lost. "
+                      "If they are lost, Holm in such a workload is over fewer pairs, which makes a winner easier")
 
 if __name__ == "__main__": main()

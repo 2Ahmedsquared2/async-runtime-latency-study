@@ -109,6 +109,23 @@ copy; mv "$t/c/sample.json" "$t/c/gone"; wrong 'sample.json'
 stat 0; wrong 'no time of the server core in /proc/stat'
 # 20 samples are 95% of 21 ms: samples are missing, so their sum is not the time
 copy; sed 's/"wall_ms": 20/"wall_ms": 21/' $f/sample.json > "$t/c/sample.json"; wrong '20 samples in 21 ms at 1000 a second'
+# Every sample twice has the same shares and twice the time of an echo. perf records a little more than wall_ms: 22 samples in 20 ms pass, 23 do not.
+copy; cat $f/sample.perf $f/sample.perf > "$t/c/sample.perf"; wrong 'too many samples: 40 samples in 20 ms at 1000 a second'
+one() { printf 'swapper  0 \n\tffffffff81000000 pv_native_safe_halt ([kernel.kallsyms])\n\n'; }
+copy; { one; one; } >> "$t/c/sample.perf"; python3 scripts/perf_table.py --hz 1000 "$t/c" sample > /dev/null || fail "22 samples in 20 ms are refused"
+one >> "$t/c/sample.perf"; wrong 'too many samples: 23 samples in 20 ms at 1000 a second'
+# A record without a figure is named, and a file that is no record is too.
+for k in wall_ms server_cpu_ms echoes p99; do copy; sed 's/"'$k'": *[^,}]*,\{0,1\}//; s/, *}/}/' $f/sample.json > "$t/c/sample.json"; wrong "FAILED sample: sample.json has no $k"; done
+copy; sed 's/"calls"/"other"/' $f/sample.calls.json > "$t/c/sample.calls.json"; wrong 'FAILED sample: sample.calls.json has no calls'
+copy; echo '[]' > "$t/c/sample.json"; wrong 'FAILED sample: sample.json is not a record'
+
+# A sample without any frame is in no row. The table says how many there were, and nothing when there was none.
+copy; printf 'tput-server  7 \n\ntput-server  7 \n\n' >> "$t/c/sample.perf"
+python3 scripts/perf_table.py --hz 1000 "$t/c" sample > "$t/out" || fail "samples without a frame fail the table"
+has 'sample: 2 samples without a frame are in no row'
+has '| busy samples | 16 |'
+python3 scripts/perf_table.py --hz 1000 $f sample > "$t/out"
+if grep -q 'without a frame' "$t/out"; then fail "samples without a frame where there are none"; fi
 
 # One trial that cannot be read costs only itself: the others get their tables, and the status says that something failed.
 copy; for x in json perf calls.json; do cp $f/idle.$x "$t/c/"; done; printf 'x  1 \n\tnonsense\n\n' > "$t/c/idle.perf"

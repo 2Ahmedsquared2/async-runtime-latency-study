@@ -87,7 +87,11 @@ t "every run and every perf script has a limit" eval '[ "$(grep -c -- "-k 5 67 .
 t "a profile has no second run that counts: nothing reads it" eval '[ "$(wc -l < "$H/ran-counted")" -eq 80 ] && [ -z "$(find "$d" -name "*.calls.json")" ]'
 t "the counts leave the host once, whole and before the first profile" eval '[ "$(cat "$H/sent")" = "floor-counts.jsonl 80 0" ] && grep -q -- "-k 5 60 .*/put res/floor/counts.jsonl floor-counts.jsonl$" "$H/limits"'
 t "the time of each perf script is kept" eval '[ "$(cat "$d"/profile-*/script-seconds.txt | wc -l)" -eq 32 ] && grep -qx "rt2-park 0" "$d/profile-137073-1/script-seconds.txt"'
-rc=0; ( cd "$H" && python3 scripts/floor_table.py report res res ) > "$H/table" 2> "$H/err" || rc=$?
+# the host has no scripts/one_launch.py and needs none; the report is made elsewhere, from two hosts with figures of their own
+[ ! -e "$H/scripts/one_launch.py" ]; cp scripts/one_launch.py "$H/scripts/"
+cp -R "$H/res" "$H/res-1"; sed 's/200000/200001/' "$H/res/host-0.jsonl" > "$H/res-1/host-0.jsonl"
+rc=0; ( cd "$H" && python3 scripts/floor_table.py report res res-1 ) > "$H/table" 2> "$H/err" || rc=$?
+rm "$H/scripts/one_launch.py"
 t "the table of both hosts reads what this wrote" eval '[ $rc = 0 ] && [ "$(grep -c "| \*\*2 of 3\*\* |$" "$H/table")" = 80 ]'
 
 echo 'null-et .*perf record' > "$H/late"; go

@@ -488,6 +488,28 @@ def test_an_absent_base_or_twin_is_named_and_leaves_no_floor(tmp_path):
     assert "Missing runs (10 expected a trial): smol-final 0\n" in o and "tokio-final ahead" in o, o
 
 
+def test_pairs_that_a_missing_trial_takes_out_of_the_correction_are_counted(tmp_path):
+    warned = lambda text: [ln for ln in text.splitlines() if "WARNING:" in ln]
+    assert not warned(run(fixture("t1_host0.jsonl")).stdout)
+    for path, m in ((without(tmp_path, "smol-final"), 2), (without(tmp_path, "smol-base", name="b.jsonl"), 2), (without(tmp_path, runs=4, name="c.jsonl"), 0)):
+        o = run(path).stdout
+        who = "smol-final" if m and "h.jsonl" in path else "smol-base" if m else "tokio-base, tokio-final, smol-base, smol-final"
+        assert warned(o) == [f"WARNING: no result for pairs with {who}, so the correction is over {m} of the 4 pairs. Fewer pairs make a win easier."], o
+    # The runs are all there, but one that passed no rate leaves its trial untested, and that takes the pairs out just the same.
+    first = []
+    zero = lambda r: (first.append(r), r.update(mst1ms=0)) if r["trial"] == "smol-final" and not first else None
+    o = run(rewrite(tmp_path, "z.jsonl", zero)).stdout
+    assert "Holm over 2 tests" in o and len(first) == 1, o
+    assert warned(o) == ["WARNING: no result for pairs with smol-final, so the correction is over 2 of the 4 pairs. Fewer pairs make a win easier."], o
+
+
+def test_the_warning_about_missing_pairs_changes_no_row(tmp_path):
+    # The fixture is what the script printed for these runs before it knew the warning
+    o = run(without(tmp_path, "smol-final")).stdout
+    with open(fixture("t1_missing_trial.md")) as fh:
+        assert re.sub(r"WARNING: .*\n\n", "", o) == fh.read()
+
+
 def test_trials_all_short_by_the_same_number_are_named(tmp_path):
     o = run(without(tmp_path, runs=8)).stdout
     assert "Missing runs (10 expected a trial): tokio-base 8, tokio-aa 8, tokio-final 8, smol-base 8, smol-aa 8, smol-final 8, null 8" in o, o
@@ -714,6 +736,109 @@ def test_a_repeated_record_is_refused(tmp_path):
     for mode in ("--t0", "--cal"):
         o = run(str(p), mode)
         assert o.returncode == 1 and f"{p}:56: the same record as {p}:3;" in o.stderr, o.stderr
+
+
+def rounds_of(path, change=lambda trial, rep: rep):
+    """The round (rep) in each record of a host file, counted for each trial; change gives another one, or None for none."""
+    rows, count = [json.loads(ln) for ln in open(path)], {}
+    for r in rows:
+        t = r["trial"]
+        count[t] = count.get(t, 0) + 1
+        if (rep := change(t, count[t])) is not None:
+            r["rep"] = rep
+    with open(path, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    return path
+
+
+def unchecked(text):
+    return [ln for ln in text.splitlines() if ln.startswith("Not checked")]
+
+
+def test_two_records_of_one_round_are_refused(tmp_path):
+    """Round 7 of a trial is missing and round 3 is there twice, with other figures: 10 records of 9 runs."""
+    twice = lambda t, rep: 3 if (t, rep) == ("tokio-final", 7) else rep
+    p = rounds_of(rewrite(tmp_path, "h.jsonl", lambda r: None), twice)
+    lines = [n for n, ln in enumerate(open(p), 1) if json.loads(ln)["trial"] == "tokio-final"]
+    for mode in ([], ["--t0"], ["--cal"]):
+        o = run(p, *mode, "--trials", fixture("t1.trials"))
+        assert o.returncode == 1 and o.stdout == "" and f"{p}:{lines[6]}: a second record of round 3 of tokio-final on echo64r, after line {lines[2]}" in o.stderr, o
+
+
+def test_a_round_is_one_run_of_a_trial_on_a_workload_and_a_host(tmp_path):
+    a, b = (rounds_of(rewrite(tmp_path, f"h{i}.jsonl", lambda r: None, f"t1_host{i}.jsonl")) for i in (0, 1))
+    rows = [json.loads(ln) for ln in open(a)]
+    with open(a, "a") as f:
+        f.writelines(json.dumps(r | {"workload": "echo4kr"}) + "\n" for r in rows)
+    o = run(a, b)
+    assert o.returncode == 0, o.stderr
+    assert [x.split(":")[0] for x in unchecked(o.stdout)] == ["Not checked in full, whether the hosts are of one launch and commit"]
+
+
+def test_records_without_a_round_are_scored_and_it_is_said(tmp_path):
+    says = "Not checked, whether a run stands twice with other figures: {} of the {} records do not name their round (rep)."
+    n = len(open(fixture("t1_host0.jsonl")).readlines())
+    assert unchecked(run(fixture("t1_host0.jsonl")).stdout) == [says.format(n, n)]
+    for rep in (None, "3", 3.0, True):   # what is no whole number is no round
+        p = rounds_of(rewrite(tmp_path, "h.jsonl", lambda r: None), lambda t, i: rep if t == "tokio-final" and i < 3 else i)
+        assert unchecked(run(p).stdout) == [says.format(2, n)], rep
+    assert len(unchecked(run(fixture("t0.jsonl"), "--t0").stdout)) == len(unchecked(cal(cal_file(tmp_path)))) == 1
+
+
+def write_env(folder, i, env):
+    (folder / "env.txt").unlink(missing_ok=True)
+    if env is not None:
+        env = {"sha": "a" * 40, "host_index": i, "run_id": "run-1"} | env
+        (folder / "env.txt").write_text("".join(f"{k}={v}\n" for k, v in env.items() if v is not None) + "rustc 1.88.0\n")
+
+
+def launched(tmp_path, *envs, make=lambda tmp_path, i: rounds_of(rewrite(tmp_path, f"h{i}.jsonl", lambda r: None, f"t1_host{i}.jsonl"))):
+    """The two hosts, each in a folder of its own. envs: what is another in its env.txt, or None for no file."""
+    paths = []
+    for i, env in enumerate(envs):
+        d = tmp_path / f"host-{i}"
+        d.mkdir(exist_ok=True)
+        paths.append(make(d, i))
+        write_env(d, i, env)
+    return paths
+
+
+BAD_LAUNCH = [({"run_id": "run-2"}, "2 launches (run_id): run-1, run-2"), ({"sha": "b" * 40}, "2 commits (sha): "),
+              ({"host_index": 0}, "host 0 and host 1 have the same host_index 0")]
+
+
+def test_two_files_that_are_not_of_one_launch_are_refused(tmp_path):
+    for env, says in BAD_LAUNCH:
+        a, b = launched(tmp_path, {}, env)
+        o = run(a, b)
+        assert o.returncode == 1 and o.stdout == "" and o.stderr.startswith("error: ") and says in o.stderr, o
+        assert run(a).returncode == run(b).returncode == 0   # each alone is a host like any other
+        assert run(a, b, "--t0", "--trials", fixture("t1.trials")).returncode == 0   # two reports, and nothing is read together
+
+
+def test_every_stage_with_two_hosts_checks_the_launch(tmp_path):
+    for stage, make in (("nagle", nagle_file), ("rounds", rounds_file), ("options", options_file)):
+        a, b = launched(tmp_path, {}, {"sha": "b" * 40}, make=lambda d, i: make(d, f"h{i}.jsonl"))
+        o = fast(a, b, "--" + stage)
+        assert o.returncode == 1 and o.stdout == "" and "2 commits (sha): " in o.stderr, (stage, o)
+
+
+def test_the_launch_changes_no_line_of_the_report(tmp_path):
+    a, b = launched(tmp_path, {}, {})
+    whole = run(a, b)
+    assert whole.returncode == 0 and unchecked(whole.stdout) == [], whole.stderr
+    for env, says in ((None, "host 1 has no env.txt that can be read"), ({"run_id": None}, "the env.txt of host 1 has no run_id")):
+        write_env(tmp_path / "host-1", 1, env)
+        note = f"Not checked in full, whether the hosts are of one launch and commit: {says}."
+        o = run(a, b)
+        assert o.returncode == 0 and unchecked(o.stdout) == [note] and o.stdout.replace(note + "\n\n", "") == whole.stdout, o.stdout
+
+
+def test_two_files_beside_one_env_are_not_checked(tmp_path):
+    a, b = launched(tmp_path, {}, None)
+    os.rename(b, tmp_path / "host-0" / "h1.jsonl")
+    o = run(a, str(tmp_path / "host-0" / "h1.jsonl"))
+    assert o.returncode == 0 and unchecked(o.stdout) == ["Not checked in full, whether the hosts are of one launch and commit: host 0 and host 1 have the same env.txt file."]
 
 
 def test_numbers_that_are_none_are_refused_with_the_line(tmp_path):

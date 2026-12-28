@@ -2,8 +2,10 @@
 """The tables of a run of ROUND=tput TPUT_STAGE=floor (docs/floor-profile.md).
 
 Usage: floor_table.py medians HOST.jsonl        trial and median highest rate, a line each: what scripts/floor_run.sh reads. A median of 0 is no rate
-       floor_table.py report HOST_DIR HOST_DIR  both hosts; each folder holds host-<i>.jsonl and floor/
+       floor_table.py report HOST_DIR HOST_DIR  both hosts; each folder holds host-<i>.jsonl, floor/ and env.txt
 
+One folder given twice, and hosts whose env.txt names another launch or commit or the same host, are refused. What env.txt does not show is said in the
+first line. A run that stands twice, in one file or in both, costs that file its searches, and a repetition counted twice its second line.
 What was not measured is a line with NO RESULT. A file that is missing or cannot be read costs only its own lines: everything else is
 printed first, then the error, and the status is 1.
 The hosts are never pooled. Exploratory: the last lines say what the two questions of the page came to, and no trial is ranked.
@@ -35,13 +37,18 @@ def name_of(r):
     return r["trial"]
 
 
-def highest(path):
-    """trial -> (median highest rate, runs, runs whose highest rate is only a lower bound)"""
-    got = collections.defaultdict(list)
+def highest(path, seen=None):
+    """trial -> (median highest rate, runs, runs whose highest rate is only a lower bound)
+    seen: where each record read so far stands, over both hosts. A record that stands twice is one run, also under another round (rep)."""
+    got, seen = collections.defaultdict(list), {} if seen is None else seen
     with open(path) as f:
-        for line in f:
+        for n, line in enumerate(f, 1):
             r = json.loads(line)
             refuse(f"a highest rate of {name_of(r)}", r["mst1ms"])
+            here = f"{path}, line {n}"
+            first = seen.setdefault(json.dumps({k: v for k, v in r.items() if k != "rep"}, sort_keys=True), here)
+            if first != here:
+                raise ValueError(f"line {n} is the same record as {first}")
             got[r["trial"]].append((r["mst1ms"], r["mst_capped"] or r["gen_limited"]))
     out = {t: (statistics.median(m for m, _ in v), len(v), sum(b for _, b in v)) for t, v in got.items()}
     for t, (m, *_) in out.items():
@@ -108,6 +115,8 @@ def counts(d, errors):
             for k in ("offered", "achieved", "p99", "lost", "echoes", "ask_ns", "server_cpu_ms"):
                 refuse(k, run[k])
             refuse("a count", r["rep"], c["reads"], c["epolls"], c["asked"], *c["waiting"])
+            if any(x["rep"] == r["rep"] for x in got.get((name_of(run), r["part"]), [])):
+                raise ValueError(f"{run['trial']} at {r['part']}% has two counts of repetition {r['rep']}")
             got[name_of(run), r["part"]].append({
                 "rep": r["rep"], "held": held(run), "valid": bool(run["valid"]), "kept": run["achieved"] / run["offered"], "p99": run["p99"], "lost": run["lost"],
                 "found": collections.Counter({k: n for k, n in enumerate(c["waiting"], 1)}), "echoes": run["echoes"], "reads": c["reads"],
@@ -255,13 +264,21 @@ def rules(hosts, shares):
 
 
 def report(dirs):
-    """Prints everything there is and returns what could not be read."""
-    errors, hosts, failed = [], [], []
+    """Prints everything there is and returns what could not be read. Two folders that are no two hosts of one launch end it before that."""
+    import one_launch   # here, because the host that is measured has only this script, for `medians`
+    if len({os.path.realpath(d) for d in dirs}) < len(dirs):
+        sys.exit("error: both hosts are the same folder")
+    wrong, unchecked = one_launch.compare({f"host {i}": os.path.join(d, "env.txt") for i, d in enumerate(dirs)})
+    if wrong:
+        sys.exit("\n".join(f"error: {w}" for w in wrong))
+    if unchecked:
+        print(one_launch.note(unchecked) + "\n")
+    errors, hosts, failed, seen = [], [], [], {}
     for i, d in enumerate(dirs):
         paths = sorted(glob.glob(os.path.join(d, "host-*.jsonl")))
         path = paths[0] if paths else os.path.join(d, "host-*.jsonl")
         try:
-            hosts.append(highest(path))
+            hosts.append(highest(path, seen))
         except BROKEN as e:
             hosts.append({})
             errors.append(f"{path}: {type(e).__name__}: {e}")

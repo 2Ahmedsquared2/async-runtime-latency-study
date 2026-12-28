@@ -44,15 +44,19 @@ STUB = re.compile(r"^(__)?(libc_)?(recv|send|readv|epoll_wait|epoll_pwait|syscal
 RUNTIME = re.compile(r"^(tokio|mio)::|^async_runtime_latency::rt2::")
 PROGRAM = re.compile(r"^async_runtime_latency::")
 # perf records the whole life of the program and wall_ms is a part of it, so a recording with fewer samples than that has lost some.
-WHOLE = 0.98
+# What is outside that part is short (under 0.1% of a profile of 20 s), so one with many more holds samples twice, or those of another run.
+WHOLE, TOO_MANY = 0.98, 1.1
+# What the tables and --json read of a record, and of its calls.
+RECORD = ("wall_ms", "server_cpu_ms", "offered", "achieved", "echoes", "p99", "lost", "valid")
+COUNTED = ("waiting", "reads", "reads_empty", "writes", "epolls")
 
 
 def samples(text):
-    """The thread of each sample and its call chain, innermost first: [(in the kernel, symbol)]."""
+    """The thread of each sample and its call chain, innermost first: [(in the kernel, symbol)]. The chain is empty when perf gave no frame."""
     chain = thread = None
     for line in text.splitlines():
         if not line.strip():
-            if chain:
+            if chain is not None:
                 yield thread, chain
             chain = None
         elif not line[0].isspace():
@@ -62,7 +66,7 @@ def samples(text):
             if not m:
                 raise ValueError(f"not a line of perf script: {line!r}")
             chain.append((int(m[1], 16) >> 63 == 1, re.sub(r"\+0x[0-9a-f]+$", "", m[2])))
-    if chain:
+    if chain is not None:
         yield thread, chain
 
 
@@ -100,30 +104,45 @@ def row(thread, chain):
     return "other user code"
 
 
+def record(d, name, keys):
+    with open(os.path.join(d, name)) as f:
+        run = json.load(f)
+    if not isinstance(run, dict):
+        raise ValueError(f"{name} is not a record")
+    if gone := [k for k in keys if run.get(k) is None and (k != "calls" or k not in run)]:   # calls is null in a build that counts none
+        raise ValueError(f"{name} has no {', '.join(gone)}")
+    return run
+
+
 def read(d, trial, hz, counted):
-    """The samples of each row, the innermost functions of each row, the profiled run and the one that counted, or None."""
+    """The samples of each row, the innermost functions of each row, the profiled run and the one that counted, or None, and the number of
+    samples without a frame, which are in no row."""
     with open(os.path.join(d, trial + ".perf")) as f:
-        rows, leaves = collections.Counter(), collections.defaultdict(collections.Counter)
+        rows, leaves, bare = collections.Counter(), collections.defaultdict(collections.Counter), 0
         for thread, chain in samples(f.read()):
+            if not chain:
+                bare += 1
+                continue
             r = row(thread, chain)
             rows[r] += 1
             leaves[r][chain[0][1]] += 1
-    with open(os.path.join(d, trial + ".json")) as f:
-        run = json.load(f)
-    calls = None
-    if counted:
-        with open(os.path.join(d, trial + ".calls.json")) as f:
-            calls = json.load(f)
+    run = record(d, trial + ".json", RECORD)
+    calls = record(d, trial + ".calls.json", (*RECORD, "calls")) if counted else None
     n = sum(rows.values())
     if n == rows["idle"]:
         raise ValueError("no sample in which the core was busy")
+    found = f"{n} samples in {run['wall_ms']} ms at {hz} a second" + (f", and {bare} without a frame" if bare else "")
     if n * 1000 < WHOLE * hz * run["wall_ms"]:
-        raise ValueError(f"samples are missing: {n} samples in {run['wall_ms']} ms at {hz} a second")
+        raise ValueError(f"samples are missing: {found}")
+    if (n + bare) * 1000 > TOO_MANY * hz * run["wall_ms"]:
+        raise ValueError(f"too many samples: {found}")
     if not run["server_cpu_ms"]:
         raise ValueError("no time of the server core in /proc/stat")
     if counted and not calls["calls"]:
         raise ValueError("the second run is not from the build that counts calls")
-    return rows, leaves, run, calls
+    if counted and (gone := [k for k in COUNTED if k not in calls["calls"]]):
+        raise ValueError(f"the calls of {trial}.calls.json have no {', '.join(gone)}")
+    return rows, leaves, run, calls, bare
 
 
 def table(head, lines):
@@ -165,7 +184,7 @@ def report(got, ms, counted):
     if counted:
         print("Messages that a read found waiting, in percent of the reads that found any, and calls for one echo\n")
         lines = []
-        for t, (_, _, _, run) in got.items():
+        for t, (_, _, _, run, _) in got.items():
             c, w = run["calls"], run["calls"]["waiting"]
             parts, n, e = [sum(w[:1]), sum(w[1:2]), sum(w[2:4]), sum(w[4:])], sum(w) or 1, run["echoes"] or 1
             lines.append([t, *(f"{100 * p / n:.1f}" for p in parts), *(f"{c[k] / e:.2f}" for k in ("reads", "reads_empty", "writes", "epolls"))])
@@ -175,7 +194,9 @@ def report(got, ms, counted):
              for t, g in got.items() for x, r in (("", g[2]), (", counted", g[3])) if r]
     table(["", "offered", "achieved", "lost", "p99, us", "server core, ms", "generator on time"], lines)
     # Another kernel may halt in a function that IDLE does not know. It would be the first name of the second line.
-    for t, (_, leaves, _, _) in got.items():
+    for t, (_, leaves, _, _, bare) in got.items():
+        if bare:
+            print(f"{t}: {bare} samples without a frame are in no row")
         print(f"{t}, functions of the idle samples: {top(leaves['idle'])}")
         print(f"{t}, functions of the idle loop and wake-up: {top(leaves['idle loop and wake-up'])}")
         left = collections.Counter({f"{s} ({r})": n for r in ("other kernel", "other user code") for s, n in leaves[r].items()})
@@ -202,7 +223,7 @@ def main():
     if a.json:
         with open(a.json, "w") as f:
             json.dump({t: {"rows": {r: rows[r] for r in ROWS}, "busy": sum(rows.values()) - rows["idle"], "idle": rows["idle"], "sample_ms": ms,
-                           **{k: run[k] for k in ("server_cpu_ms", "offered", "achieved", "p99", "lost", "valid")}} for t, (rows, _, run, _) in got.items()}, f)
+                           **{k: run[k] for k in ("server_cpu_ms", "offered", "achieved", "p99", "lost", "valid")}} for t, (rows, _, run, *_) in got.items()}, f)
     if got:
         report(got, ms, not a.no_calls)
     return 0 if len(got) == len(set(a.trial)) else 1
