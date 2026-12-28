@@ -160,7 +160,7 @@ fn pin_core_is_refused_where_the_measured_thread_would_not_be_pinned() {
     }
 }
 
-/// smol and compio with `awake`: the measured thread does not sleep, and it is the pinned one.
+/// smol, compio and monoio with `awake`:the measured thread does not sleep, and it is the pinned one.
 #[test]
 fn awake_on_every_turn_does_not_sleep() {
     let core = core();
@@ -170,6 +170,9 @@ fn awake_on_every_turn_does_not_sleep() {
         ("smol", "helper", r#"{"local_executor":true}"#.to_string(), r#"{"local_executor":true,"awake":"helper"}"#.to_string()),
         ("compio-knob", "turn", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"turn"}}"#)),
         ("compio-knob", "op", r#"{"event_interval":256}"#.to_string(), format!(r#"{{"event_interval":256,"pin_core":{core},"awake":"op"}}"#)),
+        ("monoio-knob", "op", r#"{"timer":"timerfd","coop_taskrun":true}"#.to_string(), format!(r#"{{"timer":"timerfd","coop_taskrun":true,"pin_core":{core},"awake":"op"}}"#)),
+        // Without `timer` this is monoio's own timer.
+        ("monoio-knob", "op", "{}".to_string(), format!(r#"{{"pin_core":{core},"awake":"op"}}"#)),
     ] {
         let (s, n) = sleeps(&record(rt, "timer1ms", &asleep));
         assert!(s >= n / 2, "{rt}: without the setting it sleeps for each timer: {s} of {n}");
@@ -205,9 +208,15 @@ fn awake_is_refused_where_it_does_not_work() {
         refused("compio-knob", "wake", &format!(r#"{{"awake":"{way}","sqpoll_idle_ms":1}}"#), &["awake beside sqpoll_idle_ms"]);
         refused("compio-knob", "t2o-steady", &format!(r#"{{"awake":"{way}"}}"#), &["awake", "t2o-steady"]);
     }
+    for v in [r#""forever""#, "true"] { refused("monoio-knob", "wake", &format!(r#"{{"awake":{v}}}"#), &["unsupported value awake"]); }
+    for way in ["turn", "helper"] { refused("monoio-knob", "wake", &format!(r#"{{"awake":"{way}"}}"#), &["monoio-knob takes awake=op only"]); }
+    refused("monoio-knob", "wake", r#"{"awake":"op","driver":"legacy"}"#, &["awake=op", "driver=uring"]);
+    refused("monoio-knob", "timer1ms", r#"{"awake":"op","timer":"timerfd","spinner_us":1000}"#, &["awake beside spinner_us"]);
+    refused("monoio-knob", "wake", r#"{"awake":"op","sqpoll_idle_ms":1}"#, &["awake beside sqpoll_idle_ms"]);
+    refused("monoio-knob", "t2o-steady", r#"{"awake":"op"}"#, &["awake", "t2o-steady"]);
     for way in ["turn", "helper"] {
         let k = format!(r#"{{"awake":"{way}"}}"#);
-        for rt in ["glommio-knob", "monoio-knob"] { refused(rt, "wake", &k, &["unsupported setting awake"]); }
+        refused("glommio-knob", "wake", &k, &["unsupported setting awake"]);
         refused("tokio-knob", "wake", &format!(r#"{{{CURRENT},"awake":"{way}"}}"#), &["unsupported", "awake"]);
         for rt in ["tokio-mt", "busypoll"] { refused(rt, "wake", &k, &["awake", rt]); }
     }
