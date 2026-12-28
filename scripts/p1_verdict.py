@@ -568,7 +568,7 @@ def _planned(h, label, plan, rows, failures, here):
         return [], faults
     runs = [want[ln] for ln in plan]
     there = [(h, label, *run) in rows for run in runs]
-    last = max((i for i, x in enumerate(there) if x), default=-1)
+    last = max((i for i, x in enumerate(there) if x), default=0)
     failed = [run for run, x in zip(runs[:last], there) if not x]
     gone = [run for run in failed if f"{run[0]}/{run[1]}/rep{run[2]}" not in failures]
     if gone:
