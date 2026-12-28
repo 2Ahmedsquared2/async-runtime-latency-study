@@ -53,9 +53,12 @@ mod tests {
         [MaybeUninit::new(MARK); MAX]
     }
 
-    /// The events of `b` from `from` on. Only for a buffer that `marked` made, so every event is initialised.
-    fn rest(b: &Buf, from: usize) -> Vec<(u32, u64)> {
-        // SAFETY: `marked` initialised all `MAX` events and `wait` only ever writes whole events over them.
+    /// The events of `b` from `from` on.
+    ///
+    /// # Safety
+    /// `b` must come from `marked`. In a buffer from `buf` the events behind the ready ones are not initialised.
+    unsafe fn rest(b: &Buf, from: usize) -> Vec<(u32, u64)> {
+        // SAFETY: `marked` initialised all `MAX` events, and `wait` only ever writes whole events over them.
         b[from..].iter().map(|e| unsafe { e.assume_init() }).map(|e| ({ e.events }, { e.u64 })).collect()
     }
 
@@ -81,7 +84,9 @@ mod tests {
         crate::rt2::net::epoll_add(ep.as_raw_fd(), fd.as_raw_fd(), libc::EPOLLIN, 7).unwrap();
         let mut b = marked();
         assert!(wait(ep.as_raw_fd(), &mut b, 0).unwrap().is_empty());
-        assert_eq!(rest(&b, 0), vec![({ MARK.events }, { MARK.u64 }); MAX]);
+        // SAFETY: `b` comes from `marked`.
+        let left = unsafe { rest(&b, 0) };
+        assert_eq!(left, vec![({ MARK.events }, { MARK.u64 }); MAX]);
     }
 
     #[test]
@@ -99,7 +104,9 @@ mod tests {
         tokens.sort_unstable();
         assert_eq!(tokens, [10, 12]);
         assert!(got.iter().all(|e| e.events & libc::EPOLLIN.cast_unsigned() != 0));
-        assert_eq!(rest(&b, 2), vec![({ MARK.events }, { MARK.u64 }); MAX - 2]);
+        // SAFETY: `b` comes from `marked`.
+        let left = unsafe { rest(&b, 2) };
+        assert_eq!(left, vec![({ MARK.events }, { MARK.u64 }); MAX - 2]);
     }
 
     /// The buffer the runtime uses, which nothing has written: the events that come back must be readable. Under Miri
@@ -130,5 +137,51 @@ mod tests {
         let e = wait(-1, &mut b, 0).unwrap_err();
         // Miri has the error too, but as EINVAL.
         assert_eq!(e.raw_os_error(), Some(if cfg!(miri) { libc::EINVAL } else { libc::EBADF }));
+    }
+
+    /// A parked runtime that gets a signal: the wait ends with nothing seen, and the next look works as always.
+    #[test]
+    #[cfg_attr(miri, ignore)] // Miri has no signals
+    fn a_signal_ends_the_wait_with_nothing_seen() {
+        use crate::rt2::net::{epoll_add, epoll_create, Io, TOKEN_WAKE};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn on_signal(_: libc::c_int) {
+            SIGNALS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // SAFETY: zero is a valid sigaction: no flags, an empty mask.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler only adds to an atomic. No other test of this program uses SIGUSR2.
+        assert_eq!(unsafe { libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()) }, 0);
+
+        let ep = epoll_create().unwrap();
+        let fd = eventfd();
+        epoll_add(ep.as_raw_fd(), fd.as_raw_fd(), libc::EPOLLIN, TOKEN_WAKE).unwrap();
+        let io = Io::new(0, 0, false, Some(ep));
+        // SAFETY: no conditions.
+        let waiting = unsafe { libc::pthread_self() };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Again and again, because the first signal may come before the wait has begun.
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: `waiting` is the thread that runs this scope, so it is alive.
+                    assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR2) }, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            // Nothing is ready and there is no time limit, so only a signal can end this.
+            let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io.epoll_wait(-1)));
+            done.store(true, Ordering::Relaxed);
+            let seen = seen.expect("a signal is no error");
+            assert!(!seen.woke && !seen.timer);
+        });
+        assert!(SIGNALS.load(Ordering::Relaxed) > 0);
+        fire(&fd);
+        let seen = io.epoll_wait(0);
+        assert!(seen.woke && !seen.timer);
     }
 }
