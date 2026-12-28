@@ -158,7 +158,9 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 }
 
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
-    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us"])?;
+    check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us", "awake"])?;
+    let awake = crate::w2::parse_awake(k, wl)?;
+    if awake.is_some_and(|a| a != crate::w2::Awake::Op) { return Err("monoio-knob takes awake=op only".into()); }
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let nd = nodelay(k);
@@ -187,8 +189,11 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
             set_requested_uring_flags(k);
             let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
-            b.enable_timer().build().map_err(not_run)?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
+            let mut rt = b.enable_timer().build().map_err(not_run)?;
+            let body = monoio_body(wl, w, m, nd, tfd);
+            if awake.is_some() { crate::awake::monoio_op(&mut rt, body, || {}) } else { rt.block_on(with_spinner_monoio(spinner_us, body)) }
         }
+        "legacy" if awake.is_some() => Err("awake=op needs driver=uring: with epoll its wait ends without a park".into()),
         "legacy" => {
             for x in ["entries", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
             monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))

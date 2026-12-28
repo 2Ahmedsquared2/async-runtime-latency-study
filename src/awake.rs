@@ -1,8 +1,9 @@
-//! `awake`: smol and compio kept awake so that every turn looks at events once. With `"turn"` the loop that drives them never waits.
-//! With `"op"`, on compio only, its own loop runs and always has a finished operation to take.
+//! `awake`: smol, compio and monoio kept awake so that every turn looks at events once. With `"turn"`, on smol and compio, the loop
+//! that drives them never waits. With `"op"`, on compio and monoio, their own loop runs and always has a finished operation to take.
 //! With `"helper"`, on smol only, the loop never waits either, and leaves the events to smol's own helper thread.
-//! A task that is always ready (`spinner_us`) also keeps the thread awake, but both runtimes then run that task many times
-//! between two looks: smol 200 times, compio `event_interval` times. Only public functions of the two libraries are used.
+//! A task that is always ready (`spinner_us`) also keeps the thread awake, but smol then runs that task 200 times between two looks,
+//! compio `event_interval` times, and monoio never looks at timers or at wakes from other threads.
+//! Only public functions of the three libraries are used.
 use std::future::Future;
 use std::task::Poll;
 use std::time::Duration;
@@ -73,7 +74,32 @@ pub fn compio_op<T>(rt: &compio::runtime::Runtime, body: impl Future<Output = T>
     })
 }
 
-fn empty_eventfd() -> std::os::fd::OwnedFd {
+/// The same on monoio, with a poll for writing on a socket that nothing is written to. `turn` is called before each poll.
+/// `block_on` fires timers and takes wakes from other threads only in its park, which it reaches when no task is ready. This task is
+/// then waiting, and its poll is done as soon as the park hands it to the kernel, so the park looks at everything and does not block.
+/// Each turn costs one `io_uring_enter`. Only for the io_uring driver: with epoll monoio remembers that the socket is writable, the
+/// wait ends without a park, and the task would hold back timers and wakes as `spinner_us` does.
+pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, mut turn: impl FnMut() + 'static) -> T {
+    use std::{cell::Cell, rc::Rc};
+    rt.block_on(async move {
+        let over = Rc::new(Cell::new(false));
+        let ended = over.clone();
+        let awake = monoio::spawn(async move {
+            let (socket, _peer) = monoio::net::UnixStream::pair().unwrap_or_else(|e| refuse("socketpair", e));
+            while !ended.get() {
+                turn();
+                if let Err(e) = socket.writable(false).await { refuse("poll", e); }
+            }
+        });
+        let v = body.await;
+        // Dropping the handle would leave the task to a ring that is about to go, and the two hold each other.
+        over.set(true);
+        awake.await;
+        v
+    })
+}
+
+fn empty_eventfd()-> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
     // SAFETY: no pointers; the descriptor is new, and nothing else owns it.
     unsafe {
