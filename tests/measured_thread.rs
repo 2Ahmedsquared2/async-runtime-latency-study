@@ -254,3 +254,116 @@ fn local_executor_is_refused_where_it_is_not_wired() {
     refused("smol", "timer1ms", r#"{"local_executor":true,"timer":"timerfd"}"#, &["local_executor", "timer"]);
     for wl in ["fanout64", "uneven", "t2o-steady"] { refused("smol", wl, r#"{"local_executor":true}"#, &["local_executor", wl]); }
 }
+
+/// Every way to run `wake` and `timer1ms`, on the CPU of `core()` where the runtime takes a pin.
+fn everyone(core: usize) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    let knobs = |k: String| vec![("ARL_KNOBS", k)];
+    let mut all = vec![
+        ("tokio-mt", vec![]),
+        ("tokio-ct", vec![]),
+        ("tokio-knob", knobs(format!(r#"{{{DRIVEN},"pin_core":{core}}}"#))),
+        ("tokio-knob", knobs(format!(r#"{{{CURRENT},"pin_core":{core},"spinner_us":"forever"}}"#))),
+        ("smol", vec![("ARL_SMOL_PIN_CORE", core.to_string())]),
+        ("smol", vec![("ARL_SMOL_PIN_CORE", core.to_string()), ("ARL_KNOBS", r#"{"local_executor":true,"awake":"turn"}"#.into())]),
+        ("glommio-knob", knobs(format!(r#"{{"pin_core":{core}}}"#))),
+        ("monoio-knob", knobs(format!(r#"{{"pin_core":{core}}}"#))),
+        ("compio-knob", knobs(format!(r#"{{"pin_core":{core}}}"#))),
+        ("busypoll", knobs(format!(r#"{{"pin_core":{core}}}"#))),
+        ("floor", vec![("FLOOR_CORE", core.to_string())]),
+        ("ours", vec![("OURS_CORE", core.to_string())]),
+        ("mini", vec![("MINI_STEP", "2".into()), ("MINI_CORE", core.to_string())]),
+    ];
+    if cfg!(feature = "rt2") {
+        all.push(("rt2", knobs(format!(r#"{{"pin_core":{core}}}"#))));
+        all.push(("rt2", knobs(format!(r#"{{"pin_core":{core},"idle":"park"}}"#))));
+    }
+    all
+}
+
+/// Golden: each sample holds the planted 5 ms, so the p50 is at least that; without it the p50 is far below, and the record does not name it.
+#[test]
+fn a_planted_wait_is_in_the_p50_of_every_runtime_and_in_the_record() {
+    const PLANT: u64 = 5_000_000;
+    let core = core();
+    let timerfd = |k: &str| vec![("ARL_KNOBS", k.to_string())];
+    let mut runs: Vec<_> = everyone(core).into_iter().flat_map(|(rt, env)| [(rt, "wake", env.clone()), (rt, "timer1ms", env)]).collect();
+    runs.push(("tokio-knob", "timer1ms", timerfd(&format!(r#"{{{CURRENT},"timer":"timerfd"}}"#))));
+    runs.push(("smol", "timer1ms", timerfd(r#"{"timer":"timerfd"}"#)));
+    runs.push(("monoio-knob", "timer1ms", timerfd(r#"{"timer":"timerfd"}"#)));
+    for (rt, wl, env) in runs {
+        let run = |plant: Option<&str>| {
+            let (mut c, f) = command(rt, wl, "0.3", &[]);
+            c.envs(env.iter().map(|(k, v)| (*k, v))).envs(plant.map(|p| ("ARL_PLANT_NS", p)));
+            take(c.output().unwrap(), &f, &format!("{rt}/{wl} {env:?} {plant:?}"))
+        };
+        let (sound, planted) = (run(None), run(Some(&PLANT.to_string())));
+        let p50 = |v: &Value| v["p50"].as_u64().unwrap();
+        println!("{rt}/{wl} {env:?}: p50 {} ns, planted {} ns", p50(&sound), p50(&planted));
+        assert!(p50(&planted) >= PLANT, "{rt}/{wl} {env:?}: the wait is not in the timed span: {planted}");
+        assert!(p50(&planted) < 2 * PLANT, "{rt}/{wl} {env:?}: far more than was planted: {planted}");
+        assert!(p50(&sound) < PLANT / 2, "{rt}/{wl} {env:?}: {sound}");
+        assert_eq!(planted["planted_ns"], PLANT, "{planted}");
+        assert!(sound.get("planted_ns").is_none(), "a sound run names a planted wait: {sound}");
+    }
+}
+
+#[test]
+fn a_planted_wait_is_refused_where_it_would_not_be_measured_or_is_no_number() {
+    let refused = |rt: &str, wl: &str, plant: &str, words: &[&str]| {
+        let (mut c, f) = command(rt, wl, "0.1", &[("ARL_PLANT_NS", plant)]);
+        let o = c.output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{rt}/{wl} {plant:?}: {err}");
+        assert!(!f.exists(), "{rt}/{wl} {plant:?}: a refused run wrote a record");
+        for w in ["ARL_PLANT_NS"].iter().chain(words) { assert!(err.contains(w), "{rt}/{wl} {plant:?}: no '{w}' in {err}"); }
+    };
+    for v in ["", "0", "00", "-1", "+5", " 5", "1.5", "2e3", "200ns", "18446744073709551616"] {
+        for wl in ["wake", "timer1ms"] { refused("tokio-ct", wl, v, &["positive whole number"]); }
+    }
+    for wl in ["spawn", "timer100us", "echo64", "echo4k", "fanout64", "uneven", "t2o-steady", "t2o-burst"] {
+        refused("tokio-ct", wl, "200", &["wake", "timer1ms", wl]);
+    }
+    refused("floor", "spawn", "200", &["wake", "timer1ms"]);
+    // The throughput harness takes two arguments and prints its record.
+    let o = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency")).args(["tokio", "echo64r"]).env("ARL_PLANT_NS", "200").output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(2) && o.stdout.is_empty() && err.contains("ARL_PLANT_NS") && err.contains("echo64r"), "{err}");
+}
+
+/// Golden: without a warm-up each sample is one wake, so the counts add up to `count`. The process gets two CPUs and the runtime is pinned
+/// to one of them, so every wake has to come from the other; which one it is, is tried both ways round.
+#[test]
+fn the_record_of_wake_says_on_which_cpu_the_notifier_ran() {
+    let last = core();
+    for (core, other) in [(last, last - 1), (last - 1, last)] {
+        for (rt, env) in everyone(core) {
+            if core == 0 && matches!(rt, "floor" | "ours") { continue; } // both refuse CPU 0
+            let run = |wl: &str| {
+                let (c, f) = command(rt, wl, "0.2", &[]);
+                let mut args: Vec<_> = c.get_args().map(|a| a.to_owned()).collect();
+                args[2] = "0".into(); // the warm-up
+                let mut on = Command::new("taskset");
+                on.args(["-c", &format!("{},{}", last - 1, last)]).arg(c.get_program()).args(args).env_remove("ARL_KNOBS").envs(env.iter().map(|(k, v)| (*k, v)));
+                take(on.output().unwrap(), &f, &format!("{rt}/{wl} {env:?}"))
+            };
+            let v = run("wake");
+            let cpus = v["notifier_wakes_per_cpu"].as_object().unwrap_or_else(|| panic!("{rt} {env:?}: no counts in {v}"));
+            let wakes: u64 = cpus.values().map(|n| n.as_u64().unwrap()).sum();
+            assert!(wakes > 10 && Some(wakes) == v["count"].as_u64(), "{rt} {env:?}: {wakes} wakes counted: {v}");
+            assert!(cpus.values().all(|n| *n != 0), "{rt} {env:?}: a CPU without a wake is named: {cpus:?}");
+            // These two do not pin the measured thread, so the notifier may use both.
+            if !matches!(rt, "tokio-mt" | "tokio-ct") {
+                assert_eq!(cpus.keys().collect::<Vec<_>>(), [&other.to_string()], "{rt} {env:?} on {core}");
+            }
+            if rt == "tokio-ct" { assert!(run("timer1ms").get("notifier_wakes_per_cpu").is_none(), "timer1ms has no notifier"); }
+        }
+    }
+}
+
+/// The warm-up is in the counts too: they are all the wakes that were sent.
+#[test]
+fn the_wakes_of_the_warm_up_are_counted() {
+    let v = record("tokio-ct", "wake", "{}");
+    let wakes: u64 = v["notifier_wakes_per_cpu"].as_object().unwrap().values().map(|n| n.as_u64().unwrap()).sum();
+    assert!(wakes > v["count"].as_u64().unwrap(), "{v}");
+}
