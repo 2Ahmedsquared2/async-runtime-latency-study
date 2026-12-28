@@ -63,6 +63,7 @@ wrk2, the open-source HTTP load generator, does the same: it counts from the tim
 | `hist_base64_v2`, `order_from_sent_hist_base64_v2` | the whole histogram of each delay |
 | `order_waiting_feeds` | entry n: the orders whose message was taken while n other feeds were not read to the end of that burst |
 | `order_waiting_feeds_p50` | the median of that |
+| `order_foreign_messages_p50`, `_p99`, `_max` | messages of other feeds that the program handled between the release of the marked message and taking it, counted from 1 us before the release (since 2026-12-27; null for tokio with several threads) |
 | `order_send_lag_p99_ns` | how late the exchange was |
 | `order_feed_read_per_s` | feed messages read per second in the measured part |
 | `order_feed_kept_up_pct` | feed messages read in the measured part, of those sent in it |
@@ -70,7 +71,7 @@ wrk2, the open-source HTTP load generator, does the same: it counts from the tim
 | `order_program_cpus` | the CPUs that the program could use |
 | `cpu_ms` | CPU time in the measured part without the exchange's two threads, which never sleep |
 
-Counting the feeds that wait costs each feed one atomic add per burst, and the marked message one load before its order leaves (two in `order-calm`), whatever the number of feeds. At the end of its burst each feed also reads the clock and records its delay in a histogram of its own. In a flood up to 63 other feeds do that before the marked one, in a control none. The code is the same for every runtime. About 0.1 us a feed is an estimate, not a measurement.
+Counting the feeds that wait costs each feed one atomic add per burst, and the marked message one load before its order leaves (two in `order-calm`), whatever the number of feeds. Since 2026-12-27 each message of another feed also costs one load and one store, not atomic together, on a counter with a cache line of its own, and the marked message one load and one store before its order leaves. The exchange reads that counter 1 us before each release, so the first count after a release has to fetch the line again. At the end of its burst each feed also reads the clock and records its delay in a histogram of its own. In a flood up to 63 other feeds do that before the marked one, in a control none. The code is the same for every runtime. About 0.1 us a feed is an estimate, not a measurement.
 
 ## When a run or a trial has no result
 

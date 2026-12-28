@@ -25,6 +25,9 @@ const LEAD_PER_FEED_NS: u64 = 25_000;
 /// with 200 messages each take some programs over 8 ms to read on a shared machine.
 const BURST_PERIOD_NS: u64 = 16_000_000;
 const QUIET_PERIOD_NS: u64 = 4_000_000;
+/// How long before a marked message is released the exchange looks at the count of the other feeds' messages: not at the release itself,
+/// where the look would be a part of every order's time.
+const LOOK_AHEAD: Duration = Duration::from_micros(1);
 /// How long after the last message the program may still read and send.
 const DRAIN: Duration = Duration::from_secs(10);
 /// How long the exchange listens for a surplus order.
@@ -154,6 +157,8 @@ impl Plan {
 }
 
 /// A counter on a cache line of its own. The program writes one per feed after each message, and the exchange reads those twice in a run.
+/// `Shared::foreign` is one too: the program writes it after each message of a feed but the marked one, and the exchange reads it before each
+/// release of a marked message.
 #[repr(align(128))]
 #[derive(Default)]
 struct Count(AtomicU64);
@@ -172,12 +177,29 @@ struct Shared {
     /// Of each group that is not held back, how many feeds other than the marked one were handed their messages. A group that is held back
     /// is out for every feed before the program gets any of it, so it needs no count.
     sent: Vec<AtomicU64>,
+    /// Messages that the program took of all feeds but the marked one. Counted without a locked instruction, so it holds for a program that
+    /// has one thread only.
+    foreign: Count,
+    /// `foreign` when the marked message of each group was released, and when the program took it.
+    foreign_released: Vec<AtomicU64>,
+    foreign_marked: Vec<AtomicU64>,
     /// Of all feeds together, added when a feed ends.
     seen: Mutex<Seen>,
     /// CPU clock of the order thread, for the feed thread to read.
     order_clock: AtomicI32,
     /// Its CPU time when it ended.
     order_ended_us: AtomicU64,
+}
+
+impl Shared {
+    fn note_release(&self, group: usize) {
+        self.foreign_released[group].store(self.foreign.0.load(Relaxed), Relaxed);
+    }
+
+    /// Messages of other feeds that the program took between the release of the marked message of this group and the message itself.
+    fn foreign_before_mark(&self, group: usize) -> u64 {
+        self.foreign_marked[group].load(Relaxed).saturating_sub(self.foreign_released[group].load(Relaxed))
+    }
 }
 
 /// What the program's side writes down in the measured part.
@@ -233,6 +255,10 @@ impl Feed {
         }
         self.next += 1;
         self.shared.read[self.feed].0.store(self.next as u64, Relaxed);
+        if self.feed != plan.marked() {
+            let n = &self.shared.foreign.0;
+            n.store(n.load(Relaxed) + 1, Relaxed);
+        }
         if self.next % plan.shape.group == 0 && group >= plan.skip {
             let now = self.shared.start.get().expect("a message came, so the start is set").elapsed();
             record_ns(&mut self.seen.delay, ns(now).saturating_sub(plan.due(group, self.feed)));
@@ -244,6 +270,7 @@ impl Feed {
             return Ok(None);
         }
         let order = Plan::order_of(group);
+        self.shared.foreign_marked[group].store(self.shared.foreign.0.load(Relaxed), Relaxed);
         if group >= plan.skip {
             let waiting = self.waiting(group);
             self.seen.waiting[waiting] += 1;
@@ -282,6 +309,9 @@ pub struct Outcome {
     pub feed_delay: Histogram<u64>,
     /// Entry n: the orders whose message was taken while n other feeds had unread messages.
     pub waiting: Vec<u64>,
+    /// Of each order, the messages of other feeds that the program took after the release of the marked message and before it. Wrong for a
+    /// program with several threads.
+    pub foreign: Histogram<u64>,
     /// How late the groups, or the bursts that are held back, were handed over.
     pub late: Histogram<u64>,
     pub messages: u64,
@@ -336,6 +366,9 @@ impl Exchange {
             handed: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             done: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             sent: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
+            foreign: Count::default(),
+            foreign_released: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
+            foreign_marked: (0..plan.groups).map(|_| AtomicU64::new(0)).collect(),
             seen: Mutex::new(Seen::new(n)),
             order_clock: AtomicI32::new(0),
             order_ended_us: AtomicU64::new(0),
@@ -378,11 +411,16 @@ impl Exchange {
         let groups = plan.groups - plan.skip;
         let messages: u64 = (0..plan.shape.feeds).map(|f| plan.sent_to(f, groups)).sum();
         let seen = self.shared.seen.lock().expect("no holder panics").clone();
+        let mut foreign = Histogram::new(3).expect("3 digits are allowed");
+        for g in plan.skip..plan.groups {
+            foreign.record(self.shared.foreign_before_mark(g)).expect("it grows");
+        }
         Ok(Outcome {
             delay,
             from_sent,
             feed_delay: seen.delay,
             waiting: seen.waiting,
+            foreign,
             late: sent.late,
             messages,
             messages_per_s: sent.read as f64 * 1e9 / (groups as f64 * plan.shape.period_ns as f64),
@@ -520,7 +558,12 @@ fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent,
             if !plan.sends(feed) {
                 continue;
             }
-            let now = wait(&mut out, write_at(plan.due(g, feed)))?;
+            let due = write_at(plan.due(g, feed));
+            if !held && feed == plan.marked() {
+                wait(&mut out, due - LOOK_AHEAD)?;
+                s.note_release(g);
+            }
+            let now = wait(&mut out, due)?;
             if !held {
                 handed_over(feed, now);
                 if feed != plan.marked() {
@@ -531,7 +574,10 @@ fn send_feeds(streams: &[TcpStream], s: &Shared, start: Instant) -> Result<Sent,
             out[feed].push()?;
         }
         if held {
-            let now = wait(&mut out, at(plan.due(g, plan.marked())))?;
+            let due = at(plan.due(g, plan.marked()));
+            wait(&mut out, due - LOOK_AHEAD)?;
+            s.note_release(g);
+            let now = wait(&mut out, due)?;
             handed_over(plan.marked(), now);
         }
         s.out.0.store(g as u64 + 1, Release);
@@ -697,6 +743,24 @@ mod tests {
         }
         assert_eq!(feeds[4].seen.waiting, [0, 3, 0, 0, 0, 0, 0, 0]);
         assert_eq!(s.done.iter().take(3).map(|d| d.load(Relaxed)).collect::<Vec<_>>(), [7, 7, 6]);
+    }
+
+    /// What the program took before the release of a burst does not count for it, and the marked feed's own messages never do.
+    #[test]
+    fn the_messages_of_other_feeds_between_the_release_and_the_marked_one_are_counted() {
+        let (s, mut feeds) = program("order-burst-8x10", 2);
+        let read = |f: &mut Feed, seqs: std::ops::Range<usize>| seqs.for_each(|seq| { f.check(&s.plan.message(f.feed, seq)).unwrap(); });
+        s.note_release(0);
+        read(&mut feeds[0], 0..10);
+        read(&mut feeds[1], 0..3);
+        read(&mut feeds[4], 0..10);
+        // Left over from the first burst when the second one comes out, and then two after it.
+        read(&mut feeds[1], 3..8);
+        s.note_release(1);
+        read(&mut feeds[1], 8..10);
+        read(&mut feeds[4], 10..20);
+        read(&mut feeds[0], 10..20);
+        assert_eq!([s.foreign_before_mark(0), s.foreign_before_mark(1)], [13, 2]);
     }
 
     /// The first feed is closed by the program, so the exchange fails in the middle of a burst that the other feeds wait for.

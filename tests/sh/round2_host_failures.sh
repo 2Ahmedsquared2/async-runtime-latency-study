@@ -110,6 +110,13 @@ host BREAK=all
 done_is 10 && ran '^shutdown -h now$' && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(wc -l < "$q/host/runs")" -eq 2 ] && grep -qx "round2: no good run" "$q/host/log" && [ -s "$q/host/s3/FAILED" ] && [ "$(collected 1)" = finished ] || fail "every run failed: $(why)"
 host BREAK=1; done_is 0 && [ ! -e "$q/host/s3/FAILED" ] && grep -q '^FAILED ' "$q/host/s3/DONE" || fail "one of two runs failed: $(why)"
 
+# The host ends itself whatever fails first: the timed shutdown and the exit trap stand before every other step. Here the folder of the upload
+# helper is missing, so the script fails at its first write, long before DONE can be set up.
+[ "$(head -1 "$q/host/cmds")" = "shutdown -h +30" ] || fail "the timed shutdown is not the first call of a boot: $(head -1 "$q/host/cmds")"
+rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,etc/systemd/system,root/.cargo,dev,s3}; : > "$q/host/cmds"; : > "$q/host/runs"
+boot "$q/ud.local" PHASES=1
+[ "$(head -1 "$q/host/cmds")" = "shutdown -h +30" ] && ran '^shutdown -h now$' && ! ran '^(git|cargo)' || fail "a failure before DONE is set up leaves the host on: cmds: $(tr '\n' ';' < "$q/host/cmds") log: $(tail -2 "$q/host/log")"
+
 # B2: the commit cannot be checked out. Nothing may be built or measured on the default branch.
 host FAIL='^git checkout'
 ! ran '^cargo' && [ ! -s "$q/host/runs" ] || fail "B2: built or measured after a failed checkout: $(why)"

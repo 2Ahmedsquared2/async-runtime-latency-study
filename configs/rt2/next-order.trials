@@ -1,0 +1,72 @@
+# Registered in docs/rt2-next-registration.md, launch "order": name|binary|runtime|ENV=VAL;ENV2=VAL2
+# Four builds of rt2 on one host: main (target/release), change 1 (target/release-c1), change 2 (target/release-c2), and c0 (target/release-c0): main with a
+# change that does nothing, so that its code lies elsewhere in memory. Every rival runs the binary of main.
+# The feed thread of the mock exchange has CPU 2, its order thread CPU 4, the runtime CPU 3.
+# "buffered": the runtime's own buffered reader, 32 KiB, as much as rt2 reads ahead; for compio a reader of ours, because its own holds small bursts back. "first": one task holds all feeds and asks the marked one first,
+# and every other feed hands the thread back after each message ("turn"), the same text for all six.
+# stage: first|plain plain-held rt2-s1 rt2-s1-aa rt2-s1-planted
+# contrast: rt2-s1-aa|rt2-s1
+# contrast: rt2-s1-planted|rt2-s1
+# contrast: rt2-base-aa|rt2-base
+# contrast: tokio-buffered-aa|tokio-buffered
+# contrast: c0-base|rt2-base
+# A small planted wait, 300 ns, reported beside rt2-base. Two rows, because a trial can be kept to one workload only.
+# only: rt2-planted-small|order-calm
+# only: rt2-planted-small-10|order-alone-10
+# contrast: rt2-planted-small|rt2-base
+# contrast: rt2-planted-small-10|rt2-base
+# The rows that may sleep, in the quiet workload alone.
+# only: rt2-park|order-calm
+# only: c1-park|order-calm
+# only: c2-park|order-calm
+# rt2 against each rival: a task per feed, asked first, and allowed to sleep. glommio's asked-first row is printed and in no pair.
+# contrast: rt2-base|tokio-buffered
+# contrast: rt2-base|smol-buffered
+# contrast: rt2-base|glommio-buffered
+# contrast: rt2-base|monoio-buffered
+# contrast: rt2-base|compio-buffered
+# contrast: rt2-first|tokio-buffered-first
+# contrast: rt2-first|tokio-buffered-first-ev1
+# contrast: rt2-first|smol-buffered-first
+# contrast: rt2-first|monoio-buffered-first
+# contrast: rt2-first|compio-buffered-first
+# contrast: rt2-first|compio-buffered-first-ev1
+# contrast: rt2-park|tokio-buffered
+# contrast: rt2-park|smol-buffered
+# contrast: rt2-park|glommio-buffered
+# contrast: rt2-park|monoio-buffered
+# contrast: rt2-park|compio-buffered
+plain|target/release/order_burst|plain|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+plain-held|target/release/order_burst|plain-held|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-s1|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-s1-aa|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-s1-planted|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"plant_order_ns":1000};ARL_ORDER_CPUS=2,4
+tokio-buffered|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+tokio-buffered-aa|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+tokio-buffered-first|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+tokio-buffered-first-ev1|target/release/order_burst|tokio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true,"event_interval":1};ARL_ORDER_CPUS=2,4
+smol-buffered|target/release/order_burst|smol|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+smol-buffered-first|target/release/order_burst|smol|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+glommio-buffered|target/release/order_burst|glommio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+glommio-buffered-first|target/release/order_burst|glommio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+monoio-buffered|target/release/order_burst|monoio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+monoio-buffered-first|target/release/order_burst|monoio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+compio-buffered|target/release/order_burst|compio|ARL_KNOBS={"pin_core":3,"buffered":true};ARL_ORDER_CPUS=2,4
+compio-buffered-first|target/release/order_burst|compio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+compio-buffered-first-ev1|target/release/order_burst|compio|ARL_KNOBS={"pin_core":3,"buffered":true,"urgent":"biased","turn":true,"event_interval":1};ARL_ORDER_CPUS=2,4
+rt2-base|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-base-aa|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+rt2-first|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+rt2-biased|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=2,4
+rt2-park|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"idle":"park"};ARL_ORDER_CPUS=2,4
+rt2-planted-small|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"plant_order_ns":300};ARL_ORDER_CPUS=2,4
+rt2-planted-small-10|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"plant_order_ns":300};ARL_ORDER_CPUS=2,4
+rt2-noahead|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false};ARL_ORDER_CPUS=2,4
+c0-base|target/release-c0/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+c1-base|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+c1-first|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+c1-biased|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=2,4
+c1-park|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3,"idle":"park"};ARL_ORDER_CPUS=2,4
+c2-base|target/release-c2/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
+c2-first|target/release-c2/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
+c2-park|target/release-c2/order_burst|rt2|ARL_KNOBS={"pin_core":3,"idle":"park"};ARL_ORDER_CPUS=2,4
