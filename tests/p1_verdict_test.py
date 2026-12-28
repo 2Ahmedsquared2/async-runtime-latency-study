@@ -177,6 +177,52 @@ def test_the_draws_are_those_of_whole_runs():
         assert of.p999(sum(of.packed[i] for i in some)) == v.pooled_p999([runs[i] for i in some])
 
 
+def plain_pooled_test(a, b, seed):
+    """The test as the page describes it, adding histograms run by run: what the quick one has to equal to the last digit."""
+    n, runs = len(a), [*a, *b]
+    shuffles, boots = v._draws(seed, n)
+    ratio = v.pooled_p999(a) / v.pooled_p999(b)
+    hits = 0
+    for some in shuffles:
+        rest = [runs[i] for i in range(2 * n) if i not in some]
+        hits += abs(math.log(v.pooled_p999([runs[i] for i in some]) / v.pooled_p999(rest))) >= abs(math.log(ratio)) - 1e-12
+    spread = sorted(v.pooled_p999([a[i] for i in x]) / v.pooled_p999([b[i] for i in y]) for x, y in boots)
+    return ratio, v._share(spread, 0.025), v._share(spread, 0.975), (hits + 1) / (v.DRAWS + 1)
+
+
+@pytest.fixture
+def few_draws(monkeypatch):
+    monkeypatch.setattr(v, "DRAWS", 300)
+    v._draws.cache_clear()
+    yield
+    v._draws.cache_clear()
+
+
+def test_the_quick_pooled_test_equals_the_plain_one(few_draws):
+    rng = random.Random(5)
+    side = lambda mean: tuple(tuple(sorted(collections.Counter(int(rng.lognormvariate(mean, 1)) + 1 for _ in range(400)).items())) for _ in range(12))
+    for a, b in ((side(5), side(5)), (side(5), side(5.3)), (side(7), side(4))):      # the last two sides share few values
+        for seed in v.SEEDS:
+            assert v._pooled_test(a, b, seed) == plain_pooled_test(a, b, seed)
+
+
+def test_several_processes_give_what_one_gives():
+    # with all draws: a worker loads the script afresh
+    jobs = [(tuple(ticks(1000 + i) for i in range(12)), tuple(ticks(x + 7 * i) for i in range(12)), seed) for x in (1000, 1040, 1300) for seed in v.SEEDS]
+    assert v._pooled_tests(jobs, 2) == [v._pooled_test(*job) for job in jobs]
+
+
+def test_the_score_makes_its_pooled_tests_before_it_needs_them(monkeypatch):
+    """Every pooled test of the cells goes through the list that the processes share, once, and none is left to be made one by one."""
+    asked = []
+    monkeypatch.setattr(v, "_tested", {})
+    monkeypatch.setattr(v, "_pooled_tests", lambda jobs: asked.append(jobs) or [(1.0, 0.99, 1.01, 1.0) if a == b else (0.8, 0.79, 0.81, 1e-9) for a, b, _ in jobs])
+    monkeypatch.setattr(v, "_pooled_test", lambda *job: pytest.fail("made one by one"))
+    assert {r.word for r in rows(v.score(made(hosts=(3,))), "AMD", test="timer1ms", metric="p99.9")} == {"ahead"}
+    # first the copies with the seed that decides, then the cells with both seeds
+    assert [{seed for *_, seed in jobs} for jobs in asked] == [{v.SEEDS[0]}, set(v.SEEDS)] and all(len(jobs) == len(set(jobs)) for jobs in asked)
+
+
 def test_the_pooled_test_says_each_word_and_turns_when_swapped():
     low, high = tuple(ticks(1000 + i) for i in range(16)), tuple(ticks(1300 + i) for i in range(16))
     say = lambda a, b, floor=0.0, seed=v.SEEDS[0]: v.pooled_word(a, b, floor, seed, v.POOLED_FAMILY)

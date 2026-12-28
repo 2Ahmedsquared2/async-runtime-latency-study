@@ -10,7 +10,7 @@ Two runs are compared only inside one block, by counting blocks. The one random 
 --records-only is for a rehearsal: it says which planned runs, fields and cells are there and names what is missing, on any CPU and with any number of blocks.
 It compares nothing, so it prints no ratio and no word.
 Exit code: 0 with the words, or when --records-only finds everything; 2 for records that are refused or incomplete, or a wrong call."""
-import array, bisect, collections, csv, functools, glob, json, math, os, random, re, sys
+import array, bisect, collections, concurrent.futures, csv, functools, glob, json, math, os, random, re, sys
 from statistics import median
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency_tables import at_share, histogram
@@ -271,10 +271,33 @@ def _share(xs, q):
     return xs[low] + (at - low) * (xs[min(low + 1, len(xs) - 1)] - xs[low])
 
 
-@functools.lru_cache(maxsize=None)
+_tested = {}   # {(a, b, seed): result}: many cells share a side, and some both
+
+
 def pooled_test(a, b, seed):
     """(ratio of the pooled p99.9, 95% interval from drawing whole runs, p of shuffling whole runs between the sides)"""
-    n, pool = len(a), Pool([*a, *b])
+    prepare([(a, b, seed)])
+    return _tested[a, b, seed]
+
+
+def prepare(jobs):
+    """Makes the pooled tests that are not there yet."""
+    jobs = [job for job in dict.fromkeys(jobs) if job not in _tested]
+    if jobs:
+        _tested.update(zip(jobs, _pooled_tests(jobs)))
+
+
+def _pooled_tests(jobs, processes=None):
+    """The results in the order of the jobs. Each job draws from its own seed, so the number of processes changes nothing but the time."""
+    processes = processes or (max(1, (os.cpu_count() or 1) - 1) if len(jobs) >= 16 else 1)
+    if processes == 1:
+        return [_pooled_test(*job) for job in jobs]
+    with concurrent.futures.ProcessPoolExecutor(processes) as pool:
+        return list(pool.map(_pooled_test, *zip(*jobs)))
+
+
+def _pooled_test(a, b, seed):
+    n, pool, one_side, other_side = len(a), Pool([*a, *b]), Pool(a), Pool(b)   # a draw of the interval stays inside a side, whose own values are fewer
     runs, every = pool.packed, sum(pool.packed)
     ratio = pool.p999(sum(runs[:n])) / pool.p999(sum(runs[n:]))
     shuffles, boots = _draws(seed, n)
@@ -282,13 +305,18 @@ def pooled_test(a, b, seed):
     for some in shuffles:
         one = sum([runs[i] for i in some])
         hits += abs(math.log(pool.p999(one) / pool.p999(every - one))) >= gap
-    spread = sorted(pool.p999(sum([runs[i] for i in x])) / pool.p999(sum([runs[n + i] for i in y])) for x, y in boots)
+    spread = sorted(one_side.p999(sum([one_side.packed[i] for i in x])) / other_side.p999(sum([other_side.packed[i] for i in y])) for x, y in boots)
     return ratio, _share(spread, 0.025), _share(spread, 0.975), (hits + 1) / (DRAWS + 1)
+
+
+def enough(a, b):
+    """Whether two sides have the blocks and the samples of a pooled p99.9."""
+    return min(len(a), len(b)) >= LEAST and min(sum(n for r in x for _, n in r) for x in (a, b)) >= SAMPLES
 
 
 def pooled_word(a, b, floor, seed, family):
     """One host. a, b: the runs of the same blocks."""
-    if floor is None or min(len(a), len(b)) < LEAST or min(sum(n for r in x for _, n in r) for x in (a, b)) < SAMPLES:
+    if floor is None or not enough(a, b):
         return "no result"
     ratio, lo, hi, p = pooled_test(tuple(a), tuple(b), seed)
     if p < 0.05 / family and dist(ratio) > floor:
@@ -331,6 +359,7 @@ class Score:
         self.changes = {where: {c: self._changed(c, where, FAMILY["C"], ("rt2-aa",)) for c in c_cells()} for where in SETS}
         self.controls = {where: {c: self._changed(c, where, FAMILY["control"], self._copy_of(c)) for c in control_cells()} for where in SETS}
         self.control = {where: {(when, metric): self._control(where, when, metric) for when in PASSES for metric in ("p50", "p99")} for where in SETS}
+        self._prepare()
         self.cells = {where: {c: self.word(c, where) for c in f_cells() + pooled_cells()} for where in SETS}
         self.rows = {where: self._rows(where) for where in SETS}
 
@@ -383,6 +412,14 @@ class Score:
     def _hists(self, cell, h):
         both = self._pairs(cell, h)
         return tuple(x["hist"] for x, _ in both), tuple(y["hist"] for _, y in both)
+
+    def _prepare(self):
+        """The pooled tests that the cells will ask for, all at once: first those of the copies, because a cell whose copies differ needs none."""
+        at = [(h, when) for where in SETS for when in PASSES for h in self._present(where, when)]
+        copies = [self._hists(Cell(*pair, "timer1ms", "p99.9", when), h) for h, when in at for pair in COPIES if "timer1ms" in TRIALS[pair[0]].tests]
+        prepare([(a, b, SEEDS[0]) for a, b in copies if enough(a, b)])
+        cells = [self._hists(c, h) for h, when in at for c in pooled_cells() if c.when == when and self.floor(c, h, ("tokio-aa", "rt2-aa")) is not None]
+        prepare([(a, b, seed) for a, b in cells if enough(a, b) for seed in SEEDS])
 
     def _pooled_word(self, cell, h):
         if (cell, h) not in self._pooled:
