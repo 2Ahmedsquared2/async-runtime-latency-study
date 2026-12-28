@@ -88,7 +88,7 @@ def histogram(text):
     """[(highest equivalent value, count)] of a base64 HdrHistogram V2, in rising order."""
     raw = base64.b64decode(text, validate=True)
     cookie, size, offset, digits, low, _, ratio = struct.unpack_from(">Iiiiqqd", raw)
-    if cookie != V2 or offset or ratio not in (0.0, 1.0) or low < 1 or len(raw) != 40 + size:
+    if cookie != V2 or offset or ratio not in (0.0, 1.0) or low < 1 or not 1 <= digits <= 5 or len(raw) != 40 + size:
         raise ValueError("not a plain HdrHistogram V2")
     sub = 1 << math.ceil(math.log2(2 * 10 ** digits))   # counts in the first bucket; each later bucket adds half as many
     half, unit = sub // 2, int(math.log2(low))
@@ -103,6 +103,8 @@ def histogram(text):
         n = (n >> 1) ^ -(n & 1)
         if n < 0:      # that many empty counts
             i -= n
+            if i > 65 * half:      # past every value of 64 bits
+                raise ValueError("not a plain HdrHistogram V2")
             continue
         if n:
             bucket, pos = (0, i) if i < sub else (i // half - 1, i % half + half)

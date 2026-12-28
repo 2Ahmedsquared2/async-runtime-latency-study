@@ -14,7 +14,7 @@ Two runs are compared only inside one block, by counting blocks. The one random 
 --records-only is for a rehearsal: it says which planned runs, fields and cells are there and names what is missing, on any CPU and with any number of blocks.
 It compares nothing, so it prints no ratio and no word.
 Exit code: 0 with the words, or when --records-only finds everything; 2 for records that are refused or incomplete, or a wrong call."""
-import array, bisect, collections, concurrent.futures, csv, functools, glob, json, math, os, random, re, sys
+import array, bisect, collections, concurrent.futures, csv, functools, glob, json, math, os, random, re, struct, sys
 from statistics import median
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency_tables import at_share, histogram
@@ -358,7 +358,7 @@ class Score:
         self.out = set(self.dropped_runs)
         self.runs = {k: {b: r for b, r in runs.items() if (*k, b) not in self.out} for k, runs in data.items()}
         present = sorted({k[0] for k in data})
-        self._floors, self._pooled, self.unstable = {}, {}, []
+        self._floors, self._pooled, self.unstable, self.medians = {}, {}, [], {}
         plant = lambda name, test, h: self.ratios(Cell(name, "rt2-base", test, "p50", "quiet"), h)
         full = {(h, when): self._blocks(h, when) >= LEAST for h in present for when in PASSES}
         self.seen = {h: full[h, "quiet"] and all(seen(plant("rt2-planted", test, h), plant("rt2-aa", test, h)) for test in ("wake", "timer1ms")) for h in present}
@@ -490,16 +490,22 @@ def dropped(got):
 
 # --- the records
 
+def plain(text):
+    """Text that may come from a file, on one line and without codes that a terminal acts on: what cannot be printed is written as repr() does."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text[:400]) + ("..." if len(text) > 400 else "")
+
+
 def refuse(faults):
-    print("refused, no word is given:\n" + "\n".join(f"  {f}" for f in faults[:20]) + (f"\n  and {len(faults) - 20} more" if len(faults) > 20 else ""), file=sys.stderr)
+    print("refused, no word is given:\n" + "\n".join(f"  {plain(f)}" for f in faults[:20]) + (f"\n  and {len(faults) - 20} more" if len(faults) > 20 else ""), file=sys.stderr)
     sys.exit(2)
 
 
 # rows: {(host, pass or order label, trial, test, block): (index.csv, row)}. failed: such keys. failures: {(host, run): FAILED lines of status.txt}.
 # cut: [(host, pass, planned runs that were never made)] of the sweeps that ended themselves
 Index = collections.namedtuple("Index", "rows failed launch faults failures hosts cut")
-COLUMNS = ("runtime", "settings", "p50_ns", "p99_ns", "p999_ns", "count", "host", "commit", "file", "measure_s", "bin_sha256")
-FIELDS = ("runtime", "workload", "p50", "p99", "p999", "count")   # of a record; each test has more
+COLUMNS = ("runtime", "settings", "p50_ns", "p99_ns", "p999_ns", "count", "host", "commit", "file", "measure_s", "bin_sha256", "seed")
+FIRST_SEED = 11   # the blocks of host i are shuffled with seed 11 + i
+KNOBS = {name: json.loads(m[1]) if (m := re.search(r"ARL_KNOBS=(\{.*?\})", t.settings)) else None for name, t in TRIALS.items()}   # what a record says of its settings
 
 
 def _figure(x):
@@ -507,6 +513,27 @@ def _figure(x):
         return 0 < float(x) < math.inf
     except (TypeError, ValueError):
         return False
+
+
+def _lines(path, faults):
+    """The lines of a text file, none when it is not there. One that cannot be read is a fault."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().split("\n")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        faults.append(f"{path}: cannot be read: {e}")
+        return []
+
+
+def _csv(path, faults):
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        faults.append(f"{path}: cannot be read: {e}")
+        return []
 
 
 def _or_refuse(get, *args):
@@ -544,7 +571,7 @@ def _not_lost(host, files):
     """Why a host cannot be called lost, or None. Its other faults play no part: a host with all its records is judged or refused, and never left out."""
     index, h = _collect(files), int(host[5:])
     whole = [(h, label, name, test, b) for label in (*PASSES, ORDER_LABEL) for name, t in TRIALS.items() for test in t.tests if _belongs(label, test) for b in range(1, BLOCKS + 1)]
-    there = {k for k, x in index.rows.items() if raw(*x)}
+    there = {k for k, x in index.rows.items() if record(*x)}
     gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in set(whole) - there)
     if all(n <= index.failures[h, run] for run, n in gone.items()):
         return "no run of it is missing"
@@ -591,13 +618,7 @@ def _collect(files, records_only=False):
             faults.append(f"{f}: {folder or 'no host folder'} is no host of this run")
             continue
         h, d = int(folder[5:]), os.path.dirname(os.path.abspath(f))
-        text = {}
-        for name in ("env.txt", "status.txt"):
-            try:
-                with open(os.path.join(d, name)) as fh:
-                    text[name] = fh.read().splitlines()
-            except OSError:
-                text[name] = []
+        text = {name: _lines(os.path.join(d, name), faults) for name in ("env.txt", "status.txt")}
         env = dict(ln.split("=", 1) for ln in text["env.txt"] if "=" in ln)
         launches |= {env["run_id"]} if env.get("run_id") else set()
         if not env.get("run_id"):
@@ -609,37 +630,46 @@ def _collect(files, records_only=False):
         stops[h] |= collections.Counter(ln for ln in text["status.txt"] if ln.startswith("STOPPED"))
         records |= {(h, os.path.relpath(p, d)): folder for p in glob.glob(os.path.join(glob.escape(d), "*", "*", "*", "rep*.json"))}
         for p in glob.glob(os.path.join(glob.escape(d), "order-*-seed*.txt")):
-            label = re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))[1]
-            with open(p) as fh:
-                plan = [ln.rstrip("\n") for ln in fh if ln.strip()]
-            if plans.setdefault((h, label), plan) != plan:
-                faults.append(f"{folder}: two plans for {label}")
-        with open(f, newline="") as fh:
-            for r in csv.DictReader(fh):
-                name, test, label = r.get("trial"), r.get("workload"), r.get("label")
-                what = f"{folder} {label} {name}/{test}/rep{r.get('rep')}"
-                rowed.add((h, f"{label}/{name}/{test}/rep{r.get('rep')}.json"))
-                if label not in names or name not in TRIALS or test not in TRIALS[name].tests or not _belongs(label, test):
-                    faults.append(f"{what}: not registered")
-                    continue
-                if not re.fullmatch("[1-9][0-9]*", r.get("rep") or "") or int(r["rep"]) > BLOCKS and not records_only:
-                    faults.append(f"{what}: the run has blocks 1 to {BLOCKS}")
-                    continue
-                if gone := [c for c in COLUMNS if not r.get(c)]:
-                    faults.append(f"{what}: no {', '.join(gone)} in its row")
-                    continue
-                if (r["runtime"], r["settings"]) != (TRIALS[name].runtime, TRIALS[name].settings):
-                    faults.append(f"{what}: another line than registered: {r['runtime']} {r['settings']}")
-                if bad := [c for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s") if not _figure(r[c])]:
-                    faults.append(f"{what}: no figure in {', '.join(bad)}")
-                elif float(r["measure_s"]) != SECONDS[test] and not records_only:
-                    faults.append(f"{what}: measured for {r['measure_s']} s, not {SECONDS[test]}")
-                if MODELS[h] not in r["host"] and not records_only:
-                    faults.append(f"{what}: the CPU is {r['host']}, not a {MODELS[h]}")
-                key = h, names[label], name, test, int(r["rep"])
-                if key in rows and {**rows[key][1], "file": ""} != {**r, "file": ""}:
-                    faults.append(f"{what}: there twice, with different entries")
-                rows[key] = f, r
+            m = re.fullmatch(r"order-(.+)-seed([0-9]{1,9})\.txt", os.path.basename(p))
+            if not m:
+                faults.append(f"{p}: no plan of this run")
+                continue
+            if int(m[2]) != FIRST_SEED + h and not records_only:
+                faults.append(f"{p}: shuffled with seed {m[2]}, not {FIRST_SEED + h}")
+            plan = [ln for ln in _lines(p, faults) if ln.strip()]
+            if plans.setdefault((h, m[1]), plan) != plan:
+                faults.append(f"{folder}: two plans for {m[1]}")
+        for r in _csv(f, faults):
+            name, test, label = r.get("trial"), r.get("workload"), r.get("label")
+            at_ = f"{label}/{name}/{test}/rep{r.get('rep')}.json"
+            what = f"{folder} {label} {name}/{test}/rep{r.get('rep')}"
+            rowed.add((h, at_))
+            if label not in names or name not in TRIALS or test not in TRIALS[name].tests or not _belongs(label, test):
+                faults.append(f"{what}: not registered")
+                continue
+            if not re.fullmatch("[1-9][0-9]{0,3}", r.get("rep") or "") or int(r["rep"]) > BLOCKS and not records_only:
+                faults.append(f"{what}: the run has blocks 1 to {BLOCKS}")
+                continue
+            if gone := [c for c in COLUMNS if not r.get(c)]:
+                faults.append(f"{what}: no {', '.join(gone)} in its row")
+                continue
+            if "/".join(r["file"].split("/")[-4:]) != at_:
+                faults.append(f"{what}: another file than its row: {r['file']}")
+                continue
+            if (r["runtime"], r["settings"]) != (TRIALS[name].runtime, TRIALS[name].settings):
+                faults.append(f"{what}: another line than registered: {r['runtime']} {r['settings']}")
+            if bad := [c for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s") if not _figure(r[c])]:
+                faults.append(f"{what}: no figure in {', '.join(bad)}")
+            elif float(r["measure_s"]) != SECONDS[test] and not records_only:
+                faults.append(f"{what}: measured for {r['measure_s']} s, not {SECONDS[test]}")
+            if MODELS[h] not in r["host"] and not records_only:
+                faults.append(f"{what}: the CPU is {r['host']}, not a {MODELS[h]}")
+            if r["seed"] != str(FIRST_SEED + h) and not records_only:
+                faults.append(f"{what}: of seed {r['seed']}, not {FIRST_SEED + h}")
+            key = h, names[label], name, test, int(r["rep"])
+            if key in rows and {**rows[key][1], "file": ""} != {**r, "file": ""}:
+                faults.append(f"{what}: there twice, with different entries")
+            rows[key] = f, r
     if len(launches) > 1:
         faults.append(f"the hosts are of {len(launches)} launches: {', '.join(sorted(launches))}")
     faults += _builds(rows)
@@ -744,36 +774,70 @@ def _planned(h, label, when, plan, rows, failures, stops, records_only):
     return [(h, when, *run) for run in failed], len(runs) - end, faults
 
 
+def record(f, r):
+    """The record of a row, or {} when it is missing or cannot be read."""
+    try:
+        return raw(f, r)
+    except (RecursionError, MemoryError):
+        return {}
+
+
+def _number(x):
+    return type(x) in (int, float) and 0 <= x < 2 ** 63      # NaN is not, and a bool or a text is no number
+
+
+def too_many(test, count, seconds):
+    """More ticks than a run of timer1ms can hold, with room to spare. The sums of the pooled test have 32 bits."""
+    return test == "timer1ms" and count > 2000 * seconds
+
+
+def checked(f, r):
+    """(the run of a row, or the feeds' p50 of the order cell; what is wrong with its record, or None)"""
+    d, test = record(f, r), r["workload"]
+    if not d:
+        return None, "the record is missing or cannot be read"
+    numbers = ("p50", "p99", "p999", "count", *(("order_feed_delay_p50_ns",) if test == ORDER else ("cpu_ms", "measured_thread_vcsw")), *(("max",) if test == "timer1ms" else ()))
+    if gone := [k for k in ("runtime", "workload", *numbers, *(("hist_base64_v2",) if test == "timer1ms" else ())) if d.get(k) is None]:
+        return None, f"the record has no {', '.join(gone)}"
+    if bad := [k for k in numbers if not _number(d[k])]:
+        return None, f"no figure in {', '.join(bad)} of the record"
+    knobs = KNOBS[r["trial"]]
+    if d.get("knobs") != knobs or json.dumps(d.get("knobs"), sort_keys=True) != json.dumps(knobs, sort_keys=True):      # as text too: 1 is not true
+        return None, "the record has other settings than registered"
+    odd = "the record does not agree with its row"
+    if [d["runtime"], d["workload"], *(float(d[k]) for k in numbers[:4])] != [r["runtime"], test, *(float(r[k]) for k in ("p50_ns", "p99_ns", "p999_ns", "count"))]:
+        return None, odd
+    if test == ORDER:
+        feed = float(d["order_feed_delay_p50_ns"])
+        return (feed, None) if feed > 0 else (None, odd)
+    seconds = float(r["measure_s"])
+    run = {"p50": d["p50"], "p99": d["p99"], "p99.9": d["p999"], "count": d["count"], "sleeps": d["measured_thread_vcsw"] / d["count"], "cpu": d["cpu_ms"] / 1000 / seconds, "hist": None}
+    if test == "timer1ms":
+        if too_many(test, d["count"], seconds):
+            return None, f"more ticks than {seconds:g} s can hold"
+        try:
+            run["hist"] = tuple(histogram(d["hist_base64_v2"]))
+        except (TypeError, ValueError, IndexError, OverflowError, MemoryError, struct.error):
+            return None, "its histogram cannot be read"
+        if sum(n for _, n in run["hist"]) != d["count"] or [min(at_share(run["hist"], q), d["max"]) for q in (.5, .99, .999)] != [d["p50"], d["p99"], d["p999"]]:
+            return None, odd
+    return run, None
+
+
 def read(files, records_only=False):
     """(the index, the runs of the four tests, {(host, trial): {block: the feeds' p50}} of the order cell). With records_only what is wrong with a record is
     added to the faults of the index."""
     index, data, feeds, faults = read_index(files, records_only), collections.defaultdict(dict), collections.defaultdict(dict), []
     for (h, label, name, test, b), (f, r) in index.rows.items():
-        d, what = raw(f, r), f"host-{h} {label} {name}/{test}/rep{b}"
-        if not d:
-            faults.append(f"{what}: the record is missing or cannot be read")
-            continue
-        more = ("order_feed_delay_p50_ns",) if label == ORDER_LABEL else ("cpu_ms", "measured_thread_vcsw", *(("max", "hist_base64_v2") if test == "timer1ms" else ()))
-        if gone := [k for k in FIELDS + more if d.get(k) is None]:
-            faults.append(f"{what}: the record has no {', '.join(gone)}")
-            continue
-        try:
-            same = [d["runtime"], d["workload"], *(float(d[k]) for k in ("p50", "p99", "p999", "count"))] == [r["runtime"], test, *(float(r[k]) for k in ("p50_ns", "p99_ns", "p999_ns", "count"))]
-            if same and label == ORDER_LABEL:
-                feeds[h, name][b] = float(d["order_feed_delay_p50_ns"])
-                same = feeds[h, name][b] > 0
-            elif same:
-                run = {"p50": d["p50"], "p99": d["p99"], "p99.9": d["p999"], "count": d["count"], "sleeps": d["measured_thread_vcsw"] / d["count"],
-                       "cpu": d["cpu_ms"] / 1000 / float(r["measure_s"]), "hist": None}
-                if test == "timer1ms":
-                    run["hist"] = tuple(histogram(d["hist_base64_v2"]))
-                    same = sum(n for _, n in run["hist"]) == d["count"] and [min(at_share(run["hist"], q), d["max"]) for q in (.5, .99, .999)] == [d["p50"], d["p99"], d["p999"]]
-                data[h, label, name, test][b] = run
-        except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
-            same = False
-        if not same:
-            data[h, label, name, test].pop(b, None)
-            faults.append(f"{what}: the record does not agree with its row")
+        if records_only and not all(_figure(r[c]) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s")):
+            continue      # the index has that fault already
+        run, why = checked(f, r)
+        if why:
+            faults.append(f"host-{h} {label} {name}/{test}/rep{b}: {why} ({r['file']})")
+        elif label == ORDER_LABEL:
+            feeds[h, name][b] = run
+        else:
+            data[h, label, name, test][b] = run
     if faults and not records_only:
         refuse(faults)
     index.faults.extend(faults)
@@ -809,23 +873,28 @@ def check_records(files):
             for c in gone:
                 metrics[c.row, c.other, c.test].append(c.metric)
             missing += [f"host-{h} {label}: no block for the cell {a} / {b}, {test} {', '.join(ms)}" for (a, b, test), ms in metrics.items()]
+    notes += [f"{test}: measured for {s} s, not {SECONDS[test]}" for test, s in sorted({(k[3], r["measure_s"]) for k, (_, r) in index.rows.items() if _figure(r["measure_s"]) and float(r["measure_s"]) != SECONDS[k[3]]})]
     for (h, when, name, test), runs in sorted(data.items()):
         for said, bs in (("outside its sleep bound", [b for b, r in runs.items() if not valid(name, test, r)]),
                          (f"under {SAMPLES:,} samples, too few for a p99.9,", [b for b, r in runs.items() if test != "timer1ms" and r["count"] < SAMPLES])):
             if bs:
                 notes.append(f"host-{h} {when} {name}/{test}: {said} in block {', '.join(map(str, sorted(bs)))}")
-    L += ["", f"## Missing or wrong: {len(missing)}", "", *(f"- {x}" for x in missing)] if missing else ["", "Nothing is missing."]
-    L += ["", "## There, and would not count", "", *(f"- {x}" for x in notes)] if notes else []
+    L += ["", f"## Missing or wrong: {len(missing)}", "", *(f"- {plain(x)}" for x in missing)] if missing else ["", "Nothing is missing."]
+    L += ["", "## There, and would not count", "", *(f"- {plain(x)}" for x in notes)] if notes else []
     return "\n".join(L), not missing
 
 
 # --- the report
 
 def _medians(got, cell, where):
-    if (cell.test, cell.metric) == ("timer1ms", "p99.9"):
-        both = {h: got._hists(cell, h) for h in got.hosts[where][cell.when]}
-        return {h: pooled_p999(a) / pooled_p999(b) for h, (a, b) in both.items() if a}
-    return {h: median(rs) for h in got.hosts[where][cell.when] if (rs := got.ratios(cell, h))}
+    """{host: the median ratio of a cell, or that of its pooled p99.9}, worked out once."""
+    if (cell, where) not in got.medians:
+        hosts = got.hosts[where][cell.when]
+        if (cell.test, cell.metric) == ("timer1ms", "p99.9"):
+            got.medians[cell, where] = {h: pooled_p999(a) / pooled_p999(b) for h in hosts for a, b in (got._hists(cell, h),) if a}
+        else:
+            got.medians[cell, where] = {h: median(rs) for h in hosts if (rs := got.ratios(cell, h))}
+    return got.medians[cell, where]
 
 
 def _show(meds):
@@ -887,7 +956,7 @@ def _set_report(got, where, failed):
     out = lambda c: left_out(got, c, where, failed)
     L = [f"## {where}", "", "; ".join(f"{when} pass: " + (", ".join(f"host-{h}" for h in got.hosts[where][when]) or "no host") for when in PASSES) + "."]
     if short := [when for when in PASSES if not got._present(where, when)]:
-        L.append(f"NO RESULT in the {' and the '.join(short)} pass: too few hosts." + (" Not measured on AMD." if where == "AMD" else ""))
+        L.append(f"NO RESULT in the {' and the '.join(short)} pass: too few hosts." + ({"AMD": " Not measured on AMD.", "6975P": " The loss on shared machines stays the only evidence."}.get(where, "")))
     elif where == "Intel" and any(len(got.hosts[where][when]) == 2 for when in PASSES):
         L.append("Two machines, not three.")
     if len(SETS[where]) == 1:
@@ -930,8 +999,10 @@ def _printed(got, feeds):
                 L.append(f"- feeds' p50 in {ORDER}, {a} / {b}, host-{h}: {median(rs):.3f}, {sum(r > 1 for r in rs)} of {len(rs)} blocks over 1")
     for name, t in TRIALS.items():
         for test in t.tests:
-            if runs := [r for when in PASSES for h in hosts for r in got.runs.get((h, when, name, test), {}).values()]:
-                L.append(f"- {name}, {test}: {median(r['cpu'] for r in runs):.2f} cores, {median(r['sleeps'] for r in runs):.3f} sleeps a sample")
+            of = [f"{where} {when} {median(r['cpu'] for r in runs):.2f} cores, {median(r['sleeps'] for r in runs):.3f} sleeps a sample" for where, hs in SETS.items() for when in PASSES
+                  if (runs := [r for h in hs for r in got.runs.get((h, when, name, test), {}).values()])]
+            if of:
+                L.append(f"- {name}, {test}: " + "; ".join(of))
     return L + [""]
 
 
@@ -948,7 +1019,10 @@ def report(got, feeds=None, failed=(), lost=None, cut=()):
     for where in SETS:
         L += _set_report(got, where, set(failed))
     ours = collections.Counter(w for c, w in got.changes["Intel"].items() if (c.row, c.other) == CHANGES["229"])
-    L += ["## What #229 does", "", ("DROPPED: a cell is worse on the Intel hosts." if dropped(got) else "Not dropped: no cell is worse on the Intel hosts.") + f" Its 16 cells there: {', '.join(f'{n} {w}' for w, n in sorted(ours.items()))}.", ""]
+    none, all_ = ours["no result"], sum(ours.values())
+    said = ("DROPPED: a cell is worse on the Intel hosts." if dropped(got) else f"Not judged: none of its {all_} cells has a result on the Intel hosts." if none == all_ else
+            f"Not dropped: no cell that has a result is worse on the Intel hosts, and {none} of {all_} have none." if none else "Not dropped: no cell is worse on the Intel hosts.")
+    L += ["## What #229 does", "", said + f" Its 16 cells there: {', '.join(f'{n} {w}' for w, n in sorted(ours.items()))}.", ""]
     L += ["## The second seed", ""] + ([f"- {c.row} / {c.other}, timer1ms p99.9, {c.when} pass, host-{h}: {a}, and {b} with seed {SEEDS[1]}. The first stands." for c, h, a, b in got.unstable] or ["No word of the pooled p99.9 differs."]) + [""]
     return "\n".join(L + _printed(got, feeds or {}))
 
@@ -967,7 +1041,7 @@ def main(args):
         text, complete = check_records(files)
         print(text)
         return 0 if complete else 2
-    lost = {m[1]: m[2] for m in said}
+    lost = {m[1]: plain(m[2]) for m in said}
     if len(lost) < len(said):
         refuse([f"--lost {h}: called lost twice" for h, n in collections.Counter(m[1] for m in said).items() if n > 1])
     index, data, feeds = read(whole_launch(files, lost))

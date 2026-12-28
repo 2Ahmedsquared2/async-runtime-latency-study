@@ -98,7 +98,7 @@ The builds other than the launch commit:
 
 Each pair is a merge commit and its parent. The harness is the same inside a pair and not across pairs, so no figure of one pair stands beside one of another.
 
-**16 blocks** on each host in each pass. A block holds every trial once in each of its tests, 127 runs, in an order shuffled for each block and host. With 16 blocks of the order cell after the quiet pass that is 4,112 runs a host. **Two runs are compared only inside one block.**
+**16 blocks** on each host in each pass. A block holds every trial once in each of its tests, 127 runs, in an order shuffled for each block and host, with seeds 11 to 15 for hosts 0 to 4. With 16 blocks of the order cell after the quiet pass that is 4,112 runs a host. **Two runs are compared only inside one block.**
 
 ## The rule
 
@@ -163,6 +163,7 @@ A p99.9 needs 100,000 samples. A run of S, W or E with fewer leaves its block ou
 - **ahead**: that p, a ratio more than 5% lower, an interval wholly under 1, and a ratio further from 1 than both copies' pooled ratios there. **behind** is the same the other way. **level**: the whole interval, the ratio and both copies are within 5%. Otherwise **cannot tell**.
 - A set has a word only when all its hosts have the same one.
 - The draw with seed 20261227 decides. It is made again with seed 7, and a word that then differs is named.
+- Swapping `rt2` and the rival is mirrored in its words, but not draw for draw: the same draws then meet the other side's runs, so p can move a little, to neither side's advantage.
 
 ### N: the named tests
 
@@ -209,7 +210,7 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 - **`compio-spin` has no such bound in T, and only there.** This was decided on 2026-12-28, before any run of P1, when the figures of A25 were known: it slept in a tenth or more of its samples in 89 of 90 runs there. It stays a line that `rt2` has to beat. Its sleeps are printed beside it, and the report calls it "not kept awake in `timer1ms`". Without the line a rival would be gone, and with the bound compio would have no result for a fault known beforehand. `compio-spin-op`, which did stay awake, keeps its bound and has to be beaten as well. The cells and the sizes of the families do not change.
 - **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed, and the report says for each cell how many blocks were left out and why.
 - **Copies that are called different** (more than 5%, 13 of 16 blocks, on one host) are no copies. That test, pass and metric then has no result on that host. This holds for each of the three pairs of copies.
-- **Refused by the script**, with exit 2 and before any word: hosts of different launches; a name with two binaries on a host; two of the builds with the same binary; a build from another commit than registered; a trial, test, block or settings string that is not registered, or a registered one that was not planned; a wrong CPU; a run that was measured for another time than registered; a planned run with neither a record nor a failure; a record without a row, or one that does not agree with its row.
+- **Refused by the script**, with exit 2 and before any word: hosts of different launches; a name with two binaries on a host; two of the builds with the same binary; a build from another commit than registered; a trial, test, block or settings string that is not registered, or a registered one that was not planned; a wrong CPU; a run that was measured for another time than registered; a planned run with neither a record nor a failure; a record without a row, one that does not agree with its row, or one with other settings than registered; blocks shuffled with another seed; a file that is damaged, or a figure in it that is negative or no number. The refusal names the file.
 - **Missing data is never silently a lost host.** (Added on 2026-12-28, before any run of P1.) Every registered host, and every other one that was launched, has to be among the files given. Runs missing at the end of a pass are accepted only when `status.txt` has the `STOPPED` line that the sweep writes when it ends itself; the report then says how many were never made. A `FAILED` line stands for one run of one pass. Anything else that is missing is refused, and the refusal names it.
 - **A host that died without that line, or sent nothing, is lost only when the caller says so,** with `--lost host-<i>=<reason>`. The whole host is then out, for every line and both passes, whichever way its figures point, and the report has the host and the reason at its top. This is refused without a reason, for a host with all its records, and for one that can be read as it is. The reason is committed before the first scoring.
 - **A rehearsal gets no word.** `p1_verdict.py --records-only` says which planned runs, fields and cells are there and names each that is missing, on any CPU and with any number of blocks. It prints no ratio and no word. The normal call refuses the same records.
@@ -218,7 +219,7 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 
 ## Printed without a word
 
-By the script: sleeps for each sample and CPU use of every line, and both CPU figures beside a lead of `rt2-base` over a line that sleeps; `rt2-at229` / `rt2-base`; the p99.9 of the three changes; `rt2-base` in ns on every host; and the feeds' p50 of the order cell, `biased-at229` / `biased-pre229` with its copy.
+By the script: sleeps for each sample and CPU use of every line, as one median for each set and pass, and both CPU figures beside a lead of `rt2-base` over a line that sleeps; `rt2-at229` / `rt2-base`; the p99.9 of the three changes; `rt2-base` in ns on every host; and the feeds' p50 of the order cell, `biased-at229` / `biased-pre229` with its copy.
 
 Not by the script yet, because the harness does not record them: on which CPU the notifier of `wake` ran, and the performance counters of `spawn` before and after #229.
 
@@ -236,7 +237,7 @@ Not by the script yet, because the harness does not record them: on which CPU th
 - Whether CPUs 1 and 2 are right for the order cell on a host with 8 CPUs. The program refuses a wrong pair.
 - The sample counts of A25 on two of its three hosts.
 - Why `compio-spin` slept in a tenth or more of its samples in T in 89 of 90 runs of A25. It has no bound there now ([above](#controls-and-what-has-no-result)). No other line that ran in A25 broke its bound in any run.
-- The sleep bounds of the lines that did not run in A25, on records: `rt2-prewake`, `monoio-spin-op`, `monoio-spin-null`, `monoio-final-defer` and `tokio-final` in T, and `monoio-spin-op`, `monoio-spin-null` and `monoio-spin-null-defer` in W. The 627 sleeps behind the bound of the last one were seen with the poll on a socket (`op`), not on `/dev/null`.
+- The sleep bounds of the lines that did not run in A25, on records: `rt2-prewake`, `monoio-spin-op`, `monoio-spin-null`, `monoio-final-defer` and `tokio-final` in T, and `monoio-spin-op`, `monoio-spin-null` and `monoio-spin-null-defer` in W. The 627 sleeps behind the bound of the last one were seen with the poll on a socket (`op`). With the poll on `/dev/null`, as that line has it, up to 514 in 100,000 were seen on one shared Xeon.
 
 ## What is not built yet
 

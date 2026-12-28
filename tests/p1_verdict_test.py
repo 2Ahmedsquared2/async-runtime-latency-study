@@ -1,7 +1,7 @@
 """docs/p1-registration.md: the rule of the paid latency run P1 in code. Every rule is shown to say yes and to say no.
 
 A cell is a list of block ratios per host. rt2 / rival: under 1 is good for rt2. after / before: above 1 is worse."""
-import base64, collections, copy, csv, json, math, os, random, re, struct, subprocess, sys
+import base64, collections, contextlib, copy, csv, json, math, os, random, re, struct, subprocess, sys
 import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -584,6 +584,40 @@ def test_the_report_prints_behind_first_then_cannot_tell_level_and_ahead(lead):
     assert text.count("spawn, wake, timer1ms and echo64, and the order cell") >= 1 and "every metric" not in text
 
 
+def test_what_the_report_says_of_sets_without_a_result(drawn):
+    drawn()
+    text = v.report(v.score(made(hosts=(3,))))
+    six, last = text.split("## 6975P")[1].split("## What")[0], text.split("## What #229 does")[1]
+    assert "NO RESULT in the ordinary and the quiet pass: too few hosts. The loss on shared machines stays the only evidence." in six and "shared machines" not in text.split("## AMD")[1].split("## 6975P")[0]
+    assert "Not judged: none of its 16 cells has a result on the Intel hosts." in last and "ropped" not in last.split("## The second seed")[0]
+    # some of its cells have a result
+    data = made(hosts=(0, 1, 2))
+    for h in range(3):
+        data[h, ORD, "rt2-at229", "spawn"] = {}
+    assert "Not dropped: no cell that has a result is worse on the Intel hosts, and 2 of 16 have none." in v.report(v.score(data))
+    assert "Not dropped: no cell is worse on the Intel hosts." in v.report(v.score(made(hosts=(0, 1, 2))))
+
+
+def test_sleeps_and_cores_are_printed_for_each_set_and_pass(drawn):
+    drawn()
+    data = made(hosts=(0, 1, 2, 3))
+    for b in range(1, 17):
+        data[3, QUIET, "tokio-ct", "wake"][b] |= {"sleeps": 2.0, "cpu": 0.25}
+    line, = [ln for ln in v.report(v.score(data)).splitlines() if ln.startswith("- tokio-ct, wake: ")]
+    same = "1.00 cores, 0.000 sleeps a sample"
+    assert line == f"- tokio-ct, wake: Intel ordinary {same}; Intel quiet {same}; AMD ordinary {same}; AMD quiet 0.25 cores, 2.000 sleeps a sample"
+
+
+def test_the_report_adds_up_the_histograms_of_a_cell_once(drawn, monkeypatch):
+    drawn()
+    got, asked = v.score(made(hosts=(3,))), collections.Counter()
+    plain = v.pooled_p999
+    monkeypatch.setattr(v, "pooled_p999", lambda runs: asked.update([id(got)]) or plain(runs))
+    v.report(got)
+    # two sides for each of the 60 pairs and the three changes, in two passes
+    assert asked[id(got)] <= 2 * 2 * (60 + 3)
+
+
 # --- rules that hold in one place only: each of these tests was seen to fail with its rule taken out
 
 @pytest.fixture
@@ -733,6 +767,8 @@ def put(root, host, rows, plan, env=None, status="", records=False, seed=None):
             mid = 500 if not r["trial"].startswith("rt2-") else 520 if r["trial"] == "rt2-planted" else 400
             r["p50_ns"], r["p99_ns"], r["p999_ns"] = mid, mid, r["p999_ns"] // 4
             more = {"hist_base64_v2": histogram((mid, 15000), (r["p999_ns"], 15), (r["p999_ns"] + 200, 10), (r["p999_ns"] + 300, 5))}
+        if m := re.search(r"ARL_KNOBS=(\{.*?\})", r["settings"]):
+            more["knobs"] = json.loads(m[1])
         p.write_text(json.dumps({"runtime": r["runtime"], "workload": r["workload"], "p50": r["p50_ns"], "p99": r["p99_ns"], "p999": r["p999_ns"], "max": 10 ** 9,
                                  "count": r["count"], "cpu_ms": 1000 * r["measure_s"], "measured_thread_vcsw": r["count"] if ends and ends[0] else 0, **more}))
     if records:
@@ -994,6 +1030,119 @@ def test_a_host_that_is_called_lost_is_out_for_every_line(tmp_path, clean, capsy
     assert "ordinary pass: host-0, host-2; quiet pass: host-0, host-2." in intel and "Two machines, not three." in intel and "host-1" not in intel
 
 
+# --- damaged files: exit 2 with the name of the file, never a traceback, a hang or a word
+
+@pytest.fixture(scope="module")
+def whole(tmp_path_factory, clean):
+    return put(tmp_path_factory.mktemp("whole"), 3, *copy.deepcopy(clean[3]), records=True)
+
+
+@contextlib.contextmanager
+def replaced(f, name, text):
+    """One file of the host is another one for a while."""
+    path = os.path.join(os.path.dirname(f), name)
+    old = None
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            old = fh.read()
+    try:
+        with open(path, "wb") as fh:
+            fh.write(text(old) if callable(text) else text)
+        yield
+    finally:
+        if old is None:
+            os.remove(path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(old)
+
+
+def damaged(f, name, text, capsys, *words):
+    """What is said of the host with one file replaced. A record is judged by itself, anything else with the whole index."""
+    with replaced(f, name, text):
+        if name.endswith(".json"):
+            run, why = v.checked(f, next(r for r in v._csv(f, []) if r["file"].endswith(name)))
+            assert run is None and all(w in why for w in words), (words, why)
+            return
+        refused([f], capsys, *words)
+        faults = v.read_index([f], records_only=True).faults
+        assert all(any(w in v.plain(x) for x in faults) for w in words), faults
+
+
+def test_the_command_names_a_damaged_file(whole, capsys):
+    """The whole way, with and without --records-only: exit 2, the name of the file, and no word."""
+    for name in (WAKE, TICK):
+        with replaced(whole, name, lambda old: old.replace(b'"hist_base64_v2": "', b'"hist_base64_v2": "AAAA').replace(b'"cpu_ms": 10000', b'"cpu_ms": -1')):
+            turned_down(capsys, [whole, *alone(3)], name)
+            assert v.main(["--records-only", whole]) == 2
+            said = capsys.readouterr().out
+            assert "## Missing or wrong: 1\n" in said and name in said
+
+
+WAKE, TICK, CELL = "aws-pinned/rt2-base/wake/rep4.json", "aws-pinned/rt2-base/timer1ms/rep4.json", "aws-order/biased-at229/order-burst-32x200/rep4.json"
+
+
+def test_a_damaged_record_is_named(whole, capsys):
+    change = lambda **k: lambda old: json.dumps({**json.loads(old), **k}).encode()
+    for name in (WAKE, TICK, CELL):
+        assert v.checked(whole, next(r for r in v._csv(whole, []) if r["file"].endswith(name)))[1] is None
+    for text in (b"\xff\xfe{}", b"[" * 200000, b"[1]", b"", lambda old: old[:60]):
+        damaged(whole, WAKE, text, capsys, "the record is missing or cannot be read")
+    for key, bad in (("p50", "800"), ("cpu_ms", math.nan), ("cpu_ms", math.inf), ("cpu_ms", -5000), ("cpu_ms", "7"), ("cpu_ms", True), ("measured_thread_vcsw", -1), ("measured_thread_vcsw", math.nan), ("p50", 10 ** 400), ("count", 10 ** 30)):
+        damaged(whole, WAKE, change(**{key: bad}), capsys, f"no figure in {key}")
+    for bad in (math.inf, -1, "7000"):
+        damaged(whole, CELL, change(order_feed_delay_p50_ns=bad), capsys, "no figure in order_feed_delay_p50_ns")
+    # the settings that the program says it ran with, and not only the text of the row
+    for name, bad in ((WAKE, {"pin_core": 2}), (WAKE, None), (CELL, {"pin_core": 3}), ("aws-pinned/smol-pin/wake/rep4.json", {"local_executor": True})):
+        damaged(whole, name, change(knobs=bad), capsys, "the record has other settings than registered")
+
+
+def test_a_damaged_histogram_is_named(whole, capsys):
+    with open(os.path.join(os.path.dirname(whole), TICK)) as fh:
+        good = json.load(fh)
+    raw = base64.b64decode(good["hist_base64_v2"])
+    of = lambda b: json.dumps({**good, "hist_base64_v2": base64.b64encode(b).decode()}).encode()
+    digits = lambda n: raw[:12] + struct.pack(">i", n) + raw[16:]
+    far = b"\xff" * 9 + raw[41:]      # a run of 2^62 empty counts
+    for bad in (raw[:18], b"", raw[:-3], digits(0), digits(6), digits(3 + (1 << 24)), raw[:4] + struct.pack(">i", len(far)) + raw[8:40] + far):
+        damaged(whole, TICK, of(bad), capsys, "its histogram cannot be read")
+    # more ticks than 30 s can hold: they would overflow the sums of the pooled test
+    n = 2 ** 33
+    row = {**next(r for r in v._csv(whole, []) if r["file"].endswith(TICK)), "count": str(n)}
+    with replaced(whole, TICK, json.dumps({**good, "count": n, "hist_base64_v2": histogram((400, n))}).encode()):
+        assert v.checked(whole, row) == (None, "more ticks than 30 s can hold")
+    assert v.too_many("timer1ms", 60001, 30) and not v.too_many("timer1ms", 29993, 30) and not v.too_many("wake", 5 * 10 ** 6, 10)
+
+
+def test_damaged_files_beside_the_records_are_named(whole, capsys):
+    damaged(whole, "env.txt", lambda old: old + b"kernel=\xff\n", capsys, "env.txt: cannot be read")
+    damaged(whole, "status.txt", b"note \xff\n", capsys, "status.txt: cannot be read")
+    damaged(whole, "index.csv", lambda old: old.replace(b"EPYC", b"EP\xffC", 1), capsys, "index.csv: cannot be read")
+    damaged(whole, "order-aws-pinned-seed14.txt", lambda old: b"\xff" + old, capsys, "order-aws-pinned-seed14.txt: cannot be read")
+    damaged(whole, "order-aws-pinned-seed14-old.txt", b"x\n", capsys, "order-aws-pinned-seed14-old.txt: no plan of this run")
+    damaged(whole, "index.csv", lambda old: old.replace(b",wake,4,", b",wake," + b"4" * 5000 + b",", 1), capsys, "wake/rep444")
+    damaged(whole, "index.csv", lambda old: old.replace(b"/wake/rep4.json", b"/../../../../outside.json", 1), capsys, "another file than its row: ")
+
+
+def test_text_of_a_file_cannot_write_to_the_terminal(whole, capsys):
+    for name in (b"x\x1b]0;title\x07\x1b[2J\x1b[31mrt2", "x\u202ert2".encode()):
+        damaged(whole, "index.csv", lambda old: old.replace(b",rt2-base,rt2,wake,4,", b"," + name + b",rt2,wake,4,", 1), capsys, "\\x1b[31mrt2" if b"\x1b" in name else "\\u202ert2")
+    # a line of its own that says that all is well
+    with replaced(whole, "index.csv", lambda old: old.replace(b",rt2-base,rt2,wake,4,", b',"x\n\nNothing is missing.\n",rt2,wake,4,', 1)):
+        turned_down(capsys, [whole, *alone(3)], "x\\n\\nNothing is missing.\\n/wake")
+        text, complete = v.check_records([whole])
+    assert not complete and "x\\n\\nNothing is missing.\\n/wake" in text and "Nothing is missing." not in text.splitlines()
+
+
+def test_the_seeds_of_the_hosts_are_registered(tmp_path, clean, capsys):
+    assert [v.FIRST_SEED + h for h in v.MODELS] == [11, 12, 13, 14, 15]
+    refused([put(tmp_path / "row", 1, *copy.deepcopy(clean[1]), seed=11)], capsys, "of seed 11, not 12")
+    f = put(tmp_path / "plan", 1, *copy.deepcopy(clean[1]))
+    d = os.path.dirname(f)
+    os.rename(os.path.join(d, "order-aws-pinned-seed12.txt"), os.path.join(d, "order-aws-pinned-seed7.txt"))
+    refused([f], capsys, "order-aws-pinned-seed7.txt: shuffled with seed 7, not 12")
+
+
 def test_more_than_16_blocks_or_a_sixth_host(tmp_path, clean, capsys):
     refused([put(tmp_path, 5, *clean[0])], capsys, "host-5")
 
@@ -1172,6 +1321,13 @@ def test_the_page_says_when_a_host_is_lost_for_missing_data():
     text = page()
     for said in ("**Missing data is never silently a lost host.**", "`--lost host-<i>=<reason>`", "committed before the first scoring", "`STOPPED` line", "a record without a row",
                  "a run that was measured for another time than registered", "Added on 2026-12-28, before any run of P1"):
+        assert said in text, said
+
+
+def test_the_page_has_the_seeds_and_what_a_damaged_file_does():
+    text = page()
+    assert f"seeds {v.FIRST_SEED} to {v.FIRST_SEED + len(v.MODELS) - 1} for hosts 0 to {len(v.MODELS) - 1}" in text
+    for said in ("a file that is damaged", "other settings than registered", "is mirrored in its words", "one median for each set and pass", "up to 514"):
         assert said in text, said
 
 
