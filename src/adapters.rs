@@ -160,7 +160,7 @@ async fn glommio_body(wl: &str, w: Duration, m: Duration, nd: bool) -> Result<Hi
 pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram<u64>, String> {
     check(k, &["pin_core", "driver", "entries", "nodelay", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries", "spinner_us", "awake"])?;
     let awake = crate::w2::parse_awake(k, wl)?;
-    if awake.is_some_and(|a| a != crate::w2::Awake::Op) { return Err("monoio-knob takes awake=op only".into()); }
+    if let Some(crate::w2::Awake::Turn | crate::w2::Awake::Helper) = awake { return Err("monoio-knob takes awake=op and awake=op-null only".into()); }
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let nd = nodelay(k);
@@ -191,9 +191,15 @@ pub fn monoio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
             if let Some(e) = num(k, "entries") { b = b.with_entries(e as u32); }
             let mut rt = b.enable_timer().build().map_err(not_run)?;
             let body = monoio_body(wl, w, m, nd, tfd);
-            if awake.is_some() { crate::awake::monoio_op(&mut rt, body, || {}) } else { rt.block_on(with_spinner_monoio(spinner_us, body)) }
+            match awake {
+                Some(crate::w2::Awake::Op) => crate::awake::monoio_op(&mut rt, body, || {}),
+                Some(crate::w2::Awake::OpNull) => crate::awake::monoio_op_null(&mut rt, body, || {}),
+                Some(crate::w2::Awake::Turn | crate::w2::Awake::Helper) => unreachable!("refused above"),
+                None => rt.block_on(with_spinner_monoio(spinner_us, body)),
+            }
         }
-        "legacy" if awake.is_some() => Err("awake=op needs driver=uring: with epoll its wait ends without a park".into()),
+        "legacy" if awake == Some(crate::w2::Awake::Op) => Err("awake=op needs driver=uring: with epoll its wait ends without a park".into()),
+        "legacy" if awake.is_some() => Err("awake=op-null needs driver=uring: epoll does not take /dev/null".into()),
         "legacy" => {
             for x in ["entries", "sqpoll_idle_ms", "sq_thread_cpu", "coop_taskrun", "defer_taskrun", "timer", "single_issuer", "cq_entries"] { if k.contains_key(x) { return Err(format!("{x} applies only to driver=uring")); } }
             monoio::RuntimeBuilder::<monoio::LegacyDriver>::new().enable_timer().build().map_err(|e| e.to_string())?.block_on(with_spinner_monoio(spinner_us, monoio_body(wl, w, m, nd, tfd)))
@@ -354,6 +360,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     refuse_timer_here(k, "compio-knob")?;
     let awake = crate::w2::parse_awake(k, wl)?;
     if awake == Some(crate::w2::Awake::Helper) { return Err("awake=helper is a smol setting".into()); }
+    if awake == Some(crate::w2::Awake::OpNull) { return Err("awake=op-null is a setting of monoio-knob".into()); }
     pin(k)?;
     let spinner_us = crate::w2::parse_spinner_us(k)?;
     let mut b = compio::runtime::RuntimeBuilder::new();
@@ -370,7 +377,7 @@ pub fn compio(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogram
     match awake {
         Some(crate::w2::Awake::Turn) => crate::awake::compio(&rt, async move { compio_body(&wl, w, m, nd).await }, || {}),
         Some(crate::w2::Awake::Op) => crate::awake::compio_op(&rt, compio_body(&wl, w, m, nd), || {}),
-        Some(crate::w2::Awake::Helper) => unreachable!("refused above"),
+        Some(crate::w2::Awake::Helper | crate::w2::Awake::OpNull) => unreachable!("refused above"),
         None => rt.block_on(async move { with_spinner_compio(spinner_us, compio_body(&wl, w, m, nd)).await }),
     }
 }
