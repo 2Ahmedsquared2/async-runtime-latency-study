@@ -382,10 +382,54 @@ def test_an_awake_trial_that_slept_and_a_sleeping_one_that_did_not():
     assert ok("tokio-ct", "echo64", 0.0) and ok("glommio-final", "timer1ms", 0.0) and ok("glommio-final", "wake", 1.0)
     data = made()
     for b in range(1, 6):
-        data[2, QUIET, "compio-spin", "timer1ms"][b]["sleeps"] = 0.4
+        data[2, QUIET, "compio-spin-op", "timer1ms"][b]["sleeps"] = 0.4
     got = v.score(data)
     assert {r.word for r in rows(got, runtime="compio", test="timer1ms", row="rt2-base")} == {"no result"}
     assert {r.word for r in rows(got, runtime="compio", test="timer1ms", row="rt2-park")} == {"ahead"}
+
+
+def test_compio_spin_has_no_awake_bound_in_the_timer_alone():
+    ok = lambda name, test, sleeps: v.valid(name, test, {"sleeps": sleeps, "count": 1000})
+    assert ok("compio-spin", "timer1ms", 0.0) and ok("compio-spin", "timer1ms", 0.4) and ok("compio-spin", "timer1ms", 5.0)
+    assert not ok("compio-spin", "spawn", 0.1) and not ok("compio-spin", "echo64", 0.1) and not ok("compio-spin", "wake", 0.5)
+    assert not ok("compio-spin-op", "timer1ms", 0.1)
+    assert [(t, w) for t, x in v.TRIALS.items() for w in x.tests if w == "timer1ms" and v.sleep_bound(t, w) is None] == [("glommio-final", "timer1ms"), ("compio-spin", "timer1ms")]
+    # it stays a line that rt2 has to beat, and its sleeps are printed beside it with the label
+    data = made({(None, ORD, "compio-spin", "timer1ms", "p99"): 0.7})
+    for (_, _, name, test), runs in data.items():
+        for r in runs.values() if (name, test) == ("compio-spin", "timer1ms") else ():
+            r["sleeps"] = 0.4
+    got = v.score(data)
+    hit, = rows(got, row="rt2-base", test="timer1ms", metric="p99", runtime="compio")
+    assert got.dropped_runs == [] and hit.word == "behind" and {r.word for r in rows(got) if r.runtime == "compio" and r.metric == "p50"} == {"ahead"}
+    intel = v.report(got).split("## Intel")[1].split("## AMD")[0].splitlines()
+    label = "compio-spin not kept awake in timer1ms, 0.400 sleeps a sample"
+    for row in ("rt2-base", "rt2-prewake"):
+        for metric in ("p50", "p99", "p99.9"):
+            assert [ln for ln in intel if ln.startswith(f"| {row} | timer1ms | {metric} | compio |") and label in ln], (row, metric)
+    assert not [ln for ln in intel if "not kept awake" in ln and ("compio-spin-op /" in ln or "| rt2-park |" in ln or ", spawn " in ln)]
+    assert len([ln for ln in intel if ln.startswith("- rt2-") and " / compio-spin, timer1ms" in ln and label in ln]) == 12
+
+
+def test_each_cell_says_which_blocks_were_left_out_and_why():
+    data = made()
+    del data[0, ORD, "tokio-ct", "wake"][3], data[0, ORD, "tokio-ct", "wake"][4]
+    data[0, ORD, "rt2-base", "wake"][5]["sleeps"] = 0.9
+    data[1, ORD, "tokio-ct", "wake"][6]["count"] = 99999
+    got = v.score(data)
+    out = lambda metric, other="tokio-ct": v.left_out(got, v.Cell("rt2-base", other, "wake", metric, ORD), "Intel", {(0, ORD, "tokio-ct", "wake", 3)})
+    assert out("p50") == "blocks left out: host-0 3 (rt2-base slept 1, tokio-ct failed 1, tokio-ct not run 1)"
+    assert out("p99.9") == out("p50") + ", host-1 1 (tokio-ct under 100,000 samples 1)"
+    assert out("p50", "smol-spin") == "blocks left out: host-0 1 (rt2-base slept 1)" and v.left_out(got, v.Cell("rt2-at223", "rt2-pre223", "wake", "p50", ORD), "Intel", ()) == "no block left out"
+    # a sleeping line that did not sleep has its own words
+    data[2, QUIET, "tokio-ct", "timer1ms"][1]["sleeps"] = 0.0
+    assert v.left_out(v.score(data), v.Cell("rt2-park", "tokio-ct", "timer1ms", "p99.9", QUIET), "Intel", ()) == "blocks left out: host-2 1 (tokio-ct did not sleep 1)"
+    # every cell of the report carries one of the two, and each run left out is named with its block
+    text = v.report(got, failed=[(0, ORD, "tokio-ct", "wake", 3)])
+    cells = [ln for ln in text.split("## Printed")[0].splitlines() if re.match(r"- rt2-[\w-]+ (/|over) ", ln)]
+    assert len(cells) == 3 * (840 + 114 + 48) + 6 and all("left out" in ln for ln in cells)
+    assert sum(ln.count("left out") for ln in text.splitlines() if re.match(r"- p\d+, (ordinary|quiet) pass", ln)) == 3 * 12
+    assert "host-0 ordinary rt2-base/wake, slept: block 5" in text and "host-0 ordinary tokio-ct/wake, block 3" in text
 
 
 def test_a_p999_needs_100000_samples_in_the_run():
@@ -636,6 +680,13 @@ def test_the_page_has_the_cells_and_the_counts():
                  f"{v.SAMPLES:,} samples", "more than 5% lower means a ratio under 1 / 1.05", "under 1.10 and", "over 1 / 1.10", "5% for a p50, 10% for a p99 and 15% for both in `wake`"):
         assert said in text, said
     assert (v.MARGIN, v.EVEN, v.CALL, v.LIMIT) == (1.05, 1.10, 1.02, {"p50": 0.05, "p99": 0.10, "wake": 0.15})
+
+
+def test_the_page_has_what_was_decided_before_the_run():
+    text = page()
+    for said in ("not kept awake in `timer1ms`", "89 of 90 runs", "A gap of 7% in enough blocks is \"behind\" or \"ahead\"", "how many blocks were left out and why"):
+        assert said in text, said
+    assert "some runs of A25" not in text and "steady gap of 7%" not in text
 
 
 def test_the_page_has_the_hosts_and_the_named_tests():

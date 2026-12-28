@@ -133,7 +133,7 @@ The ratio is `rt2` / rival, so under 1 is good for `rt2`. The pairs in each pass
 | **ahead** | enough blocks are more than 5% lower, and on every host the median is more than 5% lower and further from 1 than both copies are there |
 | **behind** | the same the other way |
 | **level** | enough blocks are under 1.10 and enough are over 1 / 1.10, and on every host the median is within 5% and so are both copies |
-| **cannot tell** | none of these. A steady gap of 7% that too few blocks show is "cannot tell" and never "level" |
+| **cannot tell** | none of these. A gap of 7% in enough blocks is "behind" or "ahead", because the 5% margin holds; it is "cannot tell" when too few blocks show it, and never "level" |
 | **no result** | the set has too few hosts, or on one of its hosts the cell or a copy is not valid |
 
 Here more than 5% lower means a ratio under 1 / 1.05, and more than 5% higher one over 1.05. How far a ratio is from 1 is the same for it and for its inverse. So swapping `rt2` and the rival turns "ahead" into "behind" and nothing else. The two copies are `tokio-aa` / `tokio-base` and `rt2-aa` / `rt2-base` in the same test, pass and metric.
@@ -203,7 +203,8 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 
 - **The planted fault has to be seen**, on each host by itself, in the quiet pass, in the p50 of W and of T: `rt2-planted` / `rt2-base` is more than 2% higher in 13 of 16 blocks and in the median, and the median is further from 1 than that of `rt2-aa` / `rt2-base`. A host that does not see it, or has no quiet pass, is lost for both passes.
 - **A run is not valid** when it failed, hung or was stopped, when an awake trial slept, or when a sleeping one did not. The bounds are those of `tests/measured_thread.rs`: an awake trial sleeps in under a tenth of its samples, in W in under half. A trial that sleeps does so for at least half of the ticks of T. In the other tests it may have no reason to sleep and is not checked, and `glommio-final`, which stays awake for 7 us, is never checked.
-- **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed.
+- **`compio-spin` has no such bound in T, and only there.** This was decided on 2026-12-28, before any run of P1, when the figures of A25 were known: it slept in a tenth or more of its samples in 89 of 90 runs there. It stays a line that `rt2` has to beat. Its sleeps are printed beside it, and the report calls it "not kept awake in `timer1ms`". Without the line a rival would be gone, and with the bound compio would have no result for a fault known beforehand. `compio-spin-op`, which did stay awake, keeps its bound and has to be beaten as well. The cells and the sizes of the families do not change.
+- **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed, and the report says for each cell how many blocks were left out and why.
 - **Copies that are called different** (more than 5%, 13 of 16 blocks, on one host) are no copies. That test, pass and metric then has no result on that host. This holds for each of the three pairs of copies.
 - **Refused by the script**, with exit 2 and before any word: hosts of different launches; a name with two binaries on a host; two of the builds with the same binary; a build from another commit than registered; a trial, test, block or settings string that is not registered, or a registered one that was not planned; a wrong CPU; a planned run with neither a record nor a failure; a record that does not agree with its row.
 - **Time.** A host ends itself after 1,440 minutes. A run starts only if it ends 300 s before that.
@@ -228,7 +229,8 @@ Not by the script yet, because the harness does not record them: on which CPU th
 - The CPU models of hosts 3 and 4, and whether they give performance counters.
 - Whether CPUs 1 and 2 are right for the order cell on a host with 8 CPUs. The program refuses a wrong pair.
 - The sample counts of A25 on two of its three hosts.
-- `compio-spin` in T slept more often than its bound allows in some runs of A25. If it does so again, compio has no result in T for `rt2-base` and `rt2-prewake`, unless `rt2` is behind one of its lines.
+- Why `compio-spin` slept in a tenth or more of its samples in T in 89 of 90 runs of A25. It has no bound there now ([above](#controls-and-what-has-no-result)). No other line that ran in A25 broke its bound in any run.
+- The sleep bounds of the lines that did not run in A25, on records: `rt2-prewake`, `monoio-spin-op`, `monoio-spin-null` and `tokio-final` in T, and `monoio-spin-op` and `monoio-spin-null` in W.
 
 ## What is not built yet
 

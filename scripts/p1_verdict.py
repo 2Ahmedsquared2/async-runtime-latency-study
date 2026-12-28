@@ -86,6 +86,8 @@ ROWS = (*OUTCOMES, *TWIN.values())
 SLEEPS = ("tokio-final", "tokio-worker", "tokio-ct", "smol-pin", "smol-local", "glommio-final", "monoio-final", "compio-final", "tokio-worker-tfd")   # what rt2-park is set against
 SLEEPERS = (*SLEEPS, "tokio-base", "tokio-aa", "rt2-park", "rt2-park-noahead", "rt2-prewake")
 AT_TIMES = ("glommio-final",)   # 7 us awake before it sleeps: no bound
+SLEPT = {False: "slept", True: "did not sleep"}   # why a run is not valid, by whether its line may sleep
+NOT_KEPT = ("compio-spin", "timer1ms")   # it slept beyond the bound in 89 of 90 runs of A25: no bound there, its sleeps are printed beside it
 
 
 def pairs(test):
@@ -300,7 +302,7 @@ def pooled_word(a, b, floor, seed, family):
 def sleep_bound(name, test):
     """(least, under) sleeps for each sample, the bounds of tests/measured_thread.rs, or None. An awake trial sleeps in under a tenth of the samples, in wake
     in under half. One that may sleep does so for at least half of the ticks; in the other tests it may have no reason to."""
-    if name in AT_TIMES or test == ORDER:
+    if name in AT_TIMES or (name, test) == NOT_KEPT or test == ORDER:
         return None
     if name in SLEEPERS:
         return (0.5, math.inf) if test == "timer1ms" else None
@@ -315,8 +317,8 @@ def valid(name, test, run):
 class Score:
     def __init__(self, data):
         self.dropped_runs = [(*k, b) for k, runs in sorted(data.items()) for b, r in sorted(runs.items()) if not valid(k[2], k[3], r)]
-        out = set(self.dropped_runs)
-        self.runs = {k: {b: r for b, r in runs.items() if (*k, b) not in out} for k, runs in data.items()}
+        self.out = set(self.dropped_runs)
+        self.runs = {k: {b: r for b, r in runs.items() if (*k, b) not in self.out} for k, runs in data.items()}
         present = sorted({k[0] for k in data})
         self._floors, self._pooled, self.unstable = {}, {}, []
         plant = lambda name, test, h: self.ratios(Cell(name, "rt2-base", test, "p50", "quiet"), h)
@@ -615,6 +617,30 @@ def _show(meds):
     return " / ".join(f"{x:.3f}" for x in meds.values()) or "none"
 
 
+def left_out(got, cell, where, failed):
+    """How many blocks of a cell were left out on each host that has records, and why. A line is named for each block that it did not give."""
+    few, hosts = SAMPLES if cell.metric == "p99.9" and cell.test != "timer1ms" else 0, []
+    for h in (h for h in SETS[where] if h in got.seen):
+        blocks, why = set(), collections.Counter()
+        for name in (cell.row, cell.other):
+            key = h, cell.when, name, cell.test
+            runs = got.runs.get(key, {})
+            for b in range(1, BLOCKS + 1):
+                if b in runs and runs[b]["count"] >= few:
+                    continue
+                blocks.add(b)
+                why[name, f"under {SAMPLES:,} samples" if b in runs else SLEPT[name in SLEEPERS] if (*key, b) in got.out else "failed" if (*key, b) in failed else "not run"] += 1
+        if blocks:
+            hosts.append(f"host-{h} {len(blocks)} ({', '.join(f'{name} {reason} {n}' for (name, reason), n in why.items())})")
+    return "blocks left out: " + ", ".join(hosts) if hosts else "no block left out"
+
+
+def _not_kept(got, cells, where):
+    """The label of the line that is not kept awake, with its sleeps, when it is among the cells."""
+    runs = [r for when in sorted({c.when for c in cells if (c.other, c.test) == NOT_KEPT}) for h in got.hosts[where][when] for r in got.runs.get((h, when, *NOT_KEPT), {}).values()]
+    return f"; {NOT_KEPT[0]} not kept awake in {NOT_KEPT[1]}, {median(r['sleeps'] for r in runs):.3f} sleeps a sample" if runs else ""
+
+
 def _cores(got, name, cell, where):
     xs = [r["cpu"] for h in got.hosts[where][cell.when] for r in got.runs.get((h, cell.when, name, cell.test), {}).values()]
     return f"{median(xs):.2f}" if xs else "none"
@@ -624,7 +650,7 @@ def _why(got, r, where):
     """The lines that decide a row, or the closest one of a lead, with the medians of the hosts."""
     show = lambda c: f"{c.other} ({c.when}) {_show(_medians(got, c, where))}"
     if r.word != "ahead":
-        return "; ".join(show(c) for c, w in r.cells.items() if w == r.word)
+        return "; ".join(show(c) for c, w in r.cells.items() if w == r.word) + _not_kept(got, r.cells, where)
     meds = {c: max(_medians(got, c, where).values()) for c in r.cells}
     c = max(meds, key=meds.get)
     out = "closest: " + show(c)
@@ -633,7 +659,7 @@ def _why(got, r, where):
         out += f"; cores {_cores(got, r.row, c, where)}, and {c.other}, which sleeps, {_cores(got, c.other, c, where)}"
     if r.runtime == "monoio" and r.test in ("spawn", "echo64"):
         out += "; over its sleeping form"
-    return out
+    return out + _not_kept(got, r.cells, where)
 
 
 def _over(got, c, where):
@@ -641,8 +667,9 @@ def _over(got, c, where):
     return f"{sum(r > 1 for r in rs)} of {len(rs)} blocks over 1"
 
 
-def _set_report(got, where):
+def _set_report(got, where, failed):
     rows, count = got.rows[where], collections.Counter(r.word for r in got.rows[where])
+    out = lambda c: left_out(got, c, where, failed)
     L = [f"## {where}", "", "; ".join(f"{when} pass: " + (", ".join(f"host-{h}" for h in got.hosts[where][when]) or "no host") for when in PASSES) + "."]
     if short := [when for when in PASSES if not got._present(where, when)]:
         L.append(f"NO RESULT in the {' and the '.join(short)} pass: too few hosts." + (" Not measured on AMD." if where == "AMD" else ""))
@@ -654,19 +681,19 @@ def _set_report(got, where):
     L += ["", f"{', '.join(f'{count[w]} {w}' for w in WORDS)}. That rt2 is level or ahead of every rival {may} for this set. P1 covers spawn, wake, timer1ms and echo64, and the order cell.", "",
           "| rt2 | test | metric | runtime | word | lines, with rt2 / rival on each host |", "|---|---|---|---|---|---|"]
     L += [f"| {r.row} | {r.test} | {r.metric} | {r.runtime} | {r.word} | {_why(got, r, where)} |" for r in rows]
-    L += ["", "### Named tests", ""] + [f"- {c.row} over {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))})" for c, w in got.named[where].items()]
+    L += ["", "### Named tests", ""] + [f"- {c.row} over {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))}; {out(c)})" for c, w in got.named[where].items()]
     L += ["", "### Before and after", ""]
     first = {"worse": 0, "open": 1, "no result": 2}
-    L += [f"- {c.row} / {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))}; {_over(got, c, where)})" for c, w in sorted(got.changes[where].items(), key=lambda x: first.get(x[1], 3))]
+    L += [f"- {c.row} / {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))}; {_over(got, c, where)}; {out(c)})" for c, w in sorted(got.changes[where].items(), key=lambda x: first.get(x[1], 3))]
     L += ["", "### The wake control", ""]
     for (when, metric), says in got.control[where].items():
-        L.append(f"- {metric}, {when} pass: {says}. " + "; ".join(f"{c.row} / {c.other} {w} ({_show(_medians(got, c, where))})" for c, w in got.controls[where].items() if (c.when, c.metric) == (when, metric)))
+        L.append(f"- {metric}, {when} pass: {says}. " + "; ".join(f"{c.row} / {c.other} {w} ({_show(_medians(got, c, where))}; {out(c)})" for c, w in got.controls[where].items() if (c.when, c.metric) == (when, metric)))
         if says == "placement":
             size = min(dist(x) for x in _medians(got, Cell("rt2-noahead", "rt2-base", "wake", metric, when), where).values())
             under = [c for c in got.cells[where] if (c.test, c.metric, c.when) == ("wake", metric, when) and (m := _medians(got, c, where)) and max(map(dist, m.values())) < size]
             L.append(f"  The knob string alone can do as much as these pairs show: {', '.join(f'{c.row} over {c.other}' for c in under) or 'none'}.")
     L += ["", "### Every cell against the rivals", ""]
-    L += [f"- {c.row} / {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))})" for c, w in sorted(got.cells[where].items(), key=lambda x: WORDS.index(x[1]))]
+    L += [f"- {c.row} / {c.other}, {c.test} {c.metric}, {c.when} pass: {w} ({_show(_medians(got, c, where))}; {out(c)}){_not_kept(got, [c], where)}" for c, w in sorted(got.cells[where].items(), key=lambda x: WORDS.index(x[1]))]
     return L + [""]
 
 
@@ -699,10 +726,12 @@ def report(got, feeds=None, failed=()):
     for h, model in MODELS.items():
         L.append(f"- host-{h}, {model}: " + ("no records" if h not in got.seen else "sees the planted wait" if got.seen[h] else "LOST: it does not see the planted wait, or has too few blocks in the quiet pass"))
     L += [f"- left out, failed: host-{h} {when} {name}/{test}, block {b}" for h, when, name, test, b in failed]
-    count = collections.Counter(x[:4] for x in got.dropped_runs)
-    L += [f"- left out, slept though awake or stayed awake though asleep: host-{h} {when} {name}/{test}, {n} runs" for (h, when, name, test), n in count.items()] + [""]
+    blocks = collections.defaultdict(list)
+    for *run, b in got.dropped_runs:
+        blocks[tuple(run)].append(b)
+    L += [f"- left out: host-{h} {when} {name}/{test}, {SLEPT[name in SLEEPERS]}: block {', '.join(map(str, bs))}" for (h, when, name, test), bs in blocks.items()] + [""]
     for where in SETS:
-        L += _set_report(got, where)
+        L += _set_report(got, where, set(failed))
     ours = collections.Counter(w for c, w in got.changes["Intel"].items() if (c.row, c.other) == CHANGES["229"])
     L += ["## What #229 does", "", ("DROPPED: a cell is worse on the Intel hosts." if dropped(got) else "Not dropped: no cell is worse on the Intel hosts.") + f" Its 16 cells there: {', '.join(f'{n} {w}' for w, n in sorted(ours.items()))}.", ""]
     L += ["## The second seed", ""] + ([f"- {c.row} / {c.other}, timer1ms p99.9, {c.when} pass, host-{h}: {a}, and {b} with seed {SEEDS[1]}. The first stands." for c, h, a, b in got.unstable] or ["No word of the pooled p99.9 differs."]) + [""]
