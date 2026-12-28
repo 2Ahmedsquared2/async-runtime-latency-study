@@ -10,11 +10,19 @@ KEYS = ("run_id", "sha", "host_index")
 
 def values(text, key):
     """Every value that the text of an env.txt has for a key, as it stands there. Space or a byte order mark before the key must not hide a second one.
-    A line ends at \\n. Python also ends one at \\r, \\v, \\f, U+0085, U+2028 and others: what follows one of these is part of the value ("<commit>\\v-dirty"),
-    and is read as a line of its own too, so that it cannot hide a second value either."""
-    lines = [part for ln in text.split("\n") for part in dict.fromkeys([ln, *ln.splitlines()])]
-    pairs = [ln.split("=", 1) for ln in lines if "=" in ln]
-    return [v for k, v in pairs if k.replace("\ufeff", "").strip() == key]
+    A line ends at \\n. Python also ends one at \\r, \\v, \\f, U+0085, U+2028 and others. A key can stand behind each of these, and its value is read twice:
+    up to the \\n, since what follows is part of it ("<commit>\\v-dirty"), and up to the next of these, so that a second value is not hidden either."""
+    found = []
+    for ln in text.split("\n"):
+        parts, at, seen = ln.splitlines(keepends=True), 0, {}
+        for part in parts:
+            for piece in (ln[at:], *part.splitlines()):
+                name, equals, value = piece.partition("=")
+                if equals and name.replace("\ufeff", "").strip() == key:
+                    seen[value] = None
+            at += len(part)
+        found += seen
+    return found
 
 
 def facts(path):

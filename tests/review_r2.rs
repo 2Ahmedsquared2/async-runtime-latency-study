@@ -31,7 +31,8 @@ fn ours_unavailable_core_refused() {
 fn matrix(pin: &str, oc: Option<&str>) -> std::process::Output {
     let d = dir();
     let mut c = Command::new("bash");
-    c.arg("scripts/run_matrix.sh").env("PIN", pin).env("DATA_DIR", format!("{d}/m")).env("RUNS", "0").env("BIN", "/bin/false");
+    // The script takes a checksum of both programs, and a debug build leaves no hl_replay in target/release.
+    c.arg("scripts/run_matrix.sh").env("PIN", pin).env("DATA_DIR", format!("{d}/m")).env("RUNS", "0").env("BIN", "/bin/false").env("REPLAY_BIN", "/bin/false");
     if let Some(v) = oc { c.env("OURS_CORE", v); } else { c.env_remove("OURS_CORE"); }
     c.output().unwrap()
 }

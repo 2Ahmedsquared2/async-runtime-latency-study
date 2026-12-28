@@ -58,7 +58,7 @@ All of it before a file is copied. The message names the file, the line and the 
   another internal one (`.internal`, `.local`, `.lan`, `.corp`), an AWS account id (also as `nnnn-nnnn-nnnn`),
   any ARN, an AWS resource id (instance, reservation, spot request, volume and its serial number, snapshot, image, network), the id of a role or a user,
   a MAC address, an access key id, a private key or token (GitHub, `sk-ant-`, `Bearer ...`), a password with its label, an IPv4 address written with `_` or `-`,
-  a home folder (`/home/<name>`, `/Users/<name>`; `ec2-user` and `runner` are allowed), any email address, `user@host`, an S3 URL, the bucket name, a private value. Loopback addresses (127.x, `::1`) are allowed,
+  a home folder (`/home/<name>`, also as `/Home/` and `/HOME/`, and `/Users/<name>` in any letter case; `ec2-user` and `runner` are allowed), any email address, `user@host`, an S3 URL, the bucket name, a private value. Loopback addresses (127.x, `::1`) are allowed,
   since they name no host.
 - **Files:** one that is not plain UTF-8 text (so every archive and picture), a link to a file or a folder, a name with a line break.
 - **The run folder:** no `report/`, results of more than one round, a run id of another round, hosts with different commits, tarballs that do not
@@ -79,6 +79,7 @@ a value broken over two lines (long base64 often is), encoded twice, compressed,
 no-reply address are public and are not compared with the values.
 
 These pass too, unless they are in the values file: a plain host name without a known ending, a user name that is not in a path or before an `@`, a
+home folder written with backslashes or in another mix of cases (`/hOME/`, which base64 has by chance), a
 password or token without its label or a known beginning, and an id of an AWS service that is not in the list above.
 
 In a JSON, CSV or SVG file a bare number of 12 digits passes, because measured counts look the same; with a label, in quotes, in an ARN or
@@ -107,8 +108,8 @@ tables do not depend on it. The script prints both values. When no phase was lef
 - `host-<i>/phase<n>/index.csv`: one row per run, with its p50, p99 and p99.9 in nanoseconds. The tables of the reports are made from these files alone.
 - `host-<i>/phase<n>/<label>/<trial>/<workload>/rep<k>.json`: the result file of one run, with its histogram. `label` is the pass
   (`aws-unpinned`, `aws-pinned`), `trial` a line of `configs/comparison/trials`. The CPU table is made from these files.
-- `order-<label>-seed<n>.txt`: the order in which the runs were made. `env.txt`: commit, compiler and kernel. `tune.txt`: the state of the
-  host before the pinned pass. `status.txt`: failed runs, if any, and how the pass ended.
+- `order-<label>-seed<n>.txt`: the order in which the runs were made. `env.txt`: commit, compiler and kernel, and in newer runs the state of the
+  host in each pass but the pinned one (clock source, turbo, CPU model, governors, idle states). `tune.txt`: the state of the host before the pinned pass. `status.txt`: failed runs, if any, and how the pass ended.
 - `report/PERCENTILES.md`, `report/p99-host-<i>.svg`: percentiles per cell and host. `report/VERDICTS.md`: the planned contrasts.
 - `report-aa/VERDICTS.md`: the contrasts of `configs/comparison/aa.trials`, a setup against its own copy.
 - `hosts_launched`: the number of hosts. `NOTE.md`: what was published and what was left out. `SHA256SUMS`: a checksum of every other file.

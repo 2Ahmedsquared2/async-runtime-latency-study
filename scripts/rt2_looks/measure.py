@@ -6,7 +6,8 @@
     python3 scripts/rt2_looks/measure.py table <how many machines> <log>...
 
 Linux only, with a C compiler and two cores of two CPUs. `count` and `time` print a line RESULT for each run; `table` reads those lines
-from the logs of all machines. It names every run that failed or left no line, below the table, and then ends with 1.
+from the logs of all machines. It names every run that failed or left no line, below the table, and then ends with 1. How many repetitions
+there should be is in the line PLAN that `time` prints first. Older logs have none: the table then takes the most it sees, and says so.
 
 Setups: `base` and `again` are the commit before, built twice; `head` is the commit after. Each repetition of `time` runs every setup once
 in each cell, in an order shuffled anew. Everything is in epoll mode (`direct_sockets` 0), which rt2 uses above 8 sockets and when it parks.
@@ -127,6 +128,7 @@ def cpus():
 def time(work, reps, machine):
     server, client = cpus()
     print(f"machine {machine}: server on CPU {server}, client on CPU {client}", flush=True)
+    print("PLAN " + json.dumps({"machine": machine, "reps": reps}), flush=True)
     cells = {f"look {n}": ("rt2_looks", [n, ROUNDS[n], server], {"LD_PRELOAD": preload(work, "epoll")}) for n in LOOKS}
     cells |= {f"echo {mode} {load}": ("rt2_echo", [mode, load, SECONDS, server, client], {}) for mode in ("spin", "park") for load in LOADS}
     bad, out = 0, work / "run.json"
@@ -167,22 +169,33 @@ def timed(lines):
     return [r for x in lines if "RESULT {" in x and "machine" in (r := json.loads(x[x.index("RESULT {") + 7:]))]
 
 
-def gaps(lines, machines):
-    """What the logs lack: every run that says it failed, and every setup of a cell with fewer repetitions on a machine than were made."""
-    out, got = [x[x.index("FAILED "):] for x in lines if "FAILED " in x], {}
-    for r in timed(lines):
+def planned(lines):
+    """{machine: how many repetitions `time` was going to make there}, for the logs that say so."""
+    return {p["machine"]: p["reps"] for x in lines if "PLAN {" in x for p in [json.loads(x[x.index("PLAN {") + 5:])]}
+
+
+def gaps(lines, results, machines):
+    """What the logs lack: every run that says it failed, and every setup of a cell with fewer repetitions on a machine than were planned.
+    And what could not be checked, because a log does not say its plan: then the most that any log has counts as the plan."""
+    out, plan = [x[x.index("FAILED "):] for x in lines if "FAILED " in x], planned(lines)
+    got = {name: {} for name in plan}
+    for r in results:
         got.setdefault(r["machine"], {}).setdefault((r["cell"], r["setup"]), set()).add(r["rep"])
     if len(got) != machines:
         out.append(f"MISSING: {len(got)} machines in the logs, not {machines}")
-    made = max((rep for m in got.values() for reps in m.values() for rep in reps), default=0)
+    seen = max((r["rep"] for r in results), default=0)
+    made = max(seen, *plan.values(), 0)
     cells = [f"look {n}" for n in LOOKS] + [f"echo {mode} {load}" for mode in ("spin", "park") for load in LOADS]
-    return out + [f"MISSING {name} {cell} {setup}: {n} of {made} repetitions" for name, m in sorted(got.items()) for cell in cells for setup in SETUPS
-                  if (n := len(m.get((cell, setup), ()))) < made]
+    out += [f"MISSING {name} {cell} {setup}: {n} of {made} repetitions" for name, m in sorted(got.items()) for cell in cells for setup in SETUPS
+            if (n := len(m.get((cell, setup), ()))) < made]
+    unsaid = [f"NOT CHECKED: whether {', '.join(silent)} made every planned repetition; there is no line PLAN, and the highest seen is {seen}"
+              ] if (silent := sorted(got.keys() - plan.keys())) else []
+    return out, unsaid
 
 
-def table(lines, machines=None):
+def table(results, machines=None):
     figures, late, runs = {}, {}, {}
-    for r in timed(lines):
+    for r in results:
         cell, kind = r["cell"], r["cell"].split()[0]
         names = [(f, True) for f in JUDGED[kind]] + [("replies", True)] * cell.endswith("peak") + [(f, False) for f in SHOWN[kind]]
         for f, judged in names:
@@ -212,8 +225,9 @@ def main(a):
         return time(Path(rest[0]).resolve(), int(rest[1]), rest[2])
     if what == "table" and len(rest) > 1:
         lines, machines = [line for f in rest[1:] for line in Path(f).read_text().splitlines()], int(rest[0])
-        lacking = gaps(lines, machines)
-        print("\n".join(table(lines, machines) + lacking))
+        results = timed(lines)
+        lacking, unsaid = gaps(lines, results, machines)
+        print("\n".join(table(results, machines) + lacking + unsaid))
         return 1 if lacking else 0
     print(__doc__, file=sys.stderr)
     return 64

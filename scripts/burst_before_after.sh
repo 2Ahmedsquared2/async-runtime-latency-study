@@ -9,7 +9,11 @@ cd "$(dirname "$0")/.."
 case ${1:-}:$# in
 build:3)
   bin=$PWD/target/burst-bin
-  # First of all, or a table could mix the runs, or a run the programs, of two comparisons.
+  # A mistyped commit must not cost the results of the last comparison.
+  for commit in "$2" "$3"; do
+    git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || { echo "no such commit: $commit" >&2; exit 64; }
+  done
+  # Before anything is built, or a table could mix the runs, or a run the programs, of two comparisons.
   python3 scripts/burst_before_after.py clear
   rm -rf "$bin"
   mkdir -p "$bin"
