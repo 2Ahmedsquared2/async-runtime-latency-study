@@ -157,6 +157,8 @@ impl Plan {
 }
 
 /// A counter on a cache line of its own. The program writes one per feed after each message, and the exchange reads those twice in a run.
+/// `Shared::foreign` is one too: the program writes it after each message of a feed but the marked one, and the exchange reads it before each
+/// release of a marked message.
 #[repr(align(128))]
 #[derive(Default)]
 struct Count(AtomicU64);

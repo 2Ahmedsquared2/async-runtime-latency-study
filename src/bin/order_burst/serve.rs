@@ -20,9 +20,46 @@ pub struct Program {
 }
 
 /// Bytes that a buffered trial reads ahead of its caller on each feed: as many as rt2 does (`READ_AHEAD` in src/rt2/net.rs).
-/// Each runtime reads through the buffered reader that it ships: `BufReader` of tokio, smol (futures-lite), monoio and compio, and glommio's
-/// `TcpStream::buffered_with`.
+/// tokio, smol (futures-lite) and monoio read through the `BufReader` that they ship, and glommio through its `TcpStream::buffered_with`.
+/// compio reads through [`CompioAhead`].
 const BUFFER: usize = 32 * 1024;
+
+/// compio's read-ahead, written here and not compio's own. The `BufReader` of compio-io 0.5.0 asks the socket again until a third of its
+/// capacity has come since it was last empty, also while messages lie in it unread (`need_fill` in its `src/buffer.rs`). With 32 KiB a burst
+/// of 10 messages then waits for the next bursts. This one goes to the socket only when it is empty, as the readers of the others do.
+struct CompioAhead {
+    s: compio::net::TcpStream,
+    buf: Vec<u8>,
+    /// The bytes of `buf` that the caller has.
+    taken: usize,
+}
+
+impl CompioAhead {
+    fn new(s: compio::net::TcpStream) -> Self {
+        CompioAhead { s, buf: Vec::with_capacity(BUFFER), taken: 0 }
+    }
+}
+
+impl compio::io::AsyncRead for CompioAhead {
+    async fn read<B: compio::buf::IoBufMut>(&mut self, to: B) -> compio::BufResult<usize, B> {
+        use compio::buf::{IntoInner, IoBuf};
+        if self.taken == self.buf.len() {
+            // The kernel gets the buffer for the length of the read. A read that is dropped before it ends would lose it; no trial drops one.
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.clear();
+            self.taken = 0;
+            let compio::BufResult(got, buf) = self.s.read(buf.slice(..BUFFER)).await.into_inner();
+            self.buf = buf;
+            if let Err(e) = got {
+                return compio::BufResult(Err(e), to);
+            }
+        }
+        let mut rest = &self.buf[self.taken..];
+        let compio::BufResult(got, to) = rest.read(to).await;
+        self.taken = self.buf.len() - rest.len();
+        compio::BufResult(got, to)
+    }
+}
 
 /// `turn`: a feed that is not the marked one hands the thread back after each message, so that the marked feed is asked before the next one.
 /// The same text for every runtime, and no runtime's own share of calls is needed for it.
@@ -509,7 +546,7 @@ impl Setup {
         b.build().map_err(uring)?.block_on(async move {
             let (marked, others) = connect!(p, compio::net::TcpStream::connect, nodelay);
             let mut tasks = Vec::new();
-            // The same tasks for a feed that is read from its socket and for one that is read through compio's `BufReader`.
+            // The same tasks for a feed that is read from its socket and for one that is read through `CompioAhead`.
             macro_rules! start {
                 ($marked:expr, $others:expr) => {{
                     let marked = owned!($marked, |r, back| BufResult(r, back));
@@ -527,9 +564,8 @@ impl Setup {
                 }};
             }
             if buffered {
-                let ahead = |s| compio::io::BufReader::with_capacity(BUFFER, s);
                 let (s, to, f) = marked;
-                start!((ahead(s), to, f), others.into_iter().map(|(s, f)| (ahead(s), f)).collect::<Vec<_>>());
+                start!((CompioAhead::new(s), to, f), others.into_iter().map(|(s, f)| (CompioAhead::new(s), f)).collect::<Vec<_>>());
             } else {
                 start!(marked, others);
             }
