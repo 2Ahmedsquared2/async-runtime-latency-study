@@ -27,15 +27,15 @@ def three(a, b=None, c=None):
 
 def test_the_counts_are_the_exact_binomial_ones():
     at = lambda m: tuple(v.called_at(n, m) for n in (48, 32, 16))
-    assert at(840) == (39, 28, 16) and at(48) == (36, 26, 15) and at(6) == (34, 24, 14)
+    assert at(906) == (39, 28, 16) and at(48) == (36, 26, 15) and at(6) == (34, 24, 14)
     assert v.called_at(16, 2) == 13 and tuple(v.shown_at(n) for n in (48, 32, 16)) == (32, 23, 13)
-    # worked out by hand from the tails: one block of 16 lost, and no count is rare enough for 840 cells
-    assert 2 ** -16 <= 0.05 / 840 / 2 < 2 ** -15 and v.called_at(15, 840) is None
+    # worked out by hand from the tails: one block of 16 lost, and no count is rare enough for 906 cells
+    assert 2 ** -16 <= 0.05 / 906 / 2 < 2 ** -15 and v.called_at(15, 906) is None
 
 
 # --- the words of F
 
-def word(hosts, floors=F0, m=840):
+def word(hosts, floors=F0, m=906):
     return v.word(hosts, {h: floors[h] for h in hosts}, m)
 
 
@@ -70,12 +70,12 @@ def test_level_is_shown_and_a_steady_gap_of_7_percent_is_not_level():
 
 
 def test_no_result():
-    assert word({}) == "no result" and v.word(three([0.9] * 16), {0: 0.0, 1: None, 2: 0.0}, 840) == "no result"
+    assert word({}) == "no result" and v.word(three([0.9] * 16), {0: 0.0, 1: None, 2: 0.0}, 906) == "no result"
     assert word(three([0.9] * 16, [0.9] * 16, [0.9] * 11)) == "no result" and word(three([0.9] * 16, [0.9] * 16, [0.9] * 12)) == "ahead"
 
 
 def test_one_host_speaks_only_when_all_16_blocks_agree():
-    one = lambda rs, m=840: v.word({3: rs}, {3: 0.0}, m)
+    one = lambda rs, m=906: v.word({3: rs}, {3: 0.0}, m)
     assert one([0.9] * 16) == "ahead" and one([0.9] * 15 + [1.0]) == "cannot tell" and one([0.9] * 15) == "cannot tell"
     assert one([1.1] * 16) == "behind" and one([1.1] * 15 + [1.0]) == "cannot tell"
     # the named tests need 14 of 16
@@ -89,8 +89,8 @@ def test_swapping_rt2_and_the_rival_turns_ahead_into_behind_and_back():
         mid, wide = rng.choice((0.8, 0.9, 0.94, 1.0, 1.06, 1.12, 1.3)), rng.choice((0.0, 0.02, 0.06))
         hosts = {h: [mid * math.exp(rng.gauss(0, wide)) for _ in range(16)] for h in range(3)}
         floors = {h: rng.choice((0.0, 0.03, 0.08, 0.115)) for h in range(3)}
-        said = v.word(hosts, floors, 840)
-        assert v.word({h: [1 / r for r in rs] for h, rs in hosts.items()}, floors, 840) == other.get(said, said)
+        said = v.word(hosts, floors, 906)
+        assert v.word({h: [1 / r for r in rs] for h, rs in hosts.items()}, floors, 906) == other.get(said, said)
         seen[said] += 1
     assert set(seen) == {"ahead", "behind", "level", "cannot tell"} and min(seen.values()) > 50
 
@@ -260,11 +260,12 @@ def test_a_lead_in_the_echo_counts_only_if_the_twin_has_it_too():
 
 # --- what is registered
 
-def test_the_44_trials_and_the_runs_of_a_host():
-    assert len(v.TRIALS) == 44
+def test_the_45_trials_and_the_runs_of_a_host():
+    assert len(v.TRIALS) == 45
     runs = collections.Counter(test for t in v.TRIALS.values() for test in t.tests)
-    assert runs == {"spawn": 26, "wake": 34, "timer1ms": 36, "echo64": 28, "order-burst-32x200": 3}
-    assert v.BLOCKS * (2 * sum(runs[w] for w in STWE) + 3) == 4016
+    assert runs == {"spawn": 27, "wake": 35, "timer1ms": 36, "echo64": 29, "order-burst-32x200": 3}
+    assert sum(runs[w] for w in STWE) == 127
+    assert v.BLOCKS * (2 * sum(runs[w] for w in STWE) + 3) == 4112
     # the knob strings of the wake control have one length
     long = {len(v.TRIALS[t].settings) for t in ("rt2-noahead", "rt2-noahead-aa", "rt2-ahead-said", "rt2-base-padded")}
     assert long == {len(v.TRIALS["rt2-base"].settings) + 19}
@@ -283,14 +284,14 @@ def test_a_line_that_was_registered_before_is_word_for_word_the_same():
 
 def test_the_cells_of_each_family():
     f = v.f_cells()
-    assert len(f) == len(set(f)) == 840 == v.FAMILY["F"]
+    assert len(f) == len(set(f)) == 906 == v.FAMILY["F"]
     one = collections.Counter((c.row, c.test) for c in f if c.when == ORD and c.metric == "p50")
-    assert one == {("rt2-base", "spawn"): 17, ("rt2-base", "wake"): 19, ("rt2-base", "timer1ms"): 24, ("rt2-base", "echo64"): 17,
-                   ("rt2-park", "spawn"): 8, ("rt2-park", "wake"): 8, ("rt2-park", "timer1ms"): 9, ("rt2-park", "echo64"): 8,
-                   ("rt2-prewake", "timer1ms"): 24, ("rt2-noahead", "echo64"): 17, ("rt2-park-noahead", "echo64"): 8}
-    assert sum(one.values()) == 159 and sum(c.metric == "p99.9" and c.when == ORD for c in f) == 102
+    assert one == {("rt2-base", "spawn"): 18, ("rt2-base", "wake"): 21, ("rt2-base", "timer1ms"): 25, ("rt2-base", "echo64"): 18,
+                   ("rt2-park", "spawn"): 9, ("rt2-park", "wake"): 9, ("rt2-park", "timer1ms"): 10, ("rt2-park", "echo64"): 9,
+                   ("rt2-prewake", "timer1ms"): 25, ("rt2-noahead", "echo64"): 18, ("rt2-park-noahead", "echo64"): 9}
+    assert sum(one.values()) == 171 and sum(c.metric == "p99.9" and c.when == ORD for c in f) == 111
     assert not [c for c in f if c.other == "tokio-aa" or (c.test, c.metric) == ("timer1ms", "p99.9")]
-    assert len(v.pooled_cells()) == 114 == v.POOLED_FAMILY and {c.metric for c in v.pooled_cells()} == {"p99.9"}
+    assert len(v.pooled_cells()) == 120 == v.POOLED_FAMILY and {c.metric for c in v.pooled_cells()} == {"p99.9"}
     c = v.c_cells()
     assert len(c) == 48 == v.FAMILY["C"] and collections.Counter((x.row, x.other) for x in c) == dict.fromkeys(v.CHANGES.values(), 16)
     assert len(v.control_cells()) == 12 == v.FAMILY["control"]
@@ -361,7 +362,7 @@ def test_the_echo_needs_the_twin():
 
 def test_a_named_cell_carries_the_word_of_its_own_family():
     data = made()
-    for b in (1, 2):      # 14 of 16 blocks: enough for 6 cells and not for 840
+    for b in (1, 2):      # 14 of 16 blocks: enough for 6 cells and not for 906
         data[3, ORD, "smol-spin", "wake"][b]["p50"] = data[3, ORD, "smol-spin-helper", "wake"][b]["p50"] = 800
     got = v.score(data)
     smol, = rows(got, "AMD", row="rt2-base", test="wake", metric="p50", runtime="smol")
@@ -457,6 +458,34 @@ def test_compio_spin_has_no_awake_bound_in_the_timer_alone():
     assert len([ln for ln in intel if ln.startswith("- rt2-") and " / compio-spin, timer1ms" in ln and label in ln]) == 12
 
 
+def test_monoio_with_defer_taskrun_is_beaten_too_or_the_row_is_behind():
+    """monoio's faster forms: a sleeping one in all four tests, and one kept awake in wake alone. The older ones stay."""
+    knobs = '"timer":"timerfd","pin_core":3,"defer_taskrun":true'
+    assert v.TRIALS["monoio-final-defer"] == (v.TRIALS["monoio-final"].binary, "monoio-knob", f"ARL_KNOBS={{{knobs}}}", STWE)
+    assert v.TRIALS["monoio-spin-null-defer"] == (v.TRIALS["monoio-final"].binary, "monoio-knob", f'ARL_KNOBS={{{knobs},"awake":"op-null"}}', ("wake",))
+    assert {t for t in v.TRIALS if t.startswith("monoio-")} == {"monoio-final", "monoio-final-defer", "monoio-awake", "monoio-spin-op", "monoio-spin-null", "monoio-spin-null-defer"}
+    assert "rt2-planted-small" not in v.TRIALS
+    against = lambda line, test: {row for row, t in v.pairs(test) if t == line}
+    assert against("monoio-final-defer", "spawn") == {"rt2-base", "rt2-park"} == against("monoio-final-defer", "wake")
+    assert against("monoio-final-defer", "timer1ms") == {"rt2-base", "rt2-park", "rt2-prewake"} and against("monoio-final-defer", "echo64") == {"rt2-base", "rt2-park", "rt2-noahead", "rt2-park-noahead"}
+    assert against("monoio-spin-null-defer", "wake") == {"rt2-base"} and not against("monoio-spin-null-defer", "timer1ms")
+    got = v.score(made({(None, None, "monoio-final-defer", "echo64", "p50"): 0.7, (None, QUIET, "monoio-spin-null-defer", "wake", "p99"): 0.7}))
+    assert {(r.row, r.test, r.metric, r.runtime) for r in rows(got) if r.word != "ahead"} == {("rt2-base", "echo64", "p50", "monoio"), ("rt2-park", "echo64", "p50", "monoio"), ("rt2-base", "wake", "p99", "monoio")}
+    assert {r.word for r in rows(got) if r.word != "ahead"} == {"behind"}
+
+
+def test_the_sleep_bounds_of_monoio():
+    ok = lambda name, test, sleeps: v.valid(name, test, {"sleeps": sleeps, "count": 1000})
+    # asleep: at least half of the ticks, and nothing is asked in the other tests
+    assert ok("monoio-final-defer", "timer1ms", 0.5) and not ok("monoio-final-defer", "timer1ms", 0.49) and ok("monoio-final-defer", "echo64", 0.0)
+    # awake in wake: 1 in 100 as in tests/measured_thread.rs, and 1 in 50 with defer_taskrun: 627 sleeps in 100,000 samples were seen there
+    for name in ("monoio-spin-op", "monoio-spin-null"):
+        assert ok(name, "wake", 0.0099) and not ok(name, "wake", 0.01) and ok(name, "timer1ms", 0.099) and not ok(name, "timer1ms", 0.1)
+    assert ok("monoio-spin-null-defer", "wake", 0.00627) and ok("monoio-spin-null-defer", "wake", 0.0199) and not ok("monoio-spin-null-defer", "wake", 0.02)
+    with open(os.path.join(ROOT, "tests", "measured_thread.rs")) as f:
+        assert 'let wake = if rt == "monoio-knob" { 100 } else { 2 };' in f.read()
+
+
 def test_each_cell_says_which_blocks_were_left_out_and_why():
     data = made()
     del data[0, ORD, "tokio-ct", "wake"][3], data[0, ORD, "tokio-ct", "wake"][4]
@@ -473,7 +502,7 @@ def test_each_cell_says_which_blocks_were_left_out_and_why():
     # every cell of the report carries one of the two, and each run left out is named with its block
     text = v.report(got, failed=[(0, ORD, "tokio-ct", "wake", 3)])
     cells = [ln for ln in text.split("## Printed")[0].splitlines() if re.match(r"- rt2-[\w-]+ (/|over) ", ln)]
-    assert len(cells) == 3 * (840 + 114 + 48) + 6 and all("left out" in ln for ln in cells)
+    assert len(cells) == 3 * (906 + 120 + 48) + 6 and all("left out" in ln for ln in cells)
     assert sum(ln.count("left out") for ln in text.splitlines() if re.match(r"- p\d+, (ordinary|quiet) pass", ln)) == 3 * 12
     assert "host-0 ordinary rt2-base/wake, slept: block 5" in text and "host-0 ordinary tokio-ct/wake, block 3" in text
 
@@ -621,7 +650,7 @@ def refused(files, capsys, *words):
 
 def test_files_of_one_launch_are_read(tmp_path, clean):
     got = v.read_index([put(tmp_path, h, *clean[h]) for h in (0, 1, 3)])
-    assert len(got.rows) == 3 * 4016 and got.failed == []
+    assert len(got.rows) == 3 * 4112 and got.failed == []
 
 
 @pytest.mark.parametrize("what, words", [
@@ -709,7 +738,7 @@ def test_records_only_gives_no_word_even_when_there_is_one(tmp_path, clean):
     out = cli("--records-only", f)
     assert out.returncode == 0, out.stdout + out.stderr
     no_word_and_no_ratio(out.stdout)
-    for said in ("host-3 ordinary: 1984 of 1984 planned runs, 16 blocks", "host-3 quiet: 1984 of 1984", "host-3 aws-order: 48 of 48", "Nothing is missing"):
+    for said in ("host-3 ordinary: 2032 of 2032 planned runs, 16 blocks", "host-3 quiet: 2032 of 2032", "host-3 aws-order: 48 of 48", "Nothing is missing"):
         assert said in out.stdout, out.stdout
     assert "135 ahead" in cli(f).stdout      # the same records do give words
 
@@ -717,7 +746,7 @@ def test_records_only_gives_no_word_even_when_there_is_one(tmp_path, clean):
 def test_a_rehearsal_is_checked_and_the_normal_call_refuses_it(tmp_path, clean):
     f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0])), records=True)
     out = cli("--records-only", f)
-    assert out.returncode == 0 and "host-0 ordinary: 124 of 124 planned runs, 1 block," in out.stdout and "host-0 aws-order: 3 of 3" in out.stdout, out.stdout + out.stderr
+    assert out.returncode == 0 and "host-0 ordinary: 127 of 127 planned runs, 1 block," in out.stdout and "host-0 aws-order: 3 of 3" in out.stdout, out.stdout + out.stderr
     no_word_and_no_ratio(out.stdout)
     out = cli(f)
     assert (out.returncode, out.stdout) == (2, "") and "not a 8488C" in out.stderr
@@ -735,7 +764,7 @@ def test_records_only_takes_more_blocks_than_the_run_has(tmp_path, clean):
     rows = [{**r, "rep": b, "block": b, "file": r["file"].replace("rep1.", f"rep{b}.")} for b in range(1, 19) for r in rows]
     plan = {label: [f"{ln.rsplit('|', 1)[0]}|{b}" for b in range(1, 19) for ln in lines] for label, lines in plan.items()}
     index = v.read_index([put(tmp_path, 0, rows, plan)], records_only=True)
-    assert index.faults == [] and index.failed == [] and len(index.rows) == 18 * 251
+    assert index.faults == [] and index.failed == [] and len(index.rows) == 18 * 257
 
 
 def test_records_only_names_what_is_missing(tmp_path, clean):
@@ -795,13 +824,13 @@ def test_the_page_has_every_trial_line_and_its_tests():
     assert on == {name: tuple(t) for name, t in v.TRIALS.items()}
     for name, commit in v.COMMITS.items():
         assert commit in text, name
-    assert f"**{len(v.TRIALS)} trials**" in text and "4,016 runs" in text and f"**{v.BLOCKS} blocks**" in text
+    assert f"**{len(v.TRIALS)} trials**" in text and "127 runs, in an order" in text and "4,112 runs" in text and f"**{v.BLOCKS} blocks**" in text
 
 
 def test_the_page_has_the_cells_and_the_counts():
     text = page()
     counts = lambda m: " / ".join(str(v.called_at(n, m)) for n in (48, 32, 16))
-    for row in (f"| F, `rt2` against the rivals | {len(v.f_cells())} | {counts(840)} |", f"| C, before and after | {len(v.c_cells())} | {counts(48)} |",
+    for row in (f"| F, `rt2` against the rivals | {len(v.f_cells())} | {counts(906)} |", f"| C, before and after | {len(v.c_cells())} | {counts(48)} |",
                 f"| the wake control | {len(v.control_cells())} | {counts(12)} |", f"| N, the named tests | {v.FAMILY['N']} in all sets together | {counts(6)} |",
                 f"| the planted fault, each host by itself | 2 | {v.called_at(16, 2)} of 16 |", f"| \"level\" and \"within\" | | {' / '.join(str(v.shown_at(n)) for n in (48, 32, 16))} |"):
         assert row in text, row
@@ -820,6 +849,13 @@ def test_the_page_has_what_was_decided_before_the_run():
     for said in ("not kept awake in `timer1ms`", "89 of 90 runs", "A gap of 7% in enough blocks is \"behind\" or \"ahead\"", "how many blocks were left out and why"):
         assert said in text, said
     assert "some runs of A25" not in text and "steady gap of 7%" not in text
+    # the faster monoio: added after figures were seen, which way that goes, its bound, and what nobody has checked
+    for said in ("**Two lines were added after figures were seen.**", "They make it harder for `rt2`", "2.6 to 3.5% lower", "6 to 35% lower", "1.35 times", "in under 1 in 50 of them", "in under 1 in 100"):
+        assert said in text, said
+    open_points = text.split("## Not checked")[1].split("\n## ")[0]
+    assert "`monoio-final-defer`" in open_points and "`monoio-spin-null-defer`" in open_points and "rt2-planted-small" not in text
+    per_pass = collections.Counter(c.metric for c in v.f_cells() if c.when == ORD)
+    assert f"({per_pass['p50']} pairs) and in S, W and E its p99.9 ({per_pass['p99.9']} pairs): {sum(per_pass.values())} cells a pass" in text
 
 
 def test_the_page_has_the_hosts_and_the_named_tests():

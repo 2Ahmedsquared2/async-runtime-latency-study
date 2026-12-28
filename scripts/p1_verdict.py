@@ -3,7 +3,7 @@
 
 Usage: p1_verdict.py [--records-only] INDEX_CSV...     the index.csv files of one launch, unpacked by round2_unpack.py: host-<i>/phase<n>/results/<round>/index.csv
 
-The 44 trials, the cells and the size of each family stand here and are not read from a file. Everything is checked before a line is printed. Records of
+The 45 trials, the cells and the size of each family stand here and are not read from a file. Everything is checked before a line is printed. Records of
 another launch, trial, line, build, CPU or plan end the command with exit 2 and no word. A run that failed leaves its block out, and a host or a cell with
 too few blocks has no result: that is a word and no error. The tables have behind first, then cannot tell, level, ahead, and last what has no result.
 Two runs are compared only inside one block, by counting blocks. The one random draw is in the p99.9 of timer1ms, whose runs are pooled.
@@ -52,8 +52,9 @@ def _trials():
         add("SWTE", f"smol-{name}", "smol", "ARL_SMOL_PIN_CORE=3" + more)
     add("SWTE", "glommio-final", "glommio-knob", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}')
     add("SWTE", "glommio-awake", "glommio-knob", 'ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}')
-    monoio = '"timer":"timerfd","pin_core":3,"coop_taskrun":true'
+    monoio, defer = ('"timer":"timerfd","pin_core":3,"' + x + '_taskrun":true' for x in ("coop", "defer"))
     add("SWTE", "monoio-final", "monoio-knob", f"ARL_KNOBS={{{monoio}}}")
+    add("SWTE", "monoio-final-defer", "monoio-knob", f"ARL_KNOBS={{{defer}}}")
     for name, more in (("final", ""), ("spin", ',"awake":"turn"'), ("spin-op", ',"awake":"op"')):
         add("SWTE", f"compio-{name}", "compio-knob", f'ARL_KNOBS={{"event_interval":256,"pin_core":3{more}}}')
     for name in ("worker", "awake", "awake-pin", "ct-awake"):
@@ -61,6 +62,7 @@ def _trials():
     add("T", "monoio-awake", "monoio-knob", f'ARL_KNOBS={{{monoio},"spinner_us":1000}}')
     add("WT", "monoio-spin-op", "monoio-knob", f'ARL_KNOBS={{{monoio},"awake":"op"}}')
     add("WT", "monoio-spin-null", "monoio-knob", f'ARL_KNOBS={{{monoio},"awake":"op-null"}}')
+    add("W", "monoio-spin-null-defer", "monoio-knob", f'ARL_KNOBS={{{defer},"awake":"op-null"}}')
     base = 'ARL_KNOBS={"pin_core":3}'
     for tests, name, settings in (("SWTE", "base", base), ("SWTE", "aa", base), ("SWTE", "park", 'ARL_KNOBS={"idle":"park","pin_core":3}'),
                                   ("WE", "noahead", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'),
@@ -68,7 +70,7 @@ def _trials():
                                   ("T", "prewake", 'ARL_KNOBS={"idle":"prewake","pin_core":3}'),
                                   ("W", "noahead-aa", 'ARL_KNOBS={"pin_core":3,"read_ahead":false}'), ("W", "ahead-said", 'ARL_KNOBS={"pin_core":3,"read_ahead":true }'),
                                   ("W", "base-padded", 'ARL_KNOBS={"pin_core":3' + " " * 19 + "}"),
-                                  ("WT", "planted", base + ";ARL_PLANT_NS=200"), ("WT", "planted-small", base + ";ARL_PLANT_NS=50")):
+                                  ("WT", "planted", base + ";ARL_PLANT_NS=200")):
         add(tests, f"rt2-{name}", "rt2", settings)
     for name in ("rt2-pre223", "rt2-at223", "rt2-at225", "rt2-pre229", "rt2-at229"):
         add("SWTE", name, "rt2", base, f"target/release-{name}/async-runtime-latency")
@@ -85,9 +87,10 @@ CHANGES = {"223": ("rt2-at223", "rt2-pre223"), "225": ("rt2-at225", "rt2-at223")
 OUTCOMES = ("rt2-base", "rt2-park", "rt2-prewake")
 TWIN = {"rt2-base": "rt2-noahead", "rt2-park": "rt2-park-noahead"}   # the same without read_ahead, for echo64
 ROWS = (*OUTCOMES, *TWIN.values())
-SLEEPS = ("tokio-final", "tokio-worker", "tokio-ct", "smol-pin", "smol-local", "glommio-final", "monoio-final", "compio-final", "tokio-worker-tfd")   # what rt2-park is set against
+SLEEPS = ("tokio-final", "tokio-worker", "tokio-ct", "smol-pin", "smol-local", "glommio-final", "monoio-final", "monoio-final-defer", "compio-final", "tokio-worker-tfd")   # what rt2-park is set against
 SLEEPERS = (*SLEEPS, "tokio-base", "tokio-aa", "rt2-park", "rt2-park-noahead", "rt2-prewake")
 AT_TIMES = ("glommio-final",)   # 7 us awake before it sleeps: no bound
+WAKE_UNDER = {"monoio-spin-op": 0.01, "monoio-spin-null": 0.01, "monoio-spin-null-defer": 0.02}   # sleeps for each sample of wake; every other awake line has 0.5
 SLEPT = {False: "slept", True: "did not sleep"}   # why a run is not valid, by whether its line may sleep
 NOT_KEPT = ("compio-spin", "timer1ms")   # it slept beyond the bound in 89 of 90 runs of A25: no bound there, its sleeps are printed beside it
 
@@ -119,8 +122,8 @@ def control_cells():
 
 _MONOIO = [Cell("rt2-base", "monoio-spin-op", "wake", "p99", when) for when in PASSES]
 NAMED = {"Intel": _MONOIO, "AMD": [Cell("rt2-base", t, "wake", "p50", "ordinary") for t in ("tokio-ct-awake", "smol-spin")], "6975P": _MONOIO}
-FAMILY = {"F": 840, "C": 48, "control": 12, "N": 6}   # as registered: a lost cell does not make a family smaller
-PLANTED, POOLED_FAMILY = 2, 114
+FAMILY = {"F": 906, "C": 48, "control": 12, "N": 6}   # as registered: a lost cell does not make a family smaller
+PLANTED, POOLED_FAMILY = 2, 120
 
 
 # --- the words. A cell is {host: [one ratio for each block]}, floors are {host: how far the copies are apart there, None for no result}
@@ -331,12 +334,12 @@ def pooled_word(a, b, floor, seed, family):
 
 def sleep_bound(name, test):
     """(least, under) sleeps for each sample, the bounds of tests/measured_thread.rs, or None. An awake trial sleeps in under a tenth of the samples, in wake
-    in under half. One that may sleep does so for at least half of the ticks; in the other tests it may have no reason to."""
+    in under half, and monoio there in under WAKE_UNDER. One that may sleep does so for at least half of the ticks; in the other tests it may have no reason to."""
     if name in AT_TIMES or (name, test) == NOT_KEPT or test == ORDER:
         return None
     if name in SLEEPERS:
         return (0.5, math.inf) if test == "timer1ms" else None
-    return (0, 0.5 if test == "wake" else 0.1)
+    return (0, WAKE_UNDER.get(name, 0.5) if test == "wake" else 0.1)
 
 
 def valid(name, test, run):
@@ -798,8 +801,7 @@ def _set_report(got, where, failed):
 def _printed(got, feeds):
     """What has no word."""
     L = ["## Printed without a word", ""]
-    for title, a, b, metrics, tests in (("One runtime source in two binaries", "rt2-at229", "rt2-base", ("p50", "p99"), TESTS), ("The small planted wait", "rt2-planted-small", "rt2-base", ("p50", "p99"), ("wake", "timer1ms")),
-                                        *((f"p99.9 of #{n}", *pair, ("p99.9",), TESTS) for n, pair in CHANGES.items())):
+    for title, a, b, metrics, tests in (("One runtime source in two binaries", "rt2-at229", "rt2-base", ("p50", "p99"), TESTS), *((f"p99.9 of #{n}", *pair, ("p99.9",), TESTS) for n, pair in CHANGES.items())):
         L += [f"- {title}, {a} / {b}, {test} {metric}, {when} pass, {where}: {_show(_medians(got, c, where))}" for where in SETS for when in PASSES for test in tests for metric in metrics
               if (c := Cell(a, b, test, metric, when)) and _medians(got, c, where)]
     hosts = sorted(got.seen)

@@ -12,6 +12,8 @@ P1 asks, for each latency figure below and each rival in its fastest known form:
 - An exploratory look at the p50 and p99.9 in A25's stored records.
 - Runs on shared CI machines, which rank nobody but were known. On EPYCs `rt2`'s `wake` p50 was behind, about 1.45 times tokio's and 1.2 times smol's in their awake forms. On a Xeon 6975P an awake monoio had the lower `wake` p99 in 19 or 20 of 20 blocks (0.84 to 0.87 of `rt2`'s); on a Xeon 8573C it did not. The same machines showed that #229 makes `echo64` 0.3 to 0.8% slower on the 6975P, and that the feeds' p50 in the order burst rose by 0.4 to 3.2% on 8 of 8 machines.
 
+**Two lines were added after figures were seen.** `monoio-final-defer` and `monoio-spin-null-defer` came in on 2026-12-28, before any run of P1 and after the review of #232 had measured them on four shared machines. Asleep, `defer_taskrun` gave a p50 of `echo64` 2.6 to 3.5% lower than `monoio-final` on all four. Awake, with the poll on `/dev/null`, its `wake` p50 was 6 to 35% lower than with `coop_taskrun` on three AMD machines, and its p99 was 1.35 times as long on the Xeon. In `timer1ms` the awake form was level with `coop_taskrun`, so it runs in `wake` alone. They make it harder for `rt2`: it has to beat every line, and the older ones stay. To make room, a second planted wait of 50 ns, which was only to be printed, was taken out.
+
 No margin, family or count was picked for the side that it favours.
 
 ## Hosts
@@ -28,7 +30,7 @@ There are two passes, *ordinary* and then *quiet*, as in A25. A host is lost for
 
 ## Trials
 
-**44 trials**, in the form `name|binary|runtime|settings`, with their tests behind the `#`: S is `spawn`, W `wake`, T `timer1ms`, E `echo64`. A run is measured for 10 s (T: 30 s) after 1 s of warm-up. TCP_NODELAY is on everywhere.
+**45 trials**, in the form `name|binary|runtime|settings`, with their tests behind the `#`: S is `spawn`, W `wake`, T `timer1ms`, E `echo64`. A run is measured for 10 s (T: 30 s) after 1 s of warm-up. TCP_NODELAY is on everywhere.
 
 ```
 tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}  # S W T E
@@ -46,6 +48,7 @@ smol-spin-helper|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;A
 glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}  # S W T E
 glommio-awake|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}  # S W T E
 monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}  # S W T E
+monoio-final-defer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"defer_taskrun":true}  # S W T E
 compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}  # S W T E
 compio-spin|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"turn"}  # S W T E
 compio-spin-op|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"op"}  # S W T E
@@ -56,6 +59,7 @@ tokio-ct-awake-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"f
 monoio-awake|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"spinner_us":1000}  # T
 monoio-spin-op|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"awake":"op"}  # W T
 monoio-spin-null|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"awake":"op-null"}  # W T
+monoio-spin-null-defer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"defer_taskrun":true,"awake":"op-null"}  # W
 rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}  # S W T E
 rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}  # S W T E
 rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}  # S W T E
@@ -66,7 +70,6 @@ rt2-noahead-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,
 rt2-ahead-said|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":true }  # W
 rt2-base-padded|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3                   }  # W
 rt2-planted|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_PLANT_NS=200  # W T
-rt2-planted-small|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_PLANT_NS=50  # W T
 rt2-pre223|target/release-rt2-pre223/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}  # S W T E
 rt2-at223|target/release-rt2-at223/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}  # S W T E
 rt2-at225|target/release-rt2-at225/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}  # S W T E
@@ -80,7 +83,7 @@ biased-at229-aa|target/release-rt2-at229/order_burst|rt2|ARL_KNOBS={"pin_core":3
 - `tokio-aa`, `rt2-aa` and `rt2-noahead-aa` are second copies of the line without `-aa`. They show how far apart two equal lines are.
 - `rt2-ahead-said` and `rt2-base-padded` have a settings string as long as that of `rt2-noahead`. They are for the wake control.
 - `rt2-planted` waits at least 200 ns inside the timed span, by a busy loop in the harness.
-- monoio has no awake form in S and E: on shared machines none was lower there. A lead over monoio in those two tests is "over its sleeping form", in those words.
+- monoio has no awake form in S and E: with `coop_taskrun` none was lower there on shared machines, and with `defer_taskrun` none runs there either. A lead over monoio in those two tests is "over its sleeping form", in those words. That is now two lines, `monoio-final` and `monoio-final-defer`.
 - `rt2-prewake` runs T alone. Without a deadline it is `rt2-park`.
 
 The builds other than the launch commit:
@@ -95,7 +98,7 @@ The builds other than the launch commit:
 
 Each pair is a merge commit and its parent. The harness is the same inside a pair and not across pairs, so no figure of one pair stands beside one of another.
 
-**16 blocks** on each host in each pass. A block holds every trial once in each of its tests, 124 runs, in an order shuffled for each block and host. With 16 blocks of the order cell after the quiet pass that is 4,016 runs a host. **Two runs are compared only inside one block.**
+**16 blocks** on each host in each pass. A block holds every trial once in each of its tests, 127 runs, in an order shuffled for each block and host. With 16 blocks of the order cell after the quiet pass that is 4,112 runs a host. **Two runs are compared only inside one block.**
 
 ## The rule
 
@@ -103,7 +106,7 @@ A cell is one line against another in one test, metric and pass. It holds one ra
 
 | family, in each set | cells | called at, of 48 / 32 / 16 blocks |
 |---|---|---|
-| F, `rt2` against the rivals | 840 | 39 / 28 / 16 |
+| F, `rt2` against the rivals | 906 | 39 / 28 / 16 |
 | C, before and after | 48 | 36 / 26 / 15 |
 | the wake control | 12 | 35 / 25 / 15 |
 | N, the named tests | 6 in all sets together | 34 / 24 / 14 |
@@ -120,13 +123,13 @@ The ratio is `rt2` / rival, so under 1 is good for `rt2`. The pairs in each pass
 
 | row | S | W | T | E |
 |---|---|---|---|---|
-| `rt2-base` | 17 | 19 | 24 | 17 |
-| `rt2-park` | 8 | 8 | 9 | 8 |
-| `rt2-prewake` | | | 24 | |
-| `rt2-noahead` | | | | 17 |
-| `rt2-park-noahead` | | | | 8 |
+| `rt2-base` | 18 | 21 | 25 | 18 |
+| `rt2-park` | 9 | 9 | 10 | 9 |
+| `rt2-prewake` | | | 25 | |
+| `rt2-noahead` | | | | 18 |
+| `rt2-park-noahead` | | | | 9 |
 
-`rt2-base`, `rt2-prewake` and `rt2-noahead` stand against every rival line of the test but `tokio-aa`. The two `-park` rows stand against the lines that may sleep: `tokio-final`, `tokio-worker`, `tokio-ct`, `smol-pin`, `smol-local`, `glommio-final`, `monoio-final`, `compio-final`, and in T also `tokio-worker-tfd`. The metrics are the p50 and p99 of each run (159 pairs) and in S, W and E its p99.9 (102 pairs): 420 cells a pass.
+`rt2-base`, `rt2-prewake` and `rt2-noahead` stand against every rival line of the test but `tokio-aa`. The two `-park` rows stand against the lines that may sleep: `tokio-final`, `tokio-worker`, `tokio-ct`, `smol-pin`, `smol-local`, `glommio-final`, `monoio-final`, `monoio-final-defer`, `compio-final`, and in T also `tokio-worker-tfd`. The metrics are the p50 and p99 of each run (171 pairs) and in S, W and E its p99.9 (111 pairs): 453 cells a pass.
 
 | word | when |
 |---|---|
@@ -156,7 +159,7 @@ A p99.9 needs 100,000 samples. A run of S, W or E with fewer leaves its block ou
 
 - The runs are those of the blocks in which both lines have a valid run. A cell with fewer than 12 of them, or under 100,000 samples on one side, has no result.
 - The test shuffles whole runs between the two sides 20,000 times. The statistic is the absolute logarithm of the ratio. The 95% interval draws whole runs with replacement, 20,000 times.
-- The family is the 114 cells of a host (57 pairs, two passes), so p has to be under 0.05 / 114.
+- The family is the 120 cells of a host (60 pairs, two passes), so p has to be under 0.05 / 120.
 - **ahead**: that p, a ratio more than 5% lower, an interval wholly under 1, and a ratio further from 1 than both copies' pooled ratios there. **behind** is the same the other way. **level**: the whole interval, the ratio and both copies are within 5%. Otherwise **cannot tell**.
 - A set has a word only when all its hosts have the same one.
 - The draw with seed 20261227 decides. It is made again with seed 7, and a word that then differs is named.
@@ -202,7 +205,7 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 ## Controls, and what has no result
 
 - **The planted fault has to be seen**, on each host by itself, in the quiet pass, in the p50 of W and of T: `rt2-planted` / `rt2-base` is more than 2% higher in 13 of 16 blocks and in the median, and the median is further from 1 than that of `rt2-aa` / `rt2-base`. A host that does not see it, or has no quiet pass, is lost for both passes.
-- **A run is not valid** when it failed, hung or was stopped, when an awake trial slept, or when a sleeping one did not. The bounds are those of `tests/measured_thread.rs`: an awake trial sleeps in under a tenth of its samples, in W in under half. A trial that sleeps does so for at least half of the ticks of T. In the other tests it may have no reason to sleep and is not checked, and `glommio-final`, which stays awake for 7 us, is never checked.
+- **A run is not valid** when it failed, hung or was stopped, when an awake trial slept, or when a sleeping one did not. The bounds are those of `tests/measured_thread.rs`: an awake trial sleeps in under a tenth of its samples, in W in under half. monoio's awake lines rarely sleep in W, so there the bound is tighter: in under 1 in 100 of the samples with `coop_taskrun`, as in that test, and in under 1 in 50 of them for `monoio-spin-null-defer`, because an awake monoio with `defer_taskrun` slept up to 627 times in 100,000 samples on a shared machine and was sound. A trial that sleeps does so for at least half of the ticks of T. In the other tests it may have no reason to sleep and is not checked, and `glommio-final`, which stays awake for 7 us, is never checked.
 - **`compio-spin` has no such bound in T, and only there.** This was decided on 2026-12-28, before any run of P1, when the figures of A25 were known: it slept in a tenth or more of its samples in 89 of 90 runs there. It stays a line that `rt2` has to beat. Its sleeps are printed beside it, and the report calls it "not kept awake in `timer1ms`". Without the line a rival would be gone, and with the bound compio would have no result for a fault known beforehand. `compio-spin-op`, which did stay awake, keeps its bound and has to be beaten as well. The cells and the sizes of the families do not change.
 - **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed, and the report says for each cell how many blocks were left out and why.
 - **Copies that are called different** (more than 5%, 13 of 16 blocks, on one host) are no copies. That test, pass and metric then has no result on that host. This holds for each of the three pairs of copies.
@@ -213,7 +216,7 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 
 ## Printed without a word
 
-By the script: sleeps for each sample and CPU use of every line, and both CPU figures beside a lead of `rt2-base` over a line that sleeps; `rt2-at229` / `rt2-base`; the p99.9 of the three changes; `rt2-planted-small`; `rt2-base` in ns on every host; and the feeds' p50 of the order cell, `biased-at229` / `biased-pre229` with its copy.
+By the script: sleeps for each sample and CPU use of every line, and both CPU figures beside a lead of `rt2-base` over a line that sleeps; `rt2-at229` / `rt2-base`; the p99.9 of the three changes; `rt2-base` in ns on every host; and the feeds' p50 of the order cell, `biased-at229` / `biased-pre229` with its copy.
 
 Not by the script yet, because the harness does not record them: on which CPU the notifier of `wake` ran, and the performance counters of `spawn` before and after #229.
 
@@ -231,10 +234,10 @@ Not by the script yet, because the harness does not record them: on which CPU th
 - Whether CPUs 1 and 2 are right for the order cell on a host with 8 CPUs. The program refuses a wrong pair.
 - The sample counts of A25 on two of its three hosts.
 - Why `compio-spin` slept in a tenth or more of its samples in T in 89 of 90 runs of A25. It has no bound there now ([above](#controls-and-what-has-no-result)). No other line that ran in A25 broke its bound in any run.
-- The sleep bounds of the lines that did not run in A25, on records: `rt2-prewake`, `monoio-spin-op`, `monoio-spin-null` and `tokio-final` in T, and `monoio-spin-op` and `monoio-spin-null` in W.
+- The sleep bounds of the lines that did not run in A25, on records: `rt2-prewake`, `monoio-spin-op`, `monoio-spin-null`, `monoio-final-defer` and `tokio-final` in T, and `monoio-spin-op`, `monoio-spin-null` and `monoio-spin-null-defer` in W. The 627 sleeps behind the bound of the last one were seen with the poll on a socket (`op`), not on `/dev/null`.
 
 ## What is not built yet
 
-The trials file, the planted wait (`ARL_PLANT_NS`), the second awake form of monoio (`op-null`), and the launcher for five hosts and six builds. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
+The trials file, the planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
 
 This page is changed only with a dated line, and not after the first run of P1.
