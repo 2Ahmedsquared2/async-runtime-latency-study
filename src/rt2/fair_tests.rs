@@ -559,50 +559,58 @@ async fn flooded() -> TcpStream {
 /// A loop that reads some messages and then waits for something that is there already, asked first, or for the next
 /// message. If the share ends just before the `select`, the first future is refused. The read must not go through then,
 /// or the loop comes round to the same place and passes the first one over again and again.
-#[test]
-#[cfg_attr(miri, ignore)] // sockets
-fn a_due_sleep_or_a_value_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+fn first_place_in_a_flood(kind: &'static str) {
     for (mode, cfg) in modes() {
-        for kind in ["sleep", "value"] {
-            for size in [1, 128] {
-                for before in [507, 508, 509, 510, 511, 512, 1023] {
-                    in_time(cfg.clone(), mode, async move || {
-                        let mut near = flooded().await;
-                        let (tx, mut rx) = channel::<()>(1);
-                        let polls = Cell::new(0_usize);
-                        let mut work = pin!(async {
-                            let mut message = vec![0; size];
-                            for round in 1..=100 {
-                                for _ in 0..before {
-                                    near.read_exact(&mut message).await.unwrap();
-                                }
-                                let first = async {
-                                    if kind == "sleep" {
-                                        sleep(Duration::ZERO).await;
-                                    } else {
-                                        assert_eq!(rx.recv().await, Some(()));
-                                    }
-                                };
-                                if kind == "value" {
-                                    assert!(tx.try_send(()).is_ok());
-                                }
-                                let asked = polls.get();
-                                let first_won = matches!(select(first, near.read_exact(&mut message)).await, Either::Left(()));
-                                assert!(first_won, "{mode}: the {kind} was passed over in round {round}, {before} messages of {size} bytes in each");
-                                let later = polls.get() - asked;
-                                assert!(later <= 1, "{mode}: the {kind} was served {later} polls later in round {round}, {before} messages of {size} bytes in each");
+        for size in [1, 128] {
+            for before in [507, 508, 509, 510, 511, 512, 1023] {
+                in_time(cfg.clone(), mode, async move || {
+                    let mut near = flooded().await;
+                    let (tx, mut rx) = channel::<()>(1);
+                    let polls = Cell::new(0_usize);
+                    let mut work = pin!(async {
+                        let mut message = vec![0; size];
+                        for round in 1..=100 {
+                            for _ in 0..before {
+                                near.read_exact(&mut message).await.unwrap();
                             }
-                        });
-                        poll_fn(|cx| {
-                            polls.set(polls.get() + 1);
-                            work.as_mut().poll(cx)
-                        })
-                        .await;
+                            let first = async {
+                                if kind == "sleep" {
+                                    sleep(Duration::ZERO).await;
+                                } else {
+                                    assert_eq!(rx.recv().await, Some(()));
+                                }
+                            };
+                            if kind == "value" {
+                                assert!(tx.try_send(()).is_ok());
+                            }
+                            let asked = polls.get();
+                            let first_won = matches!(select(first, near.read_exact(&mut message)).await, Either::Left(()));
+                            assert!(first_won, "{mode}: the {kind} was passed over in round {round}, {before} messages of {size} bytes in each");
+                            let later = polls.get() - asked;
+                            assert!(later <= 1, "{mode}: the {kind} was served {later} polls later in round {round}, {before} messages of {size} bytes in each");
+                        }
                     });
-                }
+                    poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        work.as_mut().poll(cx)
+                    })
+                    .await;
+                });
             }
         }
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_due_sleep_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+    first_place_in_a_flood("sleep");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_value_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+    first_place_in_a_flood("value");
 }
 
 /// Ready in its fifth poll. In each before that it takes messages from the buffer until `left` quarters of the share are
