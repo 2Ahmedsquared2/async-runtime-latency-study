@@ -1,0 +1,642 @@
+"""docs/p1-registration.md: the rule of the paid latency run P1 in code. Every rule is shown to say yes and to say no.
+
+A cell is a list of block ratios per host. rt2 / rival: under 1 is good for rt2. after / before: above 1 is worse."""
+import base64, collections, copy, csv, json, math, os, random, re, struct, subprocess, sys
+import pytest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import p1_verdict as v
+
+ORD, QUIET = "ordinary", "quiet"
+STWE = ("spawn", "wake", "timer1ms", "echo64")
+F0 = {0: 0.0, 1: 0.0, 2: 0.0}
+
+
+def page():
+    with open(os.path.join(ROOT, "docs", "p1-registration.md")) as f:
+        return f.read()
+
+
+def three(a, b=None, c=None):
+    """The blocks of the three Intel hosts."""
+    return {0: list(a), 1: list(b or a), 2: list(c or a)}
+
+
+# --- the counts
+
+def test_the_counts_are_the_exact_binomial_ones():
+    at = lambda m: tuple(v.called_at(n, m) for n in (48, 32, 16))
+    assert at(840) == (39, 28, 16) and at(48) == (36, 26, 15) and at(6) == (34, 24, 14)
+    assert v.called_at(16, 2) == 13 and tuple(v.shown_at(n) for n in (48, 32, 16)) == (32, 23, 13)
+    # worked out by hand from the tails: one block of 16 lost, and no count is rare enough for 840 cells
+    assert 2 ** -16 <= 0.05 / 840 / 2 < 2 ** -15 and v.called_at(15, 840) is None
+
+
+# --- the words of F
+
+def word(hosts, floors=F0, m=840):
+    return v.word(hosts, {h: floors[h] for h in hosts}, m)
+
+
+def test_ahead_and_behind():
+    assert word(three([0.9] * 16)) == "ahead" and word(three([1.1] * 16)) == "behind"
+    # 39 of 48 blocks are enough, and 38 are not
+    at = lambda r, k: three([r] * 13 + [1.0] * 3, [r] * 13 + [1.0] * 3, [r] * (k - 26) + [1.0] * (42 - k))
+    for r, said in ((0.9, "ahead"), (1.1, "behind")):
+        assert word(at(r, 39)) == said and word(at(r, 38)) == "cannot tell"
+    # exactly 5% is not more than 5%
+    assert word(three([1.05] * 16)) == "level" and word(three([1 / 1.05] * 16)) == "level"
+    # one host's median is level: 40 blocks agree and that is not enough
+    for r in (0.9, 1.1):
+        assert word(three([r] * 16, [r] * 16, [r] * 8 + [1.0] * 8)) == ("cannot tell")
+    # one host's copies are as far apart as the lead
+    for r in (0.9, 1.1):
+        assert word(three([r] * 16), {**F0, 2: 0.12}) == "cannot tell"
+        assert word(three([r] * 16), {**F0, 2: 0.09}) == ("ahead" if r < 1 else "behind")
+
+
+def test_level_is_shown_and_a_steady_gap_of_7_percent_is_not_level():
+    assert word(three([1.02, 0.98] * 8)) == "level"
+    assert word(three([1.07] * 16)) == "behind" and word(three([1.07] * 6 + [1.04] * 10)) == "level"
+    # 7% in 38 blocks of 48: neither behind nor level
+    assert word(three([1.07] * 13 + [1.0] * 3, [1.07] * 13 + [1.0] * 3, [1.07] * 12 + [1.0] * 4)) == "cannot tell"
+    # 32 of 48 blocks have to be inside 10% on each side, and 31 do not do
+    wide = lambda far, r: three([1.0] * 10 + [r] * 6, [1.0] * 11 + [r] * 5, [1.0] * (21 - far) + [r] * (far - 5))
+    for r in (1.2, 0.8):
+        assert word(wide(16, r)) == "level" and word(wide(17, r)) == "cannot tell"
+    # copies that are over 5% apart on one host
+    assert word(three([1.0] * 16), {**F0, 1: 0.05}) == "level" and word(three([1.0] * 16), {**F0, 1: 0.06}) == "cannot tell"
+
+
+def test_no_result():
+    assert word({}) == "no result" and v.word(three([0.9] * 16), {0: 0.0, 1: None, 2: 0.0}, 840) == "no result"
+    assert word(three([0.9] * 16, [0.9] * 16, [0.9] * 11)) == "no result" and word(three([0.9] * 16, [0.9] * 16, [0.9] * 12)) == "ahead"
+
+
+def test_one_host_speaks_only_when_all_16_blocks_agree():
+    one = lambda rs, m=840: v.word({3: rs}, {3: 0.0}, m)
+    assert one([0.9] * 16) == "ahead" and one([0.9] * 15 + [1.0]) == "cannot tell" and one([0.9] * 15) == "cannot tell"
+    assert one([1.1] * 16) == "behind" and one([1.1] * 15 + [1.0]) == "cannot tell"
+    # the named tests need 14 of 16
+    assert one([1.1] * 14 + [1.0] * 2, 6) == "behind" and one([1.1] * 13 + [1.0] * 3, 6) == "cannot tell"
+
+
+def test_swapping_rt2_and_the_rival_turns_ahead_into_behind_and_back():
+    other = {"ahead": "behind", "behind": "ahead"}
+    rng, seen = random.Random(1), collections.Counter()
+    for _ in range(4000):
+        mid, wide = rng.choice((0.8, 0.9, 0.94, 1.0, 1.06, 1.12, 1.3)), rng.choice((0.0, 0.02, 0.06))
+        hosts = {h: [mid * math.exp(rng.gauss(0, wide)) for _ in range(16)] for h in range(3)}
+        floors = {h: rng.choice((0.0, 0.03, 0.08, 0.115)) for h in range(3)}
+        said = v.word(hosts, floors, 840)
+        assert v.word({h: [1 / r for r in rs] for h, rs in hosts.items()}, floors, 840) == other.get(said, said)
+        seen[said] += 1
+    assert set(seen) == {"ahead", "behind", "level", "cannot tell"} and min(seen.values()) > 50
+
+
+# --- the words of C and of the wake control
+
+def test_better_worse_within_and_open():
+    say = lambda hosts, floors=F0, limit=0.10, m=48: v.changed(hosts, {h: floors[h] for h in hosts}, limit, m)
+    at = lambda r, k: three([r] * 12 + [1.0] * 4, [r] * 12 + [1.0] * 4, [r] * (k - 24) + [1.0] * (40 - k))
+    assert say(at(1.03, 36)) == "worse" and say(at(1.03, 35)) == "within"
+    assert say(at(0.97, 36)) == "better" and say(at(0.97, 35)) == "within"
+    # 2% is not beyond 2%, one host is level, or one host's copies differ by as much
+    assert say(three([1.02] * 16)) == "within" and say(three([1.03] * 16, [1.03] * 16, [1.0] * 9 + [1.03] * 7)) == "within"
+    assert say(three([1.03] * 16), {**F0, 1: 0.04}) == "within" and say(three([0.97] * 16), {**F0, 1: 0.04}) == "within"
+    # over the limit in 17 of 48 blocks: 31 are under it, and 32 are needed
+    far = lambda k: three([1.0] * 10 + [1.2] * 6, [1.0] * 11 + [1.2] * 5, [1.0] * (21 - k) + [1.2] * (k - 5))
+    assert say(far(16)) == "within" and say(far(17)) == "open"
+    # the copies are further apart than the limit
+    assert say(three([1.0] * 16), {**F0, 0: 0.11}) == "open" and say(three([1.0] * 16), {**F0, 0: 0.11}, limit=0.15) == "within"
+    assert say(three([1.0] * 16), limit=0.05) == "within" and v.changed({}, {}, 0.05, 48) == "no result"
+    assert v.changed(three([1.3] * 16), {0: None, 1: 0.0, 2: 0.0}, 0.05, 48) == "no result" and say(three([1.3] * 11)) == "no result"
+    # the same rule for the 12 cells of the wake control: 34 of 48 are enough there
+    assert v.called_at(48, 12) < 36 and say(at(1.03, 35), m=12) == "worse"
+
+
+def test_what_the_wake_control_says():
+    """noahead / base, ahead-said / noahead, and whether ahead-said is as near to noahead as noahead's own copy is on every host."""
+    assert v.control("better", "within", True) == "placement"
+    for said in (("better", "within", False), ("better", "open", True), ("better", "better", True), ("worse", "within", True)):
+        assert v.control(*said) == "open", said
+    assert v.control("better", "worse", False) == "the setting" and v.control("within", "within", True) == "no difference"
+    assert v.control("no result", "within", True) == v.control("better", "no result", True) == "no result"
+
+
+# --- the planted fault and the copies
+
+def test_the_planted_fault_is_seen_on_a_host_by_itself():
+    calm = [1.01, 0.99] * 8
+    assert v.seen([1.1] * 13 + [1.0] * 3, calm) and not v.seen([1.1] * 12 + [1.0] * 4, calm)
+    assert not v.seen([1.02] * 16, calm) and v.seen([1.03] * 16, calm) and not v.seen([0.9] * 16, calm)
+    # the copies differ by as much as the wait
+    apart = [1.12] * 9 + [0.95] * 7
+    assert not v.seen([1.1] * 16, apart) and v.seen([1.15] * 16, apart)
+    # copies that are called different are no copies; too few blocks see nothing
+    assert not v.seen([1.5] * 16, [1.1] * 16) and not v.seen([1.5] * 11, calm) and not v.seen([1.5] * 16, calm[:11]) and v.seen([1.5] * 12, calm)
+
+
+def test_copies_that_are_called_different():
+    assert v.differ([1.06] * 13 + [1.0] * 3) and not v.differ([1.06] * 12 + [1.0] * 4)
+    assert v.differ([0.94] * 16) and not v.differ([1.05] * 16) and not v.differ([1.0] * 16)
+
+
+# --- the pooled p99.9 of timer1ms
+
+def ticks(tail, n=15000, over=30):
+    """One run: n + over samples, of which `over` lie at `tail`. Its p99.9 is `tail`."""
+    return ((500, n), (tail, over))
+
+
+def test_a_pooled_percentile_adds_the_counts():
+    # 1,000 and 3,000 samples: the 3,996th of 4,000 is the first at 900
+    a, b = ((10, 995), (900, 5)), ((10, 3000),)
+    assert v.pooled_p999([a, b]) == 900 and v.pooled_p999([a, b, b]) == 10
+    # against counting one by one, on made-up runs
+    rng = random.Random(3)
+    runs = [tuple(sorted(collections.Counter(int(rng.lognormvariate(5, 1)) + 1 for _ in range(700)).items())) for _ in range(6)]
+    flat = sorted(x for r in runs for x, n in r for _ in range(n))
+    assert v.pooled_p999(runs) == flat[math.ceil(len(flat) * 999 / 1000) - 1]
+
+
+def test_the_draws_are_those_of_whole_runs():
+    """The quick sums of the test give the same percentile as adding the histograms of the drawn runs."""
+    rng = random.Random(4)
+    runs = [tuple(sorted(collections.Counter(int(rng.lognormvariate(5, 1)) + 1 for _ in range(900)).items())) for _ in range(8)]
+    of = v.Pool(runs)
+    for _ in range(300):
+        some = [rng.randrange(8) for _ in range(5)]
+        assert of.p999(sum(of.packed[i] for i in some)) == v.pooled_p999([runs[i] for i in some])
+
+
+def test_the_pooled_test_says_each_word_and_turns_when_swapped():
+    low, high = tuple(ticks(1000 + i) for i in range(16)), tuple(ticks(1300 + i) for i in range(16))
+    say = lambda a, b, floor=0.0, seed=v.SEEDS[0]: v.pooled_word(a, b, floor, seed, v.POOLED_FAMILY)
+    for seed in v.SEEDS:
+        assert say(low, high, seed=seed) == "ahead" and say(high, low, seed=seed) == "behind"
+        assert say(low, tuple(ticks(1001 + i) for i in range(16)), seed=seed) == "level"
+    ratio, lo, hi, p = v.pooled_test(low, high, v.SEEDS[0])
+    assert 0.76 < lo <= ratio <= hi < 0.79 and p == 1 / (v.DRAWS + 1)
+    # one run with a tail holds the whole difference: the runs do not agree
+    odd = tuple(ticks(1000) for _ in range(15)) + (ticks(5000, over=3000),)
+    assert say(odd, tuple(ticks(1000) for _ in range(16))) == "cannot tell"
+    # a lead no larger than what the copies differ by, copies that are apart, and no copies
+    assert say(low, high, 0.35) == "cannot tell" and say(low, low, 0.06) == "cannot tell" and say(low, high, None) == "no result"
+    # under 100,000 samples on one side, and under 12 blocks
+    assert say(tuple(ticks(1000, 6000) for _ in range(16)), high) == "no result" and say(low[:11], high[:11]) == "no result"
+    assert say(low[:12], high[:12]) == "ahead"
+
+
+# --- the rows
+
+def test_the_outcome_of_a_row():
+    say = lambda *words: v.outcome(dict(enumerate(words)))
+    assert say("ahead", "ahead") == "ahead" and say("ahead", "level") == "level" and say("level", "level") == "level"
+    assert say("ahead", "cannot tell") == "cannot tell" and say("cannot tell", "no result", "ahead") == "no result"
+    assert say("no result", "behind", "ahead", "ahead") == "behind" and v.outcome({}) == "no result"
+
+
+def test_a_lead_in_the_echo_counts_only_if_the_twin_has_it_too():
+    assert v.with_twin("ahead", "ahead") == "ahead" and v.with_twin("ahead", "no result") == "no result"
+    for twin in ("level", "cannot tell", "behind"):
+        assert v.with_twin("ahead", twin) == "cannot tell"
+    for said in ("behind", "level", "cannot tell", "no result"):
+        assert v.with_twin(said, "ahead") == said
+
+
+# --- what is registered
+
+def test_the_44_trials_and_the_runs_of_a_host():
+    assert len(v.TRIALS) == 44
+    runs = collections.Counter(test for t in v.TRIALS.values() for test in t.tests)
+    assert runs == {"spawn": 26, "wake": 34, "timer1ms": 36, "echo64": 28, "order-burst-32x200": 3}
+    assert v.BLOCKS * (2 * sum(runs[w] for w in STWE) + 3) == 4016
+    # the knob strings of the wake control have one length
+    long = {len(v.TRIALS[t].settings) for t in ("rt2-noahead", "rt2-noahead-aa", "rt2-ahead-said", "rt2-base-padded")}
+    assert long == {len(v.TRIALS["rt2-base"].settings) + 19}
+    for a, b in v.COPIES:
+        assert v.TRIALS[a][:3] == v.TRIALS[b][:3]
+
+
+def test_a_line_that_was_registered_before_is_word_for_word_the_same():
+    def lines(name):
+        with open(os.path.join(ROOT, "configs", "rt2", name)) as f:
+            return {ln.split("|")[0]: tuple(ln.split("|")[1:]) for ln in f.read().splitlines() if ln and ln[0] != "#"}
+    old = lines("rivals.trials")
+    assert set(old) <= set(v.TRIALS) and all(v.TRIALS[t][:3] == line for t, line in old.items())
+    assert v.TRIALS["tokio-final"][:3] == lines("latency.trials")["tokio-final"]
+
+
+def test_the_cells_of_each_family():
+    f = v.f_cells()
+    assert len(f) == len(set(f)) == 840 == v.FAMILY["F"]
+    one = collections.Counter((c.row, c.test) for c in f if c.when == ORD and c.metric == "p50")
+    assert one == {("rt2-base", "spawn"): 17, ("rt2-base", "wake"): 19, ("rt2-base", "timer1ms"): 24, ("rt2-base", "echo64"): 17,
+                   ("rt2-park", "spawn"): 8, ("rt2-park", "wake"): 8, ("rt2-park", "timer1ms"): 9, ("rt2-park", "echo64"): 8,
+                   ("rt2-prewake", "timer1ms"): 24, ("rt2-noahead", "echo64"): 17, ("rt2-park-noahead", "echo64"): 8}
+    assert sum(one.values()) == 159 and sum(c.metric == "p99.9" and c.when == ORD for c in f) == 102
+    assert not [c for c in f if c.other == "tokio-aa" or (c.test, c.metric) == ("timer1ms", "p99.9")]
+    assert len(v.pooled_cells()) == 114 == v.POOLED_FAMILY and {c.metric for c in v.pooled_cells()} == {"p99.9"}
+    c = v.c_cells()
+    assert len(c) == 48 == v.FAMILY["C"] and collections.Counter((x.row, x.other) for x in c) == dict.fromkeys(v.CHANGES.values(), 16)
+    assert len(v.control_cells()) == 12 == v.FAMILY["control"]
+    assert v.NAMED == {"Intel": [("rt2-base", "monoio-spin-op", "wake", "p99", ORD), ("rt2-base", "monoio-spin-op", "wake", "p99", QUIET)],
+                       "AMD": [("rt2-base", "tokio-ct-awake", "wake", "p50", ORD), ("rt2-base", "smol-spin", "wake", "p50", ORD)],
+                       "6975P": [("rt2-base", "monoio-spin-op", "wake", "p99", ORD), ("rt2-base", "monoio-spin-op", "wake", "p99", QUIET)]}
+    assert sum(map(len, v.NAMED.values())) == 6 == v.FAMILY["N"] and all(set(cs) <= set(f) for cs in v.NAMED.values())
+
+
+# --- a whole run, made up
+
+BASE = {"p50": 1000, "p99": 2000, "p99.9": 4000}
+
+
+def made(change=(), hosts=range(5), rt2=0.8):
+    """Every run of P1. rt2 is at `rt2` times the rivals. change: {(host, pass, trial, test, metric), any of them None: factor}."""
+    out, change = {}, dict(change)
+    for h in hosts:
+        for when in (ORD, QUIET):
+            for name, t in v.TRIALS.items():
+                for test in t.tests:
+                    if test not in STWE:
+                        continue
+                    f = {}
+                    for metric in BASE:
+                        f[metric] = (rt2 if name.startswith("rt2-") else 1.0) * (1.3 if name == "rt2-planted" else 1.0)
+                        for k, x in change.items():
+                            if all(a is None or a == b for a, b in zip(k, (h, when, name, test, metric))):
+                                f[metric] *= x
+                    run = {m: BASE[m] * f[m] for m in BASE}
+                    ends = v.sleep_bound(name, test)
+                    run |= {"count": 15030 if test == "timer1ms" else 500000, "sleeps": 1.0 if ends and ends[0] else 0.0, "cpu": 1.0,
+                            "hist": ((500, 15000), (round(4000 * f["p99.9"]), 30)) if test == "timer1ms" else None}
+                    out[h, when, name, test] = {b: dict(run) for b in range(1, 17)}
+    return out
+
+
+def rows(got, where="Intel", **only):
+    return [r for r in got.rows[where] if all(getattr(r, k) == x for k, x in only.items())]
+
+
+@pytest.fixture(scope="module")
+def lead():
+    return v.score(made())
+
+
+def test_a_lead_everywhere_and_the_same_run_the_other_way_round(lead):
+    for where in ("Intel", "AMD", "6975P"):
+        assert len(lead.rows[where]) == 135 and {r.word for r in lead.rows[where]} == {"ahead"}
+        assert v.everywhere(lead.rows[where])
+    lag = v.score(made(rt2=1.25))
+    assert {r.word for w in lag.rows for r in lag.rows[w]} == {"behind"} and not v.everywhere(lag.rows["AMD"])
+    assert {w for w in lead.named["Intel"].values()} == {"ahead"} and {w for w in lag.named["AMD"].values()} == {"behind"}
+
+
+def test_one_line_behind_in_one_pass_makes_the_row_behind():
+    got = v.score(made({(None, QUIET, "smol-spin", "spawn", "p99"): 0.7}))
+    hit, = rows(got, row="rt2-base", test="spawn", metric="p99", runtime="smol")
+    assert hit.word == "behind" and [(c.other, c.when) for c, w in hit.cells.items() if w == "behind"] == [("smol-spin", QUIET)]
+    assert {r.word for r in rows(got) if r != hit} == {"ahead"} and not v.everywhere(got.rows["Intel"])
+
+
+def test_the_echo_needs_the_twin():
+    got = v.score(made({(None, None, "rt2-noahead", "echo64", "p50"): 1.25}))
+    assert {r.word for r in rows(got, row="rt2-base", test="echo64", metric="p50")} == {"cannot tell"}
+    assert {r.word for r in rows(got, row="rt2-park", test="echo64")} == {"ahead"} == {r.word for r in rows(got, row="rt2-base", test="echo64", metric="p99")}
+
+
+def test_a_named_cell_carries_the_word_of_its_own_family():
+    data = made()
+    for b in (1, 2):      # 14 of 16 blocks: enough for 6 cells and not for 840
+        data[3, ORD, "smol-spin", "wake"][b]["p50"] = data[3, ORD, "smol-spin-helper", "wake"][b]["p50"] = 800
+    got = v.score(data)
+    smol, = rows(got, "AMD", row="rt2-base", test="wake", metric="p50", runtime="smol")
+    said = {(c.other, c.when): w for c, w in smol.cells.items()}
+    assert said["smol-spin", ORD] == "ahead" and said["smol-spin-helper", ORD] == "cannot tell"
+
+
+def test_a_host_that_is_blind_is_lost_and_only_that_one():
+    blind = {(1, QUIET, "rt2-planted", "wake", "p50"): 1 / 1.3}
+    got = v.score(made(blind))
+    assert got.seen == {0: True, 1: False, 2: True, 3: True, 4: True} and got.hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 2]}
+    assert {r.word for r in rows(got)} == {"ahead"}
+    # the timer alone, on the only host of a set: no word there, and the others stand
+    got = v.score(made({(3, QUIET, "rt2-planted", "timer1ms", "p50"): 1 / 1.3}))
+    assert {r.word for r in rows(got, "AMD")} == {"no result"} == set(got.named["AMD"].values()) == set(got.changes["AMD"].values())
+    assert {r.word for r in rows(got, "6975P")} == {"ahead"}
+    # it is judged in the quiet pass and in p50 alone
+    assert v.score(made({(None, ORD, "rt2-planted", None, None): 1 / 1.3, (None, QUIET, "rt2-planted", None, "p99"): 1 / 1.3})).seen == dict.fromkeys(range(5), True)
+
+
+def test_a_lost_host():
+    got = v.score(made(hosts=(0, 2, 3)))
+    assert {r.word for r in rows(got)} == {"ahead"} and {r.word for r in rows(got, "6975P")} == {"no result"}
+    # the count is that of 32 blocks: 28 are enough, and 27 are not
+    for lost, said in ((4, "ahead"), (5, "cannot tell")):
+        data = made(hosts=(0, 2))
+        for i in range(lost):
+            data[(0, 2)[i % 2], ORD, "tokio-ct", "spawn"][i + 1]["p50"] = 800
+        hit, = [w for c, w in rows(v.score(data), row="rt2-base", test="spawn", metric="p50", runtime="tokio")[0].cells.items() if (c.other, c.when) == ("tokio-ct", ORD)] ,
+        assert hit == [said]
+    one = v.score(made(hosts=(0, 3, 4)))
+    assert {r.word for r in rows(one)} == {"no result"} and {r.word for r in rows(one, "AMD")} == {"ahead"}
+
+
+def test_a_host_with_11_blocks_in_a_pass_is_lost_for_that_pass():
+    def cut(blocks, when):
+        data = made()
+        for (h, w, *_), runs in data.items():
+            if (h, w) == (1, when):
+                for b in range(blocks + 1, 17):
+                    del runs[b]
+        return v.score(data)
+    assert cut(12, ORD).hosts["Intel"] == {ORD: [0, 1, 2], QUIET: [0, 1, 2]} and cut(11, ORD).hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 1, 2]}
+    # without the quiet pass nobody knows whether the host sees the planted wait
+    assert cut(11, QUIET).hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 2]}
+
+
+def test_a_run_that_is_not_valid_leaves_its_block_out():
+    data = made()
+    for b in range(1, 5):
+        del data[0, ORD, "tokio-ct", "spawn"][b]
+    cell = v.Cell("rt2-base", "tokio-ct", "spawn", "p50", ORD)
+    assert len(v.score(data).ratios(cell, 0)) == 12 and v.score(data).word(cell, "Intel") == "ahead"
+    del data[0, ORD, "tokio-ct", "spawn"][5]
+    got = v.score(data)
+    assert got.word(cell, "Intel") == "no result" and {r.word for r in rows(got, runtime="tokio", test="spawn", metric="p50")} == {"no result"}
+
+
+def test_an_awake_trial_that_slept_and_a_sleeping_one_that_did_not():
+    ok = lambda name, test, sleeps: v.valid(name, test, {"sleeps": sleeps, "count": 1000})
+    assert ok("rt2-base", "echo64", 0.09) and not ok("rt2-base", "echo64", 0.1) and ok("smol-spin", "wake", 0.49) and not ok("smol-spin", "wake", 0.5)
+    assert ok("tokio-ct", "timer1ms", 0.5) and not ok("tokio-ct", "timer1ms", 0.49) and not ok("rt2-park", "timer1ms", 0.0)
+    # in the other tests a trial that may sleep often has no reason to, and glommio-final sleeps at times
+    assert ok("tokio-ct", "echo64", 0.0) and ok("glommio-final", "timer1ms", 0.0) and ok("glommio-final", "wake", 1.0)
+    data = made()
+    for b in range(1, 6):
+        data[2, QUIET, "compio-spin", "timer1ms"][b]["sleeps"] = 0.4
+    got = v.score(data)
+    assert {r.word for r in rows(got, runtime="compio", test="timer1ms", row="rt2-base")} == {"no result"}
+    assert {r.word for r in rows(got, runtime="compio", test="timer1ms", row="rt2-park")} == {"ahead"}
+
+
+def test_a_p999_needs_100000_samples_in_the_run():
+    data = made()
+    for b in range(1, 6):
+        data[0, ORD, "tokio-ct", "wake"][b]["count"] = 99999
+    got = v.score(data)
+    word_of = lambda metric: rows(got, row="rt2-base", test="wake", metric=metric, runtime="tokio")[0].word
+    assert word_of("p99.9") == "no result" and word_of("p99") == word_of("p50") == "ahead"
+
+
+def test_copies_that_differ_take_the_result_of_their_test_pass_and_metric():
+    got = v.score(made({(0, ORD, "tokio-aa", "echo64", "p99"): 1.2}))
+    assert {r.word for r in rows(got, test="echo64", metric="p99")} == {"no result"} and {r.word for r in rows(got, test="echo64", metric="p50")} == {"ahead"}
+    assert {w for c, w in got.changes["Intel"].items() if (c.test, c.metric, c.when) == ("echo64", "p99", ORD)} == {"no result"}
+    assert {r.word for r in rows(got, "AMD")} == {"ahead"}
+    got = v.score(made({(0, ORD, "rt2-aa", "timer1ms", "p99.9"): 1.2}))
+    assert {r.word for r in rows(got, test="timer1ms", metric="p99.9")} == {"no result"} and {r.word for r in rows(got, test="timer1ms", metric="p99")} == {"ahead"}
+
+
+def test_a_lag_stays_behind_when_another_line_has_no_result():
+    data = made({(None, None, "tokio-ct", "spawn", "p50"): 0.7})
+    for h in range(3):
+        data[h, ORD, "tokio-worker", "spawn"] = {}
+    assert rows(v.score(data), row="rt2-base", test="spawn", metric="p50", runtime="tokio")[0].word == "behind"
+
+
+def test_before_and_after_and_what_a_worse_cell_does(lead):
+    assert set(lead.changes["Intel"].values()) == {"within"} and v.dropped(lead) is False
+    worse = {(None, None, "rt2-at229", "spawn", "p50"): 1.03}
+    assert v.dropped(v.score(made(worse))) is True
+    # worse on the AMD host alone, or in another pair, does not drop it
+    assert v.dropped(v.score(made({(3, None, "rt2-at229", "spawn", "p50"): 1.03}))) is False
+    got = v.score(made({(None, None, "rt2-at225", "echo64", "p99"): 1.04, (None, None, "rt2-at223", "wake", "p50"): 0.9}))
+    said = {(c.row, c.test, c.metric): w for c, w in got.changes["Intel"].items()}
+    assert v.dropped(got) is False and said["rt2-at225", "echo64", "p99"] == "worse" and said["rt2-at223", "wake", "p50"] == "better"
+
+
+def test_the_wake_control_in_a_run(lead):
+    assert set(lead.control["Intel"].values()) == {"no difference"}
+    short = {(None, QUIET, t, "wake", "p50"): 0.9 for t in ("rt2-noahead", "rt2-noahead-aa", "rt2-ahead-said")}
+    got = v.score(made(short))
+    assert got.control["Intel"] == {(QUIET, "p50"): "placement", (QUIET, "p99"): "no difference", (ORD, "p50"): "no difference", (ORD, "p99"): "no difference"}
+    del short[None, QUIET, "rt2-ahead-said", "wake", "p50"]
+    assert v.score(made(short)).control["Intel"][QUIET, "p50"] == "the setting"
+    # it changes no word of F
+    assert [r.word for r in got.rows["Intel"]] == [r.word for r in lead.rows["Intel"]]
+
+
+def test_the_report_prints_behind_first_then_cannot_tell_level_and_ahead():
+    text = v.report(v.score(made({(None, None, "tokio-ct", "spawn", "p50"): 0.7, (None, None, "smol-pin", "spawn", "p50"): 0.8,
+                                  (None, None, "compio-final", "spawn", "p50"): 0.85, (0, None, "compio-final", "spawn", "p50"): 0.95})))
+    intel = text.split("## Intel")[1].split("## AMD")[0]
+    said = [ln.split(" | ")[4] for ln in intel.splitlines() if re.match(r"\| rt2-\w+ \| (spawn|wake|timer1ms|echo64) \|", ln)]
+    assert len(said) == 135 and list(dict.fromkeys(said)) == ["behind", "cannot tell", "level", "ahead"]
+    assert "tokio-ct (ordinary)" in text and "over its sleeping form" in text
+    assert "may not be written" in intel and "may be written" in text.split("## AMD")[1]
+    assert text.count("spawn, wake, timer1ms and echo64, and the order cell") >= 1 and "every metric" not in text
+
+
+# --- the files, and what is refused
+
+def index_rows(host, launch="4" * 40):
+    """(rows of index.csv, {label: lines of the order file}) of one host as scripts/knob_sweep.sh writes them."""
+    model = {3: "AMD EPYC 7R13 Processor", 4: "Intel(R) Xeon(R) 6975P-C"}.get(host, "Intel(R) Xeon(R) Platinum 8488C")
+    out, plan = [], {}
+    for label, tests in (("aws-unpinned", STWE), ("aws-pinned", STWE), ("aws-order", ("order-burst-32x200",))):
+        for b in range(1, 17):
+            for name, t in v.TRIALS.items():
+                for test in t.tests:
+                    if test not in tests:
+                        continue
+                    commit = v.COMMITS.get(name)
+                    slow = (0.8 if name.startswith("rt2-") else 1.0) * (1.3 if name == "rt2-planted" else 1.0)
+                    out.append({"version": "p1", "label": label, "trial": name, "runtime": t.runtime, "workload": test, "rep": b, "settings": t.settings,
+                                "p50_ns": 500 if test == "timer1ms" else round(1000 * slow), "p99_ns": 500 if test == "timer1ms" else round(2000 * slow), "p999_ns": round(4000 * slow),
+                                "count": 15030 if test == "timer1ms" else 500000, "host": f"x86_64-8cpu-{model}", "commit": commit + "0" * 32 if commit else launch,
+                                "file": f"results/p1/{label}/{name}/{test}/rep{b}.json", "measure_s": 30 if test == "timer1ms" else 10,
+                                "bin_sha256": f"{sorted({x.binary for x in v.TRIALS.values()}).index(t.binary) + 1:064x}", "tail_ok": 1, "block": b, "seed": 11 + host})
+                    plan.setdefault(label, []).append("|".join((name, t.binary, t.runtime, t.settings, test, str(b))))
+    return out, plan
+
+
+def histogram(*counts):
+    """An HdrHistogram V2 with three digits, as the program writes it. counts: (value under 2048 or a multiple of 2 under 4096, how many)."""
+    at = {x if x < 2048 else 2048 + (x - 2048) // 2: n for x, n in counts}
+    body, last = b"", -1
+    def zigzag(n):
+        n, part = (n << 1) ^ (n >> 63), b""
+        while n > 127:
+            part, n = part + bytes([n & 127 | 128]), n >> 7
+        return part + bytes([n])
+    for i in sorted(at):
+        body += (zigzag(last + 1 - i) if i > last + 1 else b"") + zigzag(at[i])
+        last = i
+    return base64.b64encode(struct.pack(">Iiiiqqd", 0x1C849313, len(body), 0, 3, 1, 1 << 40, 1.0) + body).decode()
+
+
+def put(root, host, rows, plan, env=None, status="", records=False):
+    d = root / f"host-{host}" / "phase2" / "results" / "p1"
+    d.mkdir(parents=True)
+    with open(d / "index.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    for label, lines in plan.items():
+        (d / f"order-{label}-seed{11 + host}.txt").write_text("\n".join(lines) + "\n")
+    (d / "env.txt").write_text("".join(f"{k}={x}\n" for k, x in {"sha": "4" * 40, "host_index": host, "run_id": "art2-p1-1-1", **(env or {})}.items()))
+    (d / "status.txt").write_text(status)
+    for r in rows if records else ():
+        p = d / r["label"] / r["trial"] / r["workload"] / f"rep{r['rep']}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        ends = v.sleep_bound(r["trial"], r["workload"]) if r["label"] != "aws-order" else None
+        more = {"order_feed_delay_p50_ns": 7000} if r["label"] == "aws-order" else {}
+        if r["workload"] == "timer1ms":
+            # a p50 of 400 for rt2 and 500 for a rival, 520 with the planted wait
+            mid = {400: 400}.get(0, 500 if not r["trial"].startswith("rt2-") else 520 if r["trial"] == "rt2-planted" else 400)
+            r["p50_ns"] = r["p99_ns"] = mid
+            more = {"hist_base64_v2": histogram((mid, 15000), (r["p999_ns"] // 2, 30))}
+            r["p999_ns"] //= 2
+        p.write_text(json.dumps({"runtime": r["runtime"], "workload": r["workload"], "p50": r["p50_ns"], "p99": r["p99_ns"], "p999": r["p999_ns"], "max": 10 ** 9,
+                                 "count": r["count"], "cpu_ms": 1000 * r["measure_s"], "measured_thread_vcsw": r["count"] if ends and ends[0] else 0, **more}))
+    if records:
+        with open(d / "index.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    return str(d / "index.csv")
+
+
+@pytest.fixture(scope="module")
+def clean():
+    return {h: index_rows(h) for h in (0, 1, 3)}
+
+
+def refused(files, capsys, *words):
+    with pytest.raises(SystemExit) as e:
+        v.read_index(files)
+    said = capsys.readouterr()
+    assert e.value.code == 2 and said.out == "" and "refused" in said.err, said
+    for w in words:
+        assert w in said.err, said.err
+
+
+def test_files_of_one_launch_are_read(tmp_path, clean):
+    got = v.read_index([put(tmp_path, h, *clean[h]) for h in (0, 1, 3)])
+    assert len(got.rows) == 3 * 4016 and got.failed == []
+
+
+@pytest.mark.parametrize("what, words", [
+    ("launch", ["2 launches"]), ("no launch", ["does not name its launch"]), ("folder", ["host_index=1"]), ("hash", ["rt2-base", "more than one binary"]),
+    ("equal", ["same binary"]), ("trial", ["rt2-new", "not registered"]), ("test", ["rt2-prewake", "echo64"]), ("settings", ["rt2-park", "other line"]),
+    ("blank", ["rt2-base-padded", "other line"]), ("model", ["7R13", "8488C"]), ("commit", ["rt2-at229", "24403d16"]), ("dirty", ["rt2-at229", "24403d16"]),
+    ("two commits", ["target/release/async-runtime-latency", "commit"]), ("block", ["17"]), ("plan", ["smol-spin", "plan"]), ("vanished", ["smol-spin", "neither a record nor a failure"]),
+    ("no plan", ["order"]), ("twice", ["twice"]), ("figure", ["p50_ns"]), ("pass", ["aws-other"])])
+def test_what_is_refused(tmp_path, clean, capsys, what, words):
+    (rows0, plan0), (rows1, plan1), env, host1 = clean[0], copy.deepcopy(clean[1]), {}, 1
+    of = lambda name: [r for r in rows1 if r["trial"] == name]
+    if what == "launch": env = {"run_id": "art2-p1-2-2"}
+    if what == "no launch": env = {"run_id": ""}
+    if what == "folder": rows0, plan0, env = clean[0][0], clean[0][1], {"host_index": 11}; words = ["host_index=11"]
+    if what == "hash": of("rt2-base")[5]["bin_sha256"] = "f" * 64
+    if what == "equal":
+        for r in rows1:
+            if r["bin_sha256"] == of("rt2-at223")[0]["bin_sha256"]: r["bin_sha256"] = "e" * 64
+        for r in of("rt2-pre223") + of("rt2-at223"): r["bin_sha256"] = "e" * 64
+    if what == "trial": of("rt2-base")[0]["trial"] = "rt2-new"
+    if what == "test": of("rt2-prewake")[0]["workload"] = "echo64"
+    if what == "settings": of("rt2-park")[0]["settings"] = 'ARL_KNOBS={"pin_core":3}'
+    if what == "blank": of("rt2-base-padded")[0]["settings"] = 'ARL_KNOBS={"pin_core":3}'
+    if what == "model": rows1, host1 = [{**r, "host": rows0[0]["host"]} for r in clean[3][0]], 3
+    if what == "commit": of("rt2-at229")[0]["commit"] = "5" * 40
+    if what == "dirty": of("rt2-at229")[0]["commit"] += "-dirty"
+    if what == "two commits":
+        for r in of("rt2-base"): r["commit"] = "5" * 40
+    if what == "block": of("rt2-base")[0]["rep"] = 17
+    if what == "plan": plan1["aws-pinned"] = [ln for ln in plan1["aws-pinned"] if not ln.startswith("smol-spin|")]
+    if what == "vanished": rows1 = [r for r in rows1 if r["trial"] != "smol-spin"]
+    if what == "no plan": del plan1["aws-pinned"]; words = ["aws-pinned", "plan"]
+    if what == "twice": rows1.append({**of("rt2-base")[0], "p50_ns": 1})
+    if what == "figure": of("rt2-base")[0]["p50_ns"] = "nan"
+    if what == "pass": of("rt2-base")[0]["label"] = "aws-other"
+    refused([put(tmp_path, 0, rows0, plan0), put(tmp_path, host1, rows1, clean[3][1] if what == "model" else plan1, env)], capsys, *words)
+
+
+def test_a_failed_run_and_a_host_that_stopped_are_not_refused(tmp_path, clean):
+    rows1, plan1 = copy.deepcopy(clean[1])
+    kept = [r for r in rows1 if (r["trial"], r["rep"]) != ("smol-spin", 3) and not (r["label"] == "aws-pinned" and r["rep"] > 9) and r["label"] != "aws-order"]
+    lost = "".join(f"FAILED smol-spin/{w}/rep3 (stopped after 71s)\n" for w in STWE)
+    got = v.read_index([put(tmp_path, 1, kept, plan1, status=lost)])
+    assert len(got.rows) == len(kept) and len(got.failed) == 8
+
+
+def test_more_than_16_blocks_or_a_sixth_host(tmp_path, clean, capsys):
+    refused([put(tmp_path, 5, *clean[0])], capsys, "host-5")
+
+
+def cli(*args):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "p1_verdict.py"), *args], capture_output=True, text=True)
+
+
+def test_the_command(tmp_path, clean):
+    f = put(tmp_path, 3, *copy.deepcopy(clean[3]), records=True)
+    out = cli(f)
+    assert out.returncode == 0, out.stderr
+    amd = out.stdout.split("## AMD")[1].split("## 6975P")[0]
+    assert "135 ahead" in amd and "NO RESULT" in out.stdout.split("## Intel")[1].split("## AMD")[0] and "not measured on AMD" not in out.stdout
+    # a record that does not agree with its row, and one that is not there
+    p = os.path.join(os.path.dirname(f), "aws-pinned", "rt2-base", "wake", "rep4.json")
+    with open(p) as fh:
+        d = json.load(fh)
+    with open(p, "w") as fh:
+        json.dump({**d, "p99": 1}, fh)
+    out = cli(f)
+    assert (out.returncode, out.stdout) == (2, "") and "rt2-base/wake/rep4" in out.stderr
+    os.remove(p)
+    assert cli(f).returncode == 2
+
+
+def test_a_wrong_call():
+    assert cli().returncode == 2 and cli("--draws", "10").returncode == 2 and cli("no-such-index.csv").returncode == 2
+
+
+# --- the page and the script say the same
+
+def test_the_page_has_every_trial_line_and_its_tests():
+    text = page()
+    letters = dict(zip("SWTE", STWE))
+    lines = [re.fullmatch(r"([a-z0-9-]+)\|(target/[^|]+)\|([a-z0-9-]+)\|(.+?)  # ([SWTE ]+|order)", ln) for ln in text.splitlines()]
+    on = {m[1]: (m[2], m[3], m[4], tuple(letters[x] for x in m[5].split()) if m[5] != "order" else ("order-burst-32x200",)) for m in lines if m}
+    assert on == {name: tuple(t) for name, t in v.TRIALS.items()}
+    for name, commit in v.COMMITS.items():
+        assert commit in text, name
+    assert f"**{len(v.TRIALS)} trials**" in text and "4,016 runs" in text and f"**{v.BLOCKS} blocks**" in text
+
+
+def test_the_page_has_the_cells_and_the_counts():
+    text = page()
+    counts = lambda m: " / ".join(str(v.called_at(n, m)) for n in (48, 32, 16))
+    for row in (f"| F, `rt2` against the rivals | {len(v.f_cells())} | {counts(840)} |", f"| C, before and after | {len(v.c_cells())} | {counts(48)} |",
+                f"| the wake control | {len(v.control_cells())} | {counts(12)} |", f"| N, the named tests | {v.FAMILY['N']} in all sets together | {counts(6)} |",
+                f"| the planted fault, each host by itself | 2 | {v.called_at(16, 2)} of 16 |", f"| \"level\" and \"within\" | | {' / '.join(str(v.shown_at(n)) for n in (48, 32, 16))} |"):
+        assert row in text, row
+    per = collections.Counter((c.row, c.test) for c in v.f_cells() if c.when == ORD and c.metric == "p50")
+    for row in v.ROWS:
+        line = " | ".join(str(per.get((row, w), "")) for w in STWE)
+        assert re.sub(" +", " ", f"| `{row}` | {line} |") in text, row
+    for said in (f"{v.POOLED_FAMILY} cells of a host", f"{v.DRAWS:,} times", f"seed {v.SEEDS[0]} decides", f"with seed {v.SEEDS[1]}", f"fewer than {v.LEAST} valid blocks",
+                 f"{v.SAMPLES:,} samples", "more than 5% lower means a ratio under 1 / 1.05", "under 1.10 and", "over 1 / 1.10", "5% for a p50, 10% for a p99 and 15% for both in `wake`"):
+        assert said in text, said
+    assert (v.MARGIN, v.EVEN, v.CALL, v.LIMIT) == (1.05, 1.10, 1.02, {"p50": 0.05, "p99": 0.10, "wake": 0.15})
+
+
+def test_the_page_has_the_hosts_and_the_named_tests():
+    text = page()
+    for host, model in v.MODELS.items():
+        assert re.search(rf"\| [0-9, ]*\b{host}\b[0-9, ]* \| [^|]* \| [^|]*{model}", text), model
+    for where, cells in v.NAMED.items():
+        for c in cells:
+            assert re.search(rf"\| {where} \| `{c[1]}` \| `{c[2]}` \| {c[3]} \| [^|]*{c[4]}", text), c
