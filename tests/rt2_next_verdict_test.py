@@ -199,13 +199,6 @@ def test_ahead_behind_even_and_open():
     assert v.pair({"host-0": [0.7] * 10}, family=38, floors=f)["word"] == "no result"
 
 
-def test_what_may_be_said_of_a_rival():
-    assert v.said({"8x10": "ahead", "64x10": "ahead", "32x200": "ahead"}) == "ahead in every flood"
-    assert v.said({"8x10": "even", "64x10": "ahead", "32x200": "ahead"}) == "at least even in every flood; ahead in 64x10, 32x200"
-    assert v.said({"8x10": "even", "64x10": "open", "32x200": "behind"}) == "no sentence over the floods; behind in 32x200; open in 64x10; even in 8x10"
-    assert v.said({"8x10": "no result", "64x10": "ahead", "32x200": "ahead"}) == "no sentence over the floods; no result in 8x10; ahead in 64x10, 32x200"
-
-
 # --- the page, the trials file and the rules say the same
 
 def test_the_cells_of_a_change_come_from_the_trials_file():
@@ -446,7 +439,7 @@ def test_what_was_lost_stays_a_shorter_list(run):
     assert "c1: KEEP" in out.stdout
     # wake runs on hosts of its own, which may have other names than those of the other tests
     doc = json.loads(json.dumps(document()))
-    for c, cell in doc["changes"]["c1"].items():
+    for c, cell in [x for cells in doc["changes"].values() for x in cells.items()]:
         if " wake " in c:
             cell["hosts"] = {"wake-" + h: rs for h, rs in cell["hosts"].items()}
             cell["twins"] = {t: {"wake-" + h: rs for h, rs in hosts.items()} for t, hosts in cell["twins"].items()}

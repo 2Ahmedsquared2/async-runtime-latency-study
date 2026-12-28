@@ -6,7 +6,8 @@ A cell holds, per host, one ratio for each block: two runs of the same block, on
   a change:  change / main, so above 1 is worse (for a rate the caller gives main / change)
   a pair:    rt2 / rival, so below 1 means that rt2 was sooner
 Which cells there are comes from configs/rt2/next-order.trials and from LATENCY and THROUGHPUT below, never from the data: a registered cell
-that the data does not have is "no result", and a cell that is not registered is refused.
+that the data does not have is "no result". The whole file is checked before a line is printed (`check`): a cell that is not registered, a figure
+that is no ratio, and more blocks or other hosts than the launches have end the command with an error and without a verdict.
 
 Usage: rt2_next_verdict.py cells.json
   {"controls_ok": true,                                   plain and plain-held came out as they must on every host
@@ -24,6 +25,7 @@ LEAST = 8      # valid blocks a host needs
 
 FLOODS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
 WORKLOADS = ("order-calm", "order-alone-10", "order-alone-64x10", "order-alone-32x200", *FLOODS)
+LAUNCHES = {"order": (2, 10), "wake": (3, 24), "latency": (3, 12), "throughput": (2, 20)}   # hosts, blocks on each. wake: part of the latency launch, on its own hosts
 STAGE_1 = {"plain", "plain-held", "rt2-s1", "rt2-s1-aa", "rt2-s1-planted"}
 LATENCY = ("spawn", "wake", "timer1ms", "echo64", "t2o-steady", "t2o-burst")
 POINTS = ("idle", "ladder1", "ladder2", "ladder3")
@@ -62,23 +64,24 @@ def _limit(figure, wake=False):
 
 
 def registered(name, order):
-    """{cell: its launch, its limit, and how many cells its launch has} for change `name`. A limit of None counts in one direction only."""
+    """{cell: its launch, its key in LAUNCHES ("on"), its limit, and how many cells its launch has} for change `name`. A limit of None counts in
+    one direction only."""
     rows, only, _ = order
     out = {}
     for row in (r for r in rows if r.startswith(name + "-")):
         for wl in only.get(row, WORKLOADS):
             for figure in ("p50", "p99") + (("feeds p99",) if wl in FLOODS else ()):
-                out[f"{row}/rt2{row[len(name):]} {wl} {figure}"] = {"launch": "order", "limit": _limit(figure)}
+                out[f"{row}/rt2{row[len(name):]} {wl} {figure}"] = {"launch": "order", "on": "order", "limit": _limit(figure)}
     for kind in ("direct", "park"):
         for when in ("ordinary", "quiet"):
             for test in LATENCY:
                 for figure in ("p50", "p99"):
                     if (kind, when, test, figure) != ("park", "ordinary", "t2o-steady", "p99"):   # printed without a word, as in A24
                         limit = None if (kind, when, test) == ("direct", "ordinary", "wake") else _limit(figure, test == "wake")
-                        out[f"{name}-{kind}/main-{kind} {when} {test} {figure}"] = {"launch": "latency", "limit": limit}
+                        out[f"{name}-{kind}/main-{kind} {when} {test} {figure}"] = {"launch": "latency", "on": "wake" if test == "wake" else "latency", "limit": limit}
     for kind in ("spin", "park"):
         for figure in ("peak", *(f"{p} {q}" for p in POINTS for q in ("p50", "p99"))):
-            out[f"{name}-{kind}/main-{kind} {figure}"] = {"launch": "throughput", "limit": _limit(figure)}
+            out[f"{name}-{kind}/main-{kind} {figure}"] = {"launch": "throughput", "on": "throughput", "limit": _limit(figure)}
     launches = [c["launch"] for c in out.values()]
     return {cell: {**c, "family": launches.count(c["launch"])} for cell, c in out.items()}
 
@@ -214,23 +217,86 @@ def pair(hosts, *, family, floors, least=LEAST):
     return {**out, "word": "open"}
 
 
-def said(by_flood):
-    """What may be said of one rival's row over the floods, and the floods by word."""
-    words = list(by_flood.values())
-    if all(w == "ahead" for w in words):
-        return "ahead in every flood"
-    head = "at least even in every flood" if all(w in ("ahead", "even") for w in words) else "no sentence over the floods"
-    parts = [f"{w} in " + ", ".join(f for f, x in by_flood.items() if x == w) for w in ("no result", "behind", "open", "even", "ahead")
-             if w in words and not (w == "even" and head.startswith("at least"))]
-    return "; ".join([head] + parts)
-
-
 # --- the command
+
+def read(path):
+    """The document of a file. Python's json takes NaN and Infinity, and of a key that stands twice the last one. Here each is an error."""
+    def once(items):
+        keys = [k for k, _ in items]
+        if twice := sorted({k for k in keys if keys.count(k) > 1}):
+            raise ValueError("a key stands twice: " + ", ".join(twice))
+        return dict(items)
+
+    def refuse(constant):
+        raise ValueError(f"{constant} is no ratio")
+
+    with open(path) as f:
+        try:
+            return json.load(f, object_pairs_hook=once, parse_constant=refuse)
+        except ValueError as e:
+            sys.exit(f"error: {path}: {e}")
+
+
+def _parts(d, known, where):
+    """The items of `d`, which has to be an object with no other keys than `known`."""
+    if not isinstance(d, dict):
+        sys.exit(f"error: {where}: not an object")
+    if odd := sorted(set(d) - set(known)):
+        sys.exit(f"error: {where}: not registered: " + ", ".join(odd))
+    return d.items()
+
+
+def check(doc, order):
+    """Refuse a document that is no data of the three launches, before a line of any verdict is printed. Every entry is a ratio: a number,
+    finite and above 0. No launch has more hosts, and no host more blocks, than LAUNCHES gives it, and the hosts of the order launch are those
+    on which the wait was planted. What was lost is a shorter list or a missing name, and that is no error."""
+    seen = {launch: set() for launch in LAUNCHES}
+
+    def cell(d, launch, copies, where):
+        most = LAUNCHES[launch][1]
+        parts = dict(_parts(d, ("hosts", *copies), where))
+        for part, hosts in parts.items():
+            if part != "hosts" and hosts is None:
+                continue   # a copy that is not there
+            for host, blocks in _parts(hosts, hosts or (), f"{where}, {part}"):
+                at = f"{where}, {part}, {host}"
+                if not isinstance(blocks, list) or len(blocks) > most:
+                    sys.exit(f"error: {at}: not a list of at most {most} blocks, which is what the launch has")
+                if bad := [r for r in blocks if type(r) not in (int, float) or not 0 < r <= sys.float_info.max]:
+                    sys.exit(f"error: {at}: not a finite number above 0: {str(bad[0])[:40]}")
+                seen[launch].add(host)
+
+    def judged(d, launch, kind, where):
+        d = dict(_parts(d, ("hosts", "twins"), where))
+        twins = dict(_parts(d.pop("twins", {}), COPIES[kind], f"{where}, twins"))
+        cell({**d, **twins}, launch, COPIES[kind], where)
+
+    if doc == {}:
+        sys.exit("error: an empty document")
+    _parts(doc, ("controls_ok", "planted", "changes", "pairs"), "the document")
+    planted = set()
+    for name, d in _parts(doc.get("planted", {}), PLANTED, "planted"):
+        cell(d, "order", ("copy",), name)
+        planted |= set(d.get("hosts", {}))
+    for name, cells in _parts(doc.get("changes", {}), TARGETS, "changes"):
+        known = registered(name, order)
+        for c, d in _parts(cells, known, name):
+            judged(d, known[c]["on"], "change", c)
+    for name, figures in _parts(doc.get("pairs", {}), ("rt2", *TARGETS), "pairs"):
+        known = registered_pairs(name, order)
+        for figure, cells in _parts(figures, known, f"pairs of {name}"):
+            for c, d in _parts(cells, known[figure], f"pairs of {name}, {figure}"):
+                judged(d, "order", "pair", f"{c} {figure}")
+    for launch, hosts in seen.items():
+        if len(hosts) > LAUNCHES[launch][0]:
+            sys.exit(f"error: {len(hosts)} hosts, and the launch has {LAUNCHES[launch][0]} ({launch}): " + ", ".join(sorted(hosts)))
+    # Without any planted cell the launch cannot see, which is a verdict and no error.
+    if planted and (odd := sorted(seen["order"] - planted)):
+        sys.exit("error: in the order launch, and not among the hosts of the planted wait: " + ", ".join(odd))
+
 
 def _data(given, known, kind):
     """{cell: (its blocks, its copies)} for every registered cell. One that is not there has none."""
-    if odd := sorted(set(given) - set(known)):
-        sys.exit("error: not registered: " + ", ".join(odd))
     return {c: (given.get(c, {}).get("hosts", {}), [given.get(c, {}).get("twins", {}).get(t) for t in COPIES[kind]]) for c in known}
 
 
@@ -240,8 +306,8 @@ def can_see(doc):
     if not ok:
         print("a control failed, or the cells do not say that they passed")
     for cell in PLANTED:
-        d = doc.get("planted", {}).get(cell, {"hosts": {}, "copy": {}})
-        seen = {h: planted_seen(rs, d["copy"].get(h, [])) for h, rs in sorted(d["hosts"].items())}
+        d = doc.get("planted", {}).get(cell, {})
+        seen = {h: planted_seen(rs, (d.get("copy") or {}).get(h, [])) for h, rs in sorted(d.get("hosts", {}).items())}
         if len(seen) < 2 or not all(seen.values()):
             print(f"the planted fault was not seen: {cell}, by host {seen}")
             ok = False
@@ -249,9 +315,12 @@ def can_see(doc):
 
 
 def main(path):
-    with open(path) as f:
-        doc = json.load(f)
-    order, valid, kept = trials(), can_see(doc), {"rt2"}
+    doc, order = read(path), trials()
+    check(doc, order)
+    valid, kept = can_see(doc), {"rt2"}
+    for name in TARGETS:
+        if name not in doc.get("changes", {}):
+            print(f"{name}: left out: it is not in the data")
     for name, given in doc.get("changes", {}).items():
         known, cells = registered(name, order), {}
         for cell, (hosts, twins) in _data(given, known, "change").items():
@@ -267,10 +336,7 @@ def main(path):
         if not valid or name not in kept:
             print(f"{name}: no pair is judged: " + ("the launch cannot see" if not valid else "the change does not stay"))
             continue
-        known = registered_pairs(name, order)
-        if odd := sorted(set(figures) - set(known)):
-            sys.exit("error: not registered: " + ", ".join(odd))
-        for figure, cells in known.items():
+        for figure, cells in registered_pairs(name, order).items():
             for cell, (hosts, twins) in _data(figures.get(figure, {}), cells, "pair").items():
                 got = pair(hosts, family=len(cells), floors=floors(twins, len(cells)))
                 print(f"{cell} {figure}: {got['word']} (by host {got['hosts']}, {got['n']} blocks)")
