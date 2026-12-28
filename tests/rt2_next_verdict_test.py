@@ -313,3 +313,218 @@ def test_pairs_of_a_change_are_judged_only_when_it_stays(run):
         doc["pairs"][name] = {f: {c.replace("rt2-", name + "-", 1): d for c, d in cs.items()} for f, cs in doc["pairs"]["rt2"].items()}
     out = run(doc).stdout
     assert "c1-base/tokio-buffered order-burst-32x200 p99: ahead" in out and "c2-base/tokio-buffered" not in out
+
+
+# What the command refuses: an error, another exit code than 0, and not one line of a verdict. Each case changes one thing in a good document.
+
+def every_block(doc, to):
+    """Both cells that change 1 was built for and every pair, with `to` as each of their ratios."""
+    for cell in [doc["changes"]["c1"][c] for c in v.TARGETS["c1"]] + [c for cs in doc["pairs"]["rt2"].values() for c in cs.values()]:
+        cell["hosts"] = TWO([to] * 10, [to] * 10)
+
+
+def one_block(doc, to):
+    doc["changes"]["c1"]["c1-base/rt2-base order-calm p50"]["hosts"]["host-1"][3] = to
+
+
+def guards(doc, part, blocks):
+    for g in v.GUARDS["c1"]:
+        cell = doc["changes"]["c1"][g]
+        if part == "hosts":
+            cell["hosts"] = TWO(blocks, blocks)
+        else:
+            cell["twins"][part] = TWO(blocks, blocks)
+
+
+def twice(doc):
+    for cells in [doc["changes"]["c1"], *doc["pairs"]["rt2"].values()]:
+        for cell in cells.values():
+            cell["hosts"] = {h: rs * 2 for h, rs in cell["hosts"].items()}
+
+
+def rename(cell, part, hosts):
+    cell[part] = {hosts.get(h, h): rs for h, rs in cell[part].items()}
+
+
+def of(doc, cell):
+    return doc["changes"]["c1"][cell]
+
+
+NAN, INF = float("nan"), float("inf")
+ORDER, WAKE, SPAWN, PEAK = ("c1-base/rt2-base order-calm p50", "c1-direct/main-direct quiet wake p50", "c1-direct/main-direct quiet spawn p50", "c1-spin/main-spin peak")
+BAD = {
+    # no ratio of two times
+    "0 in the targets and the pairs": lambda d: every_block(d, 0),
+    "-1 in the targets and the pairs": lambda d: every_block(d, -1),
+    "-Infinity in the targets and the pairs": lambda d: every_block(d, -INF),
+    "NaN beside 7 good blocks in every guard": lambda d: guards(d, "hosts", [1.0] * 7 + [NAN]),
+    "NaN in 5 of 20 blocks of every guard": lambda d: guards(d, "hosts", [1.0] * 7 + [NAN] * 3),
+    "a copy of NaN": lambda d: guards(d, "c0", [NAN] * 10),
+    **{f"one block is {x!r}": lambda d, x=x: one_block(d, x) for x in (0, 0.0, -0.5, INF, NAN, True, None, "1.0", [1.0])},
+    "one block is larger than a float can be": lambda d: one_block(d, 10 ** 400),
+    "a planted block of 0": lambda d: d["planted"][v.PLANTED[0]]["hosts"]["host-0"].__setitem__(0, 0),
+    "a block of a planted copy of 0": lambda d: d["planted"][v.PLANTED[1]]["copy"]["host-0"].__setitem__(0, 0),
+    "a block of a pair's copy of 0": lambda d: d["pairs"]["rt2"]["p99"]["rt2-base/tokio-buffered order-burst-32x200"]["twins"]["tokio-buffered-aa"]["host-0"].__setitem__(0, 0),
+    # more than the launch has
+    "every block twice": twice,
+    "11 blocks in the order launch": lambda d: of(d, ORDER)["hosts"]["host-0"].append(1.0),
+    "11 blocks of a copy": lambda d: of(d, ORDER)["twins"]["c0"]["host-0"].append(1.0),
+    "11 planted blocks": lambda d: d["planted"][v.PLANTED[0]]["hosts"]["host-0"].append(1.12),
+    "11 blocks in a pair": lambda d: d["pairs"]["rt2"]["p50"]["rt2-base/tokio-buffered order-burst-32x200"]["hosts"]["host-0"].append(0.7),
+    "13 blocks in the latency launch": lambda d: of(d, SPAWN).update(hosts=TWO([1.0] * 13, [1.0] * 12)),
+    "25 blocks of wake": lambda d: of(d, WAKE).update(hosts=TWO([1.0] * 25, [1.0] * 24)),
+    "21 blocks in the throughput launch": lambda d: of(d, PEAK).update(hosts=TWO([1.0] * 21, [1.0] * 20)),
+    "a third host in the order launch": lambda d: of(d, ORDER)["hosts"].update({"host-2": [1.0] * 10}),
+    "a third host in the throughput launch": lambda d: of(d, PEAK)["hosts"].update({"host-2": [1.0] * 10}),
+    "a fourth host in the latency launch": lambda d: of(d, SPAWN)["hosts"].update({"host-2": [1.0] * 10, "host-3": [1.0] * 10}),
+    "a fourth host of wake": lambda d: of(d, WAKE)["hosts"].update({"host-2": [1.0] * 10, "host-3": [1.0] * 10}),
+    # a host that the launch does not have
+    "the wait was planted on other hosts": lambda d: [rename(c, part, {"host-0": "x0", "host-1": "x1"}) for c in d["planted"].values() for part in ("hosts", "copy")],
+    "the wait was planted on one of the hosts": lambda d: [c[part].pop("host-1") for c in d["planted"].values() for part in ("hosts", "copy")],
+    "a cell from another host": lambda d: rename(of(d, ORDER), "hosts", {"host-1": "host-9"}),
+    "a copy from another host": lambda d: rename(of(d, PEAK)["twins"], "c0", {"host-1": "host-9"}),
+    "a planted copy from another host": lambda d: rename(d["planted"][v.PLANTED[0]], "copy", {"host-1": "host-9"}),
+    "a pair from another host": lambda d: rename(d["pairs"]["rt2"]["p99"]["rt2-base/tokio-buffered order-burst-32x200"], "hosts", {"host-1": "host-9"}),
+    # names that nobody registered, also in what is judged last
+    "a cell": lambda d: d["changes"]["c2"].update({"c2-base/rt2-base order-calm p95": {"hosts": SAME, "twins": {}}}),
+    "a pair": lambda d: d["pairs"]["rt2"]["p99"].update({"rt2-first/glommio-buffered-first order-burst-32x200": {"hosts": SAME, "twins": {}}}),
+    "a figure": lambda d: d["pairs"]["rt2"].update({"p95": {}}),
+    "a change": lambda d: d["changes"].update({"c3": {}}),
+    "the pairs of a change": lambda d: d["pairs"].update({"c3": {}}),
+    "a planted cell": lambda d: d["planted"].update({"rt2-s1-planted/rt2-s1 order-calm p99": {"hosts": SAME, "copy": SAME}}),
+    "a copy": lambda d: of(d, ORDER)["twins"].update({"bb": SAME}),
+    "a part of the document": lambda d: d.update({"change": {}}),
+    # another form
+    "blocks that are no list": lambda d: of(d, ORDER)["hosts"].update({"host-0": 1.0}),
+    "a cell that is a list": lambda d: d["changes"]["c1"].update({ORDER: [1.0] * 10}),
+    "an empty document": lambda d: d.clear(),
+}
+
+
+def refused(out):
+    assert out.returncode != 0 and out.stdout == "" and out.stderr.startswith("error: ") and "Traceback" not in out.stderr, (out.returncode, out.stdout[:300], out.stderr[-600:])
+
+
+@pytest.mark.parametrize("case", BAD)
+def test_the_command_refuses(run, case):
+    doc = json.loads(json.dumps(document()))
+    BAD[case](doc)
+    refused(run(doc))
+
+
+def test_the_command_refuses_a_file_that_is_no_document_of_its_kind(run, tmp_path):
+    def text(t):
+        (tmp_path / "raw.json").write_text(t)
+        return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rt2_next_verdict.py"), str(tmp_path / "raw.json")], capture_output=True, text=True)
+    good = json.dumps(document())
+    assert text(good).returncode == 0
+    # a key that stands twice: Python's json would take the last one
+    twice = good[:-1] + ', "changes": ' + json.dumps(document()["changes"]) + "}"
+    assert json.loads(twice) == json.loads(good)
+    refused(text(twice))
+    for t in ("", "[]", "{}", "null", "1", good[:-1], good.replace("0.72", "1e999", 1), good.replace("0.72", "Infinity", 1)):
+        refused(text(t))
+
+
+def test_what_was_lost_stays_a_shorter_list(run):
+    """Fewer blocks or hosts than registered is no fault of the file. Seven blocks or one host are no result, eight are one."""
+    doc = document()
+    doc["changes"]["c1"][ORDER] = {"hosts": TWO([1.0] * 10, [1.0] * 7), "twins": {"aa": SAME, "c0": SAME}}
+    doc["changes"]["c1"][SPAWN] = {"hosts": {"host-0": [1.0] * 10}, "twins": {"aa": SAME, "c0": SAME}}
+    doc["changes"]["c1"][PEAK] = {"hosts": TWO([1.0] * 8, [1.0] * 8), "twins": {"aa": SAME, "c0": SAME}}
+    asleep = "c1-park/main-park quiet wake p50"   # no guard, as the first two
+    doc["changes"]["c1"][asleep] = {"hosts": TWO([1.0] * 10, []), "twins": {"aa": SAME, "c0": SAME}}
+    # all that the launches have is taken: 24 blocks of wake, 12 of the other tests on three hosts, 20 of the throughput
+    full = lambda n, hosts: {f"host-{i}": [1.0] * n for i in range(hosts)}
+    for cell, n, hosts in (("c1-direct/main-direct quiet wake p99", 24, 3), ("c1-direct/main-direct quiet spawn p99", 12, 3), ("c1-spin/main-spin idle p50", 20, 2)):
+        doc["changes"]["c1"][cell] = {"hosts": full(n, hosts), "twins": {"aa": full(n, hosts), "c0": full(n, hosts)}}
+    out = run(doc)
+    assert out.returncode == 0, out.stderr
+    for cell, word in ((ORDER, "no result"), (SPAWN, "no result"), (asleep, "no result"), (PEAK, "within"), ("c1-direct/main-direct quiet wake p99", "within"),
+                       ("c1-direct/main-direct quiet spawn p99", "within"), ("c1-spin/main-spin idle p50", "within")):
+        assert f"c1: {cell}: {word} " in out.stdout, cell
+    assert "c1: KEEP" in out.stdout
+    # wake runs on hosts of its own, which may have other names than those of the other tests
+    doc = json.loads(json.dumps(document()))
+    for c, cell in doc["changes"]["c1"].items():
+        if " wake " in c:
+            cell["hosts"] = {"wake-" + h: rs for h, rs in cell["hosts"].items()}
+            cell["twins"] = {t: {"wake-" + h: rs for h, rs in hosts.items()} for t, hosts in cell["twins"].items()}
+    assert "c1: KEEP" in run(doc).stdout
+
+
+def test_a_change_that_is_not_in_the_data_is_named(run):
+    doc = document()
+    del doc["changes"]["c2"]
+    out = run(doc)
+    assert out.returncode == 0 and "c1: KEEP" in out.stdout and "c2: left out: it is not in the data" in out.stdout
+    assert "left out" not in run(document()).stdout
+
+
+# The rules through the command: whole documents in which one rule alone decides the word.
+
+def say(run, doc, start):
+    """The one line of the command that starts with `start`, without it."""
+    out = run(doc)
+    assert out.returncode == 0, out.stderr
+    lines = [ln[len(start):] for ln in out.stdout.splitlines() if ln.startswith(start)]
+    assert len(lines) == 1, (start, lines)
+    return lines[0]
+
+
+def test_the_command_corrects_for_the_number_of_cells(run):
+    # 16 blocks of 20: enough for one cell (15), not for 53 or for 38 pairs (18)
+    sixteen = lambda r: TWO([r] * 8 + [1.0] * 2, [r] * 8 + [1.0] * 2)
+    doc = document()
+    for t in v.TARGETS["c1"]:
+        doc["changes"]["c1"][t]["hosts"] = sixteen(0.8)
+    assert say(run, doc, "c1: NO VERDICT: ").startswith("a gain is neither shown nor ruled out")
+    doc = document()
+    doc["changes"]["c1"]["c1-biased/rt2-biased order-burst-32x200 p99"]["hosts"] = sixteen(1.05)
+    assert "c1-biased/rt2-biased order-burst-32x200 p99" not in say(run, doc, "c1: KEEP: ")
+    doc, cell = document(), "rt2-base/tokio-buffered order-burst-32x200"
+    doc["pairs"]["rt2"]["p99"][cell] = {**doc["pairs"]["rt2"]["p99"][cell], "hosts": sixteen(0.9)}
+    assert say(run, doc, cell + " p99: ").startswith("open")
+
+
+def test_the_command_takes_the_copies_of_the_same_hosts_and_the_larger_floor(run):
+    # three hosts in the latency launch, and a copy that ran on two of them
+    three = {f"host-{i}": [1.0] * 12 for i in range(3)}
+    doc = document()
+    doc["changes"]["c1"][SPAWN] = {"hosts": three, "twins": {"aa": three, "c0": three}}
+    assert say(run, doc, f"c1: {SPAWN}: ").startswith("within")
+    doc["changes"]["c1"][SPAWN] = {"hosts": three, "twins": {"aa": SAME, "c0": SAME}}
+    assert say(run, doc, f"c1: {SPAWN}: ").startswith("no result")
+    # the copies are 6% apart on one host and level on the other: 5% worse everywhere is not further than that
+    doc = document()
+    doc["changes"]["c1"][ORDER] = {"hosts": TWO([1.05] * 10, [1.05] * 10), "twins": {"aa": SAME, "c0": TWO([1.0] * 10, [1.06] * 10)}}
+    assert say(run, doc, f"c1: {ORDER}: ").startswith("open")
+    doc["changes"]["c1"][ORDER]["twins"]["c0"] = SAME
+    assert say(run, doc, f"c1: {ORDER}: ").startswith("worse")
+
+
+def test_the_command_needs_both_copies_for_a_pair(run):
+    cell = "rt2-base/tokio-buffered order-burst-32x200"
+    for copy in v.COPIES["pair"]:
+        doc = json.loads(json.dumps(document()))
+        del doc["pairs"]["rt2"]["p99"][cell]["twins"][copy]
+        assert say(run, doc, cell + " p99: ").startswith("no result"), copy
+
+
+def test_change_1_has_to_gain_in_both_of_its_cells(run):
+    for lost in v.TARGETS["c1"]:
+        doc = document()
+        doc["changes"]["c1"][lost]["hosts"] = SAME
+        assert say(run, doc, "c1: DROP: ") == "no gain in " + lost
+    assert v.TARGETS == {"c1": ["c1-base/rt2-base order-burst-32x200 p99", "c1-base/rt2-base order-burst-32x200 feeds p99"], "c2": ["c2-spin/main-spin peak"]}
+
+
+def test_wake_alone_can_drop_a_change_and_only_after_an_order_launch_that_can_see(run):
+    slow = {c: {"hosts": TWO([1.4] * 24, [1.4] * 24), "twins": {"aa": SAME, "c0": SAME}} for c in v.registered("c1", TRIALS) if " wake " in c}
+    planted = document()["planted"]
+    assert say(run, {"controls_ok": True, "planted": planted, "changes": {"c1": slow}}, "c1: DROP: ").startswith("worse in ")
+    unseen = lambda cell: {**planted, cell: {"hosts": SAME, "copy": SAME}}
+    one_host = {c: {part: {"host-0": d[part]["host-0"]} for part in d} for c, d in planted.items()}
+    # no order launch, one planted cell that was not seen, whichever of the two, and one host alone that saw both
+    for seen in ({}, *map(unseen, v.PLANTED), one_host):
+        assert say(run, {"controls_ok": True, "planted": seen, "changes": {"c1": slow}}, "c1: NO VERDICT: ").startswith("the run decides nothing")
