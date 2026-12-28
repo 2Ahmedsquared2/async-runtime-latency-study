@@ -955,8 +955,11 @@ impl ReadyFlag {
     pub(crate) fn new() -> Self {
         ReadyFlag(AtomicBool::new(false))
     }
+    /// A swap, because a store is not enough: of two stores the owner's `take` may read only the second, and then it is
+    /// ordered after that thread alone and need not see what the first one wrote. A swap reads the flag as well, so the
+    /// second setter hands on what came before it.
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.swap(true, Ordering::SeqCst);
     }
     pub(crate) fn take(&self) -> bool {
         self.0.swap(false, Ordering::SeqCst)
