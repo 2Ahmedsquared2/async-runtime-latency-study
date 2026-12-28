@@ -241,13 +241,27 @@ impl Io {
     #[inline]
     fn may_use(&self, parts: u32, cx: &mut Context<'_>) -> bool {
         if self.used.get() + parts > SHARE {
-            cx.waker().wake_by_ref();
+            self.refuse(cx);
             return false;
         }
         true
     }
 
-    /// No whole call is left. Up to three reads from a buffer may be.
+    /// Something has to wait for the next poll of the running task for want of share. So has everything after it that
+    /// counts: if a read from a buffer still went through, a `select` in a loop could take the read each time and never
+    /// come back to a sleep that it asked first.
+    #[cold]
+    pub(crate) fn refuse(&self, cx: &mut Context<'_>) {
+        self.use_up_rest();
+        cx.waker().wake_by_ref();
+    }
+
+    /// As `refuse`, for a place that must not run a waker.
+    pub(crate) fn use_up_rest(&self) {
+        self.used.set(SHARE);
+    }
+
+    /// No whole call is left. Up to three reads from a buffer may be, if nothing was refused yet.
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
         self.used.get() + PARTS_PER_CALL > SHARE

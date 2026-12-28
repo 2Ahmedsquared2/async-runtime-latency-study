@@ -165,15 +165,15 @@ impl Future for Sleep {
         // Read the clock again here, so a fire is never early.
         if Instant::now() >= self.deadline {
             // A loop of sleeps that are over at once would otherwise never leave its poll.
-            let had_its_share = crate::rt2::with_local_if_present(|l| {
-                let full = l.io.is_full();
-                if !full {
-                    l.io.count();
+            let full = crate::rt2::with_local_if_present(|l| {
+                if l.io.is_full() {
+                    return Some(l.io.clone());
                 }
-                full
+                l.io.count();
+                None
             });
-            if had_its_share == Some(true) {
-                cx.waker().wake_by_ref();
+            if let Some(io) = full.flatten() {
+                io.refuse(cx);
                 return Poll::Pending;
             }
             self.disarm();

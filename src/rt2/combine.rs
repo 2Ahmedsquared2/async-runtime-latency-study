@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use super::timer::{sleep, sleep_until, Sleep};
 
 /// False once the running task has no whole call left of the 128 of this poll: what it asks now says `Pending`, ready or
-/// not. Up to three reads from a stream's buffer may still go through.
+/// not. Up to three reads from a stream's buffer may still go through, until something is refused.
 fn share_left() -> bool {
     super::with_local_if_present(|l| !l.io.is_full()).unwrap_or(true)
 }

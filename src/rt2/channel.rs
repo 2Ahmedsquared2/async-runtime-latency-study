@@ -148,8 +148,9 @@ impl<T> Receiver<T> {
     /// See [`recv`](Self::recv).
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         // Outside of a runtime nobody counts.
-        if super::with_local_if_present(|l| l.io.is_full()) == Some(true) {
-            cx.waker().wake_by_ref();
+        let full = super::with_local_if_present(|l| l.io.is_full().then(|| l.io.clone()));
+        if let Some(io) = full.flatten() {
+            io.refuse(cx);
             return Poll::Pending;
         }
         let got = self.look(cx);
