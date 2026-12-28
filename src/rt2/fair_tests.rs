@@ -5,7 +5,7 @@ use super::{
     channel, join, join_all, select, sleep, sleep_until, spawn, timeout, with_local_if_present, yield_now, Config, Either, Elapsed, Idle, Runtime, TcpListener,
     TcpStream, POLLS_PER_TURN,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
@@ -356,6 +356,200 @@ fn the_main_future_has_its_turn_after_one_poll_of_each_ready_task() {
         });
         assert_eq!(between, [tasks.min(POLLS_PER_TURN); 20], "{tasks} tasks: polls of them between two of the main future");
     }
+}
+
+/// Two tasks that hand one message to and fro for ever, so each of them is only ever woken by the other. `polled` runs in
+/// every poll that takes a message, which is every poll.
+fn hand_to_and_fro(polled: impl Fn() + Clone + 'static) {
+    let ((to_a, at_a), (to_b, at_b)) = (channel(1), channel(1));
+    assert!(to_a.try_send(()).is_ok());
+    for (mut at, to) in [(at_a, to_b), (at_b, to_a)] {
+        let polled = polled.clone();
+        drop(spawn(async move {
+            while at.recv().await.is_some() {
+                polled();
+                assert!(to.try_send(()).is_ok());
+            }
+        }));
+    }
+}
+
+/// A task that another one wakes runs in the same trip, so two that wake each other fill the trip beside a main future
+/// that is always ready.
+#[test]
+fn tasks_that_wake_each_other_run_on_beside_a_ready_main_future() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        hand_to_and_fro(move || count.set(count.get() + 1));
+        let mut between = Vec::new();
+        for _ in 0..20 {
+            let before = polls.get();
+            yield_now().await;
+            between.push(polls.get() - before);
+        }
+        between
+    });
+    assert_eq!(between, [POLLS_PER_TURN; 20], "polls of the two tasks between two of the main future");
+}
+
+/// The main future takes 512 messages in each of its polls. What one task sends to another meanwhile does not wait for them.
+#[test]
+fn a_message_to_a_waiting_task_arrives_before_the_main_future_reads_on() {
+    let waited = Runtime::new().block_on(async {
+        let ((go, mut started), (send, mut arrives)) = (channel(1), channel(1));
+        let (read, waited) = (Rc::new(Cell::new(0_usize)), Rc::new(RefCell::new(Vec::new())));
+        let at_send = read.clone();
+        drop(spawn(async move {
+            while started.recv().await.is_some() {
+                assert!(send.try_send(at_send.get()).is_ok());
+            }
+        }));
+        let (at_arrival, seen) = (read.clone(), waited.clone());
+        drop(spawn(async move {
+            while let Some(sent) = arrives.recv().await {
+                seen.borrow_mut().push(at_arrival.get() - sent);
+            }
+        }));
+        yield_now().await; // both wait now
+        for _ in 0..20 {
+            assert!(go.try_send(()).is_ok());
+            read.set(read.get() + 512);
+            yield_now().await;
+        }
+        waited.take()
+    });
+    assert_eq!(waited, [0; 20], "messages the main future took between the send and the arrival");
+}
+
+/// A task that wakes itself runs in the next trip, behind what was still queued when the trip before it ended: after at most
+/// 63 polls of others and one of each task in front of it, however often those wake each other.
+#[test]
+fn a_task_that_wakes_itself_has_its_turn_beside_tasks_that_wake_each_other() {
+    for pairs in [1, 100] {
+        let gaps = Runtime::new().block_on(async {
+            let polls = Rc::new(Cell::new(0));
+            for _ in 0..pairs {
+                let count = polls.clone();
+                hand_to_and_fro(move || count.set(count.get() + 1));
+            }
+            let itself = spawn(async move {
+                let mut gaps = Vec::new();
+                for _ in 0..20 {
+                    let before = polls.get();
+                    yield_now().await;
+                    gaps.push(polls.get() - before);
+                }
+                gaps
+            });
+            yield_now().await; // or it would start inside this poll
+            itself.await
+        });
+        assert!(gaps.iter().all(|&n| n < POLLS_PER_TURN + pairs), "{pairs} pairs: {gaps:?} polls of them between two of the other task");
+        if pairs == 1 {
+            // The first gap begins in the trip that starts the pair.
+            assert_eq!(gaps[1..], [POLLS_PER_TURN - 1; 19], "one pair");
+        }
+    }
+}
+
+/// A child that runs inside its spawner and wakes itself there is put off like any other task, and when it ends its
+/// spawner goes on in the same trip and starts the next one.
+#[test]
+fn a_child_that_wakes_itself_inside_its_spawner_waits_for_the_next_trip() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        drop(spawn(async move {
+            loop {
+                let count = count.clone();
+                spawn(async move {
+                    count.set(count.get() + 1);
+                    yield_now().await;
+                    count.set(count.get() + 1);
+                })
+                .await;
+            }
+        }));
+        yield_now().await;
+        let mut between = Vec::new();
+        for _ in 0..20 {
+            let before = polls.get();
+            yield_now().await;
+            between.push(polls.get() - before);
+        }
+        between
+    });
+    assert_eq!(between, [2; 20], "polls of the children between two of the main future");
+}
+
+/// A child that runs inside the main future wakes itself outside the part of a trip that polls tasks. Nothing else is there
+/// to bring the loop round again.
+#[test]
+fn a_child_that_wakes_itself_inside_the_main_future_is_not_forgotten() {
+    for idle in [Idle::NeverPark, Idle::Park, Idle::Prewake] {
+        in_time(Config { idle, ..Config::default() }, &format!("{idle:?}"), async || {
+            let child = spawn(async {
+                for _ in 0..3 {
+                    yield_now().await;
+                }
+                7
+            });
+            assert_eq!(child.await, 7);
+        });
+    }
+}
+
+/// Spawns a task that wakes itself without end, and one that panics behind it. Returns the polls of the first after the
+/// panic has left `block_on`, which is while that task waits for the next trip.
+fn panic_behind_a_task_that_woke_itself(rt: &Runtime) -> Rc<Cell<usize>> {
+    let polls = Rc::new(Cell::new(0));
+    let count = polls.clone();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            drop(spawn(async move {
+                loop {
+                    count.set(count.get() + 1);
+                    yield_now().await;
+                }
+            }));
+            drop(spawn(async {
+                yield_now().await;
+                panic!("on purpose");
+            }));
+            loop {
+                yield_now().await;
+            }
+        });
+    }));
+    assert!(r.is_err());
+    assert_eq!(polls.get(), 2, "one poll in each of the two trips");
+    polls
+}
+
+/// The runtime can be used again after a panic: the task that waited for the next trip has kept its place, and tasks are
+/// still told apart by who wakes them.
+#[test]
+fn a_panic_loses_no_task_that_waits_for_the_next_trip() {
+    let rt = Runtime::new();
+    let polls = panic_behind_a_task_that_woke_itself(&rt);
+    rt.block_on(async {
+        for round in 1..=5 {
+            assert_eq!(polls.get(), 2 + round, "round {round}");
+            yield_now().await;
+        }
+    });
+    drop(rt);
+    assert_eq!(Rc::strong_count(&polls), 1, "the task is dropped with the runtime");
+}
+
+/// The same task, when the runtime is dropped while it waits for the next trip.
+#[test]
+fn a_task_that_waits_for_the_next_trip_is_dropped_with_the_runtime() {
+    let rt = Runtime::new();
+    let polls = panic_behind_a_task_that_woke_itself(&rt);
+    drop(rt);
+    assert_eq!((polls.get(), Rc::strong_count(&polls)), (2, 1));
 }
 
 /// Runs `body` on a runtime of its own. A wake that is lost fails the test instead of leaving it to wait for ever.

@@ -36,12 +36,13 @@ fn on_tokio_most_messages_between_two_tasks_do_not_wait_for_the_main_future() {
     assert_eq!((r["median_reads"].as_u64(), r["most_reads"].as_u64()), (Some(0), Some(512)), "{r}");
 }
 
-/// A task that another one wakes is behind the end of the trip, so the main future reads a whole share first, each time.
+/// The same with up to 64 polls: of the 64 messages in a trip only the last one waits, for one share of the main future.
 #[cfg(feature = "rt2")]
 #[test]
-fn on_rt2_every_message_between_two_tasks_waits_for_one_share_of_the_main_future() {
+fn on_rt2_most_messages_between_two_tasks_do_not_wait_for_the_main_future() {
     let r = record("rt2", "handover");
-    assert_eq!((r["at_once"].as_u64(), r["median_reads"].as_u64(), r["most_reads"].as_u64()), (Some(0), Some(512), Some(512)), "{r}");
+    assert_eq!((r["messages"].as_u64(), r["at_once"].as_u64()), (Some(31 * 64), Some(31 * 63)), "{r}");
+    assert_eq!((r["median_reads"].as_u64(), r["most_reads"].as_u64()), (Some(0), Some(512)), "{r}");
 }
 
 #[test]
