@@ -28,6 +28,7 @@ use std::io::{self, IoSliceMut, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::rc::Rc;
@@ -36,7 +37,12 @@ use std::task::{ready, Context, Poll, Waker};
 /// Most bytes a stream reads ahead of its caller. A read of at least this size does not read ahead.
 const READ_AHEAD: usize = 32 * 1024;
 /// Socket calls and sleeps a task may complete in one poll before it has to let the others run.
-pub(crate) const CALLS_PER_POLL: u32 = 128;
+const CALLS_PER_POLL: u32 = 128;
+/// The share is kept in parts of a call. A read that takes bytes out of the runtime's buffer costs one part, since it
+/// does not enter the kernel, and all else costs a whole call. Such a read must not be free: the share is also what
+/// brings a task back to its other futures and the loop back to its timers.
+const PARTS_PER_CALL: u32 = 4;
+const SHARE: u32 = CALLS_PER_POLL * PARTS_PER_CALL;
 
 /// Token of the eventfd that wakes a parked runtime.
 pub(crate) const TOKEN_WAKE: u64 = u64::MAX;
@@ -107,8 +113,8 @@ pub(crate) struct Io {
     /// Calls that sockets made into the kernel.
     #[cfg(test)]
     pub(crate) kernel_calls: Cell<u64>,
-    /// Calls and sleeps that the running poll has completed. At most `CALLS_PER_POLL`.
-    calls: Cell<u32>,
+    /// Parts of a call that the running poll has used. At most `SHARE`.
+    used: Cell<u32>,
     /// Reused by `retry_direct`.
     scratch: Cell<Vec<Waker>>,
 }
@@ -212,7 +218,7 @@ impl Io {
             looks: Cell::new(0),
             #[cfg(test)]
             kernel_calls: Cell::new(0),
-            calls: Cell::new(0),
+            used: Cell::new(0),
             scratch: Cell::new(Vec::new()),
         }
     }
@@ -224,29 +230,55 @@ impl Io {
     /// To be called when a task's poll has ended. Returns the units of work in what it completed: four calls are one.
     #[inline]
     pub(crate) fn end_of_poll(&self) -> usize {
-        usize::try_from(self.calls.replace(0) / 4).expect("at most CALLS_PER_POLL")
+        usize::try_from(self.used.replace(0) / (4 * PARTS_PER_CALL)).expect("at most SHARE")
     }
 
     /// False: the running task has had its share of this turn, and it is queued again behind the others.
     #[inline]
-    pub(crate) fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
-        if self.is_full() {
-            cx.waker().wake_by_ref();
+    fn may_go_on(&self, cx: &mut Context<'_>) -> bool {
+        self.may_use(PARTS_PER_CALL, cx)
+    }
+
+    /// As `may_go_on`, for something that costs `parts` of a call.
+    #[inline]
+    fn may_use(&self, parts: u32, cx: &mut Context<'_>) -> bool {
+        if self.used.get() + parts > SHARE {
+            self.refuse(cx);
             return false;
         }
         true
     }
 
+    /// Something has to wait for the next poll of the running task for want of share. So has everything after it that
+    /// counts: if a read from a buffer still went through, a `select` in a loop could take the read each time and never
+    /// come back to a sleep that it asked first.
+    #[cold]
+    pub(crate) fn refuse(&self, cx: &mut Context<'_>) {
+        self.use_up_rest();
+        cx.waker().wake_by_ref();
+    }
+
+    /// As `refuse`, for a place that must not run a waker.
+    pub(crate) fn use_up_rest(&self) {
+        self.used.set(SHARE);
+    }
+
+    /// No whole call is left. Up to three reads from a buffer may be, if nothing was refused yet.
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
-        self.calls.get() >= CALLS_PER_POLL
+        self.used.get() + PARTS_PER_CALL > SHARE
     }
 
     /// Count one call or sleep that is complete. One that has to wait is free: a task that waits for more sockets than
     /// a share has calls must still get to the last of them.
     #[inline]
     pub(crate) fn count(&self) {
-        self.calls.set(self.calls.get() + 1);
+        self.use_up(PARTS_PER_CALL);
+    }
+
+    #[inline]
+    fn use_up(&self, parts: u32) {
+        self.used.set(self.used.get() + parts);
     }
 
     pub(crate) fn uses_epoll(&self) -> bool {
@@ -798,10 +830,12 @@ impl TcpStream {
             ready!(count_call(cx));
             return Poll::Ready(Err(outside()));
         }
-        if !self.reg.io.may_go_on(cx) {
+        // An empty read leaves the buffer as it was, so nothing but the share would end a loop of them.
+        let parts = if b.is_empty() { PARTS_PER_CALL } else { 1 };
+        if !self.reg.io.may_use(parts, cx) {
             return Poll::Pending;
         }
-        self.reg.io.count();
+        self.reg.io.use_up(parts);
         let n = b.len().min(self.buffered());
         b[..n].copy_from_slice(&self.ahead[self.from..self.from + n]);
         self.from += n;
@@ -840,15 +874,8 @@ impl TcpStream {
     }
 
     /// Not safe to cancel: bytes read before the future is dropped are lost.
-    pub async fn read_exact(&mut self, b: &mut [u8]) -> io::Result<()> {
-        let mut n = 0;
-        while n < b.len() {
-            match poll_fn(|cx| self.poll_read(cx, &mut b[n..])).await? {
-                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-                k => n += k,
-            }
-        }
-        Ok(())
+    pub fn read_exact<'a>(&'a mut self, b: &'a mut [u8]) -> impl Future<Output = io::Result<()>> + 'a {
+        ReadExact { stream: self, buf: b, done: 0 }
     }
 
     /// Not safe to cancel: a part of `b` may have been written.
@@ -861,6 +888,29 @@ impl TcpStream {
             }
         }
         Ok(())
+    }
+}
+
+/// Written by hand, because an `async fn` moves its arguments on the first poll: two stores of 8 bytes that one load of 16
+/// reads back. The CPU cannot pass them on that way, so every message waited for it: about 14 ns on the Xeons we tried.
+struct ReadExact<'a> {
+    stream: &'a mut TcpStream,
+    buf: &'a mut [u8],
+    done: usize,
+}
+
+impl Future for ReadExact<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = self.get_mut();
+        while me.done < me.buf.len() {
+            match ready!(me.stream.poll_read(cx, &mut me.buf[me.done..]))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                k => me.done += k,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 

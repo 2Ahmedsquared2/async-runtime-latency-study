@@ -1,11 +1,16 @@
 //! How long the loop may go without looking at the sockets, counted in task polls and timer wakes, so that a slow
 //! machine cannot change the answer.
 
-use super::{sleep, sleep_until, spawn, with_local_if_present, yield_now, Config, Idle, Runtime, TcpListener, TcpStream, POLLS_PER_TURN};
+use super::{
+    channel, join, join_all, select, sleep, sleep_until, spawn, timeout, with_local_if_present, yield_now, Config, Either, Elapsed, Idle, Runtime, TcpListener,
+    TcpStream, POLLS_PER_TURN,
+};
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -130,6 +135,24 @@ async fn load(kind: &str, stop: &Arc<AtomicBool>) {
             }
         });
     }
+    if all || kind == "reads from the buffer" {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut near, _) = l.accept().await.unwrap();
+        // Ends when the reader drops its stream.
+        std::thread::spawn(move || while std::io::Write::write_all(&mut far, &[1; 4096]).is_ok() {});
+        busy(async move {
+            let mut read = 0_usize;
+            while total() < UNITS / 10 {
+                near.read_exact(&mut [0]).await.unwrap();
+                read += 1;
+                // Four of them count as one call.
+                if read % 4 == 0 {
+                    calls();
+                }
+            }
+        });
+    }
     if all || kind == "wakes from another thread" {
         let slot: Arc<Mutex<Option<Waker>>> = Arc::default();
         let (theirs, stop) = (slot.clone(), stop.clone());
@@ -184,11 +207,11 @@ fn longest_gap(cfg: Config, what: String, body: impl AsyncFnOnce() + Send + 'sta
 #[cfg_attr(miri, ignore)] // sockets
 fn no_load_keeps_the_loop_from_its_sockets() {
     for (mode, cfg) in modes() {
-        for kind in ["very short sleeps", "sleeps that are over at once", "children awaited at once", "many ready tasks", "a busy connection", "40 busy connections", "wakes from another thread", "all of them"] {
+        for kind in ["very short sleeps", "sleeps that are over at once", "children awaited at once", "many ready tasks", "a busy connection", "40 busy connections", "reads from the buffer", "wakes from another thread", "all of them"] {
             longest_gap(cfg.clone(), format!("{mode}, {kind}"), async move || {
                 let stop = Arc::new(AtomicBool::new(false));
                 load(kind, &stop).await;
-                while total() < if kind.contains("busy connection") { UNITS / 10 } else { UNITS } {
+                while total() < if kind.contains("busy connection") || kind == "reads from the buffer" { UNITS / 10 } else { UNITS } {
                     sleep(Duration::from_micros(200)).await;
                 }
                 stop.store(true, Ordering::SeqCst);
@@ -277,5 +300,525 @@ fn reading_ahead_takes_all_that_waits_with_one_call() {
             assert!(ninth, "nothing is left");
             assert_eq!(calls() - before, want, "read_ahead {read_ahead}");
         });
+    }
+}
+
+/// Runs `body` on a runtime of its own. A wake that is lost fails the test instead of leaving it to wait for ever.
+fn in_time(cfg: Config, mode: &str, body: impl AsyncFnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        Runtime::with_config(cfg).block_on(body());
+        tx.send(()).unwrap();
+    });
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("{mode}: not over after 30 s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{mode}: failed, see the panic above"),
+    }
+}
+
+async fn from_std_peer() -> (std::net::TcpStream, TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    (far, l.accept().await.unwrap().0)
+}
+
+/// Streams with `n` bytes each in the runtime's buffer, and the far ends that keep them open. The caller starts with a
+/// whole share.
+async fn several_buffered(streams: usize, n: usize) -> Vec<(std::net::TcpStream, TcpStream)> {
+    let mut all = Vec::new();
+    for _ in 0..streams {
+        let (mut far, near) = from_std_peer().await;
+        std::io::Write::write_all(&mut far, &vec![7; n + 1]).unwrap();
+        all.push((far, near));
+    }
+    sleep(Duration::from_millis(50)).await;
+    for (_, near) in &mut all {
+        near.read_exact(&mut [0]).await.unwrap();
+        assert_eq!(near.buffered(), n, "one call takes all that waits");
+    }
+    yield_now().await;
+    all
+}
+
+async fn with_buffered(n: usize) -> (std::net::TcpStream, TcpStream) {
+    several_buffered(1, n).await.pop().unwrap()
+}
+
+/// More than the 512 reads that a share has for them, and less than one buffer.
+const BUFFERED: usize = 8192;
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn one_poll_takes_up_to_512_messages_out_of_the_buffer() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            for (messages, want) in [(129, 1), (200, 1), (512, 1), (513, 2)] {
+                let (_far, mut near) = with_buffered(16 * messages).await;
+                let mut all = Box::pin(async {
+                    for _ in 0..messages {
+                        near.read_exact(&mut [0; 16]).await.unwrap();
+                    }
+                });
+                let mut polls = 0;
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    all.as_mut().poll(cx)
+                })
+                .await;
+                assert_eq!(polls, want, "{mode}: polls for {messages} messages");
+            }
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_task_that_only_reads_from_its_buffer_lets_other_tasks_and_timers_run() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            let (_far, mut near) = with_buffered(BUFFERED).await;
+            let read = Rc::new(Cell::new(0));
+            let due = Instant::now() + Duration::from_millis(100);
+            let seen = read.clone();
+            let timer = spawn(async move {
+                sleep_until(due).await;
+                seen.get()
+            });
+            yield_now().await;
+            let count = read.clone();
+            let reader = spawn(async move {
+                assert!(Instant::now() < due, "{mode}: 100 ms passed before the first read");
+                while Instant::now() < due {}
+                for _ in 0..BUFFERED {
+                    near.read_exact(&mut [0]).await.unwrap();
+                    count.set(count.get() + 1);
+                }
+            });
+            let seen = read.clone();
+            let other = spawn(async move {
+                let (mut last, mut longest) = (seen.get(), 0);
+                while last < BUFFERED {
+                    yield_now().await;
+                    longest = longest.max(seen.get() - last);
+                    last = seen.get();
+                }
+                longest
+            });
+            reader.await;
+            let (longest, at_timer) = (other.await, timer.await);
+            assert!(longest <= 512, "{mode}: {longest} reads while another task was ready");
+            // Two polls of the reader fill a trip of the loop, and the timer's task is queued behind the next one.
+            assert!(at_timer <= 3 * 512, "{mode}: {at_timer} reads before the task of a due timer ran");
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn select_comes_back_to_its_first_future_while_the_second_reads_from_its_buffer() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            let read = Cell::new(0);
+            let (_far, mut near) = with_buffered(BUFFERED).await;
+            let (mut last, mut longest, mut asked) = (0, 0, 0);
+            let first = std::future::poll_fn(|_| {
+                longest = longest.max(read.get() - last);
+                last = read.get();
+                asked += 1;
+                if asked == 5 { Poll::Ready(()) } else { Poll::Pending }
+            });
+            let second = async {
+                for _ in 0..BUFFERED {
+                    near.read_exact(&mut [0]).await.unwrap();
+                    read.set(read.get() + 1);
+                }
+            };
+            let first_won = matches!(select(first, second).await, Either::Left(()));
+            assert!(first_won, "{mode}: the first future was asked {asked} times in {BUFFERED} reads");
+            assert!(longest <= 512, "{mode}: {longest} reads between two looks at the first future");
+
+            // The deadline passes during the first read.
+            let (_far, mut near) = with_buffered(BUFFERED).await;
+            read.set(0);
+            let due = Instant::now() + Duration::from_millis(20);
+            let second = async {
+                while Instant::now() < due {}
+                for _ in 0..BUFFERED {
+                    near.read_exact(&mut [0]).await.unwrap();
+                    read.set(read.get() + 1);
+                }
+            };
+            let slept = matches!(select(sleep_until(due), second).await, Either::Left(()));
+            assert!(slept && read.get() <= 512, "{mode}: {} reads after the deadline", read.get());
+        });
+    }
+}
+
+/// It takes nothing out of the buffer, so a loop of them would never come to an end of its own.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_read_of_no_bytes_counts_as_a_whole_call() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            let (_far, mut near) = with_buffered(64).await;
+            let reads = std::future::poll_fn(|cx| {
+                let mut n = 0;
+                while n < 1000 && near.poll_read(cx, &mut []).is_ready() {
+                    n += 1;
+                }
+                Poll::Ready(n)
+            });
+            assert_eq!(reads.await, 128, "{mode}");
+            assert_eq!(near.buffered(), 64, "{mode}");
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn reads_from_the_buffer_and_from_the_kernel_share_the_128_calls() {
+    in_time(Config { idle: Idle::Park, ..Config::default() }, "park", async || {
+        for before in 0..=5 {
+            // One more socket than a share has calls, with a byte in each.
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut others = Vec::new();
+            for _ in 0..129 {
+                let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                std::io::Write::write_all(&mut far, &[7]).unwrap();
+                others.push((far, l.accept().await.unwrap().0));
+            }
+            // Waits, so the bytes have arrived.
+            let (_far, mut near) = with_buffered(BUFFERED).await;
+            let made = || with_local_if_present(|l| l.io.kernel_calls.get()).unwrap();
+            let calls_before = made();
+            let (kernel, after) = std::future::poll_fn(|cx| {
+                for _ in 0..before {
+                    assert!(near.poll_read(cx, &mut [0]).is_ready());
+                }
+                let kernel = others.iter_mut().map(|(_, s)| s.poll_read(cx, &mut [0; 2]).is_ready()).take_while(|ready| *ready).count();
+                let mut after = 0;
+                while near.poll_read(cx, &mut [0]).is_ready() {
+                    after += 1;
+                }
+                Poll::Ready((kernel, after))
+            })
+            .await;
+            assert_eq!(made() - calls_before, u64::try_from(kernel).unwrap(), "a read that was refused made no call");
+            assert_eq!(kernel, 128 - usize::div_ceil(before, 4), "whole calls after {before} reads from the buffer");
+            assert_eq!(after, 0, "reads from the buffer after a whole call was refused, {before} reads from it first");
+        }
+    });
+}
+
+/// A sleep that is over, a value from a channel and a child that runs inside the poll are whole calls too.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn sleeps_values_and_children_share_the_128_calls_with_reads_from_the_buffer() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            for kind in ["sleep", "value", "child"] {
+                for before in 0..=5 {
+                    let (tx, mut rx) = channel::<u8>(200);
+                    for _ in 0..200 {
+                        assert!(tx.try_send(1).is_ok());
+                    }
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    let (whole, after) = poll_fn(|cx| {
+                        for _ in 0..before {
+                            assert!(near.poll_read(cx, &mut [0]).is_ready());
+                        }
+                        let mut one = || match kind {
+                            "sleep" => pin!(sleep(Duration::ZERO)).poll(cx).is_ready(),
+                            "value" => rx.poll_recv(cx).is_ready(),
+                            _ => pin!(spawn(async {})).poll(cx).is_ready(),
+                        };
+                        let whole = (0..200).take_while(|_| one()).count();
+                        let mut after = 0;
+                        while near.poll_read(cx, &mut [0]).is_ready() {
+                            after += 1;
+                        }
+                        Poll::Ready((whole, after))
+                    })
+                    .await;
+                    assert_eq!(whole, 128 - usize::div_ceil(before, 4), "{mode}, {kind}: whole calls after {before} reads from the buffer");
+                    assert_eq!(after, 0, "{mode}, {kind}: reads from the buffer after one was refused, {before} reads from it first");
+                }
+            }
+        });
+    }
+}
+
+/// The caller starts with a whole share, 32,000 bytes in the buffer, and a peer that sends without end.
+async fn flooded() -> TcpStream {
+    let (mut far, near) = with_buffered(32_000).await;
+    // Ends when the reader drops its stream.
+    std::thread::spawn(move || while std::io::Write::write_all(&mut far, &[7; 65_536]).is_ok() {});
+    near
+}
+
+/// A loop that reads some messages and then waits for something that is there already, asked first, or for the next
+/// message. If the share ends just before the `select`, the first future is refused. The read must not go through then,
+/// or the loop comes round to the same place and passes the first one over again and again.
+fn first_place_in_a_flood(kind: &'static str) {
+    for (mode, cfg) in modes() {
+        for size in [1, 128] {
+            for before in [507, 508, 509, 510, 511, 512, 1023] {
+                in_time(cfg.clone(), mode, async move || {
+                    let mut near = flooded().await;
+                    let (tx, mut rx) = channel::<()>(1);
+                    let polls = Cell::new(0_usize);
+                    let mut work = pin!(async {
+                        let mut message = vec![0; size];
+                        for round in 1..=100 {
+                            for _ in 0..before {
+                                near.read_exact(&mut message).await.unwrap();
+                            }
+                            let first = async {
+                                if kind == "sleep" {
+                                    sleep(Duration::ZERO).await;
+                                } else {
+                                    assert_eq!(rx.recv().await, Some(()));
+                                }
+                            };
+                            if kind == "value" {
+                                assert!(tx.try_send(()).is_ok());
+                            }
+                            let asked = polls.get();
+                            let first_won = matches!(select(first, near.read_exact(&mut message)).await, Either::Left(()));
+                            assert!(first_won, "{mode}: the {kind} was passed over in round {round}, {before} messages of {size} bytes in each");
+                            let later = polls.get() - asked;
+                            assert!(later <= 1, "{mode}: the {kind} was served {later} polls later in round {round}, {before} messages of {size} bytes in each");
+                        }
+                    });
+                    poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        work.as_mut().poll(cx)
+                    })
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_due_sleep_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+    first_place_in_a_flood("sleep");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn a_value_in_first_place_is_served_by_the_next_poll_in_a_flood() {
+    first_place_in_a_flood("value");
+}
+
+/// Ready in its fifth poll. In each before that it takes messages from the buffer until `left` quarters of the share are
+/// left. Then it asks for a whole call, which is refused, or it only gives way.
+async fn leaves_quarters(near: &mut TcpStream, left: usize, asks: bool, polls: &Cell<usize>) {
+    poll_fn(|cx| {
+        polls.set(polls.get() + 1);
+        if polls.get() == 5 {
+            return Poll::Ready(());
+        }
+        for _ in 0..512 - left {
+            let read = near.poll_read(cx, &mut [0]).is_ready();
+            assert!(read || polls.get() > 1, "from the second poll on, the other future may have had a call");
+        }
+        if asks {
+            assert!(pin!(sleep(Duration::ZERO)).poll(cx).is_pending());
+        } else {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
+/// A first future that leaves less than a whole call in each poll has used up the share, for a second one that needs a
+/// whole call: a time limit ends all the same, and `select`, `join` and `join_all` ask the second one first in the next poll.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn waits_come_to_their_second_future_when_the_first_leaves_less_than_a_call() {
+    for (mode, cfg) in modes() {
+        for left in 0..=3 {
+            for asks in [true, false] {
+                in_time(cfg.clone(), mode, async move || {
+                    let what = format!("{mode}, {left} quarters left, asks for a whole call: {asks}");
+                    let polls = Cell::new(0);
+
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    let ended = timeout(Duration::ZERO, leaves_quarters(&mut near, left, asks, &polls)).await;
+                    assert_eq!((ended, polls.get()), (Err(Elapsed), 1), "timeout: {what}");
+
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    polls.set(0);
+                    let won = select(leaves_quarters(&mut near, left, asks, &polls), sleep(Duration::ZERO)).await;
+                    assert_eq!((won, polls.get()), (Either::Right(()), 1), "select: {what}");
+
+                    // The polls of the first future when the sleep is over.
+                    let slept = async {
+                        sleep(Duration::ZERO).await;
+                        polls.get()
+                    };
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    polls.set(0);
+                    let ((), at) = join(leaves_quarters(&mut near, left, asks, &polls), slept).await;
+                    assert_eq!(at, 1, "join: {what}");
+
+                    let (_far, mut near) = with_buffered(BUFFERED).await;
+                    polls.set(0);
+                    let first = async {
+                        leaves_quarters(&mut near, left, asks, &polls).await;
+                        0
+                    };
+                    let slept = async {
+                        sleep(Duration::ZERO).await;
+                        polls.get()
+                    };
+                    let both: [Pin<Box<dyn Future<Output = usize> + '_>>; 2] = [Box::pin(first), Box::pin(slept)];
+                    assert_eq!(join_all(both).await, [0, 1], "join_all: {what}");
+                });
+            }
+        }
+    }
+}
+
+/// docs/rt2.md, "Sockets": the messages that the second future of a `select` reads from its buffer between a byte on the
+/// socket that the first one waits for and the end of the `select`.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn select_serves_a_first_future_that_waits_for_a_socket_after_at_most_1024_reads_of_the_second() {
+    for (mode, cfg) in modes() {
+        in_time(cfg, mode, async move || {
+            let mut seen = Vec::new();
+            // The byte is sent at the start of this poll of the second future.
+            for at in 1..=4 {
+                let (mut far_quiet, mut quiet) = from_std_peer().await;
+                let (_far, mut near) = with_buffered(BUFFERED).await;
+                let (read, sent) = (Cell::new(0), Cell::new(0));
+                let mut reading = pin!(async {
+                    for _ in 0..BUFFERED {
+                        near.read_exact(&mut [0]).await.unwrap();
+                        read.set(read.get() + 1);
+                    }
+                });
+                let mut polls = 0;
+                let second = poll_fn(|cx| {
+                    polls += 1;
+                    if polls == at {
+                        std::io::Write::write_all(&mut far_quiet, &[1]).unwrap();
+                        // On loopback the byte is there long before this ends.
+                        let end = Instant::now() + Duration::from_millis(2);
+                        while Instant::now() < end {}
+                        sent.set(read.get());
+                    }
+                    reading.as_mut().poll(cx)
+                });
+                let first_won = matches!(select(quiet.read_exact(&mut [0]), second).await, Either::Left(Ok(())));
+                assert!(first_won, "{mode}: the first future was not served in {BUFFERED} reads");
+                seen.push(read.get() - sent.get());
+            }
+            assert_eq!(seen.iter().max(), Some(&1024), "{mode}: reads after a byte sent in poll 1 to 4: {seen:?}");
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WaitsFor {
+    /// A deadline that passes at the start of the first reader's first poll.
+    Timer,
+    /// A byte on a quiet socket, sent at the start of this poll of the first reader.
+    Socket(usize),
+}
+
+/// Messages that all tasks read between the event a task waits for and the poll of that task. `readers` tasks read
+/// from buffers that are full, and so does the main future if `main_reads`.
+async fn read_before_the_waiter_runs(what: WaitsFor, readers: usize, main_reads: bool) -> usize {
+    let mut streams = several_buffered(readers + 1, BUFFERED).await;
+    let (_far_main, mut near_main) = streams.pop().unwrap();
+    let (far_quiet, mut quiet) = from_std_peer().await;
+    let read = Rc::new(Cell::new(0));
+    let at_event = Rc::new(Cell::new(None));
+    let due = Instant::now() + Duration::from_millis(100);
+    let seen = read.clone();
+    let waiter = spawn(async move {
+        match what {
+            WaitsFor::Timer => sleep_until(due).await,
+            WaitsFor::Socket(_) => quiet.read_exact(&mut [0]).await.unwrap(),
+        }
+        seen.get()
+    });
+    yield_now().await;
+    let mut far_quiet = Some(far_quiet);
+    let mut tasks = Vec::new();
+    for (far, mut near) in streams {
+        let (count, at_event, far_quiet) = (read.clone(), at_event.clone(), far_quiet.take());
+        tasks.push(spawn(async move {
+            let _open = far;
+            let mut reading = pin!(async {
+                for _ in 0..BUFFERED {
+                    near.read_exact(&mut [0]).await.unwrap();
+                    count.set(count.get() + 1);
+                }
+            });
+            let mut polls = 0;
+            poll_fn(|cx| {
+                polls += 1;
+                if let Some(mut far) = far_quiet.as_ref() {
+                    match what {
+                        WaitsFor::Timer if polls == 1 => {
+                            assert!(Instant::now() < due, "100 ms passed before the first read");
+                            while Instant::now() < due {}
+                            at_event.set(Some(count.get()));
+                        }
+                        WaitsFor::Socket(poll) if polls == poll => {
+                            std::io::Write::write_all(&mut far, &[1]).unwrap();
+                            // On loopback the byte is there long before this ends.
+                            let end = Instant::now() + Duration::from_millis(2);
+                            while Instant::now() < end {}
+                            at_event.set(Some(count.get()));
+                        }
+                        _ => {}
+                    }
+                }
+                reading.as_mut().poll(cx)
+            })
+            .await;
+        }));
+    }
+    yield_now().await;
+    if main_reads {
+        for _ in 0..BUFFERED {
+            near_main.read_exact(&mut [0]).await.unwrap();
+            read.set(read.get() + 1);
+        }
+    }
+    let at_waiter = waiter.await;
+    for t in tasks {
+        t.await;
+    }
+    at_waiter - at_event.get().expect("the event came")
+}
+
+/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers and one of the main
+/// future, looks at timers and sockets only then, and the task that is woken goes behind all readers.
+#[test]
+#[cfg_attr(miri, ignore)] // sockets
+fn how_many_messages_others_read_before_a_task_that_waited_runs() {
+    for (mode, cfg) in modes() {
+        for (readers, main_reads, want) in [(1, false, 1536), (2, false, 2048), (3, false, 2560), (4, false, 3072), (1, true, 2048), (2, true, 3072), (3, true, 3584), (4, true, 4608)] {
+            in_time(cfg.clone(), mode, async move || {
+                let timer = read_before_the_waiter_runs(WaitsFor::Timer, readers, main_reads).await;
+                let mut socket = Vec::new();
+                for poll in 1..=4 {
+                    socket.push(read_before_the_waiter_runs(WaitsFor::Socket(poll), readers, main_reads).await);
+                }
+                println!("{mode}, {readers} reading tasks, main future reads: {main_reads}: {timer} before the timer's task, {socket:?} before the socket's");
+                assert_eq!(timer, want, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
+                assert_eq!(socket.iter().max(), Some(&want), "{mode}: before the task of a readable socket, {readers} readers, main future reads: {main_reads}");
+            });
+        }
     }
 }

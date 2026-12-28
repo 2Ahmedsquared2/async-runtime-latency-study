@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -263,6 +263,150 @@ fn a_dropped_read_leaves_the_socket_usable() {
             server.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"ping");
         }
+    });
+}
+
+/// Poll `f` once with the waker of the running task.
+async fn poll_once<F: Future>(mut f: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx))).await
+}
+
+/// A stream from a plain socket, which sends without the runtime.
+async fn from_std_peer() -> (std::net::TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    far.set_nodelay(true).unwrap();
+    (far, listener.accept().await.unwrap().0)
+}
+
+#[test]
+fn read_exact_fills_its_buffer_over_several_reads_and_takes_no_more() {
+    in_every_mode(5, || async {
+        let (mut far, mut near) = from_std_peer().await;
+        let mut b = [0u8; 10];
+        {
+            let mut read = pin!(near.read_exact(&mut b));
+            for part in [&b"abc"[..], b"def", b"ghi"] {
+                far.write_all(part).unwrap();
+                rt2::sleep(Duration::from_millis(1)).await;
+                assert!(poll_once(read.as_mut()).await.is_pending());
+            }
+            far.write_all(b"jkl").unwrap();
+            read.await.unwrap();
+        }
+        assert_eq!(&b, b"abcdefghij");
+        let mut rest = [0u8; 2];
+        near.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"kl");
+    });
+}
+
+/// It asks the socket nothing, so it neither waits nor counts toward the calls of a poll.
+#[test]
+fn read_exact_into_an_empty_buffer_is_done_at_once() {
+    in_every_mode(5, || async {
+        let (mut far, mut near) = from_std_peer().await;
+        // More of them in one poll than a task has calls, with nothing to read.
+        let done = std::future::poll_fn(|cx| Poll::Ready((0..300).filter(|_| pin!(near.read_exact(&mut [])).poll(cx).is_ready()).count()));
+        assert_eq!(done.await, 300);
+        far.write_all(b"xy").unwrap();
+        near.read_exact(&mut [0]).await.unwrap();
+        near.read_exact(&mut []).await.unwrap();
+        let mut b = [0u8; 1];
+        near.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"y");
+        drop(far);
+        near.read_exact(&mut []).await.unwrap();
+        assert_eq!(near.read_exact(&mut b).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    });
+}
+
+#[test]
+fn read_exact_says_so_when_the_stream_ends_in_the_middle() {
+    in_every_mode(5, || async {
+        for sent_first in [true, false] {
+            let (mut far, mut near) = from_std_peer().await;
+            let mut b = [0u8; 8];
+            {
+                let mut read = pin!(near.read_exact(&mut b));
+                if !sent_first {
+                    assert!(poll_once(read.as_mut()).await.is_pending());
+                }
+                far.write_all(b"abc").unwrap();
+                far.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(read.await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+            assert_eq!(&b, b"abc\0\0\0\0\0");
+        }
+    });
+}
+
+#[test]
+fn read_exact_passes_on_an_error_of_the_socket() {
+    in_every_mode(5, || async {
+        let (mut far, mut near) = from_std_peer().await;
+        near.write_all(b"never read").await.unwrap();
+        far.write_all(b"abc").unwrap();
+        rt2::sleep(Duration::from_millis(1)).await;
+        let mut b = [0u8; 8];
+        let mut read = pin!(near.read_exact(&mut b));
+        assert!(poll_once(read.as_mut()).await.is_pending());
+        // Closing a socket with unread bytes resets the connection.
+        drop(far);
+        assert_eq!(read.await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    });
+}
+
+#[test]
+fn a_dropped_read_exact_loses_what_it_had_read() {
+    in_every_mode(5, || async {
+        let (mut far, mut near) = from_std_peer().await;
+        far.write_all(b"abc").unwrap();
+        rt2::sleep(Duration::from_millis(1)).await;
+        let mut b = [0u8; 8];
+        assert!(poll_once(pin!(near.read_exact(&mut b))).await.is_pending());
+        assert_eq!(&b, b"abc\0\0\0\0\0");
+        far.write_all(b"defgh").unwrap();
+        let mut next = [0u8; 5];
+        near.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"defgh");
+    });
+}
+
+/// The first poll comes with a waker that wakes nobody. If that one were kept, the task would never go on.
+#[test]
+fn read_exact_wakes_the_waker_of_its_last_poll() {
+    in_every_mode(5, || async {
+        let (mut far, mut near) = from_std_peer().await;
+        let reader = rt2::spawn(async move {
+            let mut b = [0u8; 6];
+            {
+                let mut read = pin!(near.read_exact(&mut b));
+                assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+                read.await.unwrap();
+            }
+            b
+        });
+        for part in [b"abc", b"def"] {
+            rt2::sleep(Duration::from_millis(1)).await;
+            far.write_all(part).unwrap();
+        }
+        assert_eq!(&reader.await, b"abcdef");
+    });
+}
+
+/// An `async fn` keeps its arguments twice, as they were passed and as its body uses them, and moves them on its first
+/// poll. That move made every message of a burst wait for the stores before it.
+#[test]
+fn read_exact_holds_its_arguments_once() {
+    with_timeout(5, || {
+        Runtime::new().block_on(async {
+            let (_far, mut near) = from_std_peer().await;
+            let mut b = [0u8; 64];
+            let size = std::mem::size_of_val(&near.read_exact(&mut b));
+            // The stream, the buffer with its length, and how much of it is full.
+            assert_eq!(size, 4 * size_of::<usize>());
+        });
     });
 }
 

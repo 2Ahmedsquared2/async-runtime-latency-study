@@ -30,7 +30,7 @@ A mock exchange inside the process sends 64-byte feed messages on 8, 32 or 64 co
 
 The repeat does not run `order-burst-32x10`. The program still has it.
 
-The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same feeds and the same burst size**: `order-alone-10` for 8x10, `order-alone-64x10`, `order-alone-32x200`. Until the repeat it was the one with 8 feeds for every flood; see [the repeat](#the-repeat-idle-states-off-and-a-control-for-each-flood). The 10 is a guess at an ordinary burst, not taken from recorded data. 200 is there because it is more than the 128 calls.
+The name of a flood is its feeds times its messages per feed. **The control of a flood is `order-alone` with the same feeds and the same burst size**: `order-alone-10` for 8x10, `order-alone-64x10`, `order-alone-32x200`. Until the repeat it was the one with 8 feeds for every flood; see [the repeat](#the-repeat-idle-states-off-and-a-control-for-each-flood). The 10 is a guess at an ordinary burst, not taken from recorded data. 200 was chosen because it is more than the 128 calls of a poll. In `rt2` a read from its own buffer now counts as a quarter of a call, so there a burst of 200 that has arrived fits in one poll.
 
 In every flood and in every control a burst comes every 16 ms, and the measured part is 11 s. So a flood differs from its control in the other feeds and not in how long the program has waited, and the messages a second grow with the feeds. In `order-calm` an order is asked for every 4 ms, for 5 s. Until the first trials the time between bursts was not the same everywhere: see [what changed](#the-time-between-bursts-changed-after-the-first-trials).
 
