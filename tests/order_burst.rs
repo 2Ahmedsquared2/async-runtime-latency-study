@@ -5,6 +5,7 @@
 //! - `plain-held`, the same loop with the order kept until no feed has anything left, comes out slower, and only in a flood;
 //! - in a flood, other feeds have unread messages when the marked message is taken, and the record says how many;
 //! - the record says how many messages of other feeds the program handled between the release of the marked message and taking it;
+//! - no trial of the next round holds messages that have arrived back until the next burst, and every buffered rival reads ahead;
 //! - no thread of the program runs on a core of the exchange;
 //! - the record names every thread at the end with the CPUs it may use, and the idle states of the three measured CPUs;
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a core with.
@@ -164,20 +165,74 @@ fn without_a_flood_no_other_feed_is_waiting() {
     }
 }
 
-/// rt2 takes all that waits on a socket with one call. `buffered` gives tokio the same. In a burst of 200 messages that is one call in place of
-/// 200, so the program needs far less CPU time. If the setting did nothing, the two would need the same.
+/// From one burst to the next, in every flood and in every control (`BURST_PERIOD_NS` of the exchange).
+const PERIOD_NS: u64 = 16_000_000;
+
+/// Trials that ask their sockets after every message, 6,400 times in a burst of 32x200, so a shared machine may not read that burst before the
+/// next one comes. In that one flood their feeds' delay says how fast the machine is: it is printed and not judged. What stays unchecked is a
+/// reader that holds messages back in these two trials at 32x200 only. Every other workload is judged for them, and 32x200 is judged for the
+/// other trials that read through the same reader.
+const SLOW_AT_32X200: [&str; 2] = ["compio-buffered-first-ev1", "smol-buffered-first"];
+
+/// Every burst is read before the next one is due. A reader that keeps messages which have arrived until more come is late by whole periods
+/// in every run, and the table then has no figure for its trial. A busy machine is late now and then, so one good run of five is enough.
 #[test]
-fn a_buffered_tokio_needs_far_less_cpu_time_for_a_burst() {
-    let cpu_ms = |knobs: &str| {
-        let mut v: Vec<u64> = (0..3).map(|_| good("tokio", "order-burst-32x200", "2", knobs).unwrap()["cpu_ms"].as_u64().unwrap()).collect();
-        v.sort_unstable();
-        v[1]
-    };
-    for (without, with) in [("{}", r#"{"buffered":true}"#), (r#"{"urgent":"biased"}"#, r#"{"buffered":true,"urgent":"biased"}"#)] {
-        let (one_each, buffered) = (cpu_ms(without), cpu_ms(with));
-        eprintln!("CPU {without}: {one_each} ms, {with}: {buffered} ms");
-        assert!(buffered * 2 < one_each, "{with}: {buffered} ms of CPU time, against {one_each} ms with a call for each message");
+#[allow(clippy::explicit_write)] // eprintln! would be captured, and the log of a green run is to show the delays too
+fn no_trial_of_the_next_round_holds_a_burst_back_until_the_next_one() {
+    use std::io::Write;
+    let mut all: Vec<(String, String, String)> = Vec::new();
+    for t in trials_of("configs/rt2/next-order.trials") {
+        // Copies and the rows of the other builds have the runtime and the settings of a row before them, and there is one binary here.
+        if !all.iter().any(|a| (&a.1, &a.2) == (&t.1, &t.2)) {
+            all.push(t);
+        }
     }
+    for slow in SLOW_AT_32X200 {
+        assert!(all.iter().any(|t| t.0 == slow), "{slow} has an exception and is no trial");
+    }
+    let mut wrong = Vec::new();
+    for (name, rt, knobs) in &all {
+        for wl in ["order-calm", "order-alone-10", "order-alone-64x10", "order-alone-32x200", "order-burst-8x10", "order-burst-64x10", "order-burst-32x200"] {
+            let judged = wl != "order-burst-32x200" || !SLOW_AT_32X200.contains(&name.as_str());
+            let mut worst: Vec<u64> = Vec::new();
+            for _ in 0..if judged { 5 } else { 1 } {
+                let Some(j) = good(rt, wl, "0.4", knobs) else { break };
+                worst.push(j["order_feed_delay_max_ns"].as_u64().unwrap());
+                if worst.last() < Some(&PERIOD_NS) {
+                    break;
+                }
+            }
+            writeln!(std::io::stderr(), "HELD {name} {wl}: a burst was read at most {worst:?} ns after it was due{}", if judged { "" } else { ", not judged" }).unwrap();
+            if judged && worst.iter().min() >= Some(&PERIOD_NS) {
+                wrong.push(format!("{name} {wl}: {worst:?} ns"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "a burst was not read before the next one was due, in every run:\n{}", wrong.join("\n"));
+}
+
+/// rt2 takes all that waits on a socket with one call. `buffered` gives every rival the same. In a burst of 200 messages that is one call in
+/// place of 200, so the program needs far less CPU time. If the setting did nothing, the two would need the same.
+#[test]
+#[allow(clippy::explicit_write)]
+fn a_buffered_rival_needs_far_less_cpu_time_for_a_burst() {
+    use std::io::Write;
+    let mut wrong = Vec::new();
+    for rt in ["tokio", "smol", "glommio", "monoio", "compio"] {
+        let cpu_ms = |knobs: &str| {
+            let mut v = (0..3).map(|_| good(rt, "order-burst-32x200", "2", knobs)?["cpu_ms"].as_u64()).collect::<Option<Vec<u64>>>()?;
+            v.sort_unstable();
+            Some(v[1])
+        };
+        for (without, with) in [("{}", r#"{"buffered":true}"#), (r#"{"urgent":"biased"}"#, r#"{"buffered":true,"urgent":"biased"}"#)] {
+            let (Some(one_each), Some(buffered)) = (cpu_ms(without), cpu_ms(with)) else { continue };
+            writeln!(std::io::stderr(), "CPU {rt} {without}: {one_each} ms, {with}: {buffered} ms").unwrap();
+            if buffered * 2 >= one_each {
+                wrong.push(format!("{rt} {with}: {buffered} ms of CPU time, against {one_each} ms with a call for each message"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Both delays can be read again after the run at any percentile.
