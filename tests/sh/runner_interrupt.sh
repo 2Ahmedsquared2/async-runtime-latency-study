@@ -32,6 +32,8 @@ refused measure_s again MEASURE_S=1; refused warmup_s again WARMUP_S=1; refused 
 for b in fake rep; do cp "$t/bin/$b" "$t/bin/other"; echo "# rebuilt" >> "$t/bin/other"
   case $b in fake) refused bin_sha256 again BIN="$t/bin/other" ;; rep) refused replay_sha256 again REPLAY_BIN="$t/bin/other" ;; esac; done
 cp "$o/resume.txt" "$t/kept"; sed 's/^commit=.*/commit=another/' "$t/kept" > "$o/resume.txt"; refused commit again
+{ cat "$t/kept"; printf 'x=\033[2J\n'; } > "$o/resume.txt"; refused 'x=^\[\[2J' again   # what the file holds goes to a terminal
+! grep -q $'\033' "$t/err" || { echo "a control character of resume.txt was printed as it is"; exit 1; }
 rm "$o/resume.txt"; refused resume.txt again   # started by an older script: nothing says what it ran
 cp "$t/kept" "$o/resume.txt"
 { cat tests/fixtures/hl_sample.jsonl; echo; } > "$t/recording"; refused recording_sha256 again HL_RECORDING="$t/recording"

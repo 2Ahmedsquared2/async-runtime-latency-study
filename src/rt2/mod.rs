@@ -700,7 +700,8 @@ pub(crate) struct LocalQueue {
     fresh: u32,
     later_head: u32,
     later_tail: u32,
-    /// The task that is being polled, `NIL` outside the part of a trip that polls tasks: `later` is empty there.
+    /// The task that is being polled, `NIL` outside the part of a trip that polls tasks: `later` is empty there. Neither
+    /// holds after a panic has left `block_on`, until the next `block_on` or the drop of the runtime.
     running: u32,
 }
 
@@ -762,6 +763,7 @@ impl LocalQueue {
 
     /// The task `index` is polled inside the running one. Returns who was running, for [`LocalQueue::back_to`]. Inside
     /// the main future that is nobody, and stays so: the list it goes into is not polled before the next trip.
+    /// Meanwhile the outer task is not the running one: if the inner one wakes it, that counts as a wake by another task.
     pub(crate) fn run_inside(&mut self, index: u32) -> u32 {
         let outer = self.running;
         if outer != NIL {
