@@ -47,6 +47,14 @@ def test_two_values_in_one_file_are_wrong(tmp_path, key):
     assert one_launch.compare(hosts(tmp_path, SOUND[0], text + f"{key}=7\n"))[0] == [f"the env.txt of host 1 has 2 values of {key}: {SOUND[1][key]}, 7"]
 
 
+@pytest.mark.parametrize("line", [" sha={}", "\tsha={}", "sha ={}", "sha= {}", "sha={}-dirty"])
+def test_a_second_commit_with_spaces_or_dirty_is_seen(tmp_path, line):
+    """Only a damaged or edited file has such a line, and it must not pass as one commit."""
+    text = "".join(f"{k}={v}\n" for k, v in SOUND[1].items())
+    wrong, _ = one_launch.compare(hosts(tmp_path, SOUND[0], text + line.format("b" * 40) + "\n"))
+    assert len(wrong) == 1 and wrong[0].startswith(f"the env.txt of host 1 has 2 values of sha: {'a' * 40}, {'b' * 40}"), wrong
+
+
 def test_two_values_in_the_file_of_a_single_host_are_wrong(tmp_path):
     assert one_launch.compare(hosts(tmp_path, "sha=a\nsha=b\n")) == (["the env.txt of host 0 has 2 values of sha: a, b"], [])
 

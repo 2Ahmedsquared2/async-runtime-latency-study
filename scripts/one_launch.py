@@ -16,7 +16,7 @@ def facts(path):
     except (OSError, UnicodeDecodeError):
         return None
     pairs = [ln.split("=", 1) for ln in lines if "=" in ln]
-    return {key: list(dict.fromkeys(v for k, v in pairs if k == key and v)) for key in KEYS}
+    return {key: list(dict.fromkeys(v.strip() for k, v in pairs if k.strip() == key and v.strip())) for key in KEYS}
 
 
 def compare(hosts):
