@@ -22,3 +22,17 @@ printf '#!/bin/sh\nexit 3\n' > "$t/bin/fake"
 if run; then echo "failed retry did not stop the script"; exit 1; fi
 [ ! -f "$o/smol_wake_run1.json.steal" ] || { echo "stale result marked complete"; exit 1; }
 echo ok2
+# A resume keeps environment.json and the finished runs, so it must be the same binaries, commit and run length.
+printf '#!/bin/sh\necho "{}" > "$5"\n' > "$t/bin/fake"; run || { echo "the same binary cannot resume"; exit 1; }
+rm -f "$o/smol_wake_run1.json.steal"
+refused() { local what=$1; shift; if "$@" 2> "$t/err"; then echo "resumed with another $what"; exit 1; fi
+  grep -q "REFUSED.*$what" "$t/err" && [ ! -f "$o/smol_wake_run1.json.steal" ] || { echo "another $what: $(cat "$t/err")"; exit 1; }; }
+again() { env BIN="$t/bin/fake" REPLAY_BIN="$t/bin/rep" DATA_DIR="$t/d" RUNS=1 WARMUP_S=0 MEASURE_S=0 "$@" scripts/run_matrix.sh > /dev/null; }
+refused measure_s again MEASURE_S=1; refused warmup_s again WARMUP_S=1; refused runs again RUNS=2
+for b in fake rep; do cp "$t/bin/$b" "$t/bin/other"; echo "# rebuilt" >> "$t/bin/other"
+  case $b in fake) refused bin_sha256 again BIN="$t/bin/other" ;; rep) refused replay_sha256 again REPLAY_BIN="$t/bin/other" ;; esac; done
+cp "$o/resume.txt" "$t/kept"; sed 's/^commit=.*/commit=another/' "$t/kept" > "$o/resume.txt"; refused commit again
+rm "$o/resume.txt"; refused resume.txt again   # started by an older script: nothing says what it ran
+cp "$t/kept" "$o/resume.txt"; again || { echo "the same run cannot resume"; exit 1; }
+[ -f "$o/smol_wake_run1.json.steal" ] || { echo "nothing was resumed"; exit 1; }
+echo ok3
