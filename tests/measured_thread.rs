@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const DRIVEN: &str = r#""flavor":"multi_thread","worker_threads":1,"driven":true"#;
@@ -36,12 +36,16 @@ fn threads(pid: u32) -> Vec<Thread> {
     }).collect()
 }
 
-fn command(rt: &str, wl: &str, secs: &str, env: &[(&str, &str)]) -> (Command, std::path::PathBuf) {
+/// The program, its record, and the turn to run it: hold that until the run has ended. Every test here takes the same last CPU and cargo runs
+/// them in parallel. A runtime that never sleeps loses half of that CPU to another one there, and then its samples hold the other's time slices.
+fn command(rt: &str, wl: &str, secs: &str, env: &[(&str, &str)]) -> (Command, std::path::PathBuf, MutexGuard<'static, ()>) {
     static N: AtomicU64 = AtomicU64::new(0);
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let f = std::env::temp_dir().join(format!("measured-thread-{}-{}.json", std::process::id(), N.fetch_add(1, Relaxed)));
     let mut c = Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"));
     c.args([rt, wl, "0.1", secs, f.to_str().unwrap()]).env_remove("ARL_KNOBS").envs(env.iter().copied());
-    (c, f)
+    (c, f, turn)
 }
 fn take(o: Output, f: &std::path::Path, what: &str) -> Value {
     assert!(o.status.success(), "{what}: {}", String::from_utf8_lossy(&o.stderr));
@@ -50,12 +54,12 @@ fn take(o: Output, f: &std::path::Path, what: &str) -> Value {
     v
 }
 fn record(rt: &str, wl: &str, knobs: &str) -> Value {
-    let (mut c, f) = command(rt, wl, "0.5", &[("ARL_KNOBS", knobs)]);
+    let (mut c, f, _turn) = command(rt, wl, "0.5", &[("ARL_KNOBS", knobs)]);
     take(c.output().unwrap(), &f, &format!("{rt}/{wl} {knobs}"))
 }
 /// The threads of a run in its middle, and its record.
 fn watch(rt: &str, wl: &str, env: &[(&str, &str)]) -> (Vec<Thread>, Value) {
-    let (mut c, f) = command(rt, wl, "1.5", env);
+    let (mut c, f, _turn) = command(rt, wl, "1.5", env);
     let c = c.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(900));
     let t = threads(c.id());
@@ -132,7 +136,7 @@ fn local_executor_keeps_the_spawned_tasks_on_the_measured_thread() {
 
 /// Refused with exit 2 and no record, and the message has each of the words.
 fn refused(rt: &str, wl: &str, knobs: &str, words: &[&str]) {
-    let (mut c, f) = command(rt, wl, "0.1", &[("ARL_KNOBS", knobs)]);
+    let (mut c, f, _turn) = command(rt, wl, "0.1", &[("ARL_KNOBS", knobs)]);
     let o = c.output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "{rt}/{wl} {knobs}: {err}");
@@ -198,7 +202,7 @@ fn awake_on_every_turn_does_not_sleep() {
 #[test]
 fn awake_op_and_op_null_poll_different_files_on_monoio() {
     for (way, expected) in [("op", 0), ("op-null", 1)] {
-        let (mut c, f) = command("monoio-knob", "timer1ms", "1.5", &[("ARL_KNOBS", &format!(r#"{{"awake":"{way}"}}"#))]);
+        let (mut c, f, _turn) = command("monoio-knob", "timer1ms", "1.5", &[("ARL_KNOBS", &format!(r#"{{"awake":"{way}"}}"#))]);
         let c = c.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(900));
         // The first three are this process's choice.
@@ -292,7 +296,7 @@ fn a_planted_wait_is_in_the_p50_of_every_runtime_and_in_the_record() {
     runs.push(("monoio-knob", "timer1ms", timerfd(r#"{"timer":"timerfd"}"#)));
     for (rt, wl, env) in runs {
         let run = |plant: Option<&str>| {
-            let (mut c, f) = command(rt, wl, "0.3", &[]);
+            let (mut c, f, _turn) = command(rt, wl, "0.3", &[]);
             c.envs(env.iter().map(|(k, v)| (*k, v))).envs(plant.map(|p| ("ARL_PLANT_NS", p)));
             take(c.output().unwrap(), &f, &format!("{rt}/{wl} {env:?} {plant:?}"))
         };
@@ -310,7 +314,7 @@ fn a_planted_wait_is_in_the_p50_of_every_runtime_and_in_the_record() {
 #[test]
 fn a_planted_wait_is_refused_where_it_would_not_be_measured_or_is_no_number() {
     let refused = |rt: &str, wl: &str, plant: &str, words: &[&str]| {
-        let (mut c, f) = command(rt, wl, "0.1", &[("ARL_PLANT_NS", plant)]);
+        let (mut c, f, _turn) = command(rt, wl, "0.1", &[("ARL_PLANT_NS", plant)]);
         let o = c.output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         assert_eq!(o.status.code(), Some(2), "{rt}/{wl} {plant:?}: {err}");
@@ -339,7 +343,7 @@ fn the_record_of_wake_says_on_which_cpu_the_notifier_ran() {
         for (rt, env) in everyone(core) {
             if core == 0 && matches!(rt, "floor" | "ours") { continue; } // both refuse CPU 0
             let run = |wl: &str| {
-                let (c, f) = command(rt, wl, "0.2", &[]);
+                let (c, f, _turn) = command(rt, wl, "0.2", &[]);
                 let mut args: Vec<_> = c.get_args().map(|a| a.to_owned()).collect();
                 args[2] = "0".into(); // the warm-up
                 let mut on = Command::new("taskset");
