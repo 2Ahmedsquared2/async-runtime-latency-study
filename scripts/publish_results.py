@@ -103,10 +103,14 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("AWS account id", has_account),
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
-    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}|vol[0-9a-f]{17}")),   # the last: a volume's serial number
+    ("AWS resource id", pattern(r"(?<![a-z0-9])((i|r|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt|nat|acl)-[0-9a-f]{8}|sir-[a-z0-9]{8})|vol[0-9a-f]{17}")),   # the last: a volume's serial number
+    ("AWS identity id", lambda text: re.search(r"(?<![A-Z0-9])A(ROA|IDA|GPA|NPA|IPA)[A-Z0-9]{16}", text) is not None),
+    ("home folder", pattern(r"/(home|users)/(?!(ec2-user|runner)(?![\w.-]))[a-z0-9._-]")),   # the two that name nobody
+    ("password", pattern(r"passw(or)?d[\"']?\s*[=:]\s*[^\s,;]")),
+    ("IPv4 address with _ or -", pattern(r"(?<!\d)(?<!\d[_-])(?=(\d{1,3})([_-])\d{1,3}\2\d{1,3}\2\d{1,3}(?!\d)(?![_-]\d))((25[0-5]|2[0-4]\d|1?\d?\d)([_-]|(?!\d))){4}")),
     ("MAC address", pattern(r"(?<![0-9a-f])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")),
     ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
-    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9_]{30})")),
+    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9_]{30}|sk-ant-[a-z0-9])|bearer\s+[a-z0-9._~+/-]{16}")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
     ("user and host name", pattern(r"[a-z0-9._%+-]@[a-z0-9-]*[a-z]")),   # also with no dot; "100@200" is neither
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
