@@ -360,6 +360,25 @@ def test_the_echo_needs_the_twin():
     assert {r.word for r in rows(got, row="rt2-park", test="echo64")} == {"ahead"} == {r.word for r in rows(got, row="rt2-base", test="echo64", metric="p99")}
 
 
+@pytest.mark.parametrize("row, twin, lines", [("rt2-base", "rt2-noahead", 18), ("rt2-park", "rt2-park-noahead", 9)])
+def test_the_list_of_cells_has_the_words_of_the_rows_in_the_echo(row, twin, lines):
+    """Rows, cells and the printed list have one word for a cell, in each of the two rows of rt2 that have a twin."""
+    def printed(data):
+        got = v.score(data)
+        intel = v.report(got).split("## Intel")[1].split("## AMD")[0]
+        words = [m[1] for ln in intel.splitlines() if (m := re.match(rf"- {row} / [\w-]+, echo64 p50, \w+ pass: ([a-z ]+) \(", ln))]
+        assert len(words) == 2 * lines and {r.word for r in rows(got, row=row, test="echo64", metric="p50")} == set(words)
+        assert {w for r in rows(got, row=row, test="echo64", metric="p50") for w in r.cells.values()} == set(words)
+        return set(words)
+    assert printed(made(hosts=(0, 1, 2))) == {"ahead"}
+    assert printed(made({(None, None, twin, "echo64", "p50"): 1.25}, hosts=(0, 1, 2))) == {"cannot tell"}
+    gone = made(hosts=(0, 1, 2))
+    for h in range(3):
+        for when in (ORD, QUIET):
+            gone[h, when, twin, "echo64"] = {}
+    assert printed(gone) == {"no result"}
+
+
 def test_a_named_cell_carries_the_word_of_its_own_family():
     data = made()
     for b in (1, 2):      # 14 of 16 blocks: enough for 6 cells and not for 906
@@ -582,7 +601,7 @@ def index_rows(host, launch="4" * 40):
                     out.append({"version": "p1", "label": label, "trial": name, "runtime": t.runtime, "workload": test, "rep": b, "settings": t.settings,
                                 "p50_ns": 500 if test == "timer1ms" else round(1000 * slow), "p99_ns": 500 if test == "timer1ms" else round(2000 * slow), "p999_ns": round(4000 * slow),
                                 "count": 15030 if test == "timer1ms" else 500000, "host": f"x86_64-8cpu-{model}", "commit": commit + "0" * 32 if commit else launch,
-                                "file": f"results/p1/{label}/{name}/{test}/rep{b}.json", "measure_s": 30 if test == "timer1ms" else 10,
+                                "file": f"results/p1/{label}/{name}/{test}/rep{b}.json", "measure_s": {"timer1ms": 30, "order-burst-32x200": 32}.get(test, 10),
                                 "bin_sha256": f"{sorted({x.binary for x in v.TRIALS.values()}).index(t.binary) + 1:064x}", "tail_ok": 1, "block": b, "seed": 11 + host})
                     plan.setdefault(label, []).append("|".join((name, t.binary, t.runtime, t.settings, test, str(b))))
     return out, plan
@@ -687,6 +706,16 @@ def test_what_is_refused(tmp_path, clean, capsys, what, words):
     if what == "figure": of("rt2-base")[0]["p50_ns"] = "nan"
     if what == "pass": of("rt2-base")[0]["label"] = "aws-other"
     refused([put(tmp_path, 0, rows0, plan0), put(tmp_path, host1, rows1, clean[3][1] if what == "model" else plan1, env)], capsys, *words)
+
+
+@pytest.mark.parametrize("test, seconds", [("spawn", 3), ("wake", 30), ("timer1ms", 10), ("echo64", 10.5), ("order-burst-32x200", 10)])
+def test_a_run_of_another_length_is_refused(tmp_path, clean, capsys, test, seconds):
+    assert v.SECONDS == {"spawn": 10, "wake": 10, "timer1ms": 30, "echo64": 10, "order-burst-32x200": 32}
+    rows0, plan0 = copy.deepcopy(clean[0])
+    name = "rt2-base" if test in STWE else "biased-at229"
+    hit = next(r for r in rows0 if (r["trial"], r["workload"], r["rep"]) == (name, test, 7))
+    hit["measure_s"] = seconds
+    refused([put(tmp_path, 0, rows0, plan0)], capsys, f"{name}/{test}/rep7: measured for {seconds} s, not {v.SECONDS[test]}")
 
 
 def test_a_failed_run_and_a_host_that_stopped_are_not_refused(tmp_path, clean):
@@ -824,6 +853,7 @@ def test_the_page_has_every_trial_line_and_its_tests():
     assert on == {name: tuple(t) for name, t in v.TRIALS.items()}
     for name, commit in v.COMMITS.items():
         assert commit in text, name
+    assert f"measured for {v.SECONDS['spawn']} s (T: {v.SECONDS['timer1ms']} s, the order cell: {v.SECONDS[v.ORDER]} s)" in text
     assert f"**{len(v.TRIALS)} trials**" in text and "127 runs, in an order" in text and "4,112 runs" in text and f"**{v.BLOCKS} blocks**" in text
 
 

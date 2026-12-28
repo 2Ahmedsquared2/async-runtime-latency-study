@@ -30,7 +30,7 @@ There are two passes, *ordinary* and then *quiet*, as in A25. A host is lost for
 
 ## Trials
 
-**45 trials**, in the form `name|binary|runtime|settings`, with their tests behind the `#`: S is `spawn`, W `wake`, T `timer1ms`, E `echo64`. A run is measured for 10 s (T: 30 s) after 1 s of warm-up. TCP_NODELAY is on everywhere.
+**45 trials**, in the form `name|binary|runtime|settings`, with their tests behind the `#`: S is `spawn`, W `wake`, T `timer1ms`, E `echo64`. A run is measured for 10 s (T: 30 s, the order cell: 32 s) after 1 s of warm-up. TCP_NODELAY is on everywhere.
 
 ```
 tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}  # S W T E

@@ -26,6 +26,7 @@ FEWEST = {"Intel": 2, "AMD": 1, "6975P": 1}              # hosts without which a
 MODELS = {0: "8488C", 1: "8488C", 2: "8488C", 3: "7R13", 4: "6975P"}
 PASSES = ("ordinary", "quiet")
 TESTS, ORDER, ORDER_LABEL = ("spawn", "wake", "timer1ms", "echo64"), "order-burst-32x200", "aws-order"
+SECONDS = {"spawn": 10, "wake": 10, "timer1ms": 30, "echo64": 10, ORDER: 32}   # how long a run is measured
 RIVALS = ("tokio", "smol", "glommio", "monoio", "compio")
 WORDS = ("behind", "cannot tell", "level", "ahead", "no result")   # the order in which they are printed
 
@@ -363,7 +364,7 @@ class Score:
         self.controls = {where: {c: self._changed(c, where, FAMILY["control"], self._copy_of(c)) for c in control_cells()} for where in SETS}
         self.control = {where: {(when, metric): self._control(where, when, metric) for when in PASSES for metric in ("p50", "p99")} for where in SETS}
         self._prepare()
-        self.cells = {where: {c: self.word(c, where) for c in f_cells() + pooled_cells()} for where in SETS}
+        self.cells = {where: self._cells(where) for where in SETS}
         self.rows = {where: self._rows(where) for where in SETS}
 
     def _blocks(self, h, when):
@@ -443,6 +444,11 @@ class Score:
         words = {self._pooled_word(cell, h) for h in self._present(where, cell.when)}
         return "no result" if not words or "no result" in words else words.pop() if len(words) == 1 else "cannot tell"
 
+    def _cells(self, where):
+        """The words of F that the rows and the printed list both read: a lead in the echo has been held against its twin."""
+        said = {c: self.word(c, where) for c in f_cells() + pooled_cells()}
+        return {c: with_twin(w, said[c._replace(row=TWIN[c.row])]) if c.test == "echo64" and c.row in TWIN else w for c, w in said.items()}
+
     @staticmethod
     def _copy_of(cell):
         return ("rt2-noahead-aa",) if cell.other == "rt2-noahead" else ("rt2-aa",)
@@ -460,8 +466,6 @@ class Score:
                 for metric in ("p50", "p99", "p99.9"):
                     for runtime in RIVALS:
                         cells = {c: w for c, w in said.items() if (c.row, c.test, c.metric) == (row, test, metric) and c.other.split("-")[0] == runtime}
-                        if test == "echo64":
-                            cells = {c: with_twin(w, said[c._replace(row=TWIN[row])]) for c, w in cells.items()}
                         out.append(Row(row, test, metric, runtime, outcome(cells), cells))
         return sorted(out, key=lambda r: WORDS.index(r.word))
 
@@ -552,6 +556,8 @@ def read_index(files, records_only=False):
                     faults.append(f"{what}: another line than registered: {r['runtime']} {r['settings']}")
                 if bad := [c for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s") if not _figure(r[c])]:
                     faults.append(f"{what}: no figure in {', '.join(bad)}")
+                elif float(r["measure_s"]) != SECONDS[test] and not records_only:
+                    faults.append(f"{what}: measured for {r['measure_s']} s, not {SECONDS[test]}")
                 if MODELS[h] not in r["host"] and not records_only:
                     faults.append(f"{what}: the CPU is {r['host']}, not a {MODELS[h]}")
                 key = h, names[label], name, test, int(r["rep"])
