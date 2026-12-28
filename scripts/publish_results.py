@@ -104,7 +104,8 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
     ("AWS resource id", pattern(r"(?<![a-z0-9])((i|r|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt|nat|acl)-[0-9a-f]{8}|sir-[a-z0-9]{8})|vol[0-9a-f]{17}")),   # the last: a volume's serial number
-    ("AWS identity id", lambda text: re.search(r"(?<![A-Z0-9])A(ROA|IDA|GPA|NPA|IPA)[A-Z0-9]{16}", text) is not None),
+    # 21 characters and no more: a histogram in base64 has the same letters inside a longer word.
+    ("AWS identity id", lambda text: re.search(r"(?<![A-Za-z0-9+])A(ROA|IDA|GPA|NPA|IPA)[A-Z0-9]{17}(?![A-Za-z0-9+/=])", text) is not None),
     ("home folder", pattern(r"/(home|users)/(?!(ec2-user|runner)(?![\w.-]))[a-z0-9._-]")),   # the two that name nobody
     ("password", pattern(r"passw(or)?d[\"']?\s*[=:]\s*[^\s,;]")),
     ("IPv4 address with _ or -", pattern(r"(?<!\d)(?<!\d[_-])(?=(\d{1,3})([_-])\d{1,3}\2\d{1,3}\2\d{1,3}(?!\d)(?![_-]\d))((25[0-5]|2[0-4]\d|1?\d?\d)([_-]|(?!\d))){4}")),
