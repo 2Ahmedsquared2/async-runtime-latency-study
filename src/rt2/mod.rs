@@ -340,6 +340,8 @@ impl Runtime {
         with_local(|l| {
             l.poll_main = true;
             l.stack_base = task::stack_now();
+            // A panic may have left the last `block_on` in the middle of a trip.
+            l.queue.end_trip(&mut l.slab);
         });
         task::drop_handles(with_local(|l| l.uid));
         let mut f = std::pin::pin!(f);
@@ -357,6 +359,8 @@ impl Runtime {
                 poll_slot(index, runtime_id);
                 polled += 1 + io.end_of_poll();
             }
+            // A task that woke itself waits for the next trip, so the main future has its turn first.
+            with_local(|l| l.queue.end_trip(&mut l.slab));
             if with_local(|l| std::mem::take(&mut l.poll_main)) {
                 let mut cx = Context::from_waker(&main_waker);
                 let done = f.as_mut().poll(&mut cx);
@@ -685,18 +689,29 @@ fn notify_parker(shared: &Shared) {
 /// (any later push moves it into the list first), but its spawner can claim it
 /// back in O(1) with [`LocalQueue::take_fresh`] and run it inline when it
 /// awaits the handle.
+///
+/// `later` is a second list through the same links: the tasks that woke themselves in this trip of the loop. They are
+/// queued like the others, each in one of the two lists, and `end_trip` joins them to the end of the first one. So a
+/// task that another one wakes can run in the same trip, and one that wakes itself runs once a trip. That one is put off by
+/// at most the rest of this trip and one poll of each task that is still queued at its end, whoever wakes those again.
 pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
     fresh: u32,
+    later_head: u32,
+    later_tail: u32,
+    /// The task that is being polled, `NIL` outside the part of a trip that polls tasks: `later` is empty there.
+    running: u32,
 }
 
 impl LocalQueue {
     pub(crate) fn new() -> Self {
-        LocalQueue { head: NIL, tail: NIL, fresh: NIL }
+        LocalQueue { head: NIL, tail: NIL, fresh: NIL, later_head: NIL, later_tail: NIL, running: NIL }
     }
 
+    /// To be asked between trips, when nothing waits in `later`.
     pub(crate) fn is_empty(&self) -> bool {
+        debug_assert!(self.later_head == NIL && self.running == NIL);
         self.head == NIL && self.fresh == NIL
     }
 
@@ -718,6 +733,47 @@ impl LocalQueue {
         }
     }
 
+    /// Append an already-flagged slot to `later`.
+    fn link_later(&mut self, slab: &mut Slab, index: u32) {
+        if self.later_tail == NIL {
+            self.later_head = index;
+        } else {
+            slab.get_mut(self.later_tail).next = index;
+        }
+        self.later_tail = index;
+    }
+
+    /// The tasks of this trip have run: nobody is polled now, and those that woke themselves go behind the rest.
+    fn end_trip(&mut self, slab: &mut Slab) {
+        self.running = NIL;
+        if self.later_head == NIL {
+            return;
+        }
+        // `fresh` stays where it is, behind them: a task that wakes itself after a spawn has moved it into the list.
+        if self.tail == NIL {
+            self.head = self.later_head;
+        } else {
+            slab.get_mut(self.tail).next = self.later_head;
+        }
+        self.tail = self.later_tail;
+        self.later_head = NIL;
+        self.later_tail = NIL;
+    }
+
+    /// The task `index` is polled inside the running one. Returns who was running, for [`LocalQueue::back_to`]. Inside
+    /// the main future that is nobody, and stays so: the list it goes into is not polled before the next trip.
+    pub(crate) fn run_inside(&mut self, index: u32) -> u32 {
+        let outer = self.running;
+        if outer != NIL {
+            self.running = index;
+        }
+        outer
+    }
+
+    pub(crate) fn back_to(&mut self, outer: u32) {
+        self.running = outer;
+    }
+
     /// Push `index` unless it is already queued. Owner thread only: plain writes.
     pub(crate) fn push(&mut self, slab: &mut Slab, index: u32) {
         {
@@ -729,7 +785,11 @@ impl LocalQueue {
             slot.next = NIL;
         }
         self.flush_fresh(slab);
-        self.link(slab, index);
+        if index == self.running {
+            self.link_later(slab, index);
+        } else {
+            self.link(slab, index);
+        }
     }
 
     /// Queue a task `spawn` just wrote, as the claimable `fresh` tail.
@@ -755,7 +815,8 @@ impl LocalQueue {
     }
 
     /// Pop the oldest index and clear its queued flag *before* the caller polls,
-    /// so a wake that races with the poll can re-queue the slot.
+    /// so a wake that races with the poll can re-queue the slot. From here on it is
+    /// the running task.
     pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
         if self.head == NIL {
             let index = self.fresh;
@@ -764,6 +825,7 @@ impl LocalQueue {
             }
             self.fresh = NIL;
             slab.get_mut(index).queued = false;
+            self.running = index;
             return Some(index);
         }
         let index = self.head;
@@ -775,6 +837,7 @@ impl LocalQueue {
         let slot = slab.get_mut(index);
         slot.queued = false;
         slot.next = NIL;
+        self.running = index;
         Some(index)
     }
 }

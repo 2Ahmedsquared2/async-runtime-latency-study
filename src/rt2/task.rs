@@ -585,14 +585,17 @@ pub(crate) fn stack_now() -> usize {
     ptr::from_ref(std::hint::black_box(&here)).addr()
 }
 
-/// Restores `inline_depth` when an inline poll returns or unwinds.
-struct InlineDepth(*mut crate::rt2::Local);
+/// Restores `inline_depth` and the task that was running, given here, when an inline poll returns or unwinds.
+struct InlinePoll(*mut crate::rt2::Local, u32);
 
-impl Drop for InlineDepth {
+impl Drop for InlinePoll {
     fn drop(&mut self) {
         // SAFETY: the pointer is the live owner-thread `Local`; no other reference to it is live
         // here, because the inline poll has ended.
-        unsafe { (*self.0).inline_depth -= 1 };
+        unsafe {
+            (*self.0).inline_depth -= 1;
+            (*self.0).queue.back_to(self.1);
+        }
     }
 }
 
@@ -631,14 +634,15 @@ impl<T> Future for JoinHandle<T> {
             }
             local.io.count();
             local.inline_depth += 1;
+            let outer = local.queue.run_inside(this.index);
             // An earlier poll of this handle may have been refused and have left its waker in the slot, with the child
             // still `fresh`. The child now runs inside this poll, so that waker has nobody to wake: it leaves the slot
             // here, and the slot has none while the child runs.
             let stale = local.slab.get_mut(this.index).join_waker.take();
-            Some((vtable, local.slab.ptr_mut(this.index), local.runtime_id, stale))
+            Some((vtable, local.slab.ptr_mut(this.index), local.runtime_id, stale, outer))
         });
-        if let Some((vtable, cell, runtime_id, stale)) = inline {
-            let _depth = InlineDepth(crate::rt2::local_ptr());
+        if let Some((vtable, cell, runtime_id, stale, outer)) = inline {
+            let _back = InlinePoll(crate::rt2::local_ptr(), outer);
             let waker = waker_for(runtime_id, this.generation, this.index);
             // SAFETY: the cell is live (a fresh slot is queued, so it cannot have been freed) and
             // its vtable matches its body; the slab never moves a cell. No borrow of `Local` is

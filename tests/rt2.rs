@@ -974,6 +974,102 @@ fn a_handle_polled_after_ready_once_the_generation_wraps_does_not_read_another_t
     });
 }
 
+/// Counts its polls and gives way after each, until it is told to stop.
+fn count_polls(stop: &Rc<Cell<bool>>) -> Rc<Cell<usize>> {
+    let polls = Rc::new(Cell::new(0));
+    let (count, stop) = (polls.clone(), stop.clone());
+    drop(rt2::spawn(async move {
+        while !stop.get() {
+            count.set(count.get() + 1);
+            rt2::yield_now().await;
+        }
+    }));
+    polls
+}
+
+/// A task that wakes itself and ends in the same poll leaves its entry in the queue. A trip of the loop that has this
+/// entry as its last one ends there all the same, and the slot is used again afterwards.
+#[test]
+fn a_trip_ends_at_the_entry_of_a_task_that_has_ended() {
+    with_timeout(5, || {
+        rt().block_on(async {
+            let stop = Rc::new(Cell::new(false));
+            let polls = count_polls(&stop);
+            for round in 0..50 {
+                if round % 2 == 0 {
+                    drop(rt2::spawn(std::future::poll_fn(|cx| {
+                        cx.waker().wake_by_ref();
+                        Poll::Ready(())
+                    })));
+                } // in every other round the entry it left is the last one
+                let before = polls.get();
+                rt2::yield_now().await;
+                assert_eq!(polls.get() - before, 1, "round {round}: polls of the other task in one trip");
+            }
+            assert_eq!(rt2::slab_capacity(), 2, "the slot was given back each time");
+            stop.set(true);
+        });
+    });
+}
+
+/// The task that was spawned last is the last one of the trip, and an earlier task awaits it in that trip.
+#[test]
+fn a_trip_ends_when_its_last_task_is_awaited_by_an_earlier_one() {
+    with_timeout(5, || {
+        rt().block_on(async {
+            let stop = Rc::new(Cell::new(false));
+            for round in 0..20 {
+                let handed: Rc<RefCell<Option<rt2::JoinHandle<usize>>>> = Rc::default();
+                let theirs = handed.clone();
+                let parent = rt2::spawn(async move {
+                    let child = theirs.borrow_mut().take().expect("handed over before the first poll");
+                    child.await
+                });
+                let polls = count_polls(&stop);
+                *handed.borrow_mut() = Some(rt2::spawn(async move { round }));
+                rt2::yield_now().await;
+                assert_eq!(polls.get(), 1, "round {round}: polls of the other task in one trip");
+                assert_eq!(parent.await, round);
+                stop.set(true);
+                rt2::yield_now().await;
+                rt2::yield_now().await;
+                stop.set(false);
+            }
+        });
+    });
+}
+
+/// A child that was spawned in this trip and runs inside its spawner must leave the end of the trip where it was.
+#[test]
+fn a_child_that_runs_in_its_spawner_does_not_lengthen_the_trip() {
+    with_timeout(5, || {
+        rt().block_on(async {
+            let stop = Rc::new(Cell::new(false));
+            let polls = Rc::new(RefCell::new([0usize; 3]));
+            for who in 0..3 {
+                let (stop, polls) = (stop.clone(), polls.clone());
+                drop(rt2::spawn(async move {
+                    while !stop.get() {
+                        polls.borrow_mut()[who] += 1;
+                        if who > 0 {
+                            rt2::spawn(async {}).await;
+                        }
+                        rt2::yield_now().await;
+                    }
+                }));
+            }
+            for round in 0..20 {
+                let before = *polls.borrow();
+                rt2::yield_now().await;
+                let now = *polls.borrow();
+                let ran = [now[0] - before[0], now[1] - before[1], now[2] - before[2]];
+                assert_eq!(ran, [1; 3], "round {round}: polls of each task between two of the main future");
+            }
+            stop.set(true);
+        });
+    });
+}
+
 /// More remote wakes than one trip of the loop takes, nearly all for a task that has ended: they queue nothing, so the
 /// runtime looks idle while the one that matters is still in the inbox.
 #[test]

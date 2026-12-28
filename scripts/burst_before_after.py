@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """rt2 at two commits against each other on one machine. Called by burst_before_after.sh, which builds the programs.
 
-Usage: burst_before_after.py cpus | bursts | basics | tput | table | clear (removes all results)
-Env: MACHINE (a name for the output, 0), REPS (8), TPUT_REPS (5), OUT (target/burst-before-after)
+Usage: burst_before_after.py cpus | bursts | basics | tput | turns | table | clear (removes all results)
+Env: MACHINE (a name for the output, 0), REPS (8), TPUT_REPS (5), TURN_REPS (16), OUT (target/burst-before-after)
 
-Three setups of rt2: `before`, `again` (the program of `before` once more) and `after`; beside them tokio with a buffered reader.
+Three setups of rt2: `before`, `again` (the program of `before` once more) and `after`; beside them, in the bursts, tokio with a
+buffered reader and, in the turns, tokio with one thread. `turns` is what a task pays to yield or to wake another one
+(src/bin/task_turns.rs), and how much the main future reads between two tasks that wake each other (HANDOVER, a count).
 Every repetition runs each setup once, in an order shuffled anew. Runs are compared within a repetition.
 
 What counts as worse: on one machine, the median of after / before lies outside the lowest to highest of again / before, on the
@@ -20,6 +22,7 @@ from pathlib import Path
 OUT = Path(os.environ.get("OUT", "target/burst-before-after"))
 TAG = "m" + os.environ.get("MACHINE", "0")
 REPS, TPUT_REPS = int(os.environ.get("REPS", "8")), int(os.environ.get("TPUT_REPS", "5"))
+TURN_REPS, TURNS = int(os.environ.get("TURN_REPS", "16")), 3_000_000
 RT2 = {"before": "before", "again": "before", "after": "after"}   # setup: whose program
 BURSTS = ("order-burst-8x10", "order-burst-64x10", "order-burst-32x200")
 
@@ -30,7 +33,10 @@ PLAN = {
     + [(w, s + "-biased", "rt2", {"urgent": "biased"}) for w in BURSTS[1:] for s in RT2],
     "basics": [(w, s, "rt2", {}) for w in ("spawn", "wake", "timer1ms", "echo64") for s in RT2],
     "tput": [("echo64r", s, "rt2", {}) for s in RT2],
+    "turns": [(w + beside, s, rt, {}) for w in ("yield-1", "yield-32", "ping-pong") for beside in ("", "-beside")
+              for s, rt in (*((s, "rt2") for s in RT2), ("tokio", "tokio"))],
 }
+PROGRAM = {"bursts": "order_burst", "turns": "task_turns"}   # the others: async-runtime-latency
 SECONDS = {"bursts": 4, "basics": 3}
 FEW = 5   # pairs; with fewer the table warns, also when no more were planned
 # name, field, True if higher is better
@@ -39,14 +45,19 @@ FIGURES = {
                ("feed p99", "order_feed_delay_p99_ns", False), ("feed p50", "order_feed_delay_p50_ns", False)],
     "basics": [("p50", "p50", False), ("p99", "p99", False), ("mean", "mean", False)],
     "tput": [("most at p99 1 ms", "mst1ms", True), ("closed loop", "closed_ops_s", True)],
+    "turns": [("a turn", "ns_per_turn", False)],
 }
+
+
+def repetitions(group):
+    return range(1, {"tput": TPUT_REPS, "turns": TURN_REPS}.get(group, REPS) + 1)
 
 
 def unit(group, workload):
     """What the figures are printed in, and what to divide them by for that. A spawn is 30 to 40 ns, too little for two decimals in us."""
     if group == "tput":
         return "1,000/s", 1000
-    return ("ns", 1) if workload == "spawn" else ("us", 1000)
+    return ("ns", 1) if workload == "spawn" or group == "turns" else ("us", 1000)
 
 
 def cpus():
@@ -66,7 +77,7 @@ def cpus():
 
 def program(group, setup):
     side = RT2.get(setup.removesuffix("-biased"), "before")   # tokio's code is the same in both
-    return f"target/burst-bin/{'order_burst' if group == 'bursts' else 'async-runtime-latency'}.{side}"
+    return f"target/burst-bin/{PROGRAM.get(group, 'async-runtime-latency')}.{side}"
 
 
 def file(group, workload, setup, rep):
@@ -81,6 +92,8 @@ def one(group, workload, setup, rt, settings, rep):
     if group == "tput":
         env.update(ARL_TPUT_SERVER_CPU=str(pin), ARL_TPUT_GEN_CPUS=f"{a},{b}", ARL_TPUT_MODE="mst")
         cmd = [program(group, setup), rt, workload]
+    elif group == "turns":
+        cmd = [program(group, setup), rt, workload, str(TURNS), str(out)]
     else:
         if group == "bursts":
             env["ARL_ORDER_CPUS"] = f"{a},{b}"
@@ -120,11 +133,22 @@ def mark(group, r):
 def runs(group):
     """Returns how many runs failed. The others go on."""
     failed = 0
-    for rep in range(1, (TPUT_REPS if group == "tput" else REPS) + 1):
+    for rep in repetitions(group):
         todo = PLAN[group][:]
         random.Random(f"{TAG}-{group}-{rep}").shuffle(todo)
         for job in todo:
             failed += not one(group, *job, rep)
+    return failed
+
+
+def handover():
+    """Counts, no times, so once for each setup is enough. Returns how many failed."""
+    failed = 0
+    for setup, rt in (("before", "rt2"), ("after", "rt2"), ("tokio", "tokio")):
+        out = file("turns", "handover", setup, 1)
+        p = subprocess.run([program("turns", setup), rt, "handover", "1", str(out)], capture_output=True, text=True, timeout=90)
+        failed += p.returncode != 0
+        print(f"HANDOVER {TAG} {setup}: {p.stderr.strip()[-300:] if p.returncode else out.read_text().strip()}", flush=True)
     return failed
 
 
@@ -138,7 +162,7 @@ def table():
         if not any(OUT.glob(f"{group}.*.json")):
             print(f"\nNOT MEASURED {TAG} {group}")
             continue
-        reps =range(1, (TPUT_REPS if group == "tput" else REPS) + 1)
+        reps = repetitions(group)
         for workload in dict.fromkeys(w for w, *_ in plan):
             got = {s: {i: json.loads(f.read_text()) for i in reps if (f := file(group, workload, s, i)).exists()} for w, s, *_ in plan if w == workload}
             missing += sum(len(reps) - len(v) for v in got.values())
@@ -170,8 +194,9 @@ def table():
                     over, under = mid > max(noise), mid < min(noise)
                     word = "WORSE" if (under if up else over) else "BETTER" if (over if up else under) else "within"
                     line = f"FIGURE {TAG} {workload}{kind} {name}: after/before {spread(change, 3)} again/before {spread(noise, 3)} {word}"
-                    if "tokio-buffered" in got and not kind:
-                        line += f" | before/tokio {spread(ratio('before', 'tokio-buffered'), 3)} after/tokio {spread(ratio('after', 'tokio-buffered'), 3)}"
+                    tokio = next((s for s in got if s.startswith("tokio")), None)
+                    if tokio and not kind:
+                        line += f" | before/tokio {spread(ratio('before', tokio), 3)} after/tokio {spread(ratio('after', tokio), 3)}"
                     print(line)
     print(f"\nMISSING {TAG} {missing} runs")
 
@@ -182,7 +207,7 @@ def main(args):
     if what == "cpus":
         print("exchange or generator CPUs {} and {}, runtime CPU {}".format(*cpus()))
     elif what in PLAN:
-        failed = runs(what)
+        failed = runs(what) + (handover() if what == "turns" else 0)
         print(f"{failed} runs of {what} failed", flush=True)
         return int(failed > 0)
     elif what == "table":

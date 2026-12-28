@@ -476,7 +476,8 @@ fn a_task_with_endless_input_lets_the_others_run() {
             server.read_exact(&mut [0u8; 1]).await.unwrap();
         }
         let ran = turns.get() - before;
-        assert!(ran >= 100, "the other task ran {ran} times during 30,000 reads");
+        // Once for each full share: 512 reads from the buffer are what one poll may take.
+        assert!(ran >= 30_000 / 512, "the other task ran {ran} times during 30,000 reads");
         drop(other);
     });
 }
