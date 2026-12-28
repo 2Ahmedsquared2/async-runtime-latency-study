@@ -1,7 +1,7 @@
 //! Where the `wake` notifier thread runs. One rule for every runtime: the cores the process
 //! could use at start, minus the runtime's own core. A new thread inherits the mask of the
 //! thread that starts it, so a notifier started from a pinned runtime thread would share its core.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 static START: OnceLock<Vec<usize>> = OnceLock::new();
 
@@ -37,6 +37,33 @@ pub fn spawn_notifier<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(body
         body()
     })
 }
+
+/// The wakes that the notifier of `wake` sent from each CPU. It is free to move, and where it runs decides much of a wake's time.
+/// The counts are on the notifier's own stack, so no other thread touches their cache lines and counting allocates nothing.
+pub struct WakeCpus([u64; libc::CPU_SETSIZE as usize]);
+
+static WAKE_CPUS: Mutex<Option<Vec<(usize, u64)>>> = Mutex::new(None);
+
+impl WakeCpus {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self { WakeCpus([0; libc::CPU_SETSIZE as usize]) }
+
+    /// Count one wake for the CPU that the caller is on. Call after the stamp and the notify, so it is outside the timed span.
+    #[inline]
+    pub fn count(&mut self) {
+        // SAFETY: takes nothing and returns a number, -1 when it fails.
+        let cpu = unsafe { libc::sched_getcpu() };
+        match self.0.get_mut(cpu as usize) { Some(n) => *n += 1, None => refuse("sched_getcpu") }
+    }
+
+    /// Keep the counts for the record, when the last wake was sent.
+    pub fn keep(self) {
+        *WAKE_CPUS.lock().unwrap() = Some(self.0.into_iter().enumerate().filter(|&(_, n)| n > 0).collect());
+    }
+}
+
+/// `(cpu, wakes)` in the order of the CPUs, warm-up included. Nothing when no notifier of `wake` ran to its end.
+pub fn wakes_per_cpu() -> Option<Vec<(usize, u64)>> { WAKE_CPUS.lock().unwrap().clone() }
 
 /// Run `start` on a thread that may use the CPUs of the caller except `cpu`, and wait for it. The threads that it starts get the same CPUs.
 /// For the helper threads of a runtime that will be pinned to `cpu`: call it before that pin. When `cpu` is the only one, it stays.
