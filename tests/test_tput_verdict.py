@@ -1685,6 +1685,8 @@ def test_a_missing_trial_or_floor_is_no_result_and_never_level(tmp_path):
     assert p(options(tmp_path, WON, gone=("compio-nagle", "compio-buffered"))) == p(options(tmp_path, WON)) == "0.0015"   # 30 times the smallest p of 20,000 shuffles
     assert "no records of compio-buffered" in best(options(tmp_path, gone=("compio-buffered",)), "compio")
     assert "no twin floor" in best(options(tmp_path, gone=("rt2-twin",)), "tokio")
+    # A missing pair counts as a test here, so the warning about fewer pairs would be wrong.
+    assert "so the correction is over" not in options(tmp_path, WON, gone=("compio-nagle", "compio-buffered"))
     # On one host only.
     o = fast(options_file(tmp_path, "h0.jsonl", WON), options_file(tmp_path, "h1.jsonl", WON, gone=("tokio-nagle",)), "--options").stdout
     assert best(o, "tokio").startswith("NO RESULT (host 1: ") and best(o, "smol").startswith("ahead"), o
