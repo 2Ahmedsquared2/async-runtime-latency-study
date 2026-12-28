@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rt2 at two commits against each other on one machine. Called by burst_before_after.sh, which builds the programs.
 
-Usage: burst_before_after.py cpus | bursts | basics | tput | table
+Usage: burst_before_after.py cpus | bursts | basics | tput | table | clear (removes all results)
 Env: MACHINE (a name for the output, 0), REPS (8), TPUT_REPS (5), OUT (target/burst-before-after)
 
 Three setups of rt2: `before`, `again` (the program of `before` once more) and `after`; beside them tokio with a buffered reader.
@@ -167,6 +167,10 @@ def main(args):
         return int(failed > 0)
     elif what == "table":
         table()
+    elif what == "clear":
+        for group in PLAN:
+            for f in OUT.glob(f"{group}.*.json"):
+                f.unlink()
     else:
         return __doc__
     return 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rt2 at two commits against each other on one machine: orders in a burst of feeds, lighter loads, spawn, wake, timer, echo. Linux, and a core with two CPUs beside another core.
-#   burst_before_after.sh build <commit before> <commit after>   both programs of both commits, into target/burst-bin
+#   burst_before_after.sh build <commit before> <commit after>   both programs of both commits, into target/burst-bin; removes the results of an earlier comparison
 #   burst_before_after.sh bursts | basics | tput                 measure one group (about 15, 7 and 8 minutes)
 #   burst_before_after.sh table                                  medians, ranges and what got worse
 # How to run it: build, then the groups one after the other on a machine that does nothing else, then table. Settings: see burst_before_after.py.
@@ -9,6 +9,9 @@ cd "$(dirname "$0")/.."
 case ${1:-}:$# in
 build:3)
   bin=$PWD/target/burst-bin
+  # First of all, or a table could mix the runs, or a run the programs, of two comparisons.
+  python3 scripts/burst_before_after.py clear
+  rm -rf "$bin"
   mkdir -p "$bin"
   for side in before after; do
     commit=$2

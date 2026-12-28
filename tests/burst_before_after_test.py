@@ -1,6 +1,6 @@
 """scripts/burst_before_after.py on made-up runs: its table, which program each setup starts, and what becomes of a run that fails.
 The programs here are shell scripts."""
-import importlib.util, json, os, subprocess, sys
+import importlib.util, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 import pytest
@@ -124,3 +124,25 @@ def test_a_failed_run_makes_the_exit_code_1(script):
     assert script.main(["tput"]) == 1
     Path("target/burst-bin/async-runtime-latency.after").write_text(f"#!/bin/sh\n{TPUT}\n")
     assert script.main(["tput"]) == 0
+
+
+def test_build_removes_the_results_of_an_earlier_comparison(tmp_path):
+    repo, out, stubs = tmp_path / "repo", tmp_path / "out", tmp_path / "stubs"
+    for folder in (repo / "scripts", out, stubs):
+        folder.mkdir(parents=True)
+    for name in ("burst_before_after.sh", "burst_before_after.py"):
+        shutil.copy(os.path.join(ROOT, "scripts", name), repo / "scripts")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "one"]):
+        subprocess.run([*git, *args], check=True)
+    # The two builds have to differ. Without lscpu's lines `build` ends in an error after it has built, on every machine alike.
+    write = 'mkdir -p "$CARGO_TARGET_DIR/release"; for p in order_burst async-runtime-latency; do echo $$ > "$CARGO_TARGET_DIR/release/$p"; done'
+    for name, body in (("cargo", write), ("sha256sum", "exit 0"), ("lscpu", "exit 0")):
+        (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+        (stubs / name).chmod(0o755)
+    for name in ("basics.spawn.before.1.json", "bursts.order-calm.after.3.json", "tput.echo64r.again.2.json", "notes.txt"):
+        (out / name).write_text("{}")
+    env = {**os.environ, "OUT": str(out), "PATH": f"{stubs}:{os.environ['PATH']}"}
+    p = subprocess.run(["bash", "scripts/burst_before_after.sh", "build", "HEAD", "HEAD"], cwd=repo, env=env, capture_output=True, text=True)
+    assert "BUILT after HEAD" in p.stdout, p.stderr
+    assert [f.name for f in out.iterdir()] == ["notes.txt"]
