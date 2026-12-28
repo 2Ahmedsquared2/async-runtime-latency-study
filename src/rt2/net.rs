@@ -19,6 +19,8 @@
 #[cfg(feature = "rt2-io")]
 #[path = "net/io.rs"]
 pub(super) mod std_io;
+#[cfg(target_os = "linux")]
+mod events;
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
@@ -338,16 +340,17 @@ impl Io {
         #[cfg(test)]
         self.looks.set(self.looks.get() + 1);
         let ep = self.inner.borrow().epoll.as_ref().expect("epoll mode").as_raw_fd();
-        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        // Not cleared: the kernel only writes to it, and `events::wait` hands out only what the kernel wrote.
+        let mut evs = events::buf();
         let mut seen = Seen::default();
-        // SAFETY: `ep` is this runtime's epoll fd and `evs` a live buffer of 64 events.
-        let n = unsafe { libc::epoll_wait(ep, evs.as_mut_ptr(), 64, timeout_ms) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            assert!(e.kind() == io::ErrorKind::Interrupted, "rt2: epoll_wait: {e}");
-            return seen;
-        }
-        let mut batch = Events { io: self, left: &evs[..usize::try_from(n).expect("epoll_wait count")], writer: None };
+        let ready = match events::wait(ep, &mut evs, timeout_ms) {
+            Ok(ready) => ready,
+            Err(e) => {
+                assert!(e.kind() == io::ErrorKind::Interrupted, "rt2: epoll_wait: {e}");
+                return seen;
+            }
+        };
+        let mut batch = Events { io: self, left: ready, writer: None };
         while let Some((ev, left)) = batch.left.split_first() {
             batch.left = left;
             match ev.u64 {

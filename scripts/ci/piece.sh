@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 #   asan: AddressSanitizer. miri: Miri. own: the function piece_<name> below.
 PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
-a-miri  |miri|rt2     |the task core and the timers of rt2 under Miri
+a-miri  |miri|rt2     |the task core, the timers and the event buffer of rt2 under Miri
 b       |test|rt2     |the timers of rt2
 b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select, shutdown and host lookup, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
@@ -50,6 +50,7 @@ a       need  tests/rt2_drop_panic.rs
 a-miri  need  src/rt2/mod.rs
 a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
+a-miri  need  src/rt2/net/events.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
@@ -64,8 +65,10 @@ b-asan  need  tests/rt2_program.rs
 b-asan  need  tests/rt2_drop_panic.rs
 b-asan  need  tests/rt2_dns.rs
 c       need  src/rt2/fair_tests.rs
+c       need  src/rt2/net/events.rs
 c       need  tests/rt2_net.rs
 c-asan  need  src/rt2/fair_tests.rs
+c-asan  need  src/rt2/net/events.rs
 c-asan  need  tests/rt2_net.rs
 c-asan  need  tests/rt2_io.rs
 c-asan  need  src/rt2/hyper_io.rs
