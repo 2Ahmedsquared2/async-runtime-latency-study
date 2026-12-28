@@ -93,6 +93,7 @@ pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl F
         });
         let v = body.await;
         // Dropping the handle would leave the task to a ring that is about to go, and the two hold each other.
+        // A panic of `body` does leave it so, and that memory is lost: harmless here, where a process runs one trial.
         over.set(true);
         awake.await;
         v

@@ -177,7 +177,10 @@ fn awake_on_every_turn_does_not_sleep() {
         let (s, n) = sleeps(&record(rt, "timer1ms", &asleep));
         assert!(s >= n / 2, "{rt}: without the setting it sleeps for each timer: {s} of {n}");
         // `wake`: the notifier can hold the event's lock when this thread wants it, as in `current_thread_kept_awake_does_not_sleep`.
-        for (wl, one_in) in [("spawn", 10), ("wake", 2), ("timer1ms", 10), ("timer100us", 10), ("echo64", 10), ("echo4k", 10)] {
+        // monoio takes wakes in its park and rarely meets that lock: at most 53 sleeps in 100,000 samples on GitHub's machines.
+        // One in a hundred leaves 18 times that.
+        let wake = if rt == "monoio-knob" { 100 } else { 2 };
+        for (wl, one_in) in [("spawn", 10), ("wake", wake),("timer1ms", 10), ("timer100us", 10), ("echo64", 10), ("echo4k", 10)] {
             let (t, v) = watch(rt, wl, &[("ARL_SMOL_PIN_CORE", &core.to_string()), ("ARL_KNOBS", &awake)]);
             assert!(t.iter().all(|t| !t.main || t.cpus == [core]), "{rt}/{wl}: {t:?}");
             assert_eq!(v["knobs"]["awake"], way, "{v}");
