@@ -32,8 +32,13 @@ def test_a_gain_is_better_by_the_same_rule():
     assert measure.judge(machines(*[(1.01, 0.97)] * 4))["word"] == "BETTER"
 
 
-def test_pairs_are_made_within_a_repetition():
-    m = {"base": {1: 100, 2: 200, 3: 300}, "again": {1: 100, 2: 200, 3: 300}, "head": {1: 110, 2: 220, 3: 330}}
+def test_a_gain_smaller_than_the_margin_is_no_gain():
+    assert measure.judge(machines(*[(1.03, 0.98)] * 4))["word"] == "same"
+
+
+def test_pairs_are_made_within_a_repetition_and_a_machine_counts_with_their_median():
+    # The ratios are 1.3, 1.05 and 1.1. The ratio of the medians would be 1.05, and the mean of the ratios 1.15.
+    m = {"base": {1: 100, 2: 200, 3: 300}, "again": {1: 100, 2: 200, 3: 300}, "head": {1: 130, 2: 210, 3: 330}}
     assert [round(x, 6) for x in measure.judge({"m1": m})["change"].values()] == [1.1]
 
 
@@ -53,3 +58,49 @@ def test_a_missing_setup_is_not_judged_as_the_same():
 def test_fewer_machines_than_asked_for_are_not_judged():
     lines = [f'RESULT {json.dumps({"machine": "m1", "cell": "look 0", "setup": s, "rep": 1, "p50": 5, "p99": 9})}' for s in ("base", "again", "head")]
     assert any("NO PAIRS" in x for x in measure.table(lines, machines=4))
+
+
+def whole(reps=2, without=()):
+    """The log of four machines on which every run was good, but for those of `without`: (machine, cell, setup, repetition)."""
+    cells = [f"look {n}" for n in measure.LOOKS] + [f"echo {mode} {load}" for mode in ("spin", "park") for load in measure.LOADS]
+    return [f'2026 RESULT {json.dumps({"machine": f"m{m}", "cell": c, "setup": s, "rep": r, "replies": 100, "p50": 5, "p99": 9, "p999": 9, "late": 0})}'
+            for m in range(4) for r in range(1, reps + 1) for c in cells for s in measure.SETUPS if (f"m{m}", c, s, r) not in without]
+
+
+def command(tmp_path, capsys, lines):
+    (tmp_path / "log").write_text("\n".join(lines))
+    status = measure.main(["table", "4", str(tmp_path / "log")])
+    return status, capsys.readouterr().out
+
+
+def test_p99_of_a_look_and_p999_of_echo_are_not_judged():
+    def judged(cell):
+        return [(x[len(cell):].split()[0], "not judged" not in x) for x in measure.table(whole()) if x.startswith(cell + " ")]
+    assert judged("look 0") == [("p50", True), ("p99", False)]
+    assert judged("echo spin peak") == [("p50", True), ("p99", True), ("replies", True), ("p999", False)]
+
+
+def test_a_whole_log_ends_with_0(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, whole())
+    assert status == 0 and "MISSING" not in out and "FAILED" not in out
+
+
+def test_a_failed_run_is_named_and_ends_with_1(tmp_path, capsys):
+    # The line that `time` prints, as a job's log has it.
+    status, out = command(tmp_path, capsys, [*whole(), "2026 FAILED m1 look 8 head 2: no such file"])
+    assert status == 1 and "FAILED m1 look 8 head 2: no such file" in out
+
+
+def test_a_run_that_left_no_line_is_named_and_ends_with_1(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, whole(without=[("m1", "look 8", "head", 2)]))
+    assert status == 1 and "MISSING m1 look 8 head: 1 of 2 repetitions" in out and out.count("MISSING") == 1
+
+
+def test_a_cell_in_which_every_run_failed_is_named(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, [x for x in whole() if "echo park burst" not in x])
+    assert status == 1 and "MISSING m3 echo park burst again: 0 of 2 repetitions" in out and out.count("MISSING") == 12
+
+
+def test_a_machine_that_is_not_in_the_logs_is_named(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, [x for x in whole() if '"m2"' not in x])
+    assert status == 1 and "MISSING: 3 machines in the logs, not 4" in out
