@@ -31,6 +31,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -86,14 +87,18 @@ def count(work):
             total = callgrind([work / setup / "rt2_looks", ready, rounds, "-", out], LD_PRELOAD=preload(work, "clock", "epoll"), CLOCK_STEP="50")
             return total, json.loads(out.read_text())
 
+    # A count does not depend on what else the machine does, so they run side by side.
+    jobs = [(setup, ready, rounds) for ready in LOOKS for setup in ("base", "head") for _ in range(2) for rounds in (100, 1100)]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        counts = pool.map(lambda j: one(*j), jobs)
     bad = 0
     for ready in LOOKS:
         got = {}
         for setup in ("base", "head"):
             ways = []
             for _ in range(2):
-                (a, x), (b, y) = one(setup, ready, 100), one(setup, ready, 1100)
-                looks = {n: round((c - x["looks"].get(n, 0)) / (y["samples"] - x["samples"]), 3) for n, c in y["looks"].items()}
+                (a, x), (b, y) = next(counts), next(counts)
+                looks ={n: round((c - x["looks"].get(n, 0)) / (y["samples"] - x["samples"]), 3) for n, c in y["looks"].items()}
                 ways.append(per_sample((a, x["samples"]), (b, y["samples"])) | {"looks": looks})
             print(f"RESULT {json.dumps({'count': ready, 'setup': setup, 'instructions': [round(w['Ir'], 2) for w in ways], 'looks': [w['looks'] for w in ways]})}", flush=True)
             if abs(ways[0]["Ir"] - ways[1]["Ir"]) > 0.5:
