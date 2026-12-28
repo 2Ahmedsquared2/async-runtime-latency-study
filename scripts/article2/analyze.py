@@ -224,10 +224,11 @@ def winners(rows, final_reps, k_cv=2.0, seed=20261211):
         out.append(d)
     return sorted(out, key=lambda d: (d["workload"], d["ratio"] or 1))
 
-def missing(s, ran):
+def missing(s, ran, trials):
     """The cells without a run that take a pair of winners() out of a workload: (those that another host or label has, those that nothing in the input has).
-    s: the scored cells. ran: every (trial, workload) of the input. A trial whose base ran nowhere, or a base without a trial, has no pair to lose."""
-    trials, gone = {t for t, _ in s}, {}
+    s: the scored cells. ran: every (trial, workload) of the input. trials: those of the label that is scored, on any host, since one that lost all of its
+    runs on a host has no cell in s. A trial whose base ran nowhere, or a base without a trial, has no pair to lose."""
+    gone = {}
     pairs = [(b, t) for t in sorted(trials) if "-" in t and not t.endswith("-base") and (b := t.split("-")[0] + "-base") in trials]
     for w in sorted({w for _, w in s}):
         for pair in pairs: gone.update({(t, w): None for t in pair if (t, w) not in s})
@@ -266,6 +267,7 @@ def main():
     rows = load(o.dirs)
     if not rows: raise SystemExit(f"no *_runN.json or index*.csv under {o.dirs}")
     ran = {(r["runtime"], r["workload"]) for r in rows}   # on any host and under any label
+    trials = {r["runtime"] for r in select(rows, o.label)}
     rows = select(rows, o.label, o.host); s = summarise(rows, o.final_reps, o.seed); os.makedirs(o.out, exist_ok=True)
     picked = [f"{k} {v}" for k, v in (("label", o.label), ("host", o.host)) if v is not None]
     write(s, o.out, o.final_reps, f" Only {', '.join(picked)}." if picked else ""); figures(s, o.out)
@@ -277,7 +279,7 @@ def main():
     print(f"{len(rows)} runs, {len(s)} cells, {sum(c['placeholder'] for c in s.values())} PLACEHOLDER -> {o.out}")
     for d in W:
         if "warning" in d: print(f"WARNING: {d['trial']} in {d['workload']}: {d['warning']}")
-    lost, unknown = missing(s, ran)
+    lost, unknown = missing(s, ran, trials)
     if lost: print(f"WARNING: no runs of {', '.join(lost)}. Holm in such a workload is over fewer pairs, which makes a winner easier")
     if unknown: print(f"Not checked, whether runs are missing: the input has none of {', '.join(unknown)}. It does not say whether they were never planned or are all lost. "
                       "If they are lost, Holm in such a workload is over fewer pairs, which makes a winner easier")

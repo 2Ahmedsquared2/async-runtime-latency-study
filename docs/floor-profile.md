@@ -37,6 +37,8 @@ python3 scripts/floor_table.py report <host 0>/results/throughput <host 1>/resul
 
 Every run has a time limit. One that fails or hangs is a `FAILED` line in `floor/status.txt` and costs only itself. The rest goes on, and the status at the end is 1. Without a failure there is no `status.txt`. `floor_table.py` prints what there is, with NO RESULT where something is missing. Each profile folder has the version of `perf` in `perf-version.txt` and the seconds of each `perf script` in `script-seconds.txt`.
 
+The counts and the profiles are not shuffled: in each repetition the trials come in the order of the file, and in the counts the rates go up from 50 to 100%. A host that drifts within a repetition would look like a difference between trials; the three repetitions show a drift only from one to the next.
+
 No count and no profile runs into the last 300 s before the host's deadline, which are for the upload. What did not get a turn is a `FAILED` line with `no time left`.
 
 **After a `FAILED` line the host is not lost, and nothing has to be paid for again.** Its status is 1, so it sends `results.tgz` and not `phase1.tgz`. `collect` then prints `MISSING phase1.tgz`, puts the host under `partial-host-<i>/` and ends with 2. All runs, and every count and profile that worked, are in `partial-host-<i>/results.tgz`. Unpack it, and the report reads it like any other.

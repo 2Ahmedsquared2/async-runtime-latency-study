@@ -39,6 +39,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
+import one_launch
 from check_no_addresses import has_address
 
 ROUNDS = {"r1": "round1", "r2": "round2", "r3": "round3", "r4": "round4", "r5": "round5", "rcmp": "comparison", "rnext": "screening-next"}   # as round_files in round2_launch.sh
@@ -102,10 +103,15 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("AWS account id", has_account),
     ("ARN", pattern(r"arn:aws[a-z-]*:")),
     # The prefix is what tells an id from a commit, a checksum or a histogram: hex and base64 have no "-".
-    ("AWS resource id", pattern(r"(?<![a-z0-9])(i|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt)-[0-9a-f]{8}|vol[0-9a-f]{17}")),   # the last: a volume's serial number
+    ("AWS resource id", pattern(r"(?<![a-z0-9])((i|r|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt|nat|acl)-[0-9a-f]{8}|sir-[a-z0-9]{8})|vol[0-9a-f]{17}")),   # the last: a volume's serial number
+    # 21 characters and no more: a histogram in base64 has the same letters inside a longer word.
+    ("AWS identity id", lambda text: re.search(r"(?<![A-Za-z0-9+])A(ROA|IDA|GPA|NPA|IPA)[A-Z0-9]{17}(?![A-Za-z0-9+/=])", text) is not None),
+    ("home folder", pattern(r"/(home|users)/(?!(ec2-user|runner)(?![\w.-]))[a-z0-9._-]")),   # the two that name nobody
+    ("password", pattern(r"passw(or)?d[\"']?\s*[=:]\s*[^\s,;]")),
+    ("IPv4 address with _ or -", pattern(r"(?<!\d)(?<!\d[_-])(?=(\d{1,3})([_-])\d{1,3}\2\d{1,3}\2\d{1,3}(?!\d)(?![_-]\d))((25[0-5]|2[0-4]\d|1?\d?\d)([_-]|(?!\d))){4}")),
     ("MAC address", pattern(r"(?<![0-9a-f])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")),
     ("AWS access key", lambda text: re.search(r"(?<![A-Z0-9])(AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])", text) is not None),
-    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9_]{30})")),
+    ("private key or token", pattern(r"-----BEGIN [A-Z ]*PRIVATE KEY|secret[\s_-]?access[\s_-]?key|aws_?session_?token|(?<![a-z0-9])(gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9_]{30}|sk-ant-[a-z0-9])|bearer\s+[a-z0-9._~+/-]{16}")),
     ("email address", pattern(r"[a-z0-9._%+-]@[a-z0-9-]+\.[a-z0-9]")),
     ("user and host name", pattern(r"[a-z0-9._%+-]@[a-z0-9-]*[a-z]")),   # also with no dot; "100@200" is neither
     ("EC2 host name", pattern(r"\b(compute|ec2)\.internal\b|amazonaws\.com")),
@@ -348,14 +354,14 @@ def differs(row: dict[str, str], data: bytes) -> list[str]:
         try:
             if float(row[column]) != float(run[name]):
                 out.append(name)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):   # the last: a whole number of over 308 digits
             out.append(name)
     return out
 
 
-def said(env: bytes, key: bytes) -> list[bytes]:
-    """Every value that an env.txt has for a key, as it stands there. A line with spaces around the key counts too: it must not hide a second value."""
-    return re.findall(rb"^[ \t]*" + key + rb"[ \t]*=(.*)$", env, re.MULTILINE)
+def said(env: bytes, key: str) -> list[str]:
+    """Every value that an env.txt has for a key, as it stands there."""
+    return one_launch.values(env.decode("utf-8", "surrogateescape"), key)
 
 
 class Run:
@@ -467,10 +473,10 @@ class Run:
             self.take(partial, partial, KEEP_PARTIAL.fullmatch)
 
     def commit(self) -> str:
-        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name) for sha in said(data, b"sha") or [b""]}
-        if len(found) != 1 or not re.fullmatch(rb"[0-9a-f]{40}", sha := next(iter(found))):
+        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name) for sha in said(data, "sha") or [""]}
+        if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{40}", sha := next(iter(found))):
             raise Refused("the env.txt files do not give one commit (sha=) for the whole run")
-        return sha.decode()
+        return sha
 
     def check_rows(self) -> None:
         """Each row of an index.csv belongs to this run and has the figures of its JSON file. The messages give the line of a row and nothing that stands
@@ -478,8 +484,8 @@ class Run:
         sha = self.commit()
         written = Counter("/".join(name.split("/")[:2]) for name in self.files if name.endswith(".json"))
         for at in [f"{host}/{phase}" for host, phases in self.phases.items() for phase in phases]:
-            runs = said(self.files[f"{at}/env.txt"], b"run_id")
-            if any(run.decode().strip() != self.id for run in runs):
+            runs = said(self.files[f"{at}/env.txt"], "run_id")
+            if any(run.strip() != self.id for run in runs):
                 raise Refused(f"{at}/env.txt is of another run")
             if not runs:   # the hosts write it since December 2026
                 self.no_run_id.append(at)

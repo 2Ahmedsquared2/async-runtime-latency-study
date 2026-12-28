@@ -422,6 +422,21 @@ def test_one_host_without_a_commit_is_scored_and_it_is_said(tmp_path):
     assert said(table("--runs", 7, "--hosts", 1, tmp_path / "host-0")) == ["Not checked, of which commit the runs are: the env.txt of host-0 has no sha."]
 
 
+def test_the_commit_is_printed_when_only_something_else_is_not_checked(tmp_path):
+    """The run that is stored has one sha on both hosts and no run_id."""
+    write(tmp_path, hosts=BOTH)
+    for i, h in enumerate(BOTH):
+        env(tmp_path / h, i, run_id=None)
+    score = lambda: said(table("--runs", 7, "--hosts", 2, *(tmp_path / h for h in BOTH)))
+    note = "Not checked in full, whether the hosts are of one launch and commit: "
+    assert score() == [f"Commit: {SHA}", note + "the env.txt of host-0 has no run_id; the env.txt of host-1 has no run_id."]
+    env(tmp_path / "host-1", 1, sha=None)   # one host cannot speak for the other
+    assert score() == [note + "the env.txt of host-0 has no run_id; the env.txt of host-1 has no sha."]
+    (tmp_path / "host-1" / "more").mkdir()
+    env(tmp_path / "host-1" / "more", 1)
+    assert score() == [note + "host-1 has 2 env.txt files."]
+
+
 def test_one_env_beside_two_hosts_is_not_checked(tmp_path):
     write(tmp_path, hosts=BOTH)
     env(tmp_path)

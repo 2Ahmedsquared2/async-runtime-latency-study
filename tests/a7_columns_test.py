@@ -340,6 +340,16 @@ def test_the_table_of_all_trials_names_the_cells_with_fewer_runs(tmp_path):
     assert rows(o.stdout) == rows(whole)
 
 
+def test_a_trial_that_a_line_keeps_out_of_a_workload_is_not_missing_there(tmp_path):
+    late_run(tmp_path, {}, wls=("t2o-steady", "echo64"), script=TABLE)
+    fs = [str(tmp_path / f"host-{i}" / "index.csv") for i in range(3)]
+    for f in fs: drop(f, "rt2-park", 0, "t2o-steady")
+    warned = lambda: subprocess.run([sys.executable, TABLE, *fs, "--trials", str(tmp_path / "late.trials")], capture_output=True, text=True, check=True).stdout.count("t2o-steady: rt2-park 0.")
+    assert warned() == 3
+    with open(tmp_path / "late.trials", "a") as f: f.write("# only: rt2-park|echo64\n")
+    assert warned() == 0
+
+
 def test_an_earlier_round_prints_the_same_bytes_as_before_the_lateness_rule(tmp_path):
     """The two files are what the script printed at 61905440, before it knew the rule. The runs here carry a late field all the same."""
     tmp = str(tmp_path / "comparison")   # the title comes from the folder of the trials file

@@ -56,8 +56,9 @@ All of it before a file is copied. The message names the file, the line and the 
 
 - **In the contents or the name of a file:** an IPv4 address (the rule of `scripts/check_no_addresses.py`) or an IPv6 one, an EC2 host name,
   another internal one (`.internal`, `.local`, `.lan`, `.corp`), an AWS account id (also as `nnnn-nnnn-nnnn`),
-  any ARN, an AWS resource id (instance, volume and its serial number, snapshot, image, network), a MAC address, an access key id, a private
-  key or token, any email address, `user@host`, an S3 URL, the bucket name, a private value. Loopback addresses (127.x, `::1`) are allowed,
+  any ARN, an AWS resource id (instance, reservation, spot request, volume and its serial number, snapshot, image, network), the id of a role or a user,
+  a MAC address, an access key id, a private key or token (GitHub, `sk-ant-`, `Bearer ...`), a password with its label, an IPv4 address written with `_` or `-`,
+  a home folder (`/home/<name>`, `/Users/<name>`; `ec2-user` and `runner` are allowed), any email address, `user@host`, an S3 URL, the bucket name, a private value. Loopback addresses (127.x, `::1`) are allowed,
   since they name no host.
 - **Files:** one that is not plain UTF-8 text (so every archive and picture), a link to a file or a folder, a name with a line break.
 - **The run folder:** no `report/`, results of more than one round, a run id of another round, hosts with different commits, tarballs that do not
@@ -76,6 +77,9 @@ stays where it is, so that a person can look at it. Do not push it.
 It does not see a private word that is not in the values file, or an encoded value that is not there either. Of the ones in the file it misses
 a value broken over two lines (long base64 often is), encoded twice, compressed, or in an encoding not named above. The author's name and
 no-reply address are public and are not compared with the values.
+
+These pass too, unless they are in the values file: a plain host name without a known ending, a user name that is not in a path or before an `@`, a
+password or token without its label or a known beginning, and an id of an AWS service that is not in the list above.
 
 In a JSON, CSV or SVG file a bare number of 12 digits passes, because measured counts look the same; with a label, in quotes, in an ARN or
 in any other file it is refused. That is why a person reads the commit.

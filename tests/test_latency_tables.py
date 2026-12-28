@@ -160,6 +160,19 @@ def test_a_host_without_any_run_of_a_label_is_named(repo):
     assert line.startswith("WARNING: lab-2: ") and "host-1 x-base spawn 0, " in line and "host-0" not in line
 
 
+def test_a_trial_without_any_run_under_one_label_is_not_named(repo):
+    """Two labels may have other trials by plan. Once one host has the trial under that label, the other hosts are held to it."""
+    raw = repo / "raw/run-1"
+    for host in ("host-0", "host-1"):
+        shutil.copytree(raw / host / "phase1/lab", raw / host / "phase1/lab-2")
+    for host in ("host-0", "host-1"):
+        shutil.rmtree(raw / host / "phase1/lab-2/x-new")
+    assert lt.cpu_warnings(lt.cpu_table(str(raw))) == []
+    shutil.copytree(raw / "host-0/phase1/lab/x-new", raw / "host-0/phase1/lab-2/x-new")
+    line, = lt.cpu_warnings(lt.cpu_table(str(raw)))
+    assert line.startswith("WARNING: lab-2: ") and "host-1 x-new spawn 0, " in line
+
+
 def test_a_search_run_that_is_not_there_is_named(repo):
     for args in (["--percentiles"], ["--percentiles", "repo"]):
         p = reproduce(repo, *args)

@@ -52,4 +52,11 @@ done
 DRY_RUN=1 TUNE_ONLY=idle PIN_CPUS=1 SYSFS="$q/sys" scripts/round2_host_tune.sh > "$q/dry" 2>&1
 grep -q 'DRY: sh -c echo 1 > .*cpu1/cpuidle/state1/disable' "$q/dry" || fail "dry run does not show the idle write: $(cat "$q/dry")"
 if grep -qE 'performance|irqbalance|cpuset|workqueue' "$q/dry"; then fail "dry run shows another step: $(cat "$q/dry")"; fi
+
+# 4. No idle state is off afterwards: the pass would be called pinned with the CPUs still going to sleep. The record is written all the same.
+none() { local rc=0; run TUNE_ONLY=idle PIN_CPUS=3 ISOLATED_CPUS=3 > "$q/out5" 2>&1 || rc=$?
+  [ "$rc" = 1 ] && grep -q 'no idle state is off on the CPUs 3' "$q/out5" && grep -q '^tune_exit=1$' "$q/tune.txt" && grep -q "^idle_states_off=$1 on the pinned CPUs$" "$q/tune.txt" || fail "$2: exit $rc, $(cat "$q/out5" "$q/tune.txt")"; }
+for s in 1 2; do ln -sf /dev/null "$cpu/cpu3/cpuidle/state$s/disable"; done; none "0 of 2" "a kernel that ignores the write"
+rm -r "$cpu/cpu3/cpuidle"; none "0 of 0" "a host that shows no idle state"
+DRY_RUN=1 TUNE_ONLY=idle PIN_CPUS=3 SYSFS="$q/sys" scripts/round2_host_tune.sh > /dev/null || fail "a dry run needs idle states"
 echo ok

@@ -370,9 +370,9 @@ tput_estimate() { awk -F'|' -v k="$RUNS" -v s="$(($2*$(wc -w <<<"$WORKLOADS")))"
 tput_registered() { local f line page=docs/round3-registration.md
   local a=""; case $TPUT_STAGE in nagle) a=A20 ;; rounds) a=A23 ;; rt2) a=A22 ;; main) a=A27 ;; options) a=A26 ;; joined) a=A28 ;; esac
   [ -z "$a" ] || grep -q "^## Amendment $a:" $page || { echo "REFUSED: $page has no Amendment $a, which TPUT_STAGE=$TPUT_STAGE needs" >&2; exit 1; }
-  local more=(); [ "$TPUT_STAGE" != floor ] || more=(scripts/floor_run.sh scripts/floor_table.py scripts/perf_profile.sh scripts/perf_table.py)
-  [ "$TPUT_STAGE" != options ] || more=(scripts/tput_verdict.py scripts/round2_verdict.py)
-  [ "$TPUT_STAGE" != joined ] || more=(scripts/tput_fixed_verdict.py scripts/tput_verdict.py scripts/round2_verdict.py)
+  local more=(); [ "$TPUT_STAGE" != floor ] || more=(scripts/floor_run.sh scripts/floor_table.py scripts/perf_profile.sh scripts/perf_table.py scripts/one_launch.py)
+  [ "$TPUT_STAGE" != options ] || more=(scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py)
+  [ "$TPUT_STAGE" != joined ] || more=(scripts/tput_fixed_verdict.py scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py)
   for f in "$TRIALS" ${more[@]+"${more[@]}"} configs/throughput/ladder scripts/round2_tput_run.sh scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh $page; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
@@ -386,7 +386,7 @@ tput_registered() { local f line page=docs/round3-registration.md
 # A24, before the first aws call: the scripts that only the stage main uses, and what its scorer imports, are the ones of GIT_SHA too, for ROUND=rt2
 # and for ROUND=tput. The two commits are the ones in the table of A27, the second run of A24's round (rt2_registered and tput_registered compare the page with GIT_SHA).
 pair_registered() { local f named page=docs/round3-registration.md
-  for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do
+  for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
   grep -q "^## Amendment A27:" $page || { echo "REFUSED: $page has no Amendment A27, which the stage main needs" >&2; exit 1; }
@@ -467,7 +467,7 @@ fixed_ready() { local v no="REFUSED: ROUND=$ROUND:" or=""; [ "$ROUND" != timers 
   for v in WORKLOADS WARMUP_S MEASURE_S MEASURE_S_timer1ms MEASURE_S_timer100us; do
     [ -z "${!v:-}" ] || { echo "$no $v is fixed in scripts/${ROUND}_run.sh" >&2; exit 1; }
   done; }
-fixed_committed() { local f more=(scripts/many_timers_table.py docs/many-timers.md)
+fixed_committed() { local f more=(scripts/many_timers_table.py scripts/one_launch.py docs/many-timers.md)
   [ "$ROUND" = timers ] || more=("$TRIALS" scripts/knob_sweep.sh scripts/remote_wake_table.py docs/remote-wake.md)
   for f in scripts/${ROUND}_run.sh scripts/cpu_state.sh scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_launch.sh scripts/round2_pick_cpus.sh "${more[@]}"; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
