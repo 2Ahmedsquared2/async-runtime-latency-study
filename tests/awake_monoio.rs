@@ -1,8 +1,8 @@
 //! `awake` = `"op"` on monoio, against the two things it must not be: the sleeping monoio, and a task that only wakes itself.
 //! Awake means three things here. (a) The thread uses a core while nothing happens. (b) It does not block in the kernel.
 //! (c) A socket, a timer and a wake from another thread each reach their task within a few turns of the loop.
-//! The sleeping monoio fails (a) and (b). The self-waking task fails (c): monoio fires timers and takes wakes from other
-//! threads only when it parks, and that task never lets it park. Sockets it does serve, also without a park.
+//! The sleeping monoio fails (a) and (b). The self-waking task fails (c): monoio puts a task that wakes itself while it runs at the
+//! front of its queue, so no other task runs. It also never parks then, and only a park fires timers and takes wakes from other threads.
 #![cfg(target_os = "linux")]
 use async_runtime_latency::awake;
 use std::cell::{Cell, RefCell};
@@ -165,9 +165,11 @@ fn op_fires_a_due_timer_within_a_few_turns() { assert!(builtin_timer(Way::Op) <=
 #[test]
 fn op_takes_a_wake_from_another_thread_within_a_few_turns() { assert!(wake(Way::Op) <= FEW); }
 
-/// The same questions put to the task that only wakes itself: it holds timers and wakes until it stops.
+/// The same questions put to the task that only wakes itself: it holds every event until it stops.
 #[test]
-fn a_self_waking_task_holds_back_timers_and_wakes() {
+fn a_self_waking_task_holds_back_every_event() {
+    assert!(socket(Way::Spinner) >= GIVE_UP);
+    assert!(timerfd(Way::Spinner) >= GIVE_UP);
     assert!(builtin_timer(Way::Spinner) >= GIVE_UP);
     assert!(wake(Way::Spinner) >= GIVE_UP);
 }

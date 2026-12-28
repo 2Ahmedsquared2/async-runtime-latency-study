@@ -2,7 +2,7 @@
 //! that drives them never waits. With `"op"`, on compio and monoio, their own loop runs and always has a finished operation to take.
 //! With `"helper"`, on smol only, the loop never waits either, and leaves the events to smol's own helper thread.
 //! A task that is always ready (`spinner_us`) also keeps the thread awake, but smol then runs that task 200 times between two looks,
-//! compio `event_interval` times, and monoio never looks at timers or at wakes from other threads.
+//! compio `event_interval` times, and monoio runs nothing else until that task stops.
 //! Only public functions of the three libraries are used.
 use std::future::Future;
 use std::task::Poll;
@@ -78,7 +78,7 @@ pub fn compio_op<T>(rt: &compio::runtime::Runtime, body: impl Future<Output = T>
 /// `block_on` fires timers and takes wakes from other threads only in its park, which it reaches when no task is ready. This task is
 /// then waiting, and its poll is done as soon as the park hands it to the kernel, so the park looks at everything and does not block.
 /// Each turn costs one `io_uring_enter`. Only for the io_uring driver: with epoll monoio remembers that the socket is writable, the
-/// wait ends without a park, and the task would hold back timers and wakes as `spinner_us` does.
+/// wait ends without a park, and timers and wakes would stay where they are.
 pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, mut turn: impl FnMut() + 'static) -> T {
     use std::{cell::Cell, rc::Rc};
     rt.block_on(async move {
