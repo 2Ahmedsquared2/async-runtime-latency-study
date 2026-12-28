@@ -77,6 +77,12 @@ An environment variable, not an `ARL_KNOBS` field. In `wake` and `timer1ms` each
 
 The record then has `planted_ns: N`. Without the variable it has no such field, and a sample pays for one load and one branch. The variable is read once, before the runtime starts. Any other workload refuses it, and so does a value that is not a positive whole number (exit 2, no record).
 
+# Where the notifier ran: `notifier_wakes_per_cpu`
+
+No setting: every record of `wake` has it. The thread that sends the wakes may use every CPU of the process except the runtime's own, and it moves between them. A wake from the other hardware thread of the runtime's core takes another time than one from another core, so two runs of one setting can differ by this alone. `{"0": 41210, "2": 388021}` says that 41,210 wakes were sent from CPU 0 and 388,021 from CPU 2; a CPU without a wake is left out. The counts include the warm-up, so they add up to `count` plus the wakes of the warm-up.
+
+The notifier counts right after it has sent a wake, with `sched_getcpu` and an array on its own stack. That is after the stamp, so it is outside the timed span. It is not pinned for this.
+
 # Ring flags (W3)
 
 These `ARL_KNOBS` fields apply to `uring-fixed`. Unknown keys and unknown values are refused (exit 2, no record). A kernel refusal of setup, `register_buffers`, or `register_files` is `NOT RUN` with exit 3, the same as the existing uring-fixed path. `uring-fixed` still needs `registered: true|false`.

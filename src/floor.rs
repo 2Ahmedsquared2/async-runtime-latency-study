@@ -127,10 +127,13 @@ fn wake(warm: Duration, meas: Duration) -> Histogram<u64> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let (ev2, s2) = (ev.clone(), stamp.clone());
     let th = crate::placement::spawn_notifier(move || {
+        let mut cpus = crate::placement::WakeCpus::new();
         for () in rx {
             s2.store(ns_u64(base.elapsed()), Release);
             ev2.notify(1);
+            cpus.count();
         }
+        cpus.keep();
     });
     // Wait the way a runtime task does: register once, learn of the wake through the waker, then poll once more.
     // Spin-polling the listener would take its list lock on every poll and fight `notify` for it, which no

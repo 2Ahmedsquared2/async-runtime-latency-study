@@ -62,7 +62,11 @@ impl Notifier {
     fn new() -> Self {
         let ev = Arc::new(event_listener::Event::new()); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel::<()>(); let (e2, s2) = (ev.clone(), stamp.clone());
-        let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); } });
+        let th = crate::placement::spawn_notifier(move || {
+            let mut cpus = crate::placement::WakeCpus::new();
+            for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); e2.notify(1); cpus.count(); }
+            cpus.keep();
+        });
         Notifier { ev, stamp, base, tx: Some(tx), th: Some(th) }
     }
     fn lag(&self) -> u64 { planted_wait(); (self.base.elapsed().as_nanos() as u64).saturating_sub(self.stamp.load(Acquire)) }
@@ -297,7 +301,11 @@ pub fn busypoll(wl: &str, w: Duration, m: Duration, k: &Knobs) -> Result<Histogr
         "wake" => {
             let flag = Arc::new(AtomicU64::new(0)); let stamp = Arc::new(AtomicU64::new(0)); let base = Instant::now();
             let (tx, rx) = std::sync::mpsc::channel::<()>(); let (f2, s2) = (flag.clone(), stamp.clone());
-            let th = crate::placement::spawn_notifier(move || { for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); } });
+            let th = crate::placement::spawn_notifier(move || {
+                let mut cpus = crate::placement::WakeCpus::new();
+                for () in rx { s2.store(base.elapsed().as_nanos() as u64, Release); f2.store(1, Release); cpus.count(); }
+                cpus.keep();
+            });
             let h = lp!(w, m, { flag.store(0, Release); tx.send(()).unwrap(); while flag.load(Acquire) == 0 { spin_loop() } planted_wait();
                 (base.elapsed().as_nanos() as u64).saturating_sub(stamp.load(Acquire)) });
             drop(tx); th.join().unwrap(); h

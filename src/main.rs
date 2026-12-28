@@ -55,8 +55,10 @@ macro_rules! workloads {
                 NOTIFIER_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // CI/CD r1 (PR #26): never inherit a single-core pin from the runtime thread.
                 let th = async_runtime_latency::placement::spawn_notifier(move || {
+                    let mut cpus = async_runtime_latency::placement::WakeCpus::new();
                     for () in rx {
-                    st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
+                    st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); cpus.count(); }
+                    cpus.keep(); });
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
                     l.await; wl_lib::planted_wait(); let now = base.elapsed().as_nanos() as u64;
                     now.saturating_sub(stamp.load(std::sync::atomic::Ordering::Acquire)) } }).await;
@@ -415,6 +417,9 @@ fn main() {
     };
     if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
     if let Some(ns) = planted_ns { o["planted_ns"] = ns.into(); }
+    if let Some(cpus) = async_runtime_latency::placement::wakes_per_cpu() {
+        o["notifier_wakes_per_cpu"] = cpus.into_iter().map(|(cpu, n)| (cpu.to_string(), serde_json::Value::from(n))).collect::<serde_json::Map<_, _>>().into();
+    }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     let timerfd_used = o.get("knobs").and_then(|k| k.get("timer")).and_then(|t| t.as_str()) == Some("timerfd");
     if timerfd_used {
