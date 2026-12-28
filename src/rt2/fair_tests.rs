@@ -487,7 +487,9 @@ fn a_child_that_wakes_itself_inside_its_spawner_waits_for_the_next_trip() {
 /// to bring the loop round again.
 #[test]
 fn a_child_that_wakes_itself_inside_the_main_future_is_not_forgotten() {
-    for idle in [Idle::NeverPark, Idle::Park, Idle::Prewake] {
+    // Miri has no timerfd, which the other two sleep with.
+    let modes = if cfg!(miri) { &[Idle::NeverPark][..] } else { &[Idle::NeverPark, Idle::Park, Idle::Prewake] };
+    for &idle in modes {
         in_time(Config { idle, ..Config::default() }, &format!("{idle:?}"), async || {
             let child = spawn(async {
                 for _ in 0..3 {

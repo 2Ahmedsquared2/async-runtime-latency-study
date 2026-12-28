@@ -692,7 +692,7 @@ fn notify_parker(shared: &Shared) {
 ///
 /// `later` is a second list through the same links: the tasks that woke themselves in this trip of the loop. They are
 /// queued like the others, each in one of the two lists, and `end_trip` joins them to the end of the first one. So a
-/// task that wakes itself runs once a trip, and one that another task wakes can run in the same trip. It is put off by
+/// task that another one wakes can run in the same trip, and one that wakes itself runs once a trip. That one is put off by
 /// at most the rest of this trip and one poll of each task that is still queued at its end, whoever wakes those again.
 pub(crate) struct LocalQueue {
     head: u32,
