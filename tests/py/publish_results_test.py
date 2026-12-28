@@ -339,11 +339,20 @@ class Private(Case):
         """All made up, and put together here so that no scan of this file takes one for real."""
         run, tail = self.at("aws-unpinned/tokio-base/spawn/rep1.json"), "0123456789abcdef0"
         for secret, kind in (*((f"{p}-{tail}", "AWS resource id") for p in ("r", "nat", "acl")), ("-".join(["sir", "ab12cd3e"]), "AWS resource id"), ("ARO" + "A" + "Q7" * 8 + "Q", "AWS identity id"),
+                             ("AID" + "A" + "Q7" * 8 + "Q", "AWS identity id"), ("/home/" + "ec2-user2", "home folder"), ("/home/" + "runner2/x", "home folder"),
                              ("/home/" + "madeup", "home folder"), ("/Users/" + "madeup/code", "home folder"), ("pass" + "word=x9", "password"), ("PASS" + 'WD: "x9"', "password"),
                              ("Bearer " + "x9" * 10, "key or token"), ("sk-" + "ant-api03-x9", "key or token"), (DOTS.replace(".", "_"), "with _ or -"), (DOTS.replace(".", "-"), "with _ or -")):
             with self.subTest(secret[:6], kind=kind):
                 self.put("report/VERDICTS.md", f"made up {secret}, x\n"); self.refused("report/VERDICTS.md:1", kind, secret=secret); self.put("report/VERDICTS.md", "x\n")
                 self.put(run, json.dumps({"x": f"_{secret}"})); self.refused("spawn/rep1.json:1", kind, secret=secret); self.put(run, "{}")
+
+    def test_a_password_with_its_name_in_quotes(self):
+        self.assertEqual(script.findings({"report/x.json": ('{"pass' + 'word": "x9"}').encode()}, script.RULES), ["report/x.json:1: password"])
+
+    def test_the_text_of_a_histogram_is_no_home_folder_and_no_id(self):
+        """Base64 has slashes and both cases. A folder is written /home/ or /Users/, and an id has 21 characters and no more."""
+        for text in ("bQU/hOME/wS6h", "bQU/uSERS/wS6h", "AIPA" + "Q7" * 9):
+            with self.subTest(text): self.assertEqual(script.findings({"report/x.json": json.dumps({"histogram": text}).encode()}, script.RULES), [])
 
     def test_text_that_only_looks_like_one_of_those_shapes(self):
         for text in ("/home/ec2-user/x", "/home/runner/work", "linear-deadbeef", "for-0123456789", "bearer of news", "a password is needed", "1-3,5-7", "300-1-2-3", "1_2_3", "risk-ant-1", "HISTFAAA" + "AIPA" + "A" * 40 + "Bk9w==","2025-12-14-06-49-10", "06:49:10", "x @ 100", "rate@100", "a1111-2222-33334", "vol01234567+", "@media print", "access key"):
