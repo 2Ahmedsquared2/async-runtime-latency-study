@@ -5,7 +5,7 @@ Usage: p1_verdict.py [--lost host-<i>=<reason>]... INDEX_CSV...     the index.cs
        p1_verdict.py --records-only INDEX_CSV...
 
 Every registered host has to be among the files. One that died or sent nothing is named with --lost and a reason, and then nothing of it is used. That is
-refused for a host with all its records, and for one that can be read as it is.
+refused for a host with all its records on the disk, whatever its index.csv says, and for one that can be read as it is. The report says how many were there.
 
 The 45 trials, the cells and the size of each family stand here and are not read from a file. Everything is checked before a line is printed. Records of
 another launch, trial, line, build, CPU or plan end the command with exit 2 and no word. A run that failed leaves its block out, and a host or a cell with
@@ -14,10 +14,11 @@ Two runs are compared only inside one block, by counting blocks. The one random 
 --records-only is for a rehearsal: it says which planned runs, fields and cells are there and names what is missing, on any CPU and with any number of blocks.
 It compares nothing, so it prints no ratio and no word.
 Exit code: 0 with the words, or when --records-only finds everything; 2 for records that are refused or incomplete, or a wrong call."""
-import array, bisect, collections, concurrent.futures, csv, functools, glob, json, math, os, random, re, struct, sys
+import array, bisect, collections, concurrent.futures, contextlib, csv, functools, glob, json, lzma, math, os, random, re, struct, sys, tarfile, zlib
 from statistics import median
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency_tables import at_share, histogram
+from one_launch import KEYS, values
 from round2_verdict import PASSES as LABELS, host_order, hosts as host_folders, raw, run_hosts
 from rt2_next_verdict import needed
 
@@ -522,6 +523,8 @@ def refuse(faults):
 Index = collections.namedtuple("Index", "rows failed launch faults failures hosts cut")
 COLUMNS = ("runtime", "settings", "p50_ns", "p99_ns", "p999_ns", "count", "host", "commit", "file", "measure_s", "bin_sha256", "seed")
 FIRST_SEED = 11   # the blocks of host i are shuffled with seed 11 + i
+LABELS_ALL = {**dict(LABELS), ORDER_LABEL: ORDER_LABEL}   # {label in the files: pass}
+TARBALL = re.compile(r"\.(tgz|tbz2?|txz|tar|zip)(\.|$)", re.IGNORECASE)   # also phase2.tgz.old
 KNOBS = {name: json.loads(m[1]) if (m := re.search(r"ARL_KNOBS=(\{.*?\})", t.settings)) else None for name, t in TRIALS.items()}   # what a record says of its settings
 
 
@@ -570,47 +573,119 @@ def _folders(files):
     return _or_refuse(host_folders, files)
 
 
-def _beside(at, host):
-    """What a host that was not given left next to those given: its index.csv files, and tarballs that may hold all its records."""
-    found = set()
+def _on_disk(at, host):
+    """({path: size} of every plain file under host-<i> and partial-host-<i> of the run, what is there and cannot be searched). It follows no link, so it ends."""
+    todo, files, odd = set(), {}, []
     for f, h in at.items():
         p = os.path.dirname(os.path.abspath(f))
         while os.path.basename(p) != h:
             p = os.path.dirname(p)
         run = os.path.dirname(p)
-        for d in {run, os.path.dirname(run) if os.path.basename(run) == "unpacked" else run}:
-            for name in (f"{host}/**/index.csv", f"{host}/phase*.tgz", f"partial-{host}/phase2.tgz"):
-                found |= set(glob.glob(os.path.join(glob.escape(d), name), recursive=True))
-    return sorted(found)
+        run = os.path.dirname(run) if os.path.basename(run) == "unpacked" else run
+        todo |= {os.path.join(d, name) for d in (run, os.path.join(run, "unpacked")) for name in (host, f"partial-{host}")}
+    todo = [d for d in todo if os.path.lexists(d)]
+    while todo:
+        d = todo.pop()
+        try:
+            if os.path.islink(d):      # the folder of the host itself
+                raise OSError
+            with os.scandir(d) as found:
+                for e in found:
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        files[e.path] = e.stat(follow_symlinks=False).st_size
+                    else:
+                        odd.append(e.path)
+        except OSError:
+            odd.append(d)
+    return files, sorted(odd)
 
 
-def _not_lost(host, files):
-    """Why a host cannot be called lost, or None. Its other faults play no part: a host with all its records is judged or refused, and never left out."""
-    index, h = _collect(files), int(host[5:])
-    whole = [(h, label, name, test, b) for label in (*PASSES, ORDER_LABEL) for name, t in TRIALS.items() for test in t.tests if _belongs(label, test) for b in range(1, BLOCKS + 1)]
-    there = {k for k, x in index.rows.items() if record(*x)}
-    gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in set(whole) - there)
-    if all(n <= index.failures[h, run] for run, n in gone.items()):
-        return "no run of it is missing"
-    return "it can be read as it is" if not index.faults and len(there) == len(index.rows) else None
+def _unpacked(tarball, files):
+    """Whether every file of a tarball lies below one folder of the host, with its path and size. A tarball that cannot be read to its end is not unpacked."""
+    try:
+        with tarfile.open(tarball) as t:
+            held = [(os.path.normpath(m.name), m.size if m.isreg() else -1) for m in t if not m.isdir()]
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, lzma.LZMAError):
+        return False
+    return bool(held) and any(all(files.get(top + name) == size for name, size in held) for top in [p[:-len(held[0][0])] for p in files if p.endswith("/" + held[0][0])])
+
+
+def _run(h, label, name, test, rep):
+    """The key of a registered run, or None."""
+    if label in LABELS_ALL and name in TRIALS and test in TRIALS[name].tests and _belongs(label, test) and re.fullmatch("[1-9][0-9]?", rep or "") and int(rep) <= BLOCKS:
+        return h, LABELS_ALL[label], name, test, int(rep)
+
+
+def _kept(h, files):
+    """What is left of a host, by its files and not by its index: (runs with a record that can be read, runs with one that cannot, runs with a sound row in an
+    index.csv, whether there is an index.csv, {label: plan}, FAILED lines, STOPPED lines)."""
+    there, broken, rowed, indexes, plans, failures, stops = set(), set(), set(), 0, {}, collections.Counter(), collections.Counter()
+    for p in sorted(files):
+        at, name = p.split("/")[-4:], os.path.basename(p)
+        if (m := re.fullmatch(r"rep(\d+)\.json", name)) and len(at) == 4 and (key := _run(h, *at[:3], m[1])):
+            if key not in there:
+                (there if record(os.path.join(p[:-len("/".join(at))], "index.csv"), {"file": "/".join(at)}) else broken).add(key)
+        elif name == "index.csv":
+            indexes += 1
+            rowed |= {_run(h, r.get("label"), r.get("trial"), r.get("workload"), r.get("rep")) for r in _csv(p, []) if all(_figure(r.get(c)) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s"))}
+        elif name == "status.txt":
+            with contextlib.suppress(OSError), open(p, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().split("\n")
+                failures |= collections.Counter(m[1] for ln in lines if (m := re.match(r"FAILED (\S+)", ln)))
+                stops |= collections.Counter(ln for ln in lines if ln.startswith("STOPPED"))
+        elif m := re.fullmatch(r"order-(.+)-seed[0-9]{1,9}\.txt", name):
+            plans[h, m[1]] = [ln for ln in _lines(p, []) if ln.strip()]
+    return there, broken - there, rowed, indexes, plans, failures, stops
+
+
+def _thrown_away(at, host):
+    """(why a host cannot be called lost, how much of it is thrown away when it is). Its other faults play no part: a host with all its records is judged or
+    refused, and never left out."""
+    files, odd = _on_disk(at, host)
+    if odd:
+        return [f"but {odd[0]} is a link, a folder that cannot be read or no plain file, and cannot be searched: put the files themselves there, or move it away and say so in the reason"], ""
+    if packed := [p for p in sorted(files) if TARBALL.search(os.path.basename(p)) and not _unpacked(p, files)]:
+        return [f"but {packed[0]} is there and its files are not: unpack it, or, if it cannot be unpacked, move it away and say so in the reason"], ""
+    h, mine = int(host[5:]), [f for f, x in at.items() if x == host]
+    there, broken, rowed, indexes, plans, failures, stops = _kept(h, files)
+    every = {k for label in LABELS_ALL for name, t in TRIALS.items() for test in t.tests for b in range(1, BLOCKS + 1) if (k := _run(h, label, name, test, str(b)))}
+    said = f"{len(there):,} of {len(every):,} records were there" + (f", and {len(broken):,} that cannot be read" if broken else "")
+    if there and not indexes:
+        said += "; no index.csv of it was there"
+    elif there - rowed:
+        said += f"; its index.csv is damaged or cut off: it has no sound row for {len(there - rowed):,} of them"
+    known = {os.path.realpath(f) for f in mine}
+    why = [f"but {p} is there: give it too" for p in sorted(files) if os.path.basename(p) == "index.csv" and f"partial-{host}" not in p.split("/") and os.path.realpath(p) not in known][:1]
+    gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in every - there)
+    again = "" if there <= rowed else ". For a sound index.csv, unpack its tarball again"
+    again += f". A folder partial-{host} is read when it is named {host}" if any(f"partial-{host}" in p.split("/") for p in files) else ""
+    if all(n <= failures[run] for run, n in gone.items()):
+        why.append(f"and no run of it is missing: {said}" + ("; status.txt has a FAILED line for each of the others" if gone else "") + again)
+    elif mine and not (index := _collect(mine)).faults and set(index.rows) <= there:
+        why.append("and it can be read as it is")
+    elif not _passes(h, plans, there, failures, stops)[2]:
+        why.append(f"and every run that is missing has its line in status.txt: {said}" + again)
+    return why, said
 
 
 def whole_launch(files, lost):
-    """The files of the hosts that are judged. Each host that is registered or was launched is among the files or is called lost. lost: {host: reason}"""
+    """(the files of the hosts that are judged, {host called lost: how much of it is thrown away}). Each host that is registered or was launched is among the
+    files or is called lost. lost: {host: reason}"""
     at, known = _folders(files), {f"host-{h}" for h in MODELS}
     if odd := [f"{f}: {h or 'no host folder'} is no host of this run" for f, h in at.items() if h not in known] + [f"--lost {h}: no host of this run" for h in lost if h not in known]:
         refuse(odd)
     launched, packed = _or_refuse(run_hosts, at)
-    faults = [f"{x}: collected, and not unpacked" for x in packed]
+    faults = [f"{x}: collected, and not unpacked" for x in packed if x.split()[0] not in lost]
     faults += [f"{h}: launched or registered, and not among the files. If it died or sent nothing, say so: --lost {h}=<reason>" for h in host_order((launched | known) - set(at.values()) - set(lost))]
+    thrown = {}
     for h in lost:
-        if mine := [f for f, x in at.items() if x == h]:
-            faults += [f"{h}: called lost, and {why}" for why in (_not_lost(h, mine),) if why]
-        else:
-            faults += [f"{h}: called lost, but {p} is there: unpack it if it is a tarball, and give its index.csv too" for p in _beside(at, h)[:1]]
+        why, thrown[h] = _thrown_away(at, h)
+        faults += [f"{h}: called lost, {x}" for x in why]
     if faults:
         refuse(faults)
-    return [f for f, h in at.items() if h not in lost]
+    return [f for f, h in at.items() if h not in lost], thrown
 
 
 def _belongs(label, test):
@@ -628,7 +703,7 @@ def read_index(files, records_only=False):
 
 def _collect(files, records_only=False):
     at = _folders(files)
-    names, faults, rows, plans, launches = {**dict(LABELS), ORDER_LABEL: ORDER_LABEL}, [], {}, {}, set()
+    names, faults, rows, plans, launches = LABELS_ALL, [], {}, {}, set()
     failures, stops, rowed, records = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), set(), {}
     for f, folder in at.items():
         if folder not in {f"host-{h}" for h in MODELS}:
@@ -636,12 +711,14 @@ def _collect(files, records_only=False):
             continue
         h, d = int(folder[5:]), os.path.dirname(os.path.abspath(f))
         text = {name: _lines(os.path.join(d, name), faults) for name in ("env.txt", "status.txt")}
-        env = dict(ln.split("=", 1) for ln in text["env.txt"] if "=" in ln)
-        launches |= {env["run_id"]} if env.get("run_id") else set()
-        if not env.get("run_id"):
+        # only the keys that name the launch: each pass adds the state of the host, with the same keys and other values
+        env = {key: list(dict.fromkeys(x.strip() for x in values("\n".join(text["env.txt"]), key) if x.strip())) for key in KEYS}
+        faults += [f"{folder}: its env.txt has {len(xs)} values of {key}: {', '.join(xs)}" for key, xs in env.items() if len(xs) > 1]
+        launches |= set(env["run_id"])
+        if not env["run_id"]:
             faults.append(f"{folder}: its env.txt does not name its launch")
-        if env.get("host_index") != str(h):
-            faults.append(f"{folder}: its env.txt has host_index={env.get('host_index')}")
+        if env["host_index"] != [str(h)]:
+            faults.append(f"{folder}: its env.txt has host_index={', '.join(env['host_index']) or None}")
         # one line for each pass in which the run failed. phase2 repeats the lines of phase1, so the larger count of the two stands
         failures[h] |= collections.Counter(m[1] for ln in text["status.txt"] if (m := re.match(r"FAILED (\S+)", ln)))
         stops[h] |= collections.Counter(ln for ln in text["status.txt"] if ln.startswith("STOPPED"))
@@ -692,24 +769,32 @@ def _collect(files, records_only=False):
     faults += _builds(rows)
     faults += [f"{records[k]}: {k[1]}: a record without a row" for k in sorted(set(records) - rowed)]
     faults += [f"host-{h}: a plan for {label}, which is no pass of this run" for h, label in plans if label not in names]
-    failed, cut, have = [], [], {k[:2] for k in rows}
+    failed, cut = [], []
     for h in sorted(failures):
-        left, ended = failures[h].copy(), False
-        for label, when in names.items():
-            plan = plans.get((h, label))
-            if plan is None and (h, when) not in have:
-                if ended:      # the sweep before it ended the host
-                    cut.append((h, when, BLOCKS * sum(_belongs(when, test) for t in TRIALS.values() for test in t.tests)))
-                elif not records_only:
-                    faults.append(f"host-{h} {label}: neither a plan nor a record of this pass, and no STOPPED line in status.txt before it")
-                continue
-            got, never, more = _planned(h, label, when, plan, rows, left, stops[h], records_only)
-            failed += got
-            faults += more
-            if never:
-                cut.append((h, when, never))
-                ended = True
+        got, never, more = _passes(h, plans, rows, failures[h], stops[h], records_only)
+        failed += got
+        cut += never
+        faults += more
     return Index(rows, failed, launches.pop() if launches else "", list(dict.fromkeys(faults)), collections.Counter({(h, run): n for h, runs in failures.items() for run, n in runs.items()}), sorted(failures), cut)
+
+
+def _passes(h, plans, rows, failures, stops, records_only=False):
+    """(runs that failed, [(host, pass, planned runs that were never made)], faults) of the passes of one host. rows: the runs that are there."""
+    failed, cut, faults, left, ended, have = [], [], [], failures.copy(), False, {k[1] for k in rows if k[0] == h}
+    for label, when in LABELS_ALL.items():
+        plan = plans.get((h, label))
+        if plan is None and when not in have:
+            if ended:      # the sweep before it ended the host
+                cut.append((h, when, BLOCKS * sum(_belongs(when, test) for t in TRIALS.values() for test in t.tests)))
+            elif not records_only:
+                faults.append(f"host-{h} {label}: neither a plan nor a record of this pass, and no STOPPED line in status.txt before it")
+            continue
+        got, never, more = _planned(h, label, when, plan, rows, left, stops, records_only)
+        failed += got
+        faults += more
+        ended |= never is not None      # 0 after a stop behind the last round
+        cut += [(h, when, never)] if never else []
+    return failed, cut, faults
 
 
 def _builds(rows):
@@ -745,7 +830,7 @@ def _builds(rows):
 def _stopped_at(line, label, runs):
     """The place in a plan at which a STOPPED line of scripts/knob_sweep.sh says that the pass ended, or None when the line is about another pass."""
     if m := re.match(r"STOPPED after round ([0-9]{1,4}): ", line):
-        return next((i for i, run in enumerate(runs) if run[2] > int(m[1])), None)
+        return next((i for i, run in enumerate(runs) if run[2] > int(m[1])), len(runs) if int(m[1]) == max(run[2] for run in runs) else None)
     if m := re.match(r"STOPPED before (\S+): ", line):
         run = m[1]
     elif m := re.match(rf"STOPPED: cannot remove \S+ or (?:\S+/)?{re.escape(label)}/(\S+)\.json, ", line):
@@ -756,13 +841,13 @@ def _stopped_at(line, label, runs):
 
 
 def _planned(h, label, when, plan, rows, failures, stops, records_only):
-    """(runs that failed, how many were never made, faults) of one pass on one host, from the list that the sweep writes before its first run. A trial that is
+    """(runs that failed, how many were never made or None without a stop, faults) of one pass on one host, from the list that the sweep writes first. A trial that is
     not on it was never planned. Each planned run has a record or a line in failures, or comes after the place at which a line in stops ended the pass. Each
     line is for one run or one pass, and is taken out of its counter. With records_only the plan says how many blocks there are, and every planned run
     without a record is in the first list."""
     at = f"host-{h} {label}"
     if plan is None:
-        return [], 0, [f"{at}: no plan (order-*-seed*.txt) beside its records"]
+        return [], None, [f"{at}: no plan (order-*-seed*.txt) beside its records"]
     blocks = max((int(m[1]) for ln in plan if (m := re.search(r"\|([1-9][0-9]{0,3})$", ln))), default=BLOCKS) if records_only else BLOCKS
     want = {"|".join((name, t.binary, t.runtime, t.settings, test, str(b))): (name, test, b) for name, t in TRIALS.items() for test in t.tests if _belongs(when, test) for b in range(1, blocks + 1)}
     faults = [f"{at}: planned, and not registered: {ln}" for ln in plan if ln not in want]
@@ -771,11 +856,11 @@ def _planned(h, label, when, plan, rows, failures, stops, records_only):
     if len(set(plan)) != len(plan):
         faults.append(f"{at}: a run is planned twice")
     if faults and not records_only:
-        return [], 0, faults
+        return [], None, faults
     runs = [want[ln] for ln in dict.fromkeys(plan) if ln in want]
     there = [(h, when, *run) in rows for run in runs]
     if records_only:
-        return [(h, when, *run) for run, x in zip(runs, there) if not x], 0, faults
+        return [(h, when, *run) for run, x in zip(runs, there) if not x], None, faults
     tail = max((i for i, x in enumerate(there) if x), default=-1) + 1      # no run from here on has a record
     end, line = next(((i, ln) for ln in stops if stops[ln] > 0 and (i := _stopped_at(ln, label, runs)) is not None and i >= tail), (len(runs), None))
     stops[line] -= 1
@@ -788,7 +873,7 @@ def _planned(h, label, when, plan, rows, failures, stops, records_only):
     if gone:
         faults.append(f"{at}: {len(gone)} run{'s' if len(gone) > 1 else ''} with neither a record nor a failure in status.txt" + (", and no STOPPED line there for the end of the pass" if line is None and tail < len(runs) else "")
                       + ", of " + ", ".join(sorted({run[0] for run in gone})))
-    return [(h, when, *run) for run in failed], len(runs) - end, faults
+    return [(h, when, *run) for run in failed], None if line is None else len(runs) - end, faults
 
 
 def record(f, r):
@@ -975,10 +1060,8 @@ def _wake_report(got, where):
     L, behind = [f"Lost for wake alone: {', '.join(f'host-{h}' for h in got.alone[where])}."], got.behind_alone(where)
     if short := [when for when in PASSES if got._present(where, when, "timer1ms") and not got._present(where, when, "wake")]:
         L.append(f"NO RESULT in wake, in the {' and the '.join(short)} pass: too few hosts.")
-        if where == "AMD":
-            L.append("wake was not measured on AMD.")
-        elif where == "6975P" and not behind:
-            L.append("In wake the loss on shared machines stays the only evidence.")
+        if where != "Intel" and not behind:
+            L.append("wake was not measured on AMD." if where == "AMD" else "In wake the loss on shared machines stays the only evidence.")
     if where == "Intel" and any(len(got.on(where, when, "wake")) == 2 for when in PASSES):
         L.append("In wake two machines, not three.")
     L += ["", "### Behind in wake, on a host that did not see the planted wait", ""]
@@ -1050,13 +1133,15 @@ def _printed(got, feeds):
     return L + [""]
 
 
-def report(got, feeds=None, failed=(), lost=None, cut=()):
+def report(got, feeds=None, failed=(), lost=None, cut=(), thrown=None):
     L = ["# P1: rt2 against five runtimes, and three changes before and after", "",
          "One build of rt2 was measured. A change to the harness alone moved rt2 by up to 4.6% in one run on shared machines and not in a later one, so a word that rests on a gap of about that size is about this build.", ""]
     for h, model in MODELS.items():
         L.append(f"- host-{h}, {model}: " + (f"CALLED LOST, nothing of it is used: {lost[f'host-{h}']}" if f"host-{h}" in (lost or {}) else "no records" if h not in got.seen else
                                               "LOST: it does not see the planted wait in timer1ms, or has too few blocks in the quiet pass" if not got.seen[h]["timer1ms"] else
                                               "sees the planted wait" if got.seen[h]["wake"] else "LOST FOR wake ALONE: it sees the planted wait in timer1ms and not in wake"))
+        if f"host-{h}" in (thrown or {}):
+            L.append(f"  - when it was called lost, {thrown[f'host-{h}']}")
     L += [f"- host-{h} {when}: the sweep ended itself, and {n} planned runs were never made" for h, when, n in cut]
     L += [f"- left out, failed: host-{h} {when} {name}/{test}, block {b}" for h, when, name, test, b in failed]
     blocks = collections.defaultdict(list)
@@ -1091,8 +1176,9 @@ def main(args):
     lost = {m[1]: plain(m[2]) for m in said}
     if len(lost) < len(said):
         refuse([f"--lost {h}: called lost twice" for h, n in collections.Counter(m[1] for m in said).items() if n > 1])
-    index, data, feeds = read(whole_launch(files, lost))
-    print(report(score(data), feeds, index.failed, lost, index.cut))
+    judged, thrown = whole_launch(files, lost)
+    index, data, feeds = read(judged)
+    print(report(score(data), feeds, index.failed, lost, index.cut, thrown))
     return 0
 
 
