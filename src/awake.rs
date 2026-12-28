@@ -1,5 +1,6 @@
 //! `awake`: smol, compio and monoio kept awake so that every turn looks at events once. With `"turn"`, on smol and compio, the loop
 //! that drives them never waits. With `"op"`, on compio and monoio, their own loop runs and always has a finished operation to take.
+//! `"op-null"`, on monoio only, is `"op"` with another file under the operation.
 //! With `"helper"`, on smol only, the loop never waits either, and leaves the events to smol's own helper thread.
 //! A task that is always ready (`spinner_us`) also keeps the thread awake, but smol then runs that task 200 times between two looks,
 //! compio `event_interval` times, and monoio runs nothing else until that task stops.
@@ -79,13 +80,34 @@ pub fn compio_op<T>(rt: &compio::runtime::Runtime, body: impl Future<Output = T>
 /// then waiting, and its poll is done as soon as the park hands it to the kernel, so the park looks at everything and does not block.
 /// Each turn costs one `io_uring_enter`. Only for the io_uring driver: with epoll monoio remembers that the socket is writable, the
 /// wait ends without a park, and timers and wakes would stay where they are.
-pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, mut turn: impl FnMut() + 'static) -> T {
+pub fn monoio_op<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, turn: impl FnMut() + 'static) -> T {
+    monoio_polls(rt, body, turn, || match monoio::net::UnixStream::pair() {
+        Ok((socket, peer)) => (socket, Some(peer)),
+        Err(e) => refuse("socketpair", e),
+    })
+}
+
+/// `monoio_op` with the poll on `/dev/null`, which can always be written to. docs/knobs.md has where that was faster than the socket.
+/// monoio only polls its own types, so the file goes in as a `UnixStream`, which it is not: nothing but the poll may be asked of it.
+pub fn monoio_op_null<D: monoio::Driver, T>(rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, turn: impl FnMut() + 'static) -> T {
+    monoio_polls(rt, body, turn, || {
+        let null = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap_or_else(|e| refuse("/dev/null", e));
+        let null = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(null));
+        (monoio::net::UnixStream::from_std(null).unwrap_or_else(|e| refuse("/dev/null", e)), None)
+    })
+}
+
+/// What `open` gives is polled; the second value is only kept open.
+fn monoio_polls<D: monoio::Driver, T>(
+    rt: &mut monoio::Runtime<D>, body: impl Future<Output = T>, mut turn: impl FnMut() + 'static,
+    open: fn() -> (monoio::net::UnixStream, Option<monoio::net::UnixStream>),
+) -> T {
     use std::{cell::Cell, rc::Rc};
     rt.block_on(async move {
         let over = Rc::new(Cell::new(false));
         let ended = over.clone();
         let awake = monoio::spawn(async move {
-            let (socket, _peer) = monoio::net::UnixStream::pair().unwrap_or_else(|e| refuse("socketpair", e));
+            let (socket, _peer) = open();
             while !ended.get() {
                 turn();
                 if let Err(e) = socket.writable(false).await { refuse("poll", e); }
@@ -111,6 +133,6 @@ fn empty_eventfd() -> std::os::fd::OwnedFd {
 }
 
 fn refuse(call: &str, e: std::io::Error) -> ! {
-    eprintln!("awake=op: {call}: {e}");
+    eprintln!("awake: {call}: {e}");
     std::process::exit(2)
 }

@@ -1,4 +1,5 @@
-//! `awake` = `"op"` on monoio, against the two things it must not be: the sleeping monoio, and a task that only wakes itself.
+//! `awake` = `"op"` and `"op-null"` on monoio, against the two things they must not be: the sleeping monoio, and a task that only
+//! wakes itself. The two differ in the file that is polled, a socket or `/dev/null`, and are asked the same questions.
 //! Awake means three things here. (a) The thread uses a core while nothing happens. (b) It does not block in the kernel.
 //! (c) A socket, a timer and a wake from another thread each reach their task within a few turns of the loop.
 //! The sleeping monoio fails (a) and (b). The self-waking task fails (c): monoio puts a task that wakes itself while it runs at the
@@ -52,7 +53,8 @@ impl Turns {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Way { Asleep, Spinner, Op }
+enum Way { Asleep, Spinner, Op, OpNull }
+const AWAKE: [Way; 2] = [Way::Op, Way::OpNull];
 
 type Rt = monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>;
 fn runtime() -> Rt { monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().enable_timer().build().unwrap() }
@@ -62,6 +64,7 @@ fn on_monoio<T>(way: Way, turns: &Turns, body: impl Future<Output = T>) -> T {
     match way {
         Way::Asleep => rt.block_on(body),
         Way::Op => awake::monoio_op(&mut rt, body, move || t.turn()),
+        Way::OpNull => awake::monoio_op_null(&mut rt, body, move || t.turn()),
         Way::Spinner => rt.block_on(async move {
             let u = t.clone();
             let spinner = monoio::spawn(async move {
@@ -173,13 +176,13 @@ fn wake(way: Way) -> u64 {
 }
 
 #[test]
-fn op_takes_a_ready_socket_within_a_few_turns() { assert!(socket(Way::Op) <= FEW); }
+fn op_takes_a_ready_socket_within_a_few_turns() { for way in AWAKE { assert!(socket(way) <= FEW, "{way:?}"); } }
 #[test]
-fn op_takes_a_due_timerfd_within_a_few_turns() { assert!(timerfd(Way::Op) <= FEW); }
+fn op_takes_a_due_timerfd_within_a_few_turns() { for way in AWAKE { assert!(timerfd(way) <= FEW, "{way:?}"); } }
 #[test]
-fn op_fires_a_due_timer_within_a_few_turns() { assert!(builtin_timer(Way::Op) <= FEW); }
+fn op_fires_a_due_timer_within_a_few_turns() { for way in AWAKE { assert!(builtin_timer(way) <= FEW, "{way:?}"); } }
 #[test]
-fn op_takes_a_wake_from_another_thread_within_a_few_turns() { assert!(wake(Way::Op) <= FEW); }
+fn op_takes_a_wake_from_another_thread_within_a_few_turns() { for way in AWAKE { assert!(wake(way) <= FEW, "{way:?}"); } }
 
 /// The same questions put to the task that only wakes itself: it holds every event until it stops.
 #[test]
@@ -215,17 +218,19 @@ unsafe extern "C" fn syscall(n: libc::c_long, a: libc::c_long, b: libc::c_long, 
 /// Fewer, and work that neither wakes the task nor enters the kernel, are not seen here.
 #[test]
 fn op_enters_the_kernel_once_a_turn() {
-    let t = Turns::default();
-    let (enters, turns) = on_monoio(Way::Op, &t, async {
-        monoio::time::sleep(Duration::from_millis(1)).await;
-        let (enters, turns) = (ENTERS.get(), t.0.now.get());
-        monoio::time::sleep(Duration::from_millis(50)).await;
-        (ENTERS.get() - enters, t.0.now.get() - turns)
-    });
-    println!("Op idle: {enters} io_uring_enter in {turns} turns");
-    assert!(turns > 100, "{turns} turns in 50 ms");
-    // One in a hundred to spare, for a call that a signal ends.
-    assert!(enters.abs_diff(turns) <= turns / 100 + 1, "{enters} io_uring_enter in {turns} turns");
+    for way in AWAKE {
+        let t = Turns::default();
+        let (enters, turns) = on_monoio(way, &t, async {
+            monoio::time::sleep(Duration::from_millis(1)).await;
+            let (enters, turns) = (ENTERS.get(), t.0.now.get());
+            monoio::time::sleep(Duration::from_millis(50)).await;
+            (ENTERS.get() - enters, t.0.now.get() - turns)
+        });
+        println!("{way:?} idle: {enters} io_uring_enter in {turns} turns");
+        assert!(turns > 100, "{way:?}: {turns} turns in 50 ms");
+        // One in a hundred to spare, for a call that a signal ends.
+        assert!(enters.abs_diff(turns) <= turns / 100 + 1, "{way:?}: {enters} io_uring_enter in {turns} turns");
+    }
 }
 
 /// Over 300 ms in which nothing happens: the share of the time in which the thread neither ran nor waited for a core, and how often
@@ -247,8 +252,10 @@ fn idle(way: Way) -> (f64, u64) {
 
 #[test]
 fn op_keeps_the_thread_on_its_core_while_nothing_happens() {
-    let (asleep, sleeps) = idle(Way::Op);
-    assert!(asleep < 0.5 && sleeps < 10,"asleep {asleep}, {sleeps} sleeps");
+    for way in AWAKE {
+        let (asleep, sleeps) = idle(way);
+        assert!(asleep < 0.5 && sleeps < 10, "{way:?}: asleep {asleep}, {sleeps} sleeps");
+    }
     let (asleep, sleeps) = idle(Way::Asleep);
     assert!(asleep > 0.5 && sleeps >= 1, "the plain runtime should sleep: asleep {asleep}, {sleeps} sleeps");
 }
@@ -256,24 +263,28 @@ fn op_keeps_the_thread_on_its_core_while_nothing_happens() {
 /// Spawned tasks run beside it, one that is always ready and one that never is, and what keeps the thread awake ends with the body.
 #[test]
 fn op_runs_spawned_tasks_and_ends_cleanly() {
-    let turns = Turns::default();
-    let sum = on_monoio(Way::Op, &turns, async {
-        drop(monoio::spawn(std::future::pending::<()>()));
-        let tasks: Vec<_> = (0..1000u64).map(|i| monoio::spawn(async move {
-            async_runtime_latency::w2::yield_once().await;
-            if i % 100 == 0 { monoio::time::sleep(Duration::from_millis(1)).await; }
-            i
-        })).collect();
-        let mut sum = 0;
-        for t in tasks { sum += t.await; }
-        sum
-    });
-    assert_eq!(sum, 499_500);
-    assert_eq!(Rc::strong_count(&turns.0), 1, "what kept the thread awake outlived its runtime");
+    for way in AWAKE {
+        let turns = Turns::default();
+        let sum = on_monoio(way, &turns, async {
+            drop(monoio::spawn(std::future::pending::<()>()));
+            let tasks: Vec<_> = (0..1000u64).map(|i| monoio::spawn(async move {
+                async_runtime_latency::w2::yield_once().await;
+                if i % 100 == 0 { monoio::time::sleep(Duration::from_millis(1)).await; }
+                i
+            })).collect();
+            let mut sum = 0;
+            for t in tasks { sum += t.await; }
+            sum
+        });
+        assert_eq!(sum, 499_500, "{way:?}");
+        assert_eq!(Rc::strong_count(&turns.0), 1, "{way:?}: what kept the thread awake outlived its runtime");
+    }
 }
 
 #[test]
 fn a_panic_in_the_body_reaches_the_caller() {
-    let r = std::panic::catch_unwind(|| on_monoio(Way::Op, &Turns::default(), async { panic!("from the body") }));
-    assert_eq!(r.unwrap_err().downcast_ref::<&str>(), Some(&"from the body"));
+    for way in AWAKE {
+        let r = std::panic::catch_unwind(|| on_monoio(way, &Turns::default(), async { panic!("from the body") }));
+        assert_eq!(r.unwrap_err().downcast_ref::<&str>(), Some(&"from the body"), "{way:?}");
+    }
 }

@@ -18,7 +18,7 @@ On `tokio-knob`, `pin_core=<cpu>` pins the measured thread to that CPU: the work
 
 On smol, the tasks that `spawn`, `echo64` and `echo4k` start run on a `LocalExecutor` on the measured thread, with the same loop and socket options as before. Without it they run on smol's own executor thread. It is refused together with `timer` or `spinner_us`, and in workloads other than these, `wake` and the two timers.
 
-## `awake` = `"turn"`, `"op"` or `"helper"`
+## `awake` = `"turn"`, `"op"`, `"op-null"` or `"helper"`
 
 `"turn"`: on smol together with `local_executor`, and on `compio-knob`, the loop that drives the runtime never sleeps and looks at events once per turn. A turn runs the tasks that are ready (at most 200 on smol, `event_interval` on compio) and then takes the ready sockets and the due timers. With `spinner_us` the thread stays awake too, but an always-ready task runs 200 times on smol, and `event_interval` times on compio, between two looks at events, so a socket or a timer can wait that long.
 
@@ -27,6 +27,15 @@ The loops are in `src/awake.rs` and use public functions only. On smol a future 
 `"op"`, on `compio-knob`: `Runtime::block_on` runs unchanged, beside one task that submits an operation that is done at once (a poll for writing on an empty eventfd), waits for it and submits the next. The loop's wait for events therefore always ends at once, and it takes sockets and timers in the same step. The cost is one more task run, submission and completion per turn; `"turn"` pays for a wait of zero instead.
 
 On `monoio-knob`, `"op"` works the same way, with a poll for writing on a socket that nothing is written to. monoio fires timers and takes wakes from other threads only in its park, and it parks only when no task is ready. With the operation it still parks whenever no task is ready, and the park ends at once. While nothing happens that is one `io_uring_enter` per turn. It is a way to use monoio from outside: monoio has no setting for it. In `spawn`, `echo64` and `echo4k` monoio does not sleep anyway, so there the operation is only a cost. Against the same settings without `awake`, on six shared GitHub machines (Xeon 6975P-C, EPYC 7763, EPYC 9V74), the p50 of `spawn` was 1.5 to 2.6 times as long (346 against 227 ns on a Xeon, 841 against 320 ns on an EPYC 7763), and that of `echo64` and `echo4k` 6 to 12% longer. Compare those three with the monoio that sleeps. It is refused with `driver=legacy`, where the wait ends without a park.
+
+`"op-null"`, on `monoio-knob` only: `"op"` with the poll on `/dev/null` in place of the socket. The loop, the task and the one `io_uring_enter` per idle turn are the same. monoio only polls its own types, so `/dev/null` is opened and handed to monoio's `UnixStream`, although it is no socket. Only the poll is ever asked of it. It was tried on two kernels, 7.0.0-1020-azure and 7.0.0-1018-aws of GitHub's machines, and works there; on any other it is untried. `driver=legacy` refuses it, because epoll does not take `/dev/null`.
+
+Against `"op"`, both with `coop_taskrun`, the timerfd and a pinned core, it was measured in 20 shuffled blocks of 2 s runs on each of six shared GitHub machines, twice: first as a second binary (three Xeon 6975P-C, two EPYC 7763, one EPYC 9V74), then with both polls in one binary (two each of EPYC 7763, 9V74 and 9V45). The first run had all six workloads, the second `wake` and the two timers.
+
+- `timer1ms`: p50 lower on all twelve machines, by 1.4 to 2.5%. p99 no clear difference.
+- `wake`: p50 lower on all twelve, by 6 to 47%. p99 lower on all six in the second run; in the first it was higher in 15 of 20 blocks on one Xeon (7% at the median) and in 13 of 20 on another (16%).
+- `timer100us`: p50 lower on all twelve, by 1.5 to 3.4%. p99 was higher in 15 or more of 20 blocks on two machines in each run, by 6 to 19%.
+- `spawn`, `echo64` and `echo4k`, first run only: p50 lower by 10 to 26% in `spawn` and 2 to 4% in the echoes. The monoio that sleeps is still faster in all three.
 
 `"helper"`, on smol only and together with `local_executor`: the same turns as `"turn"`, but the thread runs them under `smol::future::block_on`, which does not know the reactor, so it never looks at events. smol's helper thread `async-io` waits for sockets and timers all the time and wakes the tasks from there. smol's pool is not started, because its idle thread would share that wait. A turn is cheaper, it makes no kernel call to look at events. The cost is that events come from another thread, which also uses a second CPU, and that each new timer has to wake that thread. With `"turn"` and with `"helper"` the measured body is polled on every turn and then tries its own socket or timer again, so only spawned tasks, such as the server of the echo, depend on events alone.
 
