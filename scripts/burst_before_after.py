@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rt2 at two commits against each other on one machine. Called by burst_before_after.sh, which builds the programs.
 
-Usage: burst_before_after.py cpus | bursts | basics | tput | table
+Usage: burst_before_after.py cpus | bursts | basics | tput | table | clear (removes all results)
 Env: MACHINE (a name for the output, 0), REPS (8), TPUT_REPS (5), OUT (target/burst-before-after)
 
 Three setups of rt2: `before`, `again` (the program of `before` once more) and `after`; beside them tokio with a buffered reader.
@@ -11,6 +11,7 @@ What counts as worse: on one machine, the median of after / before lies outside 
 slow side. A figure got worse if that holds on at least three of four machines. Better is the same the other way round. The range
 of again / before is printed beside it: a loss smaller than that range cannot be seen here.
 `table` leaves out a group that was not measured on this machine, and says so.
+A run that fails or takes over 90 s leaves no result. The others go on, and the exit code is 1 at the end.
 """
 import json, os, random, statistics, subprocess, sys
 from pathlib import Path
@@ -30,13 +31,20 @@ PLAN = {
     "tput": [("echo64r", s, "rt2", {}) for s in RT2],
 }
 SECONDS = {"bursts": 4, "basics": 3}
-# name, field, unit: divide by, True if higher is better
+# name, field, True if higher is better
 FIGURES = {
-    "bursts": [("order p99", "order_from_sent_p99_ns", 1000, False), ("order p50", "order_from_sent_p50_ns", 1000, False),
-               ("feed p99", "order_feed_delay_p99_ns", 1000, False), ("feed p50", "order_feed_delay_p50_ns", 1000, False)],
-    "basics": [("p50", "p50", 1000, False), ("p99", "p99", 1000, False), ("mean", "mean", 1000, False)],
-    "tput": [("most at p99 1 ms", "mst1ms", 1000, True), ("closed loop", "closed_ops_s", 1000, True)],
+    "bursts": [("order p99", "order_from_sent_p99_ns", False), ("order p50", "order_from_sent_p50_ns", False),
+               ("feed p99", "order_feed_delay_p99_ns", False), ("feed p50", "order_feed_delay_p50_ns", False)],
+    "basics": [("p50", "p50", False), ("p99", "p99", False), ("mean", "mean", False)],
+    "tput": [("most at p99 1 ms", "mst1ms", True), ("closed loop", "closed_ops_s", True)],
 }
+
+
+def unit(group, workload):
+    """What the figures are printed in, and what to divide them by for that. A spawn is 30 to 40 ns, too little for two decimals in us."""
+    if group == "tput":
+        return "1,000/s", 1000
+    return ("ns", 1) if workload == "spawn" else ("us", 1000)
 
 
 def cpus():
@@ -77,18 +85,21 @@ def one(group, workload, setup, rt, settings, rep):
         cmd = [program(group, setup), rt, workload, "1", str(SECONDS[group]), str(out)]
     try:
         p = subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True, timeout=90)
-    except subprocess.TimeoutExpired:
-        print(f"FAILED {TAG} {setup} {workload} {rep}: over 90 s", flush=True)
-        return
-    if p.returncode != 0:
-        print(f"FAILED {TAG} {setup} {workload} {rep}: exit {p.returncode}: {p.stderr.strip()[-300:]}", flush=True)
-        out.unlink(missing_ok=True)
-        return
-    if group == "tput":
-        out.write_text(p.stdout.strip().splitlines()[-1])
-    r = json.loads(out.read_text())
-    figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, by, _ in FIGURES[group])
-    print(f"RUN {TAG} {setup} {workload} {rep} {figures} {mark(group, r)}", flush=True)
+        if p.returncode != 0:
+            raise ValueError(f"exit {p.returncode}: {p.stderr.strip()[-300:]}")
+        if group == "tput":
+            out.write_text((p.stdout.strip().splitlines() or [""])[-1])
+        r = json.loads(out.read_text())
+        what, by = unit(group, workload)
+        figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, _ in FIGURES[group])
+        line = f"RUN {TAG} {setup} {workload} {rep} in {what}: {figures} {mark(group, r)}"
+    except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as e:
+        out.unlink(missing_ok=True)   # a program that was stopped or failed may have written its file before that
+        why = "over 90 s" if isinstance(e, subprocess.TimeoutExpired) else f"{type(e).__name__}: {e}"
+        print(f"FAILED {TAG} {setup} {workload} {rep}: {why}", flush=True)
+        return False
+    print(line, flush=True)
+    return True
 
 
 def mark(group, r):
@@ -105,11 +116,14 @@ def mark(group, r):
 
 
 def runs(group):
+    """Returns how many runs failed. The others go on."""
+    failed = 0
     for rep in range(1, (TPUT_REPS if group == "tput" else REPS) + 1):
         todo = PLAN[group][:]
         random.Random(f"{TAG}-{group}-{rep}").shuffle(todo)
         for job in todo:
-            one(group, *job, rep)
+            failed += not one(group, *job, rep)
+    return failed
 
 
 def spread(v, digits):
@@ -127,8 +141,9 @@ def table():
             got = {s: {i: json.loads(f.read_text()) for i in reps if (f := file(group, workload, s, i)).exists()} for w, s, *_ in plan if w == workload}
             missing += sum(len(reps) - len(v) for v in got.values())
             marked = " ".join(f"{s}:{n}" for s, v in got.items() if (n := sum(mark(group, r) != "ok" for r in v.values())))
-            print(f"\nTABLE {TAG} {workload}, runs {min(map(len, got.values()))} to {max(map(len, got.values()))}, marked: {marked or 'none'}")
-            for name, key, by, up in FIGURES[group]:
+            what, by = unit(group, workload)
+            print(f"\nTABLE {TAG} {workload} in {what}, runs {min(map(len, got.values()))} to {max(map(len, got.values()))}, marked: {marked or 'none'}")
+            for name, key, up in FIGURES[group]:
                 def ratio(a, b):
                     return [got[a][i][key] / got[b][i][key] for i in reps if i in got[a] and i in got[b]]
 
@@ -150,14 +165,25 @@ def table():
     print(f"\nMISSING {TAG} {missing} runs")
 
 
-if __name__ == "__main__":
+def main(args):
     OUT.mkdir(parents=True, exist_ok=True)
-    what = sys.argv[1] if len(sys.argv) == 2 else ""
+    what = args[0] if len(args) == 1 else ""
     if what == "cpus":
         print("exchange or generator CPUs {} and {}, runtime CPU {}".format(*cpus()))
     elif what in PLAN:
-        runs(what)
+        failed = runs(what)
+        print(f"{failed} runs of {what} failed", flush=True)
+        return int(failed > 0)
     elif what == "table":
         table()
+    elif what == "clear":
+        for group in PLAN:
+            for f in OUT.glob(f"{group}.*.json"):
+                f.unlink()
     else:
-        sys.exit(__doc__)
+        return __doc__
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

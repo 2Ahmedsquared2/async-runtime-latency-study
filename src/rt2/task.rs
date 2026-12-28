@@ -621,7 +621,8 @@ impl<T> Future for JoinHandle<T> {
             // A child run here counts against the share of this poll. When that is used up the child is queued, so a
             // loop of spawn and await leaves its poll now and then.
             if local.io.is_full() {
-                // No waker may run in here, and none has to: the child is queued and wakes this task when it ends.
+                // No waker may run in here, and none has to: the child is queued or waits for something, and wakes this
+                // task when it ends.
                 local.io.use_up_rest();
                 return None;
             }
