@@ -304,6 +304,7 @@ fn main() {
             let local = async_runtime_latency::w2::parse_local_executor(&k, wl).unwrap_or_else(|e| knob_exit(&e));
             let awake = async_runtime_latency::w2::parse_awake(&k, wl).unwrap_or_else(|e| knob_exit(&e));
             if awake == Some(async_runtime_latency::w2::Awake::Op) { knob_exit("awake=op is a setting of compio-knob and monoio-knob"); }
+            if awake == Some(async_runtime_latency::w2::Awake::OpNull) { knob_exit("awake=op-null is a setting of monoio-knob"); }
             if awake.is_some() && !local { knob_exit("awake on smol needs local_executor=true: smol's own executor threads sleep"); }
             tuned_meta = Some(serde_json::json!({ "knobs": k, "allocator": async_runtime_latency::tuned_rt::linked_allocator() }));
             let helper = awake == Some(async_runtime_latency::w2::Awake::Helper);
