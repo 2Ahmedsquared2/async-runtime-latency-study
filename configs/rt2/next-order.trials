@@ -2,7 +2,7 @@
 # Four builds of rt2 on one host: main (target/release), change 1 (target/release-c1), change 2 (target/release-c2), and c0 (target/release-c0): main with a
 # change that does nothing, so that its code lies elsewhere in memory. Every rival runs the binary of main.
 # The feed thread of the mock exchange has CPU 2, its order thread CPU 4, the runtime CPU 3.
-# "buffered": the runtime's own buffered reader, 32 KiB, as much as rt2 reads ahead. "first": one task holds all feeds and asks the marked one first,
+# "buffered": the runtime's own buffered reader, 32 KiB, as much as rt2 reads ahead; for compio a reader of ours, because its own holds small bursts back. "first": one task holds all feeds and asks the marked one first,
 # and every other feed hands the thread back after each message ("turn"), the same text for all six.
 # stage: first|plain plain-held rt2-s1 rt2-s1-aa rt2-s1-planted
 # contrast: rt2-s1-aa|rt2-s1

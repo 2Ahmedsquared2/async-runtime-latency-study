@@ -2,6 +2,8 @@
 
 Written on 2026-12-27, before any run of it, and changed the same day after a review by a second reader, still before any run. The author has not reviewed this page yet. Nothing here is launched, and the launcher cannot launch it yet ([what is not built](#what-is-not-built-yet)).
 
+Corrected on 2026-12-28, still before any run, and no threshold, count, cell, pair or price changed: compio gets a read-ahead of ours, because its own held bursts of 10 messages back ([reading ahead](#like-with-like)). The order launch comes first, so `wake` can drop a change only after it. No pair is judged after a failed control. The script refuses a file that is no data of these launches. The count of foreign messages starts 1 us before the release, and a planted wait is a minimum.
+
 It asks two questions.
 
 - **A. Before and after.** Two changes to `rt2` are being built. Each is timed against today's `rt2` on the same hosts, one by one. Which of them stays?
@@ -43,6 +45,8 @@ The margins below (2%, 5%, 10%, 15%) are those of A24 and A28 or were set here w
 
 **$43.40 is the limit for all three, and the estimate is $39.90. Each launch is made once.** One whose data fails a check has no result. Making it again, as a whole, needs a dated line here and a new decision on the money: a second order launch would take the round past $50.
 
+**The order launch is made first.** The planted fault, `plain` and `plain-held` are in it, and without them no change gets a verdict.
+
 Where the figures come from:
 
 - **Order.** A block has 208 runs: 29 trials in all seven workloads, four in `order-calm` alone and one in `order-alone-10` alone. That is 2,080 runs a host, 330 of 19 s (16 s measured) and 1,750 of 35 s (32 s measured), 1,125 minutes, and about 35 more for the start and four builds. In the repeat a run took about 2 s more than its warm-up and its measured part.
@@ -71,7 +75,7 @@ A block holds every trial of its stage once in each of its workloads, in an orde
 
 | trials of stage 2 | what they are |
 |---|---|
-| `tokio-buffered`, `smol-buffered`, `glommio-buffered`, `monoio-buffered`, `compio-buffered` | a task per feed, each feed read through the runtime's own buffered reader |
+| `tokio-buffered`, `smol-buffered`, `glommio-buffered`, `monoio-buffered`, `compio-buffered` | a task per feed, each feed read through the runtime's own buffered reader, compio's through ours |
 | the same five with `-first`, and `tokio-buffered-first-ev1` and `compio-buffered-first-ev1` | one task holds all feeds and asks the marked one first; `-ev1` looks at the sockets on every turn. glommio's row is printed and stands in no pair |
 | `tokio-buffered-aa`, `rt2-base-aa` | a second copy of the row without `-aa`, for the noise |
 | `c0-base` | `rt2-base` on `c0`, for the place of the code |
@@ -84,13 +88,15 @@ The three `-park` rows run in `order-calm` alone, by the `# only:` lines of the 
 
 ## Like with like
 
-**Reading ahead.** `rt2` reads up to 32 KiB that wait on a socket with one call. Every rival ships a buffered reader, and each gets its own with 32 KiB: `BufReader` of tokio, smol (from futures-lite), monoio and compio, and `TcpStream::buffered_with` of glommio. None is written by this study.
+**Reading ahead.** `rt2` reads up to 32 KiB that wait on a socket with one call. Every rival gets a reader with 32 KiB that goes to the socket only when it is empty. Four of them ship one: `BufReader` of tokio, smol (from futures-lite) and monoio, and `TcpStream::buffered_with` of glommio.
+
+**compio's reader is written by this study.** The `BufReader` that compio 0.13.2 ships (compio-io 0.5.0) asks the socket again until a third of its capacity has come, also while whole messages lie in it unread. With 32 KiB a burst of 10 messages then waits for the next bursts, up to 16 of them, a quarter of a second, and the rows would have no figure in two of the three floods. So compio's rows use a small reader of ours (`CompioAhead` in `src/bin/order_burst/serve.rs`): one read of up to 32 KiB when the buffer is empty, and nothing else. A newer compio-io (0.10.1) reads again only when its buffer is empty. It is not used, because it would change every other compio trial and break the comparison with the stored records. A figure of these rows is one of compio with that reader and not of the reader that it ships, and a sentence about compio says so.
 
 **Asked first.** One task holds all feeds and looks at the marked one before the others. tokio and monoio have `select!` with `biased`, smol has `future::or`, `rt2` has `select`. **glommio and compio ship nothing of the kind.** They get `future::or` of futures-lite, the function that smol's trial uses; it belongs to no runtime and asks its first future first. glommio's own tool, a task queue with `Latency::Matters`, ran in both earlier runs and is not run here: it hung in some runs for a reason that is in glommio ([order-burst.md](order-burst.md)), and it does not let one compare the same program.
 
 **The turn.** Asking first is worth little when the task then reads every other feed to its end before it asks again. So in every `-first` trial each feed but the marked one hands the thread back after every message, and the marked one is asked before the next message of another feed. It is the same text for all six.
 
-**The same text is not the same turn.** Asking the marked feed finds its message only once the runtime has looked at the sockets again, and how often it does that while a task keeps itself ready is a constant of each runtime. Messages of other feeds that are handled between the release of the marked message and taking it, at 32x200:
+**The same text is not the same turn.** Asking the marked feed finds its message only once the runtime has looked at the sockets again, and how often it does that while a task keeps itself ready is a constant of each runtime. Messages of other feeds that are handled between the release of the marked message and taking it, at 32x200 (counted from 1 us before the release, so that the look at the count is in no order's time):
 
 | runtime | from its sources | median of a run, six short test runs | what decides it |
 |---|---|---|---|
@@ -131,7 +137,16 @@ There is no bootstrap and no random draw. A rule counts the blocks on one side o
 
 **These are ten families, each with a chance of 5% of its own:** three for each change, three for the rivals, and the planted fault. So a wrong word somewhere in the round is likelier than 5%, up to about 40% if nothing differed at all. The families of a change that stays (question B, last points) come on top.
 
-`scripts/rt2_next_verdict.py` holds the rules for the words, the verdict and the planted fault. It takes the cells from the trials file and from the lists of this page and not from the data: a registered cell without data is `no result`, and a cell that is not registered is refused. `tests/rt2_next_verdict_test.py` shows each rule saying yes and saying no, and that this page, the trials file and the script have the same cells.
+`scripts/rt2_next_verdict.py` holds the rules for the words, the verdict and the planted fault. It takes the cells from the trials file and from the lists of this page and not from the data: a registered cell without data is `no result`, and a change without data is named as left out. `tests/rt2_next_verdict_test.py` shows each rule saying yes and saying no, and that this page, the trials file and the script have the same cells, margins and counts.
+
+**What the script refuses.** It checks the whole file before it prints a line, and ends with an error and without a verdict when
+
+- an entry is not a finite number above 0, or a key stands twice, or the file is empty;
+- a cell, a copy, a figure or a change is not registered;
+- a host has more blocks than its launch (10; 12, and 24 of `wake`; 20), or a launch more hosts than the table of the launches gives it. `wake` has hosts of its own;
+- a cell or a copy of the order launch is from a host on which the wait was not planted.
+
+A block or a host that was lost makes a list shorter and is not refused: the rules below say what it costs.
 
 **The copies.** A copy tells how far apart two rows are when nothing differs, and that distance is the floor: the largest distance from 1 of a host's median ratio. A copy gives a floor only with two hosts and at least 8 blocks on each. **Where the rule for a change calls the two copies different, they are no copies, and every cell that uses them has no result.** A wide floor that the rule does not call is still a floor: it hides every change that is smaller. A cell with two copies takes the larger floor and needs both.
 
@@ -220,7 +235,9 @@ A pair is `rt2`'s row over one row of a rival, so below 1 means that `rt2`'s ord
 
 A steady lag of 7% is therefore `open` and not `even`.
 
-What may be written, and nothing beyond it:
+**No pair is judged when the launch cannot see**: when the planted fault was not seen, or `plain` or `plain-held` did not come out as they must, as in step 1 of the verdict.
+
+The script prints the word of each pair and no sentence. What may be written from the words, and nothing beyond it:
 
 - "In the flood F, with a task per feed (or: asked first), `rt2`'s order left sooner than X's at p99 on both machines", with both medians, when that pair is `ahead`. "Later" when it is `behind`. "About as soon, the medians within 5%" when it is `even`. Nothing when it is `open`, except that it is open.
 - **"Sooner than tokio in the biggest burst"** needs `ahead` at 32x200 against `tokio-buffered`, `tokio-buffered-first` and `tokio-buffered-first-ev1`, in the p99. "In every figure" needs the p50 of all three too, and the feeds' delay with a task per feed.
@@ -232,12 +249,13 @@ What may be written, and nothing beyond it:
 ## Controls, and when a launch stops
 
 - **A planted fault.** `rt2-s1-planted` is `rt2-s1` with 1,000 ns of busy waiting before each order is written. On each host by itself it has to be worse than `rt2-s1` in the p50 of `order-calm` and in that of `order-alone-10`, by the rule for a change: 9 of 10 blocks and the median more than 2% worse, and the median further from 1 than that of `rt2-s1-aa`. In the p99 of both, 1,000 ns were 6 to 13% in the repeat; those two cells are reported and decide nothing. In the floods they are under 1% and are not expected to be seen.
+- **A planted wait is a minimum.** The loop that waits reads the clock, and those reads come on top. So the report gives the difference that was measured, in ns, and not 1,000 or 300.
 - **A small one.** `rt2-planted-small` and `rt2-planted-small-10` wait 300 ns and stand against `rt2-base`. They are reported, p50 and p99, and decide nothing. They say how small a slowdown this launch still shows.
 - The latency and throughput launches have no planted fault; their reports give, for each cell, the largest slowdown that its blocks do not rule out.
 - **`plain` and `plain-held`**, as in the repeat: `plain` must be `none` in every flood with a queue and `plain-held` must be `delay`, by the rules of [order-burst.md](order-burst.md).
 - **A host stops after stage 1** when `plain` is not `none` in every flood, when its idle states are not shown to be off, or when it does not see the planted fault by the rule above. That includes the case that the rule calls the two copies of stage 1 different. It sends that as its answer and the other host is ended. The launch then has no result, and about $5 are spent.
 - **Stage 1 is not mixed in time with stage 2.** So stage 2 has `rt2-base` and its copies again, and no cell compares a run of one stage with a run of the other.
-- **The latency launch runs `wake` first**, as in A27, on hosts of its own. The rest of it and the throughput launch are made unless `wake` alone has already dropped both changes.
+- **The latency launch runs `wake` first**, as in A27, on hosts of its own. It comes after the order launch, and `wake` alone drops a change only if that launch could see (step 1 of the verdict). The rest of the latency launch and the throughput launch are made unless `wake` alone has already dropped both changes.
 - **Time.** A host ends itself after the minutes in the table of the launches. The shutdown is set by the first two commands of the host's script, before anything that can fail.
 - **Teardown.** After each launch the hosts are listed by their tag until none is left, and the listing is kept with the cost.
 - **All data counts.** No run is left out but by the rules above, none is repeated, and no block is added after a look at the data.
