@@ -361,8 +361,10 @@ class Score:
         self._floors, self._pooled, self.unstable, self.medians = {}, {}, [], {}
         plant = lambda name, test, h: self.ratios(Cell(name, "rt2-base", test, "p50", "quiet"), h)
         full = {(h, when): self._blocks(h, when) >= LEAST for h in present for when in PASSES}
-        self.seen = {h: full[h, "quiet"] and all(seen(plant("rt2-planted", test, h), plant("rt2-aa", test, h)) for test in ("wake", "timer1ms")) for h in present}
-        self.hosts = {where: {when: [h for h in hs if h in present and self.seen[h] and full[h, when]] for when in PASSES} for where, hs in SETS.items()}
+        self.seen = {h: {test: full[h, "quiet"] and seen(plant("rt2-planted", test, h), plant("rt2-aa", test, h)) for test in ("wake", "timer1ms")} for h in present}
+        # the hosts of spawn, timer1ms and echo64. Those of a test are given by on(): in wake, a host that does not see the planted wait there is missing too
+        self.hosts = {where: {when: [h for h in hs if h in present and self.seen[h]["timer1ms"] and full[h, when]] for when in PASSES} for where, hs in SETS.items()}
+        self.alone = {where: self._alone(where) for where in SETS}
         self.named = {where: {c: self._word(c, where, FAMILY["N"]) for c in cells} for where, cells in NAMED.items()}
         self.changes = {where: {c: self._changed(c, where, FAMILY["C"], ("rt2-aa",)) for c in c_cells()} for where in SETS}
         self.controls = {where: {c: self._changed(c, where, FAMILY["control"], self._copy_of(c)) for c in control_cells()} for where in SETS}
@@ -385,9 +387,23 @@ class Score:
         few = SAMPLES if cell.metric == "p99.9" else 0
         return [x[cell.metric] / y[cell.metric] for x, y in self._pairs(cell, h) if min(x["count"], y["count"]) >= few]
 
-    def _present(self, where, when):
-        hs = self.hosts[where][when]
+    def on(self, where, when, test):
+        """The hosts that are judged in one test and pass."""
+        return [h for h in self.hosts[where][when] if test != "wake" or self.seen[h]["wake"]]
+
+    def _present(self, where, when, test):
+        hs = self.on(where, when, test)
         return hs if len(hs) >= FEWEST[where] else []
+
+    def _alone(self, where):
+        """{host that is lost for wake alone: {each cell of F in wake: its word on that host by itself}}. Only what is behind may be printed of it."""
+        lost = {h: [when for when in PASSES if h in self.hosts[where][when]] for h in SETS[where] if h in self.seen and self.seen[h]["timer1ms"] and not self.seen[h]["wake"]}
+        return {h: {c: word({h: self.ratios(c, h)}, {h: self.floor(c, h, ("tokio-aa", "rt2-aa"))}, FAMILY["F"]) for c in f_cells() if c.test == "wake" and c.when in passes}
+                for h, passes in lost.items()}
+
+    def behind_alone(self, where):
+        """[(host, cell)]: where rt2 is behind in wake on a host that did not see the planted wait there."""
+        return [(h, c) for h, cells in self.alone[where].items() for c, w in cells.items() if w == "behind"]
 
     def floor(self, cell, h, copies):
         """How far the copies named are apart in the cell's test, pass and metric. None when one of all the pairs of copies there has too few blocks or is called different."""
@@ -408,7 +424,7 @@ class Score:
         return None if at is None else max(at[c] for c in copies)
 
     def _cell(self, cell, where, copies):
-        hosts = self._present(where, cell.when)
+        hosts = self._present(where, cell.when, cell.test)
         return {h: self.ratios(cell, h) for h in hosts}, {h: self.floor(cell, h, copies) for h in hosts}
 
     def _word(self, cell, where, m):
@@ -423,7 +439,7 @@ class Score:
 
     def _prepare(self):
         """The pooled tests that the cells will ask for, all at once: first those of the copies, because a cell whose copies differ needs none."""
-        at = [(h, when) for where in SETS for when in PASSES for h in self._present(where, when)]
+        at = [(h, when) for where in SETS for when in PASSES for h in self._present(where, when, "timer1ms")]
         copies = [self._hists(Cell(*pair, "timer1ms", "p99.9", when), h) for h, when in at for pair in COPIES if "timer1ms" in TRIALS[pair[0]].tests]
         prepare([(a, b, SEEDS[0]) for a, b in copies if enough(a, b)])
         cells = [self._hists(c, h) for h, when in at for c in pooled_cells() if c.when == when and self.floor(c, h, ("tokio-aa", "rt2-aa")) is not None]
@@ -445,7 +461,7 @@ class Score:
             return self.named[where][cell]
         if (cell.test, cell.metric) != ("timer1ms", "p99.9"):
             return self._word(cell, where, FAMILY["F"])
-        words = {self._pooled_word(cell, h) for h in self._present(where, cell.when)}
+        words = {self._pooled_word(cell, h) for h in self._present(where, cell.when, cell.test)}
         return "no result" if not words or "no result" in words else words.pop() if len(words) == 1 else "cannot tell"
 
     def _cells(self, where):
@@ -460,7 +476,7 @@ class Score:
     def _control(self, where, when, metric):
         first, second = (Cell(a, b, "wake", metric, when) for a, b in (("rt2-noahead", "rt2-base"), ("rt2-ahead-said", "rt2-noahead")))
         words = self.controls[where][first], self.controls[where][second]
-        near = "no result" not in words and all(dist(median(self.ratios(second, h))) <= self.floor(second, h, ("rt2-noahead-aa",)) for h in self._present(where, when))
+        near = "no result" not in words and all(dist(median(self.ratios(second, h))) <= self.floor(second, h, ("rt2-noahead-aa",)) for h in self._present(where, when, "wake"))
         return control(*words, near)
 
     def _rows(self, where):
@@ -478,9 +494,9 @@ def score(data):
     return Score(data)
 
 
-def everywhere(rows):
-    """Whether "level or ahead of every rival" may be written for a set."""
-    return bool(rows) and all(r.word in ("level", "ahead") for r in rows)
+def everywhere(got, where):
+    """Whether "level or ahead of every rival" may be written for a set. A loss on a host that is lost for wake alone forbids it."""
+    return all(r.word in ("level", "ahead") for r in got.rows[where]) and not got.behind_alone(where)
 
 
 def dropped(got):
@@ -889,7 +905,7 @@ def check_records(files):
 def _medians(got, cell, where):
     """{host: the median ratio of a cell, or that of its pooled p99.9}, worked out once."""
     if (cell, where) not in got.medians:
-        hosts = got.hosts[where][cell.when]
+        hosts = got.on(where, cell.when, cell.test)
         if (cell.test, cell.metric) == ("timer1ms", "p99.9"):
             got.medians[cell, where] = {h: pooled_p999(a) / pooled_p999(b) for h in hosts for a, b in (got._hists(cell, h),) if a}
         else:
@@ -921,12 +937,12 @@ def left_out(got, cell, where, failed):
 
 def _not_kept(got, cells, where):
     """The label of the line that is not kept awake, with its sleeps, when it is among the cells."""
-    runs = [r for when in sorted({c.when for c in cells if (c.other, c.test) == NOT_KEPT}) for h in got.hosts[where][when] for r in got.runs.get((h, when, *NOT_KEPT), {}).values()]
+    runs = [r for when in sorted({c.when for c in cells if (c.other, c.test) == NOT_KEPT}) for h in got.on(where, when, NOT_KEPT[1]) for r in got.runs.get((h, when, *NOT_KEPT), {}).values()]
     return f"; {NOT_KEPT[0]} not kept awake in {NOT_KEPT[1]}, {median(r['sleeps'] for r in runs):.3f} sleeps a sample" if runs else ""
 
 
 def _cores(got, name, cell, where):
-    xs = [r["cpu"] for h in got.hosts[where][cell.when] for r in got.runs.get((h, cell.when, name, cell.test), {}).values()]
+    xs = [r["cpu"] for h in got.on(where, cell.when, cell.test) for r in got.runs.get((h, cell.when, name, cell.test), {}).values()]
     return f"{median(xs):.2f}" if xs else "none"
 
 
@@ -947,21 +963,46 @@ def _why(got, r, where):
 
 
 def _over(got, c, where):
-    rs = [r for h in got.hosts[where][c.when] for r in got.ratios(c, h)]
+    rs = [r for h in got.on(where, c.when, c.test) for r in got.ratios(c, h)]
     return f"{sum(r > 1 for r in rs)} of {len(rs)} blocks over 1"
+
+
+def _wake_report(got, where):
+    """What a set says of its hosts that are lost for wake alone: how many are left there, and each cell in which rt2 is behind on one of them."""
+    if not got.alone[where]:
+        return []
+    L, behind = [f"Lost for wake alone: {', '.join(f'host-{h}' for h in got.alone[where])}."], got.behind_alone(where)
+    if short := [when for when in PASSES if got._present(where, when, "timer1ms") and not got._present(where, when, "wake")]:
+        L.append(f"NO RESULT in wake, in the {' and the '.join(short)} pass: too few hosts.")
+        if where == "AMD":
+            L.append("wake was not measured on AMD.")
+        elif where == "6975P" and not behind:
+            L.append("In wake the loss on shared machines stays the only evidence.")
+    if where == "Intel" and any(len(got.on(where, when, "wake")) == 2 for when in PASSES):
+        L.append("In wake two machines, not three.")
+    L += ["", "### Behind in wake, on a host that did not see the planted wait", ""]
+    for h, c in behind:
+        rs = got.ratios(c, h)
+        L.append(f"- host-{h}, {c.when} pass: {c.row} / {c.other}, {c.test} {c.metric}: behind, on a host that did not see the planted wait ({median(rs):.3f}; {sum(r > MARGIN for r in rs)} of {len(rs)} blocks over {MARGIN})")
+    L += ["", "While a line stands here, that rt2 is level or ahead of every rival may not be written for this set."] if behind else ["No cell."]
+    for h, cells in got.alone[where].items():
+        if none := sum(w == "no result" for w in cells.values()):
+            L.append(f"host-{h}: {none} of its {len(cells)} cells have no result, so a loss there would not be seen.")
+    return L
 
 
 def _set_report(got, where, failed):
     rows, count = got.rows[where], collections.Counter(r.word for r in got.rows[where])
     out = lambda c: left_out(got, c, where, failed)
     L = [f"## {where}", "", "; ".join(f"{when} pass: " + (", ".join(f"host-{h}" for h in got.hosts[where][when]) or "no host") for when in PASSES) + "."]
-    if short := [when for when in PASSES if not got._present(where, when)]:
+    if short := [when for when in PASSES if not got._present(where, when, "timer1ms")]:
         L.append(f"NO RESULT in the {' and the '.join(short)} pass: too few hosts." + ({"AMD": " Not measured on AMD.", "6975P": " The loss on shared machines stays the only evidence."}.get(where, "")))
     elif where == "Intel" and any(len(got.hosts[where][when]) == 2 for when in PASSES):
         L.append("Two machines, not three.")
     if len(SETS[where]) == 1:
         L.append("One machine: a cell against a rival has a word other than cannot tell or level only when all 16 blocks agree.")
-    may = "may be written" if everywhere(rows) else "may not be written"
+    L += _wake_report(got, where)
+    may = "may be written" if everywhere(got, where) else "may not be written"
     L += ["", f"{', '.join(f'{count[w]} {w}' for w in WORDS)}. That rt2 is level or ahead of every rival {may} for this set. P1 covers spawn, wake, timer1ms and echo64, and the order cell.", "",
           "| rt2 | test | metric | runtime | word | lines, with rt2 / rival on each host |", "|---|---|---|---|---|---|"]
     L += [f"| {r.row} | {r.test} | {r.metric} | {r.runtime} | {r.word} | {_why(got, r, where)} |" for r in rows]
@@ -1009,7 +1050,9 @@ def _printed(got, feeds):
 def report(got, feeds=None, failed=(), lost=None, cut=()):
     L = ["# P1: rt2 against five runtimes, and three changes before and after", ""]
     for h, model in MODELS.items():
-        L.append(f"- host-{h}, {model}: " + (f"CALLED LOST, nothing of it is used: {lost[f'host-{h}']}" if f"host-{h}" in (lost or {}) else "no records" if h not in got.seen else "sees the planted wait" if got.seen[h] else "LOST: it does not see the planted wait, or has too few blocks in the quiet pass"))
+        L.append(f"- host-{h}, {model}: " + (f"CALLED LOST, nothing of it is used: {lost[f'host-{h}']}" if f"host-{h}" in (lost or {}) else "no records" if h not in got.seen else
+                                              "LOST: it does not see the planted wait in timer1ms, or has too few blocks in the quiet pass" if not got.seen[h]["timer1ms"] else
+                                              "sees the planted wait" if got.seen[h]["wake"] else "LOST FOR wake ALONE: it sees the planted wait in timer1ms and not in wake"))
     L += [f"- host-{h} {when}: the sweep ended itself, and {n} planned runs were never made" for h, when, n in cut]
     L += [f"- left out, failed: host-{h} {when} {name}/{test}, block {b}" for h, when, name, test, b in failed]
     blocks = collections.defaultdict(list)

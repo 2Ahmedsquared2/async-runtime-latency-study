@@ -24,6 +24,8 @@ No margin, family or count was picked for the side that it favours.
 | 3 | c6a.2xlarge | EPYC 7R13 | no word about AMD: "not measured on AMD" |
 | 4 | c8i.2xlarge | Xeon 6975P-C | no word about the 6975P. The loss on shared machines stays the only evidence, and the text says so |
 
+A host can also be lost for `wake` alone ([Controls](#controls-and-what-has-no-result)). Then the last column holds for `wake` and not for the other tests, and a loss of `rt2` in `wake` on that host is still printed. Where one is, the text about the 6975P does not call the shared machines the only evidence.
+
 They are three sets, **Intel** (0 to 2), **AMD** (3) and **6975P** (4), each with its own table. Sets are never pooled. A host checks its CPU before the first run and ends without a result when it is another one.
 
 There are two passes, *ordinary* and then *quiet*, as in A25. A host is lost for a pass when it has fewer than 12 valid blocks of 16 there. A block counts for its host when `tokio-base`, `tokio-aa`, `rt2-base` and `rt2-aa` each have a valid run in all four tests, because no word can do without them.
@@ -151,7 +153,7 @@ Here more than 5% lower means a ratio under 1 / 1.05, and more than 5% higher on
 
 In E a lead counts only if the row without `read_ahead` has it too. If that row has no result, neither has the cell; otherwise the cell is "cannot tell".
 
-The table prints behind first, then cannot tell, then level, then ahead, and last what has no result. **That `rt2` is level or ahead of every rival may be written for a set only when no row of it is behind, cannot tell or no result.** This holds for all three rows of `rt2` together.
+The table prints behind first, then cannot tell, then level, then ahead, and last what has no result. **That `rt2` is level or ahead of every rival may be written for a set only when no row of it is behind, cannot tell or no result,** and only when `rt2` is not behind in `wake` on a host that is lost for `wake` alone ([Controls](#controls-and-what-has-no-result)). This holds for all three rows of `rt2` together.
 
 ### The p99.9 of `timer1ms`
 
@@ -205,7 +207,13 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 
 ## Controls, and what has no result
 
-- **The planted fault has to be seen**, on each host by itself, in the quiet pass, in the p50 of W and of T: `rt2-planted` / `rt2-base` is more than 2% higher in 13 of 16 blocks and in the median, and the median is further from 1 than that of `rt2-aa` / `rt2-base`. A host that does not see it, or has no quiet pass, is lost for both passes.
+- **The planted fault has to be seen**, on each host by itself, in the quiet pass, in the p50 of W and of T: `rt2-planted` / `rt2-base` is more than 2% higher in 13 of 16 blocks and in the median, and the median is further from 1 than that of `rt2-aa` / `rt2-base`. What a host loses that does not see it is the next point.
+- **The planted fault is judged for each test.** (Changed on 2026-12-28, after run 52361918550 and before any run of P1. Until then a host that missed it in one of the two tests was lost for everything.)
+  - A host that does not see it in T, or has no quiet pass, is lost for both passes in every test. S and E have no planted wait of their own, and T stands for them.
+  - A host that sees it in T and not in W is lost for `wake` alone, in both passes. That covers its W cells of F, C and N and the wake control. The set is then judged in W as with any lost host, and S, T and E keep their words.
+  - **A loss of `rt2` is not hidden by this.** For a host that is lost for `wake` alone the report has a heading of its own. Under it stands each of its 180 cells of F in `wake` in which `rt2` is behind on that host by itself, with the ratio and the blocks: "behind, on a host that did not see the planted wait". That is the word of F for one host, so all 16 of its blocks have to agree, in a named cell too. If nothing differed, such a line would be there by chance in at most 0.3% of cases for each host. The report prints no *ahead* and no *level* from such a host, and it says how many of the cells have no result there. While one such line stands, it may not be written for that set that `rt2` is level or ahead of every rival.
+  - The reason: in that run, on four shared machines, 200 ns was seen in T on all four and in W on the three EPYCs. In W on a Xeon 6975P-C it was not: 12 of 16 blocks showed it in one group and 11 of 16 in the other, and 13 are needed. By the old rule one such miss would take S, T and E of a paid host with it. A planted wait of 1000 ns was seen everywhere, but it would only show that W sees 1000 ns, so it stays at 200.
+  - This leans against `rt2` on purpose. The 6975P is where `rt2` was seen to lose in `wake`, and there the wait is most likely to be missed.
 - **A run is not valid** when it failed, hung or was stopped, when an awake trial slept, or when a sleeping one did not. The bounds are those of `tests/measured_thread.rs`: an awake trial sleeps in under a tenth of its samples, in W in under half. monoio's awake lines rarely sleep in W, so there the bound is tighter: in under 1 in 100 of the samples with `coop_taskrun`, as in that test, and in under 1 in 50 of them for `monoio-spin-null-defer`, because an awake monoio with `defer_taskrun` slept up to 627 times in 100,000 samples on a shared machine and was sound. A trial that sleeps does so for at least half of the ticks of T. In the other tests it may have no reason to sleep and is not checked, and `glommio-final`, which stays awake for 7 us, is never checked.
 - **`compio-spin` has no such bound in T, and only there.** This was decided on 2026-12-28, before any run of P1, when the figures of A25 were known: it slept in a tenth or more of its samples in 89 of 90 runs there. It stays a line that `rt2` has to beat. Its sleeps are printed beside it, and the report calls it "not kept awake in `timer1ms`". Without the line a rival would be gone, and with the bound compio would have no result for a fault known beforehand. `compio-spin-op`, which did stay awake, keeps its bound and has to be beaten as well. The cells and the sizes of the families do not change.
 - **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed, and the report says for each cell how many blocks were left out and why.

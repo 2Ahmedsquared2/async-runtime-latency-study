@@ -341,9 +341,9 @@ def lead():
 def test_a_lead_everywhere_and_the_same_run_the_other_way_round(lead):
     for where in ("Intel", "AMD", "6975P"):
         assert len(lead.rows[where]) == 135 and {r.word for r in lead.rows[where]} == {"ahead"}
-        assert v.everywhere(lead.rows[where])
+        assert v.everywhere(lead, where)
     lag = v.score(made(rt2=1.25))
-    assert {r.word for w in lag.rows for r in lag.rows[w]} == {"behind"} and not v.everywhere(lag.rows["AMD"])
+    assert {r.word for w in lag.rows for r in lag.rows[w]} == {"behind"} and not v.everywhere(lag, "AMD")
     assert {w for w in lead.named["Intel"].values()} == {"ahead"} and {w for w in lag.named["AMD"].values()} == {"behind"}
 
 
@@ -351,7 +351,7 @@ def test_one_line_behind_in_one_pass_makes_the_row_behind():
     got = v.score(made({(None, QUIET, "smol-spin", "spawn", "p99"): 0.7}))
     hit, = rows(got, row="rt2-base", test="spawn", metric="p99", runtime="smol")
     assert hit.word == "behind" and [(c.other, c.when) for c, w in hit.cells.items() if w == "behind"] == [("smol-spin", QUIET)]
-    assert {r.word for r in rows(got) if r != hit} == {"ahead"} and not v.everywhere(got.rows["Intel"])
+    assert {r.word for r in rows(got) if r != hit} == {"ahead"} and not v.everywhere(got, "Intel")
 
 
 def test_the_echo_needs_the_twin():
@@ -389,17 +389,118 @@ def test_a_named_cell_carries_the_word_of_its_own_family():
     assert said["smol-spin", ORD] == "ahead" and said["smol-spin-helper", ORD] == "cannot tell"
 
 
-def test_a_host_that_is_blind_is_lost_and_only_that_one():
-    blind = {(1, QUIET, "rt2-planted", "wake", "p50"): 1 / 1.3}
-    got = v.score(made(blind))
-    assert got.seen == {0: True, 1: False, 2: True, 3: True, 4: True} and got.hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 2]}
-    assert {r.word for r in rows(got)} == {"ahead"}
-    # the timer alone, on the only host of a set: no word there, and the others stand
-    got = v.score(made({(3, QUIET, "rt2-planted", "timer1ms", "p50"): 1 / 1.3}))
-    assert {r.word for r in rows(got, "AMD")} == {"no result"} == set(got.named["AMD"].values()) == set(got.changes["AMD"].values())
-    assert {r.word for r in rows(got, "6975P")} == {"ahead"}
-    # it is judged in the quiet pass and in p50 alone
-    assert v.score(made({(None, ORD, "rt2-planted", None, None): 1 / 1.3, (None, QUIET, "rt2-planted", None, "p99"): 1 / 1.3})).seen == dict.fromkeys(range(5), True)
+def blind(*hosts, test="wake"):
+    """These hosts do not see the planted wait in this test."""
+    return {(h, QUIET, "rt2-planted", test, "p50"): 1 / 1.3 for h in hosts}
+
+
+def words_of(got, where, wake):
+    """Every word of a set, in wake or in the other three tests."""
+    mine = lambda cells: {c: w for c, w in cells.items() if (c.test == "wake") == wake}
+    return ({r[:4]: (r.word, r.cells) for r in rows(got, where) if (r.test == "wake") == wake}, mine(got.cells[where]), mine(got.named[where]), mine(got.changes[where]),
+            mine(got.controls[where]), got.control[where] if wake else None)
+
+
+def section(got, where):
+    return v.report(got).split(f"\n## {where}\n")[1].split("\n## ")[0]
+
+
+ALONE = "### Behind in wake, on a host that did not see the planted wait"
+
+
+def behind_there(got, where):
+    """What the report prints under the heading for hosts that are lost for wake alone, or None without the heading."""
+    text = section(got, where)
+    return [ln for ln in text.split(ALONE)[1].split("\n| rt2 |")[0].splitlines() if ln.startswith("- ")] if ALONE in text else None
+
+
+def test_the_planted_wait_is_judged_in_the_quiet_pass_and_in_p50_alone(drawn):
+    drawn()
+    both = {"wake": True, "timer1ms": True}
+    assert v.score(made({(None, ORD, "rt2-planted", None, None): 1 / 1.3, (None, QUIET, "rt2-planted", None, "p99"): 1 / 1.3})).seen == dict.fromkeys(range(5), both)
+    assert v.score(made(blind(1) | blind(3, test="timer1ms"))).seen == {0: both, 1: both | {"wake": False}, 2: both, 3: both | {"timer1ms": False}, 4: both}
+
+
+@pytest.mark.parametrize("lost, where", [((4,), "6975P"), ((1,), "Intel"), ((0, 1), "Intel")])
+def test_a_host_that_misses_the_wait_in_wake_is_lost_for_wake_alone(drawn, lost, where):
+    """There the set is judged as if the host had sent nothing. spawn, timer1ms and echo64 keep every word."""
+    drawn()
+    # on the hosts that will be lost some figures differ, so that a word shows whether they were counted
+    odd = {(h, None, *k): x for h in lost for k, x in {("tokio-ct", None, "p50"): 0.8, ("rt2-at229", None, "p50"): 1.2, ("rt2-noahead", "wake", "p99"): 0.7, ("monoio-spin-op", "wake", "p99"): 0.8}.items()}
+    every, got, without = v.score(made(odd)), v.score(made(odd | blind(*lost))), v.score(made(odd, hosts=[h for h in range(5) if h not in lost]))
+    assert words_of(got, where, False) == words_of(every, where, False) != words_of(without, where, False)
+    assert words_of(got, where, True) == words_of(without, where, True) != words_of(every, where, True)
+    for other in set(v.SETS) - {where}:
+        assert all(words_of(got, other, wake) == words_of(every, other, wake) for wake in (True, False))
+    left = {r.word for r in rows(got, where, test="wake")}
+    assert left == ({"ahead"} if lost == (1,) else {"no result"})
+    text, top = section(got, where), v.report(got).split("\n## ")[0]
+    assert all(f"host-{h}, {v.MODELS[h]}: LOST FOR wake ALONE" in top for h in lost) and top.count("LOST") == len(lost)
+    assert ("In wake two machines, not three." in text) == (lost == (1,)) and ("NO RESULT in wake, in the ordinary and the quiet pass: too few hosts." in text) == (lost != (1,))
+    assert ("In wake the loss on shared machines stays the only evidence." in text) == (where == "6975P")
+    # the printed blocks are those of the hosts that are judged: 16 for each, and all of a lost host's are over 1
+    over = {test: re.search(rf"- rt2-at229 / rt2-pre229, {test} p50, ordinary pass: .*?(\d+ of \d+) blocks over 1", text)[1] for test in ("spawn", "wake")}
+    hosts = len(v.SETS[where])
+    assert over == {"spawn": f"{16 * len(lost)} of {16 * hosts}", "wake": f"0 of {16 * (hosts - len(lost))}"}
+
+
+def test_a_host_that_misses_the_wait_in_the_timer_is_lost_for_everything(drawn):
+    drawn()
+    slow = {(h, None, "monoio-spin-op", "wake", "p99"): 0.5 for h in (1, 3)}      # rt2 is behind there, and nothing of a lost host is used
+    without = v.score(made(slow, hosts=(0, 2, 4)))
+    for more in ({}, blind(1, 3)):
+        got = v.score(made(slow | blind(1, 3, test="timer1ms") | more))
+        assert got.hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 2]} and got.hosts["AMD"] == {ORD: [], QUIET: []}
+        assert all(words_of(got, where, wake) == words_of(without, where, wake) for where in v.SETS for wake in (True, False))
+        assert {r.word for r in rows(got, "AMD")} == {"no result"} == set(got.named["AMD"].values()) == set(got.changes["AMD"].values())
+        assert not any(behind_there(got, where) for where in v.SETS) and v.everywhere(got, "Intel")
+
+
+@pytest.mark.parametrize("h, where", [(4, "6975P"), (1, "Intel"), (3, "AMD")])
+def test_a_loss_in_wake_on_a_host_that_missed_the_wait_is_printed(drawn, h, where):
+    drawn()
+    slow = {(h, ORD, "monoio-spin-op", "wake", "p99"): 0.64}      # rt2 / rival is 1.25
+    got = v.score(made(slow | blind(h)))
+    assert behind_there(got, where) == [f"- host-{h}, ordinary pass: rt2-base / monoio-spin-op, wake p99: behind, on a host that did not see the planted wait (1.250; 16 of 16 blocks over 1.05)"]
+    assert not v.everywhere(got, where) and "every rival may not be written" in section(got, where) and "stays the only evidence" not in section(got, where)
+    assert [behind_there(got, other) for other in v.SETS if other != where] == [None, None]
+    # the rows say what the other hosts of the set say, and without the loss the sentence is theirs again
+    assert {r.word for r in rows(got, where, test="wake")} == ({"ahead"} if where == "Intel" else {"no result"})
+    assert v.everywhere(v.score(made(blind(h))), where) == (where == "Intel")
+    # 15 of 16 blocks are not enough on one host, for a named cell too
+    data = made(slow | blind(h))
+    data[h, ORD, "monoio-spin-op", "wake"][7]["p99"] = 2000
+    assert behind_there(v.score(data), where) == []
+    # a pass with 11 blocks is lost as for any host
+    data = made(slow | blind(h))
+    for b in range(12, 17):
+        del data[h, ORD, "rt2-base", "spawn"][b]
+    assert behind_there(v.score(data), where) == []
+
+
+def test_copies_that_differ_on_a_host_that_missed_the_wait_are_said(drawn):
+    drawn()
+    got = v.score(made({(4, QUIET, "rt2-aa", "wake", "p50"): 1.2, (4, None, "smol-spin", "wake", "p50"): 0.6}))      # with such copies the wait is not seen either
+    said, = behind_there(got, "6975P")
+    assert got.seen[4] == {"wake": False, "timer1ms": True} and "rt2-base / smol-spin, wake p50" in said and "ordinary pass" in said
+    assert "30 of its 180 cells have no result, so a loss there would not be seen." in section(got, "6975P")
+
+
+@pytest.mark.parametrize("h, where", [(4, "6975P"), (1, "Intel")])
+def test_nothing_on_a_host_that_missed_the_wait_speaks_for_rt2(drawn, h, where):
+    """The same figures the other way round: behind is printed and forbids the sentence, ahead leaves no trace, not even a figure."""
+    drawn()
+    rivals = [t for t in v.TRIALS if t.split("-")[0] in v.RIVALS]
+    at = lambda x, more=blind(h): v.score(made({(h, None, t, "wake", None): x for t in rivals} | more, rt2=1.0))
+    behind, level, ahead = at(0.8), at(1.0), at(1.25)
+    assert len(behind_there(behind, where)) == 180 and behind_there(level, where) == behind_there(ahead, where) == []
+    assert v.report(ahead) == v.report(level)
+    assert not v.everywhere(behind, where) and v.everywhere(level, where) == v.everywhere(ahead, where) == (where == "Intel")
+    assert {w: words_of(ahead, w, True) for w in v.SETS} == {w: words_of(behind, w, True) for w in v.SETS}
+    if where == "6975P":      # its only host: no ratio of wake is left in the report of the set
+        assert not [ln for ln in section(ahead, where).splitlines() if re.search(r"(?<![\w-])wake(?![\w-])", ln) and re.search(r"\d\.\d{3}", ln)]
+    # a host that sees the wait has no such list
+    assert behind_there(at(0.8, {}), where) is None
 
 
 def test_a_lost_host():
@@ -1322,6 +1423,15 @@ def test_the_page_says_when_a_host_is_lost_for_missing_data():
     for said in ("**Missing data is never silently a lost host.**", "`--lost host-<i>=<reason>`", "committed before the first scoring", "`STOPPED` line", "a record without a row",
                  "a run that was measured for another time than registered", "Added on 2026-12-28, before any run of P1"):
         assert said in text, said
+
+
+def test_the_page_says_that_the_planted_wait_is_judged_for_each_test():
+    text = page()
+    for said in ("**The planted fault is judged for each test.**", "Changed on 2026-12-28, after run 52361918550 and before any run of P1", "lost for `wake` alone", "lost for both passes in every test",
+                 "\"behind, on a host that did not see the planted wait\"", "leans against `rt2` on purpose", "no *ahead* and no *level*", "all 16 of its blocks"):
+        assert said in text, said
+    cells = sum(c.test == "wake" for c in v.f_cells())
+    assert f"its {cells} cells of F in `wake`" in text and f"{100 * cells / 2 ** 16:.1f}%" in text
 
 
 def test_the_page_has_the_seeds_and_what_a_damaged_file_does():
