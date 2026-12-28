@@ -335,7 +335,7 @@ t "launch main: rows outside A27 do not count" both_no "are not the two that Ame
 pair "$OLD" "$NEW"; save "A27 again"
 main1 RUST_VERSION=1.80.0; t "launch main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round rt2: RUST_VERSION=1.80.0 (registered: 1.88.0)"
 main2 RUST_VERSION=1.80.0; t "launch throughput main: another compiler starts no host" no_host "does not name this: DEVIATION from the registration, round tput: RUST_VERSION=1.80.0 (registered: 1.88.0)"
-for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py; do   # the last two are imported by the scorer
+for f in scripts/before_after_build.sh scripts/built_from.sh scripts/rt2_before_after.py scripts/rt2_trials.py scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py; do   # the last three are imported by the scorer
   echo "# changed and not committed" >> "$R/$f"
   t "launch main: refused with a $f that is not the one in the commit" both_no "REFUSED: $f is not the one in "
   g checkout -q -- "$f"
