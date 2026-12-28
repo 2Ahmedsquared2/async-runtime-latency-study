@@ -577,7 +577,7 @@ def test_a_change_that_is_not_in_the_data_is_named(run):
     del doc["changes"]["c2"]
     out = run(doc)
     assert out.returncode == 0 and "c1: KEEP" in out.stdout and "c2: left out: it is not in the data" in out.stdout
-    assert "left out" not in run(document()).stdout
+    assert "it is not in the data" not in run(document()).stdout
 
 
 def test_the_pairs_of_rt2_that_are_not_in_the_data_are_named(run):
@@ -594,6 +594,22 @@ def test_the_pairs_of_rt2_that_are_not_in_the_data_are_named(run):
     pairs = sum(len(cs) for cs in v.registered_pairs("rt2", TRIALS).values())
     lines = [ln for ln in run(doc).stdout.splitlines() if ln.startswith("rt2-")]
     assert len(lines) == pairs and all(": no result " in ln for ln in lines) and says not in run(doc).stdout
+
+
+def test_the_pairs_of_a_change_that_stays_and_are_not_in_the_data_are_named(run):
+    """Its word stays, since the pairs have no part in it, and none of its pairs gets one."""
+    says = "its pairs are left out: they are not in the data"
+    out = run(document())
+    assert out.returncode == 0 and "c1: KEEP" in out.stdout and "c2: DROP" in out.stdout
+    assert [ln for ln in out.stdout.splitlines() if says in ln] == [f"c1: {says}"]   # c2 does not stay, so nobody looks for its pairs
+    assert not [ln for ln in out.stdout.splitlines() if ln.startswith("c1-")]
+    # with c1 there and nothing in it, each pair has its own line
+    doc = document()
+    doc["pairs"]["c1"] = {}
+    out = run(doc).stdout
+    assert says not in out and "c1-base/tokio-buffered order-burst-32x200 p99: no result" in out
+    # a launch that cannot see keeps no change
+    assert says not in run({**document(), "controls_ok": False}).stdout
 
 
 def test_the_controls_passed_only_when_the_data_say_true(run):

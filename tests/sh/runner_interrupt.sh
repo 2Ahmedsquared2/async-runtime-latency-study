@@ -33,6 +33,17 @@ for b in fake rep; do cp "$t/bin/$b" "$t/bin/other"; echo "# rebuilt" >> "$t/bin
   case $b in fake) refused bin_sha256 again BIN="$t/bin/other" ;; rep) refused replay_sha256 again REPLAY_BIN="$t/bin/other" ;; esac; done
 cp "$o/resume.txt" "$t/kept"; sed 's/^commit=.*/commit=another/' "$t/kept" > "$o/resume.txt"; refused commit again
 rm "$o/resume.txt"; refused resume.txt again   # started by an older script: nothing says what it ran
-cp "$t/kept" "$o/resume.txt"; again || { echo "the same run cannot resume"; exit 1; }
+cp "$t/kept" "$o/resume.txt"
+{ cat tests/fixtures/hl_sample.jsonl; echo; } > "$t/recording"; refused recording_sha256 again HL_RECORDING="$t/recording"
+again PIN="taskset -c 1" RUNS=0; refused pin=taskset again PIN="taskset -c 2" RUNS=0
+again || { echo "the same run cannot resume"; exit 1; }
 [ -f "$o/smol_wake_run1.json.steal" ] || { echo "nothing was resumed"; exit 1; }
 echo ok3
+# A program or recording that is not there stops the start before anything is written, or the same command would be refused once it is there.
+for gone in BIN REPLAY_BIN HL_RECORDING; do
+  if again DATA_DIR="$t/$gone" "$gone=$t/none" 2> "$t/err"; then echo "started without $gone"; exit 1; fi
+  grep -q "$t/none" "$t/err" || { echo "$gone is not named: $(cat "$t/err")"; exit 1; }
+  [ -z "$(find "$t/$gone" -type f)" ] || { echo "written without $gone: $(find "$t/$gone" -type f)"; exit 1; }
+  again DATA_DIR="$t/$gone" || { echo "refused once $gone is there"; exit 1; }
+done
+echo ok4

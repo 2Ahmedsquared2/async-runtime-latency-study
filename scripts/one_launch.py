@@ -9,15 +9,18 @@ KEYS = ("run_id", "sha", "host_index")
 
 
 def values(text, key):
-    """Every value that the text of an env.txt has for a key, as it stands there. Space or a byte order mark before the key must not hide a second one."""
-    pairs = [ln.split("=", 1) for ln in text.splitlines() if "=" in ln]
+    """Every value that the text of an env.txt has for a key, as it stands there. Space or a byte order mark before the key must not hide a second one.
+    A line ends at \\n. Python also ends one at \\r, \\v, \\f, U+0085, U+2028 and others: what follows one of these is part of the value ("<commit>\\v-dirty"),
+    and is read as a line of its own too, so that it cannot hide a second value either."""
+    lines = [part for ln in text.split("\n") for part in dict.fromkeys([ln, *ln.splitlines()])]
+    pairs = [ln.split("=", 1) for ln in lines if "=" in ln]
     return [v for k, v in pairs if k.replace("\ufeff", "").strip() == key]
 
 
 def facts(path):
     """{key: its values in env.txt, each once}, or None when there is no such file that can be read."""
     try:
-        with open(path or "", encoding="utf-8") as f:
+        with open(path or "", encoding="utf-8", newline="") as f:   # newline="": \r stays what it is
             text = f.read()
     except (OSError, UnicodeDecodeError):
         return None
