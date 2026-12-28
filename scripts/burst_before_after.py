@@ -10,7 +10,8 @@ Every repetition runs each setup once, in an order shuffled anew. Runs are compa
 What counts as worse: on one machine, the median of after / before lies outside the lowest to highest of again / before, on the
 slow side. A figure got worse if that holds on at least three of four machines. Better is the same the other way round. The range
 of again / before is printed beside it: a loss smaller than that range cannot be seen here.
-`table` leaves out a group that was not measured on this machine, and says so.
+`table` leaves out a group that was not measured on this machine, and says so. It warns of a workload with fewer pairs than planned, or
+fewer than 5; the verdicts are given all the same. A figure that is 0 in `before` gets none.
 A run that fails or takes over 90 s leaves no result. The others go on, and the exit code is 1 at the end.
 """
 import json, os, random, statistics, subprocess, sys
@@ -31,6 +32,7 @@ PLAN = {
     "tput": [("echo64r", s, "rt2", {}) for s in RT2],
 }
 SECONDS = {"bursts": 4, "basics": 3}
+FEW = 5   # pairs; with fewer the table warns, also when no more were planned
 # name, field, True if higher is better
 FIGURES = {
     "bursts": [("order p99", "order_from_sent_p99_ns", False), ("order p50", "order_from_sent_p50_ns", False),
@@ -143,6 +145,12 @@ def table():
             marked = " ".join(f"{s}:{n}" for s, v in got.items() if (n := sum(mark(group, r) != "ok" for r in v.values())))
             what, by = unit(group, workload)
             print(f"\nTABLE {TAG} {workload} in {what}, runs {min(map(len, got.values()))} to {max(map(len, got.values()))}, marked: {marked or 'none'}")
+            for kind in ("", "-biased"):
+                if "after" + kind in got:
+                    change, noise = (len(got[s + kind].keys() & got["before" + kind].keys()) for s in ("after", "again"))
+                    if min(change, noise) < max(FEW, len(reps)):
+                        print(f"FEW PAIRS {TAG} {workload}{kind}: after/before {change}, again/before {noise}, planned {len(reps)}. "
+                              "The range of again/before is narrower with few, so WORSE and BETTER come easier")
             for name, key, up in FIGURES[group]:
                 def ratio(a, b):
                     return [got[a][i][key] / got[b][i][key] for i in reps if i in got[a] and i in got[b]]
@@ -150,6 +158,9 @@ def table():
                 print(f"  {name}: " + "; ".join(f"{s} {spread([r[key] / by for r in v.values()], 2)}" for s, v in got.items()))
                 for kind in ("", "-biased"):
                     if "after" + kind not in got:
+                        continue
+                    if zero := [i for i, r in got["before" + kind].items() if r[key] == 0]:
+                        print(f"FIGURE {TAG} {workload}{kind} {name}: no verdict, before is 0 in repetition {', '.join(map(str, zero))}")
                         continue
                     noise, change = ratio("again" + kind, "before" + kind), ratio("after" + kind, "before" + kind)
                     if not noise or not change:

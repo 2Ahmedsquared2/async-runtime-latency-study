@@ -9,22 +9,22 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SETUPS = ("before", "again", "after")
 
 
-def print_table(tmp_path):
-    env = {**os.environ, "OUT": str(tmp_path), "MACHINE": "7", "REPS": "2", "TPUT_REPS": "2"}
+def print_table(tmp_path, reps=2):
+    env = {**os.environ, "OUT": str(tmp_path), "MACHINE": "7", "REPS": str(reps), "TPUT_REPS": str(reps)}
     p = subprocess.run([sys.executable, "scripts/burst_before_after.py", "table"], cwd=ROOT, env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return p.stdout
 
 
-def table(tmp_path, spawn_mean, without=()):
+def table(tmp_path, spawn_mean, without=(), reps=2):
     """spawn_mean: {setup: one figure in ns for each repetition}. All other figures are 1,000 ns."""
     for workload in ("spawn", "wake", "timer1ms", "echo64"):
         for setup in SETUPS:
-            for i in (0, 1):
+            for i in range(reps):
                 r = {"p50": 1000, "p99": 1000, "mean": spawn_mean[setup][i] if workload == "spawn" else 1000}
                 if (workload, setup, i + 1) not in without:
                     (tmp_path / f"basics.{workload}.{setup}.{i + 1}.json").write_text(json.dumps(r))
-    return print_table(tmp_path)
+    return print_table(tmp_path, reps)
 
 
 def test_a_change_beyond_the_old_build_against_itself_is_worse_or_better(tmp_path):
@@ -43,6 +43,28 @@ def test_more_messages_per_second_is_better_and_fewer_is_worse(tmp_path):
                 (tmp_path / f"tput.echo64r.{setup}.{i + 1}.json").write_text(json.dumps(r))
         out = print_table(tmp_path)
         assert f"most at p99 1 ms: after/before {after:.3f} ({after:.3f}-{after:.3f}) again/before 1.000 (0.990-1.010) {word}\n" in out
+
+
+def test_an_old_figure_of_0_gets_no_verdict_and_the_other_figures_do(tmp_path):
+    # The search for the most messages starts at 0, and stays there when no rate passes.
+    for setup in SETUPS:
+        for i in (1, 2):
+            r = {"mst1ms": 0 if (setup, i) == ("before", 2) else 400_000, "closed_ops_s": 500_000, "mst_capped": False, "gen_limited": False}
+            (tmp_path / f"tput.echo64r.{setup}.{i}.json").write_text(json.dumps(r))
+    out = print_table(tmp_path)
+    assert "FIGURE m7 echo64r most at p99 1 ms: no verdict, before is 0 in repetition 2\n" in out
+    assert "FIGURE m7 echo64r closed loop: after/before 1.000 " in out and "MISSING m7 0 runs" in out
+
+
+def test_few_pairs_are_said_once_for_each_workload(tmp_path):
+    flat = {s: (1000,) * 5 for s in SETUPS}
+    assert "FEW PAIRS" not in table(tmp_path, flat, reps=5)
+    (tmp_path / "basics.wake.after.4.json").unlink()
+    out = print_table(tmp_path, reps=5)
+    assert [x for x in out.splitlines() if "FEW PAIRS" in x] == [
+        "FEW PAIRS m7 wake: after/before 4, again/before 5, planned 5. The range of again/before is narrower with few, so WORSE and BETTER come easier"]
+    # As many as planned, and still few.
+    assert "FEW PAIRS m7 spawn: after/before 4, again/before 4, planned 4." in print_table(tmp_path, reps=4)
 
 
 def test_runs_are_compared_within_a_repetition_and_missing_ones_are_counted(tmp_path):
@@ -76,7 +98,7 @@ def script(tmp_path, monkeypatch):
 
 def programs(**bodies):
     """target/burst-bin/async-runtime-latency.<side> as shell scripts. Those of the basics get the file for their result as $5."""
-    Path("target/burst-bin").mkdir(parents=True)
+    Path("target/burst-bin").mkdir(parents=True, exist_ok=True)
     for side, body in bodies.items():
         f = Path(f"target/burst-bin/async-runtime-latency.{side}")
         f.write_text(f"#!/bin/sh\n{body}\n")
@@ -113,6 +135,29 @@ def test_a_run_stopped_at_the_time_limit_leaves_no_result(script, monkeypatch, c
     assert "after spawn 1: over " in capsys.readouterr().out
 
 
+def test_every_run_is_started_with_a_limit_of_90_s(script, monkeypatch):
+    limits, run = [], subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: limits.append(k.get("timeout")) or run(*a, **k))
+    programs(before=TPUT, after=TPUT)
+    script.runs("tput")
+    assert limits == [90] * 3
+
+
+def test_a_program_that_writes_its_file_and_then_fails_leaves_no_result(script, capsys):
+    programs(before=basics(1), after=basics(2) + "\nexit 3")
+    script.runs("basics")
+    assert len(results()) == 8 and not any(".after." in name for name in results())
+    assert capsys.readouterr().out.count("exit 3") == 4
+
+
+def test_the_result_of_an_older_run_does_not_stand_in_for_one_that_wrote_nothing(script, capsys):
+    programs(before=basics(1), after=basics(2))
+    assert script.runs("basics") == 0
+    programs(after="exit 0")
+    assert script.runs("basics") == 4
+    assert len(results()) == 8 and not any(".after." in name for name in results())
+
+
 @pytest.mark.parametrize("bad", ["", "echo", "echo not json", "echo '{}'", "echo '[]'", "exit 3"])
 def test_a_throughput_run_without_figures_fails_and_the_others_still_run(script, capsys, bad):
     programs(before=TPUT, after=bad)
@@ -135,7 +180,9 @@ def test_a_failed_run_makes_the_exit_code_1(script):
     assert script.main(["tput"]) == 0
 
 
-def test_build_removes_the_results_of_an_earlier_comparison(tmp_path):
+@pytest.fixture
+def build(tmp_path):
+    """`build` in a repo of one commit, with the results and a program of an earlier comparison. -> its output, the results left, the programs left"""
     repo, out, stubs = tmp_path / "repo", tmp_path / "out", tmp_path / "stubs"
     for folder in (repo / "scripts", out, stubs):
         folder.mkdir(parents=True)
@@ -151,7 +198,26 @@ def test_build_removes_the_results_of_an_earlier_comparison(tmp_path):
         (stubs / name).chmod(0o755)
     for name in ("basics.spawn.before.1.json", "bursts.order-calm.after.3.json", "tput.echo64r.again.2.json", "notes.txt"):
         (out / name).write_text("{}")
+    old = repo / "target/burst-bin/from-an-earlier-build"
+    old.parent.mkdir(parents=True)
+    old.write_text("")
     env = {**os.environ, "OUT": str(out), "PATH": f"{stubs}:{os.environ['PATH']}"}
-    p = subprocess.run(["bash", "scripts/burst_before_after.sh", "build", "HEAD", "HEAD"], cwd=repo, env=env, capture_output=True, text=True)
+
+    def run(before, after):
+        p = subprocess.run(["bash", "scripts/burst_before_after.sh", "build", before, after], cwd=repo, env=env, capture_output=True, text=True)
+        return p, sorted(f.name for f in out.iterdir()), old.exists()
+
+    return run
+
+
+def test_build_removes_the_results_and_the_programs_of_an_earlier_comparison(build):
+    p, left, old_program = build("HEAD", "HEAD")
     assert "BUILT after HEAD" in p.stdout, p.stderr
-    assert [f.name for f in out.iterdir()] == ["notes.txt"]
+    assert left == ["notes.txt"] and not old_program
+
+
+@pytest.mark.parametrize("commits", [("no-such-commit", "HEAD"), ("HEAD", "no-such-commit")])
+def test_build_with_a_commit_that_is_not_there_removes_nothing(build, commits):
+    p, left, old_program = build(*commits)
+    assert p.returncode == 64 and "no such commit: no-such-commit" in p.stderr
+    assert len(left) == 4 and old_program and "BUILT" not in p.stdout
