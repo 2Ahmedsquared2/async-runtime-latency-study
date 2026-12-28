@@ -101,13 +101,28 @@ class T(unittest.TestCase):
                     analyze.winners_figure(json.load(open(os.path.join(out, "winners.json"))), d)
                 self.assertEqual(sorted(ax.set_yticklabels.call_args[0][0]), ["smol-x / spawn" + " (6 runs against 30)" * n, "smol-y / spawn"])
 
-    def test_a_trial_that_is_missing_in_one_workload_is_named(self):
+    def _said(self, by_host, *more):
+        """The lines on missing pairs that analyze.py prints for these cells, {host: [(trial, workload)]}, without their explanation."""
         with tempfile.TemporaryDirectory() as d:
-            data = os.path.join(d, "data"); os.mkdir(data)
-            for t, wl in (("smol-base", "spawn"), ("smol-x", "spawn"), ("smol-base", "wake")):
-                for i in range(1, 7): mk(data, t, wl, i, 1000 + i)
-            p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "article2", "analyze.py"), data, "--out", os.path.join(d, "out")], capture_output=True, text=True, check=True)
-            self.assertEqual([l.split(". ")[0] for l in p.stdout.splitlines() if "WARNING" in l], ["WARNING: no runs of smol-x in wake"])
+            for host, cells in by_host.items():
+                data = os.path.join(d, "data", host, "lab"); os.makedirs(data)
+                for t, wl in cells:
+                    for i in range(1, 7): mk(data, t, wl, i, 1000 + i)
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "article2", "analyze.py"), os.path.join(d, "data"), "--out", os.path.join(d, "out"), *more], capture_output=True, text=True, check=True)
+            return [l.split(". ")[0] for l in p.stdout.splitlines() if l.startswith(("WARNING", "Not checked"))]
+
+    def test_a_trial_that_is_missing_in_one_workload_is_named(self):
+        """Lost when another host has it. When none has, it may never have been planned, and the input does not tell."""
+        whole = [(t, wl) for t in ("smol-base", "smol-x") for wl in ("spawn", "wake")]
+        for lost in (("smol-x", "wake"), ("smol-base", "wake")):
+            left = [c for c in whole if c != lost]
+            self.assertEqual(self._said({"host-0": left, "host-1": whole}, "--host", "host-0"), ["WARNING: no runs of " + " in ".join(lost)])
+            self.assertEqual(self._said({"host-0": left, "host-1": left}, "--host", "host-0"), ["Not checked, whether runs are missing: the input has none of " + " in ".join(lost)])
+        self.assertEqual(self._said({"host-0": whole}), [])
+
+    def test_a_base_without_a_pair_is_not_missing(self):
+        """No pair needs uring-base, so Holm is over all of them where it did not run."""
+        self.assertEqual(self._said({"host-0": [("smol-base", "spawn"), ("smol-x", "spawn"), ("smol-base", "echo64"), ("smol-x", "echo64"), ("uring-base", "echo64")]}), [])
 
 
 class FigPlan(unittest.TestCase):
