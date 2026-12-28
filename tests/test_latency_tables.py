@@ -160,16 +160,17 @@ def test_a_host_without_any_run_of_a_label_is_named(repo):
     assert line.startswith("WARNING: lab-2: ") and "host-1 x-base spawn 0, " in line and "host-0" not in line
 
 
-def test_a_trial_without_any_run_under_one_label_is_named(repo):
-    """Two labels may have other trials by plan, so this is no warning."""
+def test_a_trial_without_any_run_under_one_label_is_not_named(repo):
+    """Two labels may have other trials by plan. Once one host has the trial under that label, the other hosts are held to it."""
     raw = repo / "raw/run-1"
     for host in ("host-0", "host-1"):
         shutil.copytree(raw / host / "phase1/lab", raw / host / "phase1/lab-2")
-    assert lt.cpu_warnings(lt.cpu_table(str(raw))) == []
     for host in ("host-0", "host-1"):
         shutil.rmtree(raw / host / "phase1/lab-2/x-new")
-    assert lt.cpu_warnings(lt.cpu_table(str(raw))) == [
-        "Not checked, whether runs are missing: lab-2 has no run of x-new, which another label has. The run files do not say whether these were never planned or are all lost."]
+    assert lt.cpu_warnings(lt.cpu_table(str(raw))) == []
+    shutil.copytree(raw / "host-0/phase1/lab/x-new", raw / "host-0/phase1/lab-2/x-new")
+    line, = lt.cpu_warnings(lt.cpu_table(str(raw)))
+    assert line.startswith("WARNING: lab-2: ") and "host-1 x-new spawn 0, " in line
 
 
 def test_a_search_run_that_is_not_there_is_named(repo):
