@@ -483,6 +483,101 @@ fn a_child_that_wakes_itself_inside_its_spawner_waits_for_the_next_trip() {
     assert_eq!(between, [2; 20], "polls of the children between two of the main future");
 }
 
+/// How often `polls` went up between two polls of the main future, 20 times. For the main future.
+async fn between_two_turns(polls: &Cell<usize>) -> Vec<usize> {
+    let mut between = Vec::new();
+    for _ in 0..20 {
+        let before = polls.get();
+        yield_now().await;
+        between.push(polls.get() - before);
+    }
+    between
+}
+
+/// A task whose child panics inside it is the running one again, so when it catches that panic and gives way, it waits for the
+/// next trip like any other task that wakes itself.
+#[test]
+fn a_task_that_catches_the_panic_of_its_child_and_yields_runs_once_a_trip() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        drop(spawn(async move {
+            loop {
+                count.set(count.get() + 1);
+                let mut child = spawn(async {
+                    std::panic::resume_unwind(Box::new(())); // a panic without a message on stderr
+                });
+                let caught = poll_fn(|cx| Poll::Ready(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Pin::new(&mut child).poll(cx))).is_err())).await;
+                assert!(caught, "the child ran inside this poll");
+                yield_now().await;
+            }
+        }));
+        between_two_turns(&polls).await
+    });
+    assert_eq!(between, [1; 20], "polls of the spawner between two of the main future");
+}
+
+/// A task that its own child wakes, from inside its poll, counts as woken by another task and runs again in the same trip.
+#[test]
+fn a_task_that_its_child_wakes_from_inside_runs_on_in_the_same_trip() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        drop(spawn(poll_fn(move |cx| {
+            count.set(count.get() + 1);
+            let spawner = cx.waker().clone();
+            let mut child = spawn(async move { spawner.wake() });
+            assert!(Pin::new(&mut child).poll(cx).is_ready(), "the child ran inside this poll");
+            Poll::<()>::Pending
+        })));
+        between_two_turns(&polls).await
+    });
+    assert_eq!(between, [POLLS_PER_TURN; 20], "polls of the spawner between two of the main future");
+}
+
+/// A child runs inside its spawner only if nothing was queued since the spawn, and a spawner that wakes itself is queued too.
+#[test]
+fn a_child_whose_spawner_has_woken_itself_since_goes_through_the_queue() {
+    let ran_inside = Runtime::new().block_on(async {
+        let spawner = spawn(async {
+            let mut child = spawn(async {});
+            let ran_inside = poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::Ready(Pin::new(&mut child).poll(cx).is_ready())
+            })
+            .await;
+            if !ran_inside {
+                child.await;
+            }
+            ran_inside
+        });
+        yield_now().await; // or the spawner would run inside this poll
+        spawner.await
+    });
+    assert!(!ran_inside);
+}
+
+/// A task that waits for the next trip is queued before the main future runs, so it goes ahead of what that one spawns.
+#[test]
+fn a_task_that_woke_itself_runs_before_those_the_main_future_spawns_after_it() {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    Runtime::new().block_on(async {
+        let log = order.clone();
+        drop(spawn(async move {
+            log.borrow_mut().push("woke itself");
+            yield_now().await;
+            log.borrow_mut().push("woke itself");
+        }));
+        yield_now().await;
+        for name in ["spawned first", "spawned second"] {
+            let log = order.clone();
+            drop(spawn(async move { log.borrow_mut().push(name) }));
+        }
+        yield_now().await;
+    });
+    assert_eq!(order.take(), ["woke itself", "woke itself", "spawned first", "spawned second"]);
+}
+
 /// A child that runs inside the main future wakes itself outside the part of a trip that polls tasks. Nothing else is there
 /// to bring the loop round again.
 #[test]

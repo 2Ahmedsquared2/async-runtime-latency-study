@@ -36,7 +36,7 @@ warmup_s=$WARMUP_S
 measure_s=$MEASURE_S"
 if [ -f "$OUT/order.txt" ]; then   # environment.json and the finished runs stay, so a run of something else cannot go on here
   [ -f "$OUT/resume.txt" ] || { echo "run_matrix: REFUSED: $OUT has no resume.txt, so it is not known what its runs were made with; use another DATA_DIR" >&2; exit 2; }
-  if other=$(diff <(cat "$OUT/resume.txt") <(echo "$now")); then :; else
+  if other=$(diff <(cat "$OUT/resume.txt") <(echo "$now") | cat -v); then :; else   # -v: the file can hold anything, and this goes to a terminal
     echo "run_matrix: REFUSED: $OUT was started with other values (< then, > now); use another DATA_DIR ${other//$'\n'/ }" >&2; exit 2; fi
 else
   echo "$now" > "$OUT/resume.txt"

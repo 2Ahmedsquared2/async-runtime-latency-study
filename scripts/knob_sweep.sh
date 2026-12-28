@@ -49,7 +49,8 @@ done < "$TRIALS"
 [ "$missing" = 0 ] || exit 2
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 # A record only: without it the runs go on. One for each pass, also those of ROUND=next, which have labels of their own. The pinned pass has tune.txt,
-# and must leave the env.txt of the first pass as it is. The label of the wake and order rounds is aws alone: they keep a record of the host themselves.
+# and must leave the env.txt of the first pass as it is. The label aws alone, of the wake round and of the order round after its first part, gets none: these
+# rounds keep a record of the host themselves. The first part of the order round is aws-idle-on, and gets one.
 [[ "$LABEL" != aws-?* || "$LABEL" = aws-pinned ]] || [ ! -f "$RESULTS/$VERSION/env.txt" ] || { scripts/host_state.sh "$LABEL" >> "$RESULTS/$VERSION/env.txt"; } 2> /dev/null || true
 # STATUS_FILE gets one "FAILED <trial>/<wl>/rep<k>" line per failed trial; the sweep still exits 0.
 # TRIAL_HOOK (optional) runs after every trial as: $TRIAL_HOOK <dir> <rep>; its failure never stops the sweep.
