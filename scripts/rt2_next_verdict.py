@@ -332,6 +332,8 @@ def main(path):
         print(f"{name}: {verdict}: {why}")
         if verdict == "KEEP":
             kept.add(name)
+    if "rt2" not in doc.get("pairs", {}):
+        print("rt2: its pairs are left out: they are not in the data")
     for name, figures in doc.get("pairs", {}).items():
         if not valid or name not in kept:
             print(f"{name}: no pair is judged: " + ("the launch cannot see" if not valid else "the change does not stay"))

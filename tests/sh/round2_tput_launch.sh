@@ -541,7 +541,7 @@ cp docs/round3-registration.md "$R/docs/"; g commit -qam "A23"; g push -q origin
 nag TPUT_STAGE=floor WORKLOADS=echo64r
 t "launch floor: two hosts, which get the stage and the workload" eval '[ $rc = 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 2 ] &&
   [ "$(bash -c "$(sed -n 2p "$Q/ud-0"); echo \"\$TPUT_STAGE \$WORKLOADS \$RUNS\"")" = "floor echo64r 20" ]'
-for f in floor_run.sh perf_profile.sh perf_table.py floor_table.py; do
+for f in floor_run.sh perf_profile.sh perf_table.py floor_table.py one_launch.py; do
   echo "# changed" >> "$R/scripts/$f"; nag TPUT_STAGE=floor WORKLOADS=echo64r
   t "launch floor: refused when scripts/$f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "scripts/$f is not the one in" "$Q/err"'
   g checkout -q -- "scripts/$f"
@@ -562,7 +562,7 @@ for f in src/tput/a.rs Cargo.toml src/tput/new.rs; do
 done
 old=$(g rev-parse HEAD); echo 3 > "$R/src/tput/a.rs"; g commit -qam newer; g push -q origin HEAD:refs/heads/main
 t "launch options: refused when the commit is an older one than the source here" source_refused GIT_SHA="$old"
-for f in configs/throughput/options.trials scripts/tput_verdict.py scripts/round2_verdict.py; do
+for f in configs/throughput/options.trials scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py; do
   echo "# changed" >> "$R/$f"; nag TPUT_STAGE=options WORKLOADS=echo64r
   t "launch options: refused when $f is not the committed one" eval '[ $rc != 0 ] && [ "$(ls "$Q" | grep -c ^ud-)" = 0 ] && grep -q "$f is not the one in" "$Q/err"'
   g checkout -q -- "$f"
@@ -582,7 +582,7 @@ t "launch joined: two hosts, which get the stage, the workload, the deadline and
 t "launch joined: prints its commit" grep -qx "commit $(g rev-parse HEAD)" "$Q/out"
 t "launch joined: the user data has 512 bytes left of EC2's 16384" eval '[ -f "$Q/ud-0" ] && [ "$(wc -c < "$Q/ud-0")" -le 15872 ]'
 jl SEED=5; t "launch joined: a seed that the page does not name is refused" no_host "does not name this: DEVIATION .* SEED=5"
-for f in configs/throughput/joined.trials scripts/round2_tput_run.sh scripts/tput_fixed_verdict.py scripts/tput_verdict.py scripts/round2_verdict.py; do
+for f in configs/throughput/joined.trials scripts/round2_tput_run.sh scripts/tput_fixed_verdict.py scripts/tput_verdict.py scripts/round2_verdict.py scripts/one_launch.py; do
   echo "# changed" >> "$R/$f"; jl; t "launch joined: refused when $f is not the committed one" no_host "$f is not the one in"; g checkout -q -- "$f" || rm -f "$R/$f"
 done
 echo 4 >> "$R/src/tput/a.rs"; jl; t "launch joined: refused with another source" no_host "src/ or a Cargo or toolchain file is not the one in"; g checkout -q -- src

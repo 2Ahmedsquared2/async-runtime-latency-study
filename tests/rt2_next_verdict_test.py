@@ -580,6 +580,63 @@ def test_a_change_that_is_not_in_the_data_is_named(run):
     assert "left out" not in run(document()).stdout
 
 
+def test_the_pairs_of_rt2_that_are_not_in_the_data_are_named(run):
+    says = "rt2: its pairs are left out: they are not in the data"
+    without, empty, other = document(), document(), document()
+    del without["pairs"]
+    empty["pairs"] = {}
+    other["pairs"] = {"c1": {}}
+    for doc in (without, empty, other):
+        out = run(doc)
+        assert out.returncode == 0 and "c1: KEEP" in out.stdout and out.stdout.splitlines().count(says) == 1, out.stdout[-600:]
+    # with rt2 there and nothing in it, each pair has its own line
+    doc = {**document(), "pairs": {"rt2": {}}}
+    pairs = sum(len(cs) for cs in v.registered_pairs("rt2", TRIALS).values())
+    lines = [ln for ln in run(doc).stdout.splitlines() if ln.startswith("rt2-")]
+    assert len(lines) == pairs and all(": no result " in ln for ln in lines) and says not in run(doc).stdout
+
+
+def test_the_controls_passed_only_when_the_data_say_true(run):
+    doc = document()
+    del doc["controls_ok"]
+    for bad in (doc, *({**document(), "controls_ok": x} for x in ("true", "false", 1, [True]))):
+        out = run(bad)
+        assert out.returncode == 0 and "c1: NO VERDICT" in out.stdout and "a control failed" in out.stdout and "KEEP" not in out.stdout, bad.get("controls_ok")
+
+
+def test_a_planted_cell_without_its_copy_is_not_seen(run):
+    for cell in v.PLANTED:
+        for lose in (lambda d: d.pop("copy"), lambda d: d.update(copy=None), lambda d: d.update(copy={"host-0": [1.0] * 10})):
+            doc = json.loads(json.dumps(document()))
+            lose(doc["planted"][cell])
+            out = run(doc)
+            assert out.returncode == 0 and "c1: NO VERDICT" in out.stdout and f"the planted fault was not seen: {cell}" in out.stdout, cell
+
+
+def test_a_host_that_the_whole_order_launch_lost_after_the_planted_wait_is_no_error(run):
+    doc = json.loads(json.dumps(document()))
+    for name, cells in doc["changes"].items():
+        for c, d in cells.items():
+            if v.registered(name, TRIALS)[c]["launch"] == "order":
+                for hosts in (d["hosts"], *d["twins"].values()):
+                    del hosts["host-1"]
+    for cells in doc["pairs"]["rt2"].values():
+        for d in cells.values():
+            for hosts in (d["hosts"], *d["twins"].values()):
+                hosts.pop("host-1", None)
+    out = run(doc)
+    assert out.returncode == 0, out.stderr
+    assert f"c1: {ORDER}: no result " in out.stdout and f"c1: {PEAK}: within " in out.stdout and "c1: NO VERDICT: no result where it was meant to help" in out.stdout
+    assert "rt2-base/tokio-buffered order-burst-32x200 p99: no result " in out.stdout
+
+
+def test_a_ratio_may_be_written_as_a_whole_number(run):
+    doc = document()
+    doc["changes"]["c1"][ORDER] = {"hosts": TWO([1] * 10, [1] * 10), "twins": {"aa": TWO([1] * 10, [1] * 10), "c0": SAME}}
+    out = run(doc)
+    assert out.returncode == 0 and out.stdout == run(document()).stdout, out.stderr
+
+
 # The rules through the command: whole documents in which one rule alone decides the word.
 
 def say(run, doc, start):
@@ -604,6 +661,12 @@ def test_the_command_corrects_for_the_number_of_cells(run):
     doc, cell = document(), "rt2-base/tokio-buffered order-burst-32x200"
     doc["pairs"]["rt2"]["p99"][cell] = {**doc["pairs"]["rt2"]["p99"][cell], "hosts": sixteen(0.9)}
     assert say(run, doc, cell + " p99: ").startswith("open")
+    # and the same for the copies: 4% apart in 16 blocks of 20 they are still copies, with a floor of 4%
+    doc = document()
+    doc["changes"]["c1"][ORDER] = {"hosts": SAME, "twins": {"aa": SAME, "c0": sixteen(1.04)}}
+    assert say(run, doc, f"c1: {ORDER}: ").startswith("within")
+    doc["pairs"]["rt2"]["p99"][cell] = {**doc["pairs"]["rt2"]["p99"][cell], "twins": {"rt2-base-aa": SAME, "tokio-buffered-aa": sixteen(1.04)}}
+    assert say(run, doc, cell + " p99: ").startswith("ahead")
 
 
 def test_the_command_takes_the_copies_of_the_same_hosts_and_the_larger_floor(run):

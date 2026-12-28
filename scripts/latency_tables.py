@@ -58,7 +58,8 @@ def uneven(name, counts):
 
 def cpu_warnings(rows):
     """uneven() for each label of cpu_table(). A trial that ran on one host only has a cell with 0 runs on the others. One that ran in no
-    workload but some may never have been planned in the rest, so these cells are named apart."""
+    workload but some may never have been planned in the rest, so these cells are named apart. A trial with no run at all under one label is
+    not named, since labels may have other trials by plan."""
     rows, out, nowhere = rows[1:], [], {}
     hosts, ran = dict.fromkeys(r[0] for r in rows), {(r[2], r[3]) for r in rows}
     for label in dict.fromkeys(r[1] for r in rows):

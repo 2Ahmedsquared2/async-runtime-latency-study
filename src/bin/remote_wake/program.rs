@@ -26,6 +26,8 @@ const STEADY_EVERY: u64 = 100_000;
 const BURST_EVERY: u64 = 3_200_000;
 /// A message that lies longer than this fails the run.
 const TOO_LONG: u64 = 1_000_000_000;
+/// After this long without a message a receiver has had every wake that was sent to it. For a planted fault only.
+const LONG_ASLEEP: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layout {
@@ -279,6 +281,10 @@ impl All {
     fn send(&self, from: usize, to: usize, out: &mut Out) -> (u64, u64) {
         let link = self.links[from][to].as_ref().expect("the way of a message has only links");
         let fault = out.fault();
+        if fault == Some(Fault::NoWake) {
+            // The wake of the message before may still be on its way, and its poll would take this one too. Then no wake is missing.
+            std::thread::sleep(LONG_ASLEEP);
+        }
         let m = Msg { nth: out.nth, sent: self.now() };
         assert!(fault != Some(Fault::Panic), "planted by a test");
         if fault != Some(Fault::Lost) {

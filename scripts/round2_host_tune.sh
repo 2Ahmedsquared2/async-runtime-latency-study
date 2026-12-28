@@ -61,10 +61,12 @@ for g in "$CPU"/cpu*/cpufreq/scaling_governor; do [ -e "$g" ] || [ "${DRY_RUN:-0
 fi
 # C-states off: every idle state but state0, which is polling, on each CPU the benchmark runs on. Not on their SMT siblings:
 # a sibling that polls instead of sleeping takes time from the same core. Some instance types do not show the states.
-n=0
+# Without a single one that reads back as off the pass is not a pinned one, so the script fails.
+n=0; off=0
 for c in $(cpulist "$PIN"); do for s in "$CPU/cpu$c"/cpuidle/state[1-9]*/disable; do
-  [ -e "$s" ] || continue; run sh -c "echo 1 > $s"; n=$((n+1))
+  [ -e "$s" ] || continue; run sh -c "echo 1 > $s"; n=$((n+1)); [ "$(rd "$s")" != 1 ] || off=$((off+1))
 done; done
 echo "C-states: $n idle states turned off on CPUs $PIN"
+[ "$off" != 0 ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no idle state is off on the CPUs $PIN ($n found)" >&2; exit 1; }
 # busy_poll sysctls intentionally NOT set here: they belong only to a wired nic-busypoll trial (one change per comparison).
 [ "$ONLY" != all ] || run systemctl stop irqbalance || true

@@ -34,6 +34,7 @@ if [ "$mode" = full ]; then
   case $TPUT_STAGE in nagle|options) IFS=, read -r _ burst _ <<< "$rates" ;; esac
 fi
 mkdir -p results/$ROUND_DIR
+{ scripts/host_state.sh tput >> results/$ROUND_DIR/env.txt; } 2> /dev/null || true   # a record only: without it the runs go on
 # Every repeat runs each trial once, in an order shuffled from one seeded stream, as scripts/knob_sweep.sh does: a host
 # that drifts then moves all trials alike, not one trial's whole block.
 out=results/$ROUND_DIR; host=$out/host-$HOST_INDEX.jsonl

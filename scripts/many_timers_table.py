@@ -76,7 +76,7 @@ def read(folder, seen):
 
 
 def commit_of(hosts, folders):
-    """The line on the commit of the runs, or on what could not be checked. Stops when the hosts are not of one launch and commit.
+    """The commit of the runs when each host names it, and a line on what could not be checked. Stops when the hosts are not of one launch and commit.
     The records name neither: the host writes them into env.txt, which is in the folder of its records or beside it."""
     files, many = {}, []
     for host, folder in zip(hosts, folders):
@@ -91,9 +91,11 @@ def commit_of(hosts, folders):
     unchecked = many + unchecked
     if len(hosts) == 1 and not unchecked:   # nothing to compare it with, so only the commit counts
         unchecked = [f"the env.txt of {h} has no sha" for h, f in files.items() if not one_launch.facts(f)["sha"]]
+    shas = [sha for f in {os.path.realpath(f) for f in files.values()} for sha in (one_launch.facts(f) or {"sha": []})["sha"]]
+    lines = [f"Commit: {shas[0]}"] if len(shas) == len(hosts) else []   # an env.txt of its own for each host, and all the same or refused above
     if unchecked:
-        return one_launch.note(unchecked) if len(hosts) > 1 else f"Not checked, of which commit the runs are: {'; '.join(unchecked)}."
-    return f"Commit: {one_launch.facts(files[hosts[0]])['sha'][0]}"
+        lines.append(one_launch.note(unchecked) if len(hosts) > 1 else f"Not checked, of which commit the runs are: {'; '.join(unchecked)}.")
+    return "\n".join(lines)
 
 
 def arguments(r):

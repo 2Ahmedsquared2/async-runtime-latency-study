@@ -9,7 +9,7 @@ SCRIPT = os.path.join(ROOT, "scripts", "publish_results.sh")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import latency_tables
 import publish_results as script
-OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py")]   # the script and what it calls of its own
+OWN = [SCRIPT, SCRIPT[:-3] + ".py", os.path.join(ROOT, "scripts", "check_no_addresses.py"), os.path.join(ROOT, "scripts", "one_launch.py")]   # the script and what it calls of its own
 COLS, SHA = collected.COLS, "c" * 40
 KINDS = {"round1": "r1", "round2": "r2", "round5": "r5", "comparison": "rcmp", "screening-next": "rnext"}
 # A run's histogram: hex in the made-up runs of round1_report_test.py, base64 in the real ones. Both hold runs of 8, 12 and 17
@@ -335,8 +335,18 @@ class Private(Case):
                 self.put(run, json.dumps({"x": f"_{secret}"})); self.refused("spawn/rep1.json:1", kind, secret=secret); self.put(run, "{}")
                 f = f"report/x-{secret}.md"; self.put(f, "x\n"); self.refused(kind + " in the file name", secret=secret); os.remove(os.path.join(self.run_dir, f))
 
+    def test_more_shapes_of_an_account_a_person_and_a_secret(self):
+        """All made up, and put together here so that no scan of this file takes one for real."""
+        run, tail = self.at("aws-unpinned/tokio-base/spawn/rep1.json"), "0123456789abcdef0"
+        for secret, kind in (*((f"{p}-{tail}", "AWS resource id") for p in ("r", "nat", "acl")), ("-".join(["sir", "ab12cd3e"]), "AWS resource id"), ("ARO" + "A" + "Q7" * 8 + "Q", "AWS identity id"),
+                             ("/home/" + "madeup", "home folder"), ("/Users/" + "madeup/code", "home folder"), ("pass" + "word=x9", "password"), ("PASS" + 'WD: "x9"', "password"),
+                             ("Bearer " + "x9" * 10, "key or token"), ("sk-" + "ant-api03-x9", "key or token"), (DOTS.replace(".", "_"), "with _ or -"), (DOTS.replace(".", "-"), "with _ or -")):
+            with self.subTest(secret[:6], kind=kind):
+                self.put("report/VERDICTS.md", f"made up {secret}, x\n"); self.refused("report/VERDICTS.md:1", kind, secret=secret); self.put("report/VERDICTS.md", "x\n")
+                self.put(run, json.dumps({"x": f"_{secret}"})); self.refused("spawn/rep1.json:1", kind, secret=secret); self.put(run, "{}")
+
     def test_text_that_only_looks_like_one_of_those_shapes(self):
-        for text in ("2025-12-14-06-49-10", "06:49:10", "x @ 100", "rate@100", "a1111-2222-33334", "vol01234567+", "@media print", "access key"):
+        for text in ("/home/ec2-user/x", "/home/runner/work", "linear-deadbeef", "for-0123456789", "bearer of news", "a password is needed", "1-3,5-7", "300-1-2-3", "1_2_3", "risk-ant-1", "HISTFAAA" + "AIPA" + "A" * 40 + "Bk9w==","2025-12-14-06-49-10", "06:49:10", "x @ 100", "rate@100", "a1111-2222-33334", "vol01234567+", "@media print", "access key"):
             with self.subTest(text): self.assertEqual(script.findings({"report/x.md": text.encode()}, script.RULES), [])
 
 
@@ -577,8 +587,8 @@ class Refused(Case):
             with self.subTest(what=what, new=new):
                 self.change(self.at("index.csv"), old, new); self.refused("host-1/phase1/index.csv", f"line 2 differs from its JSON file in {what}\n"); self.phase(1, 1)
         run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
-        for text in ("{}", "[]", "not json"):
-            with self.subTest(text): self.put(run, text); self.refused("host-1/phase1/index.csv", "line 2 differs from its JSON file"); self.phase(1, 1)
+        for text in ("{}", "[]", "not json", '{"p50": 1%s}' % ("0" * 400)):
+            with self.subTest(text[:12]): self.put(run, text); self.refused("host-1/phase1/index.csv", "line 2 differs from its JSON file"); self.phase(1, 1)
 
     def test_a_row_without_its_json_file(self):
         os.remove(os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep2.json"))); self.refused("host-1/phase1/index.csv", "line 3 has no JSON file")
@@ -608,6 +618,12 @@ class Refused(Case):
             with self.subTest(line): self.add(self.at("env.txt"), f"run_id={self.id}\n{line}\n"); self.refused("host-1/phase1/env.txt", "another run"); self.phase(1, 1)
         for line in (f"sha={'d' * 40}", f"sha={'d' * 40}-dirty", f"sha={SHA}-dirty", f" sha={'d' * 40}", f"sha ={'d' * 40}", "sha="):
             with self.subTest(line): self.add(self.at("env.txt"), line + "\n"); self.refused("do not give one commit"); self.phase(1, 1)
+
+    def test_a_second_value_behind_an_odd_character_counts(self):
+        """One reader for this script and the scorers, scripts/one_launch.py."""
+        for before in ("\ufeff", "\f", "\r", "\u00a0", "\x1c"):
+            for line, says in ((f"sha={'d' * 40}", "do not give one commit"), ("run_id=art2-r1-9-9", "another run")):
+                with self.subTest(before, line=line): self.add(self.at("env.txt"), before + line + "\n"); self.refused(says); self.phase(1, 1)
 
     def test_the_note_says_which_env_txt_names_no_run(self):
         """Hosts write run_id since December 2026, so an older run is published, and what was not checked is said."""

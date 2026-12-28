@@ -59,6 +59,23 @@ def test_two_values_in_the_file_of_a_single_host_are_wrong(tmp_path):
     assert one_launch.compare(hosts(tmp_path, "sha=a\nsha=b\n")) == (["the env.txt of host 0 has 2 values of sha: a, b"], [])
 
 
+def test_a_value_is_shown_without_control_characters_and_cut(tmp_path):
+    """It goes to the terminal of the person who scores the run."""
+    (wrong,), _ = one_launch.compare(hosts(tmp_path, f"sha=\x1b[2J\nsha={'z' * 5000}\n"))
+    assert wrong == f"the env.txt of host 0 has 2 values of sha: \\x1b[2J, {'z' * 80}"
+    (tmp_path / "two").mkdir()
+    (wrong,), _ = one_launch.compare(hosts(tmp_path / "two", SOUND[0], SOUND[1] | {"run_id": "\x1b[2J" + "z" * 5000}))
+    assert wrong == f"the hosts are of 2 launches (run_id): run-1, \\x1b[2J{'z' * 73}"
+    (tmp_path / "same").mkdir()
+    (wrong,), _ = one_launch.compare(hosts(tmp_path / "same", *[env | {"host_index": "\x1b[2J"} for env in SOUND]))
+    assert wrong == "host 0 and host 1 have the same host_index \\x1b[2J"
+
+
+@pytest.mark.parametrize("before", ["\ufeff", "\f", "\r", "\u00a0", "\x1c", " ", "\t"])
+def test_a_second_value_behind_an_odd_character_counts(tmp_path, before):
+    assert one_launch.compare(hosts(tmp_path, f"sha=a\n{before}sha=b\n"))[0] == ["the env.txt of host 0 has 2 values of sha: a, b"]
+
+
 def test_the_same_line_twice_is_one_value(tmp_path):
     assert one_launch.compare(hosts(tmp_path, SOUND[0], "".join(f"{k}={v}\n" for k, v in SOUND[1].items()) * 2)) == ([], [])
 

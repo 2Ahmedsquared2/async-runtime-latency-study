@@ -139,6 +139,14 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(if cfg!(miri) { libc::EINVAL } else { libc::EBADF }));
     }
 
+    /// Only a signal is let through. A runtime whose epoll descriptor is broken would otherwise look again and again, and say nothing.
+    #[test]
+    #[should_panic(expected = "rt2: epoll_wait: ")]
+    fn any_other_error_stops_the_runtime() {
+        // An eventfd is no epoll descriptor.
+        crate::rt2::net::Io::new(0, 0, false, Some(eventfd())).epoll_wait(0);
+    }
+
     /// A parked runtime that gets a signal: the wait ends with nothing seen, and the next look works as always.
     #[test]
     #[cfg_attr(miri, ignore)] // Miri has no signals
@@ -167,13 +175,18 @@ mod tests {
         std::thread::scope(|s| {
             // Again and again, because the first signal may come before the wait has begun.
             s.spawn(|| {
+                let since = std::time::Instant::now();
                 while !done.load(Ordering::Relaxed) {
+                    if since.elapsed() > std::time::Duration::from_secs(10) {
+                        // The signals do not end it. This does, and then `woke` fails the test.
+                        return fire(&fd);
+                    }
                     // SAFETY: `waiting` is the thread that runs this scope, so it is alive.
                     assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR2) }, 0);
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
-            // Nothing is ready and there is no time limit, so only a signal can end this.
+            // Nothing is ready and the call has no time limit, so in the first 10 s only a signal can end this.
             let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io.epoll_wait(-1)));
             done.store(true, Ordering::Relaxed);
             let seen = seen.expect("a signal is no error");

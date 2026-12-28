@@ -62,7 +62,7 @@ git init -q --bare "$q/origin.git"; g init -q; g remote add origin "$URL"; g con
 g add .; g commit -qm pushed; g push -q origin HEAD:refs/heads/main
 launch() { run launch CONFIRM_LAUNCH=yes AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b GIT_SHA="$(g rev-parse HEAD)" "$@"; }
 header() { bash -c "$(sed -n 2p "$q/ud-$1"); echo \"\$ROUND \$RUNS \$PHASES \$HOST_INDEX \$SEED \$MAX_RUN_MIN\""; }
-for f in scripts/timers_run.sh scripts/cpu_state.sh scripts/many_timers_table.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
+for f in scripts/timers_run.sh scripts/cpu_state.sh scripts/many_timers_table.py scripts/one_launch.py scripts/round2_verdict.py scripts/round2_user_data.sh scripts/round2_pick_cpus.sh docs/many-timers.md; do
   echo "# changed" >> "$R/$f"; launch
   t "launch: refused when $f is not the committed one" stopped "$f is not the one in"
   g checkout -q -- "$f"
