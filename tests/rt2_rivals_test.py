@@ -146,8 +146,8 @@ def test_the_committed_files_are_what_make_writes(tmp_path):
 
 
 def test_make_writes_every_file_that_is_committed():
-    """The other stages too, byte for byte: they have been measured."""
-    assert set(rt2_trials.STAGES) == {"latency", "t2o", "tput", "main", "tput-main", "rivals", "helpers"}
+    """The other stages too, byte for byte: all but p1 have been measured."""
+    assert set(rt2_trials.STAGES) == {"latency", "t2o", "tput", "main", "tput-main", "rivals", "helpers", "p1"}
     for stage in rt2_trials.STAGES:
         for path, s in rt2_trials.files(stage).items(): assert read(path) == s, path
 
