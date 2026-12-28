@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import one_launch
 
 SOUND = [{"sha": "a" * 40, "host_index": "0", "run_id": "run-1"}, {"sha": "a" * 40, "host_index": "1", "run_id": "run-1"}]
+ODD = ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]   # where Python ends a line, and an env.txt does not
 
 
 def hosts(tmp_path, *envs):
@@ -76,12 +77,24 @@ def test_a_second_value_behind_an_odd_character_counts(tmp_path, before):
     assert one_launch.compare(hosts(tmp_path, f"sha=a\n{before}sha=b\n"))[0] == ["the env.txt of host 0 has 2 values of sha: a, b"]
 
 
-@pytest.mark.parametrize("odd", ["\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize("odd", ODD)
 def test_what_follows_an_odd_line_break_belongs_to_the_value(tmp_path, odd):
     """Python ends a line at each of these, and what came after it, such as -dirty, was lost. Both hosts have it here, so comparing them shows nothing."""
     wrong, _ = one_launch.compare(hosts(tmp_path, *[env | {"sha": f"{'a' * 40}{odd}-dirty"} for env in SOUND]))
     assert [w.split(": ")[0] for w in wrong] == ["the env.txt of host 0 has 2 values of sha", "the env.txt of host 1 has 2 values of sha"]
     assert all("-dirty" in w for w in wrong), wrong
+
+
+@pytest.mark.parametrize("behind", ODD)
+@pytest.mark.parametrize("before", ODD)
+def test_an_odd_line_break_on_both_sides_hides_nothing(tmp_path, before, behind):
+    """The key does not begin the line here, and what follows the commit still belongs to it."""
+    wrong, _ = one_launch.compare(hosts(tmp_path, f"x{before}sha={'a' * 40}{behind}-dirty\n"))
+    assert len(wrong) == 1 and wrong[0].startswith("the env.txt of host 0 has 2 values of sha: ") and "-dirty" in wrong[0], wrong
+
+
+def test_the_value_goes_on_to_the_end_of_the_line():
+    assert one_launch.values("x\rsha=a\r\v-dirty\rhost_index=0\nsha=b\n", "sha") == ["a\r\v-dirty\rhost_index=0", "a", "b"]
 
 
 def test_windows_line_ends_are_no_second_value(tmp_path):
