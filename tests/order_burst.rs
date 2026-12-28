@@ -397,7 +397,7 @@ fn with_a_turn_the_marked_feed_is_asked_while_the_others_still_wait() {
             ("rt2", _) => 32,
             ("tokio" | "compio", _) => 61,
             // glommio looks again when no feed that it knows to be readable has anything left. Each has 200, and how many it knows is a
-            // matter of timing (3 to 6 so far), so no constant bounds it: the check of the waiting feeds above is the one for it.
+            // matter of timing (2 to 6 so far), so no constant bounds it: the check of the waiting feeds above is the one for it.
             _ => continue,
         };
         if p50 > 2 * most {
