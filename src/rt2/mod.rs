@@ -352,6 +352,8 @@ impl Runtime {
             let drained = self.drain_inbox();
             let fired = fire_timers();
             let mut polled = 0;
+            // A task that wakes itself is behind the end of the trip, so the main future has its turn first.
+            with_local(|l| l.queue.begin_trip());
             while polled < POLLS_PER_TURN {
                 let Some(index) = with_local(|l| l.queue.pop(&mut l.slab)) else { break };
                 poll_slot(index, runtime_id);
@@ -689,11 +691,19 @@ pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
     fresh: u32,
+    /// The last task of this trip of the loop, `NIL` once it has left the queue. Its slot cannot be another task's by
+    /// then: a slot is not freed while it is queued.
+    trip_end: u32,
 }
 
 impl LocalQueue {
     pub(crate) fn new() -> Self {
-        LocalQueue { head: NIL, tail: NIL, fresh: NIL }
+        LocalQueue { head: NIL, tail: NIL, fresh: NIL, trip_end: NIL }
+    }
+
+    /// From here on `pop` hands out what is queued now, and nothing that is pushed later.
+    fn begin_trip(&mut self) {
+        self.trip_end = if self.fresh == NIL { self.tail } else { self.fresh };
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -750,13 +760,28 @@ impl LocalQueue {
             return false;
         }
         self.fresh = NIL;
+        if self.trip_end == index {
+            // Nothing was pushed since the trip began, or this one would be in the list: the list is the rest of the trip.
+            self.trip_end = self.tail;
+        }
         slab.get_mut(index).queued = false;
         true
     }
 
-    /// Pop the oldest index and clear its queued flag *before* the caller polls,
-    /// so a wake that races with the poll can re-queue the slot.
+    /// Pop the oldest index of this trip and clear its queued flag *before* the
+    /// caller polls, so a wake that races with the poll can re-queue the slot.
     pub(crate) fn pop(&mut self, slab: &mut Slab) -> Option<u32> {
+        if self.trip_end == NIL {
+            return None;
+        }
+        let index = self.pop_any(slab)?;
+        if index == self.trip_end {
+            self.trip_end = NIL;
+        }
+        Some(index)
+    }
+
+    fn pop_any(&mut self, slab: &mut Slab) -> Option<u32> {
         if self.head == NIL {
             let index = self.fresh;
             if index == NIL {

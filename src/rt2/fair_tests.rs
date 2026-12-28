@@ -857,13 +857,23 @@ async fn read_before_the_waiter_runs(what: WaitsFor, readers: usize, main_reads:
     at_waiter - at_event.get().expect("the event came")
 }
 
-/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers and one of the main
-/// future, looks at timers and sockets only then, and the task that is woken goes behind all readers.
+/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers, or one if there is only
+/// one reader, and one of the main future. It looks at timers and sockets only then, at the sockets after every second
+/// trip if one full poll is all there is. The task that is woken goes behind all readers.
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
 fn how_many_messages_others_read_before_a_task_that_waited_runs() {
     for (mode, cfg) in modes() {
-        for (readers, main_reads, want) in [(1, false, 1536), (2, false, 2048), (3, false, 2560), (4, false, 3072), (1, true, 2048), (2, true, 3072), (3, true, 3584), (4, true, 4608)] {
+        for (readers, main_reads, want_timer, want) in [
+            (1, false, 1024, 1536),
+            (2, false, 2048, 2048),
+            (3, false, 2560, 2560),
+            (4, false, 3072, 3072),
+            (1, true, 1536, 1536),
+            (2, true, 3072, 3072),
+            (3, true, 3584, 3584),
+            (4, true, 4608, 4608),
+        ] {
             in_time(cfg.clone(), mode, async move || {
                 let timer = read_before_the_waiter_runs(WaitsFor::Timer, readers, main_reads).await;
                 let mut socket = Vec::new();
@@ -871,7 +881,7 @@ fn how_many_messages_others_read_before_a_task_that_waited_runs() {
                     socket.push(read_before_the_waiter_runs(WaitsFor::Socket(poll), readers, main_reads).await);
                 }
                 println!("{mode}, {readers} reading tasks, main future reads: {main_reads}: {timer} before the timer's task, {socket:?} before the socket's");
-                assert_eq!(timer, want, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
+                assert_eq!(timer, want_timer, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
                 assert_eq!(socket.iter().max(), Some(&want), "{mode}: before the task of a readable socket, {readers} readers, main future reads: {main_reads}");
             });
         }
