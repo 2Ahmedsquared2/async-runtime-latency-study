@@ -1003,7 +1003,7 @@ def _set_report(got, where, failed):
     elif where == "Intel" and any(len(got.hosts[where][when]) == 2 for when in PASSES):
         L.append("Two machines, not three.")
     if len(SETS[where]) == 1:
-        L.append("One machine: a cell against a rival has a word other than cannot tell or level only when all 16 blocks agree.")
+        L.append("One machine: with 16 blocks, a cell against a rival is ahead or behind only when all 16 agree, and a named test when 14 do. The pooled p99.9 has its own test.")
     L += _wake_report(got, where)
     may = "may be written" if everywhere(got, where) else "may not be written"
     L += ["", f"{', '.join(f'{count[w]} {w}' for w in WORDS)}. That rt2 is level or ahead of every rival {may} for this set. P1 covers spawn, wake, timer1ms and echo64, and the order cell.", "",
@@ -1051,7 +1051,8 @@ def _printed(got, feeds):
 
 
 def report(got, feeds=None, failed=(), lost=None, cut=()):
-    L = ["# P1: rt2 against five runtimes, and three changes before and after", ""]
+    L = ["# P1: rt2 against five runtimes, and three changes before and after", "",
+         "One build of rt2 was measured. A change to the harness alone moved rt2 by up to 4.6% in one run on shared machines and not in a later one, so a word that rests on a gap of about that size is about this build.", ""]
     for h, model in MODELS.items():
         L.append(f"- host-{h}, {model}: " + (f"CALLED LOST, nothing of it is used: {lost[f'host-{h}']}" if f"host-{h}" in (lost or {}) else "no records" if h not in got.seen else
                                               "LOST: it does not see the planted wait in timer1ms, or has too few blocks in the quiet pass" if not got.seen[h]["timer1ms"] else
