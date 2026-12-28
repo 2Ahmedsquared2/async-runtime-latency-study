@@ -303,6 +303,61 @@ fn reading_ahead_takes_all_that_waits_with_one_call() {
     }
 }
 
+/// A task sends a message, gives way and sends the next. The main future waits for them and must not find a pile.
+#[test]
+fn a_task_that_yields_after_each_message_does_not_pile_them_up_for_the_main_future() {
+    const MESSAGES: usize = 200;
+    let deepest = Runtime::new().block_on(async {
+        let (tx, mut rx) = channel::<usize>(MESSAGES);
+        let sent = Rc::new(Cell::new(0));
+        let count = sent.clone();
+        drop(spawn(async move {
+            for i in 0..MESSAGES {
+                assert!(tx.try_send(i).is_ok());
+                count.set(i + 1);
+                yield_now().await;
+            }
+        }));
+        let mut deepest = 0;
+        for i in 0..MESSAGES {
+            assert_eq!(rx.recv().await, Some(i));
+            deepest = deepest.max(sent.get() - i);
+        }
+        deepest
+    });
+    assert!(deepest <= 2, "{deepest} messages were waiting when the main future ran");
+}
+
+/// Tasks that wake themselves run once each between two polls of a main future that does the same, and
+/// `POLLS_PER_TURN` is still the most.
+#[test]
+fn the_main_future_has_its_turn_after_one_poll_of_each_ready_task() {
+    for tasks in [1, 2, 7, 63, 64, 65, 200] {
+        let between = Runtime::new().block_on(async {
+            let polls = Rc::new(Cell::new(0));
+            let stop = Rc::new(Cell::new(false));
+            for _ in 0..tasks {
+                let (polls, stop) = (polls.clone(), stop.clone());
+                drop(spawn(async move {
+                    while !stop.get() {
+                        polls.set(polls.get() + 1);
+                        yield_now().await;
+                    }
+                }));
+            }
+            let mut between = Vec::new();
+            for _ in 0..20 {
+                let before = polls.get();
+                yield_now().await;
+                between.push(polls.get() - before);
+            }
+            stop.set(true);
+            between
+        });
+        assert_eq!(between, [tasks.min(POLLS_PER_TURN); 20], "{tasks} tasks: polls of them between two of the main future");
+    }
+}
+
 /// Runs `body` on a runtime of its own. A wake that is lost fails the test instead of leaving it to wait for ever.
 fn in_time(cfg: Config, mode: &str, body: impl AsyncFnOnce() + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
