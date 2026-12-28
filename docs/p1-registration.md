@@ -207,6 +207,7 @@ If it is placement, the report names each `wake` pair with a smaller gap, becaus
 - **A run that is not valid leaves its block out of its cells.** A cell with fewer than 12 valid blocks on a host has no result. Each run left out is listed, and the report says for each cell how many blocks were left out and why.
 - **Copies that are called different** (more than 5%, 13 of 16 blocks, on one host) are no copies. That test, pass and metric then has no result on that host. This holds for each of the three pairs of copies.
 - **Refused by the script**, with exit 2 and before any word: hosts of different launches; a name with two binaries on a host; two of the builds with the same binary; a build from another commit than registered; a trial, test, block or settings string that is not registered, or a registered one that was not planned; a wrong CPU; a planned run with neither a record nor a failure; a record that does not agree with its row.
+- **A rehearsal gets no word.** `p1_verdict.py --records-only` says which planned runs, fields and cells are there and names each that is missing, on any CPU and with any number of blocks. It prints no ratio and no word. The normal call refuses the same records.
 - **Time.** A host ends itself after 1,440 minutes. A run starts only if it ends 300 s before that.
 - **One launch.** A stopped launch is not pooled with another, and no block is added later. A second one needs a dated line here and new seeds.
 

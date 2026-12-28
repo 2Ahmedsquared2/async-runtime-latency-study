@@ -648,7 +648,94 @@ def test_the_command(tmp_path, clean):
     assert cli(f).returncode == 2
 
 
+def rehearsal(rows, plan, blocks=1, cpu="x86_64-4cpu-AMD EPYC 9V74 80-Core Processor"):
+    """The first blocks of a host, on another CPU."""
+    return [{**r, "host": cpu} for r in rows if r["rep"] <= blocks], {label: [ln for ln in lines if int(ln.rsplit("|", 1)[1]) <= blocks] for label, lines in plan.items()}
+
+
+def no_word_and_no_ratio(text):
+    assert not re.search(r"(?<![\w-])(ahead|behind|level|cannot tell|no result|worse|better|within|open|placement|dropped)(?![\w-])", text, re.I), text
+    assert not re.search(r"(?<![p\d])\d+\.\d", text), text      # p99.9 is a name
+
+
+def test_records_only_gives_no_word_even_when_there_is_one(tmp_path, clean):
+    f = put(tmp_path, 3, *copy.deepcopy(clean[3]), records=True)
+    out = cli("--records-only", f)
+    assert out.returncode == 0, out.stdout + out.stderr
+    no_word_and_no_ratio(out.stdout)
+    for said in ("host-3 ordinary: 1984 of 1984 planned runs, 16 blocks", "host-3 quiet: 1984 of 1984", "host-3 aws-order: 48 of 48", "Nothing is missing"):
+        assert said in out.stdout, out.stdout
+    assert "135 ahead" in cli(f).stdout      # the same records do give words
+
+
+def test_a_rehearsal_is_checked_and_the_normal_call_refuses_it(tmp_path, clean):
+    f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0])), records=True)
+    out = cli("--records-only", f)
+    assert out.returncode == 0 and "host-0 ordinary: 124 of 124 planned runs, 1 block," in out.stdout and "host-0 aws-order: 3 of 3" in out.stdout, out.stdout + out.stderr
+    no_word_and_no_ratio(out.stdout)
+    out = cli(f)
+    assert (out.returncode, out.stdout) == (2, "") and "not a 8488C" in out.stderr
+
+
+def test_a_rehearsal_on_the_right_cpu_is_refused_for_its_blocks(tmp_path, clean):
+    f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0]), cpu=clean[0][0][0]["host"]), records=True)
+    out = cli(f)
+    assert (out.returncode, out.stdout) == (2, "") and "registered, and not in the plan" in out.stderr
+    assert cli("--records-only", f).returncode == 0
+
+
+def test_records_only_takes_more_blocks_than_the_run_has(tmp_path, clean):
+    rows, plan = rehearsal(*copy.deepcopy(clean[0]))
+    rows = [{**r, "rep": b, "block": b, "file": r["file"].replace("rep1.", f"rep{b}.")} for b in range(1, 19) for r in rows]
+    plan = {label: [f"{ln.rsplit('|', 1)[0]}|{b}" for b in range(1, 19) for ln in lines] for label, lines in plan.items()}
+    index = v.read_index([put(tmp_path, 0, rows, plan)], records_only=True)
+    assert index.faults == [] and index.failed == [] and len(index.rows) == 18 * 251
+
+
+def test_records_only_names_what_is_missing(tmp_path, clean):
+    rows, plan = rehearsal(*copy.deepcopy(clean[0]), blocks=2)
+    plan["aws-pinned"] = [ln for ln in plan["aws-pinned"] if not ln.startswith("rt2-prewake|")]
+    rows = [r for r in rows if (r["label"], r["trial"]) != ("aws-pinned", "rt2-prewake") and (r["trial"], r["workload"]) != ("smol-spin", "wake") and r["label"] != "aws-order"]
+    del plan["aws-order"]
+    f = put(tmp_path, 0, rows, plan, status="FAILED smol-spin/wake/rep1 (stopped after 71s)\n", records=True)
+    at = os.path.join(os.path.dirname(f), "aws-unpinned")
+    p = os.path.join(at, "tokio-ct", "timer1ms", "rep2.json")
+    with open(p) as fh:
+        d = json.load(fh)
+    del d["hist_base64_v2"], d["cpu_ms"]
+    with open(p, "w") as fh:
+        json.dump(d, fh)
+    os.remove(os.path.join(at, "rt2-park", "echo64", "rep1.json"))
+    out = cli("--records-only", f)
+    assert out.returncode == 2, out.stdout + out.stderr
+    no_word_and_no_ratio(out.stdout)
+    for said in ("smol-spin/wake: planned, and no record of block 1 (failed), 2", "tokio-ct/timer1ms/rep2: the record has no cpu_ms, hist_base64_v2", "rt2-park/echo64/rep1: the record is missing or cannot be read",
+                 "registered, and not in the plan: rt2-prewake/timer1ms", "host-0 aws-order: nothing of it is there",
+                 "host-0 ordinary: no block for the cell rt2-base / smol-spin, wake p50, p99, p99.9\n", "host-0 quiet: no block for the cell rt2-prewake / tokio-ct, timer1ms p50, p99, p99.9\n"):
+        assert said in out.stdout, (said, out.stdout[:3000])
+    assert "no block for the cell rt2-park / tokio-ct, echo64" not in out.stdout      # its other block is there
+
+
+def test_records_only_says_which_runs_would_not_count(tmp_path, clean):
+    f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0])), records=True)
+    p = os.path.join(os.path.dirname(f), "aws-pinned", "rt2-prewake", "timer1ms", "rep1.json")
+    with open(p) as fh:
+        d = json.load(fh)
+    with open(p, "w") as fh:
+        json.dump({**d, "measured_thread_vcsw": 0}, fh)
+    out = cli("--records-only", f)
+    assert out.returncode == 0 and "host-0 quiet rt2-prewake/timer1ms: outside its sleep bound in block 1" in out.stdout, out.stdout + out.stderr
+
+
+def test_a_column_that_is_not_there_is_named(tmp_path, clean, capsys):
+    rows, plan = copy.deepcopy(clean[0])
+    for r in rows:
+        del r["bin_sha256"]
+    refused([put(tmp_path, 0, rows, plan)], capsys, "no bin_sha256 in its row")
+
+
 def test_a_wrong_call():
+    assert cli("--records-only").returncode == 2 and cli("--records-only", "no-such-index.csv").returncode == 2
     assert cli().returncode == 2 and cli("--draws", "10").returncode == 2 and cli("no-such-index.csv").returncode == 2
 
 
