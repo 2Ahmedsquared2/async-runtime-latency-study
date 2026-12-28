@@ -87,6 +87,11 @@ class T(unittest.TestCase):
         self.assertEqual((x["verdict"], x["n"], x["warning"]), ("WINNER", (6, 30), "6 runs against 30: the missing ones may be the slow ones"))
         self.assertNotIn("warning", y)
 
+    def test_a_trial_and_its_base_that_are_equally_short_are_named_beside_a_fuller_trial(self):
+        whole, _ = self._short()
+        by = {w["trial"]: w.get("warning") for w in analyze.winners([r for i, r in enumerate(whole) if i % 30 < 6 or r["runtime"] == "smol-y"], 30)}
+        self.assertEqual(by, {"smol-x": "6 runs against 6, and another trial has 30: the missing ones may be the slow ones", "smol-y": "30 runs against 6: the missing ones may be the slow ones"})
+
     def test_missing_runs_stand_on_stdout_and_beside_the_row_of_the_figure(self):
         from unittest import mock
         whole, left = self._short()
@@ -119,6 +124,26 @@ class T(unittest.TestCase):
             self.assertEqual(self._said({"host-0": left, "host-1": whole}, "--host", "host-0"), ["WARNING: no runs of " + " in ".join(lost)])
             self.assertEqual(self._said({"host-0": left, "host-1": left}, "--host", "host-0"), ["Not checked, whether runs are missing: the input has none of " + " in ".join(lost)])
         self.assertEqual(self._said({"host-0": whole}), [])
+
+    def test_a_trial_that_lost_every_workload_on_a_host_is_named(self):
+        """No cell of it is left on that host, so only the other host shows that it was there."""
+        whole = [(t, wl) for t in ("smol-base", "smol-x", "smol-y") for wl in ("spawn", "wake")]
+        for lost in ("smol-x", "smol-base"):
+            left = [c for c in whole if c[0] != lost]
+            self.assertEqual(self._said({"host-0": left, "host-1": whole}, "--host", "host-0"), [f"WARNING: no runs of {lost} in spawn, {lost} in wake"])
+
+    def test_a_trial_of_another_label_is_not_missing(self):
+        """Two labels may have other trials by plan. Under the same label, another host shows that it was there."""
+        for hosts, n in ((("host-0",), 0), (("host-0", "host-1"), 1)):
+            with tempfile.TemporaryDirectory() as d:
+                for host in hosts:
+                    os.makedirs(os.path.join(d, "data", host))
+                    with open(os.path.join(d, "data", host, "index.csv"), "w") as fh:
+                        fh.write("version,label,trial,runtime,workload,rep,settings,p50_ns,p99_ns,p999_ns,count,host,commit,file\n")
+                        for label, t in (("a", "smol-base"), ("a", "smol-x"), ("b", "smol-base"), ("b", "smol-y")) + ((("a", "smol-z"),) if host == "host-1" else ()):
+                            for r in range(1, 7): fh.write(f'round1,{label},{t},smol,wake,{r},"",100,{200 + r},300,1000,{host},c,x\n')
+                p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "article2", "analyze.py"), os.path.join(d, "data"), "--out", os.path.join(d, "out"), "--label", "a", "--host", "host-0"], capture_output=True, text=True, check=True)
+                self.assertEqual([l.split(". ")[0] for l in p.stdout.splitlines() if l.startswith(("WARNING", "Not checked"))], ["WARNING: no runs of smol-z in wake"][:n])
 
     def test_a_base_without_a_pair_is_not_missing(self):
         """No pair needs uring-base, so Holm is over all of them where it did not run."""
