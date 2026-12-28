@@ -5,7 +5,7 @@ use super::{
     channel, join, join_all, select, sleep, sleep_until, spawn, timeout, with_local_if_present, yield_now, Config, Either, Elapsed, Idle, Runtime, TcpListener,
     TcpStream, POLLS_PER_TURN,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
@@ -303,6 +303,257 @@ fn reading_ahead_takes_all_that_waits_with_one_call() {
     }
 }
 
+/// A task sends a message, gives way and sends the next. The main future waits for them and must not find a pile.
+#[test]
+fn a_task_that_yields_after_each_message_does_not_pile_them_up_for_the_main_future() {
+    const MESSAGES: usize = 200;
+    let deepest = Runtime::new().block_on(async {
+        let (tx, mut rx) = channel::<usize>(MESSAGES);
+        let sent = Rc::new(Cell::new(0));
+        let count = sent.clone();
+        drop(spawn(async move {
+            for i in 0..MESSAGES {
+                assert!(tx.try_send(i).is_ok());
+                count.set(i + 1);
+                yield_now().await;
+            }
+        }));
+        let mut deepest = 0;
+        for i in 0..MESSAGES {
+            assert_eq!(rx.recv().await, Some(i));
+            deepest = deepest.max(sent.get() - i);
+        }
+        deepest
+    });
+    assert!(deepest <= 2, "{deepest} messages were waiting when the main future ran");
+}
+
+/// Tasks that wake themselves run once each between two polls of a main future that does the same, and
+/// `POLLS_PER_TURN` is still the most.
+#[test]
+fn the_main_future_has_its_turn_after_one_poll_of_each_ready_task() {
+    for tasks in [1, 2, 7, 63, 64, 65, 200] {
+        let between = Runtime::new().block_on(async {
+            let polls = Rc::new(Cell::new(0));
+            let stop = Rc::new(Cell::new(false));
+            for _ in 0..tasks {
+                let (polls, stop) = (polls.clone(), stop.clone());
+                drop(spawn(async move {
+                    while !stop.get() {
+                        polls.set(polls.get() + 1);
+                        yield_now().await;
+                    }
+                }));
+            }
+            let mut between = Vec::new();
+            for _ in 0..20 {
+                let before = polls.get();
+                yield_now().await;
+                between.push(polls.get() - before);
+            }
+            stop.set(true);
+            between
+        });
+        assert_eq!(between, [tasks.min(POLLS_PER_TURN); 20], "{tasks} tasks: polls of them between two of the main future");
+    }
+}
+
+/// Two tasks that hand one message to and fro for ever, so each of them is only ever woken by the other. `polled` runs in
+/// every poll that takes a message, which is every poll.
+fn hand_to_and_fro(polled: impl Fn() + Clone + 'static) {
+    let ((to_a, at_a), (to_b, at_b)) = (channel(1), channel(1));
+    assert!(to_a.try_send(()).is_ok());
+    for (mut at, to) in [(at_a, to_b), (at_b, to_a)] {
+        let polled = polled.clone();
+        drop(spawn(async move {
+            while at.recv().await.is_some() {
+                polled();
+                assert!(to.try_send(()).is_ok());
+            }
+        }));
+    }
+}
+
+/// A task that another one wakes runs in the same trip, so two that wake each other fill the trip beside a main future
+/// that is always ready.
+#[test]
+fn tasks_that_wake_each_other_run_on_beside_a_ready_main_future() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        hand_to_and_fro(move || count.set(count.get() + 1));
+        let mut between = Vec::new();
+        for _ in 0..20 {
+            let before = polls.get();
+            yield_now().await;
+            between.push(polls.get() - before);
+        }
+        between
+    });
+    assert_eq!(between, [POLLS_PER_TURN; 20], "polls of the two tasks between two of the main future");
+}
+
+/// The main future takes 512 messages in each of its polls. What one task sends to another meanwhile does not wait for them.
+#[test]
+fn a_message_to_a_waiting_task_arrives_before_the_main_future_reads_on() {
+    let waited = Runtime::new().block_on(async {
+        let ((go, mut started), (send, mut arrives)) = (channel(1), channel(1));
+        let (read, waited) = (Rc::new(Cell::new(0_usize)), Rc::new(RefCell::new(Vec::new())));
+        let at_send = read.clone();
+        drop(spawn(async move {
+            while started.recv().await.is_some() {
+                assert!(send.try_send(at_send.get()).is_ok());
+            }
+        }));
+        let (at_arrival, seen) = (read.clone(), waited.clone());
+        drop(spawn(async move {
+            while let Some(sent) = arrives.recv().await {
+                seen.borrow_mut().push(at_arrival.get() - sent);
+            }
+        }));
+        yield_now().await; // both wait now
+        for _ in 0..20 {
+            assert!(go.try_send(()).is_ok());
+            read.set(read.get() + 512);
+            yield_now().await;
+        }
+        waited.take()
+    });
+    assert_eq!(waited, [0; 20], "messages the main future took between the send and the arrival");
+}
+
+/// A task that wakes itself runs in the next trip, behind what was still queued when the trip before it ended: after at most
+/// 63 polls of others and one of each task in front of it, however often those wake each other.
+#[test]
+fn a_task_that_wakes_itself_has_its_turn_beside_tasks_that_wake_each_other() {
+    for pairs in [1, 100] {
+        let gaps = Runtime::new().block_on(async {
+            let polls = Rc::new(Cell::new(0));
+            for _ in 0..pairs {
+                let count = polls.clone();
+                hand_to_and_fro(move || count.set(count.get() + 1));
+            }
+            let itself = spawn(async move {
+                let mut gaps = Vec::new();
+                for _ in 0..20 {
+                    let before = polls.get();
+                    yield_now().await;
+                    gaps.push(polls.get() - before);
+                }
+                gaps
+            });
+            yield_now().await; // or it would start inside this poll
+            itself.await
+        });
+        assert!(gaps.iter().all(|&n| n < POLLS_PER_TURN + pairs), "{pairs} pairs: {gaps:?} polls of them between two of the other task");
+        if pairs == 1 {
+            // The first gap begins in the trip that starts the pair.
+            assert_eq!(gaps[1..], [POLLS_PER_TURN - 1; 19], "one pair");
+        }
+    }
+}
+
+/// A child that runs inside its spawner and wakes itself there is put off like any other task, and when it ends its
+/// spawner goes on in the same trip and starts the next one.
+#[test]
+fn a_child_that_wakes_itself_inside_its_spawner_waits_for_the_next_trip() {
+    let between = Runtime::new().block_on(async {
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        drop(spawn(async move {
+            loop {
+                let count = count.clone();
+                spawn(async move {
+                    count.set(count.get() + 1);
+                    yield_now().await;
+                    count.set(count.get() + 1);
+                })
+                .await;
+            }
+        }));
+        yield_now().await;
+        let mut between = Vec::new();
+        for _ in 0..20 {
+            let before = polls.get();
+            yield_now().await;
+            between.push(polls.get() - before);
+        }
+        between
+    });
+    assert_eq!(between, [2; 20], "polls of the children between two of the main future");
+}
+
+/// A child that runs inside the main future wakes itself outside the part of a trip that polls tasks. Nothing else is there
+/// to bring the loop round again.
+#[test]
+fn a_child_that_wakes_itself_inside_the_main_future_is_not_forgotten() {
+    // Miri has no timerfd, which the other two sleep with.
+    let modes = if cfg!(miri) { &[Idle::NeverPark][..] } else { &[Idle::NeverPark, Idle::Park, Idle::Prewake] };
+    for &idle in modes {
+        in_time(Config { idle, ..Config::default() }, &format!("{idle:?}"), async || {
+            let child = spawn(async {
+                for _ in 0..3 {
+                    yield_now().await;
+                }
+                7
+            });
+            assert_eq!(child.await, 7);
+        });
+    }
+}
+
+/// Spawns a task that wakes itself without end, and one that panics behind it. Returns the polls of the first after the
+/// panic has left `block_on`, which is while that task waits for the next trip.
+fn panic_behind_a_task_that_woke_itself(rt: &Runtime) -> Rc<Cell<usize>> {
+    let polls = Rc::new(Cell::new(0));
+    let count = polls.clone();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            drop(spawn(async move {
+                loop {
+                    count.set(count.get() + 1);
+                    yield_now().await;
+                }
+            }));
+            drop(spawn(async {
+                yield_now().await;
+                panic!("on purpose");
+            }));
+            loop {
+                yield_now().await;
+            }
+        });
+    }));
+    assert!(r.is_err());
+    assert_eq!(polls.get(), 2, "one poll in each of the two trips");
+    polls
+}
+
+/// The runtime can be used again after a panic: the task that waited for the next trip has kept its place, and tasks are
+/// still told apart by who wakes them.
+#[test]
+fn a_panic_loses_no_task_that_waits_for_the_next_trip() {
+    let rt = Runtime::new();
+    let polls = panic_behind_a_task_that_woke_itself(&rt);
+    rt.block_on(async {
+        for round in 1..=5 {
+            assert_eq!(polls.get(), 2 + round, "round {round}");
+            yield_now().await;
+        }
+    });
+    drop(rt);
+    assert_eq!(Rc::strong_count(&polls), 1, "the task is dropped with the runtime");
+}
+
+/// The same task, when the runtime is dropped while it waits for the next trip.
+#[test]
+fn a_task_that_waits_for_the_next_trip_is_dropped_with_the_runtime() {
+    let rt = Runtime::new();
+    let polls = panic_behind_a_task_that_woke_itself(&rt);
+    drop(rt);
+    assert_eq!((polls.get(), Rc::strong_count(&polls)), (2, 1));
+}
+
 /// Runs `body` on a runtime of its own. A wake that is lost fails the test instead of leaving it to wait for ever.
 fn in_time(cfg: Config, mode: &str, body: impl AsyncFnOnce() + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -408,8 +659,8 @@ fn a_task_that_only_reads_from_its_buffer_lets_other_tasks_and_timers_run() {
             reader.await;
             let (longest, at_timer) = (other.await, timer.await);
             assert!(longest <= 512, "{mode}: {longest} reads while another task was ready");
-            // Two polls of the reader fill a trip of the loop, and the timer's task is queued behind the next one.
-            assert!(at_timer <= 3 * 512, "{mode}: {at_timer} reads before the task of a due timer ran");
+            // The reader has one poll in the trip in which the timer falls due, and the timer's task is queued behind its next one.
+            assert!(at_timer <= 2 * 512, "{mode}: {at_timer} reads before the task of a due timer ran");
         });
     }
 }
@@ -802,13 +1053,23 @@ async fn read_before_the_waiter_runs(what: WaitsFor, readers: usize, main_reads:
     at_waiter - at_event.get().expect("the event came")
 }
 
-/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers and one of the main
-/// future, looks at timers and sockets only then, and the task that is woken goes behind all readers.
+/// The table in docs/rt2.md, "Sockets". A trip of the loop runs two full polls of the readers, or one if there is only
+/// one reader, and one of the main future. It looks at timers and sockets only then, at the sockets after every second
+/// trip if one full poll is all there is. The task that is woken goes behind all readers.
 #[test]
 #[cfg_attr(miri, ignore)] // sockets
 fn how_many_messages_others_read_before_a_task_that_waited_runs() {
     for (mode, cfg) in modes() {
-        for (readers, main_reads, want) in [(1, false, 1536), (2, false, 2048), (3, false, 2560), (4, false, 3072), (1, true, 2048), (2, true, 3072), (3, true, 3584), (4, true, 4608)] {
+        for (readers, main_reads, want_timer, want) in [
+            (1, false, 1024, 1536),
+            (2, false, 2048, 2048),
+            (3, false, 2560, 2560),
+            (4, false, 3072, 3072),
+            (1, true, 1536, 1536),
+            (2, true, 3072, 3072),
+            (3, true, 3584, 3584),
+            (4, true, 4608, 4608),
+        ] {
             in_time(cfg.clone(), mode, async move || {
                 let timer = read_before_the_waiter_runs(WaitsFor::Timer, readers, main_reads).await;
                 let mut socket = Vec::new();
@@ -816,7 +1077,7 @@ fn how_many_messages_others_read_before_a_task_that_waited_runs() {
                     socket.push(read_before_the_waiter_runs(WaitsFor::Socket(poll), readers, main_reads).await);
                 }
                 println!("{mode}, {readers} reading tasks, main future reads: {main_reads}: {timer} before the timer's task, {socket:?} before the socket's");
-                assert_eq!(timer, want, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
+                assert_eq!(timer, want_timer, "{mode}: before the task of a due timer, {readers} readers, main future reads: {main_reads}");
                 assert_eq!(socket.iter().max(), Some(&want), "{mode}: before the task of a readable socket, {readers} readers, main future reads: {main_reads}");
             });
         }
