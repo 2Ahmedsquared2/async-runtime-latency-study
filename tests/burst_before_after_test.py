@@ -96,6 +96,25 @@ def test_again_is_the_old_program_and_after_the_new_one(script, capsys):
     assert ran == {"before": 1, "again": 1, "after": 2}
 
 
+def test_turns_are_in_ns_and_stand_beside_tokio(script, monkeypatch, capsys):
+    monkeypatch.setattr(script, "TURN_REPS", 2)
+    Path("target/burst-bin").mkdir(parents=True)
+    for side, ns in (("before", 20), ("after", 30)):
+        f = Path(f"target/burst-bin/task_turns.{side}")
+        f.write_text(f"""#!/bin/sh\nns={ns}; [ "$1" = rt2 ] || ns=40\necho "{{\\"ns_per_turn\\": $ns, \\"args\\": \\"$1 $2 $3\\"}}" > "$4"\n""")
+        f.chmod(0o755)
+    assert script.main(["turns"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("RUN m0 ") == 6 * 4 * 2
+    assert "RUN m0 tokio ping-pong-beside 2 in ns: a turn 40.00 ok" in out
+    assert [line.split(":")[0] for line in out.splitlines() if "rt2 handover" in line or "tokio handover" in line] == [
+        "HANDOVER m0 before", "HANDOVER m0 after", "HANDOVER m0 tokio"]
+    script.table()
+    out = capsys.readouterr().out
+    assert "FIGURE m0 yield-1 a turn: after/before 1.500 (1.500-1.500) again/before 1.000 (1.000-1.000) WORSE | " \
+           "before/tokio 0.500 (0.500-0.500) after/tokio 0.750 (0.750-0.750)\n" in out
+
+
 TPUT = """echo '{"mst1ms": 1, "closed_ops_s": 1, "mst_capped": false, "gen_limited": false}'"""
 
 
@@ -137,15 +156,16 @@ def test_a_failed_run_makes_the_exit_code_1(script):
 
 def test_build_removes_the_results_of_an_earlier_comparison(tmp_path):
     repo, out, stubs = tmp_path / "repo", tmp_path / "out", tmp_path / "stubs"
-    for folder in (repo / "scripts", out, stubs):
+    for folder in (repo / "scripts", repo / "src" / "bin", out, stubs):
         folder.mkdir(parents=True)
     for name in ("burst_before_after.sh", "burst_before_after.py"):
         shutil.copy(os.path.join(ROOT, "scripts", name), repo / "scripts")
+    (repo / "src" / "bin" / "task_turns.rs").write_text("")
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
     for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "one"]):
         subprocess.run([*git, *args], check=True)
     # The two builds have to differ. Without lscpu's lines `build` ends in an error after it has built, on every machine alike.
-    write = 'mkdir -p "$CARGO_TARGET_DIR/release"; for p in order_burst async-runtime-latency; do echo $$ > "$CARGO_TARGET_DIR/release/$p"; done'
+    write = 'mkdir -p "$CARGO_TARGET_DIR/release"; for p in order_burst async-runtime-latency task_turns; do echo $$ > "$CARGO_TARGET_DIR/release/$p"; done'
     for name, body in (("cargo", write), ("sha256sum", "exit 0"), ("lscpu", "exit 0")):
         (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
         (stubs / name).chmod(0o755)

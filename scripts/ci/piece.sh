@@ -22,7 +22,7 @@ d       |test|rt2     |channel, select, timeout and shutdown
 d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders, and host lookup in one
 e       |test|rt2-dns |host lookup on other threads
 f       |test|rt2-full|the example feed: a recording of the exchange, and servers that fail
-g       |test|rt2     |tick to order, many timers, an order in a flood of feeds, and every trial of the stage rivals
+g       |test|rt2     |tick to order, many timers, the turns of a task, an order in a flood of feeds, and every trial of the stage rivals
 h       |test|rt2     |rt2 in the throughput harness
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 wake    |own |rt2     |a wake from one core to another: its test program, and the locked instructions that rt2 runs for one
@@ -51,6 +51,7 @@ a-miri  need  src/rt2/mod.rs
 a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
 a-miri  need  src/rt2/net/events.rs
+a-miri  need  src/rt2/fair_tests.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
@@ -87,6 +88,7 @@ f       need  tests/rt2_feeds.rs
 g       need  src/t2o.rs
 g       need  tests/t2o_cli.rs
 g       need  tests/many_timers.rs
+g       need  tests/task_turns.rs
 g       need  tests/order_burst.rs
 g       need  tests/rivals_trials.rs
 h       need  src/tput/echo_std.rs
