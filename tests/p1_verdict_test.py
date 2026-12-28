@@ -584,6 +584,95 @@ def test_the_report_prints_behind_first_then_cannot_tell_level_and_ahead(lead):
     assert text.count("spawn, wake, timer1ms and echo64, and the order cell") >= 1 and "every metric" not in text
 
 
+# --- rules that hold in one place only: each of these tests was seen to fail with its rule taken out
+
+@pytest.fixture
+def drawn(monkeypatch):
+    """The pooled tests without their draws: answers(ratio, seed) gives (low, high, p), or None for a wide gap that is sure and a narrow one that is not there."""
+    def use(answers=lambda ratio, seed: None):
+        def one(a, b, seed):
+            ratio = v.pooled_p999(a) / v.pooled_p999(b)
+            return ratio, *(answers(ratio, seed) or (ratio * 0.99, ratio * 1.01, 1e-9 if v.dist(ratio) > 0.02 else 1.0))
+        monkeypatch.setattr(v, "_tested", {})
+        monkeypatch.setattr(v, "_pooled_tests", lambda jobs: [one(*job) for job in jobs])
+    return use
+
+
+TAIL = v.Cell("rt2-base", "tokio-ct", "timer1ms", "p99.9", ORD)
+
+
+def test_a_set_has_a_pooled_word_only_when_all_its_hosts_have_it(drawn):
+    drawn()
+    say = lambda *at: v.score(made({(h, ORD, "tokio-ct", "timer1ms", "p99.9"): x for h, x in enumerate(at)}, hosts=(0, 1, 2))).word(TAIL, "Intel")
+    assert say(1, 1, 1) == "ahead" and say(0.8, 0.8, 0.8) == "level" and say(0.6, 0.6, 0.6) == "behind"
+    # rt2 ahead on one host or on two, and level on the rest; the same with behind
+    for at in ((1, 0.8, 0.8), (0.8, 1, 1), (0.6, 0.8, 0.8), (0.8, 0.6, 0.6), (1, 0.6, 1)):
+        assert say(*at) == "cannot tell", at
+
+
+def test_the_first_seed_decides_the_pooled_word(drawn):
+    for first, second in (("ahead", "cannot tell"), ("cannot tell", "ahead")):
+        drawn(lambda ratio, seed: (ratio * 0.99, ratio * 1.01, 1e-9 if (first if seed == v.SEEDS[0] else second) == "ahead" else 0.5) if v.dist(ratio) > 0.02 else None)
+        got = v.score(made(hosts=(3,)))
+        assert got.word(TAIL, "AMD") == first and (TAIL, 3, first, second) in got.unstable
+
+
+def test_a_pooled_lead_needs_its_whole_interval_on_one_side(monkeypatch):
+    side = tuple(ticks(1000 + i) for i in range(16))
+    for ratio, lo, hi, said in ((0.8, 0.7, 0.99, "ahead"), (0.8, 0.7, 1.01, "cannot tell"), (1.25, 1.01, 1.4, "behind"), (1.25, 0.99, 1.4, "cannot tell")):
+        monkeypatch.setattr(v, "pooled_test", lambda a, b, seed: (ratio, lo, hi, 1e-9))
+        assert v.pooled_word(side, side, 0.0, v.SEEDS[0], v.POOLED_FAMILY) == said, (ratio, lo, hi)
+
+
+def test_the_copies_of_the_pooled_tail_are_tested_as_two_and_not_as_120(drawn):
+    """p of 0.01: under 0.05 / 2, and far from 0.05 / 120."""
+    apart = {(0, ORD, "tokio-aa", "timer1ms", "p99.9"): 1.2}
+    for p, said in ((0.01, "no result"), (0.03, "cannot tell")):      # not called different, they still are further apart than 5%
+        drawn(lambda ratio, seed: (ratio * 0.99, ratio * 1.01, p) if 1.1 < ratio < 1.3 else None)
+        assert v.score(made(apart | {(0, ORD, "tokio-ct", "timer1ms", "p99.9"): 0.8}, hosts=(0, 1, 2))).word(TAIL, "Intel") == said
+
+
+def test_the_limit_of_wake_is_15_percent():
+    """12% in 20 of 48 blocks: too few for worse, too many for a limit of 5 or 10%."""
+    data = made(hosts=(0, 1, 2))
+    for h, slow in enumerate((7, 7, 6)):
+        for test in ("wake", "spawn"):
+            for b in range(1, slow + 1):
+                for metric in ("p50", "p99"):
+                    data[h, ORD, "rt2-at229", test][b][metric] *= 1.12
+    said = {(c.test, c.metric): w for c, w in v.score(data).changes["Intel"].items() if c.row == "rt2-at229" and c.when == ORD}
+    assert said["wake", "p50"] == said["wake", "p99"] == "within" and said["spawn", "p50"] == said["spawn", "p99"] == "open"
+
+
+@pytest.mark.parametrize("line", ["tokio-base", "tokio-aa", "rt2-base", "rt2-aa"])
+def test_a_block_counts_for_its_host_only_with_all_four_lines(line):
+    data = made(hosts=(0, 1, 2))
+    for b in range(1, 6):
+        del data[1, ORD, line, "spawn"][b]
+    assert v.score(data).hosts["Intel"] == {ORD: [0, 2], QUIET: [0, 1, 2]}
+
+
+def test_placement_is_measured_against_the_copy_of_noahead():
+    short = {(None, QUIET, t, "wake", "p50"): 0.9 for t in ("rt2-noahead", "rt2-noahead-aa")} | {(None, QUIET, "rt2-ahead-said", "wake", "p50"): 0.9 * 1.01}
+    say = lambda more: v.score(made(short | more, hosts=(0, 1, 2))).control["Intel"][QUIET, "p50"]
+    # the copy of rt2-base is 3% off and that of rt2-noahead is not, and the other way round
+    assert say({(None, QUIET, "rt2-aa", "wake", "p50"): 1.03}) == "open"
+    assert say({(None, QUIET, "rt2-noahead-aa", "wake", "p50"): 0.9 * 1.02}) == "placement"
+
+
+def test_every_line_that_is_not_a_sleeper_has_an_awake_bound():
+    sleepers = {"tokio-base", "tokio-aa", "tokio-final", "tokio-worker", "tokio-worker-tfd", "tokio-ct", "smol-pin", "smol-local", "glommio-final", "monoio-final", "monoio-final-defer",
+                "compio-final", "rt2-park", "rt2-park-noahead", "rt2-prewake"}
+    awake = {(t, test) for t, x in v.TRIALS.items() for test in x.tests if t not in sleepers and test != v.ORDER} - {("compio-spin", "timer1ms")}
+    assert {("rt2-noahead", "wake"), ("rt2-noahead", "echo64"), ("rt2-noahead-aa", "wake"), ("rt2-ahead-said", "wake")} <= awake
+    for t, test in sorted(awake):
+        assert not v.valid(t, test, {"sleeps": 0.5}) and v.valid(t, test, {"sleeps": 0.0}), (t, test)
+    data = made(hosts=(3,))
+    for b in range(1, 17):
+        data[3, ORD, "rt2-noahead", "echo64"][b]["sleeps"] = 0.5
+    assert {r.word for r in rows(v.score(data), "AMD", row="rt2-base", test="echo64")} == {"no result"}
+
+
 # --- the files, and what is refused
 
 def index_rows(host, launch="4" * 40):
@@ -622,7 +711,8 @@ def histogram(*counts):
     return base64.b64encode(struct.pack(">Iiiiqqd", 0x1C849313, len(body), 0, 3, 1, 1 << 40, 1.0) + body).decode()
 
 
-def put(root, host, rows, plan, env=None, status="", records=False):
+def put(root, host, rows, plan, env=None, status="", records=False, seed=None):
+    rows = [{**r, "seed": seed or 11 + host} for r in rows]
     d = root / f"host-{host}" / "phase2" / "results" / "p1"
     d.mkdir(parents=True)
     with open(d / "index.csv", "w", newline="") as f:
@@ -722,8 +812,186 @@ def test_a_failed_run_and_a_host_that_stopped_are_not_refused(tmp_path, clean):
     rows1, plan1 = copy.deepcopy(clean[1])
     kept = [r for r in rows1 if (r["trial"], r["rep"]) != ("smol-spin", 3) and not (r["label"] == "aws-pinned" and r["rep"] > 9) and r["label"] != "aws-order"]
     lost = "".join(f"FAILED smol-spin/{w}/rep3 (stopped after 71s)\n" for w in STWE)
-    got = v.read_index([put(tmp_path, 1, kept, plan1, status=lost)])
+    del plan1["aws-order"]
+    got = v.read_index([put(tmp_path, 1, kept, plan1, status=lost + lost + ended(plan1["aws-pinned"][9 * 127]))])
     assert len(got.rows) == len(kept) and len(got.failed) == 8
+    assert got.cut == [(1, QUIET, 7 * 127), (1, "aws-order", 48)]
+
+
+# --- missing data is never silently a lost host
+
+def ended(line):
+    """What scripts/knob_sweep.sh writes when it has no time left for a run of the plan."""
+    name, *_, test, block = line.split("|")
+    return f"STOPPED before {name}/{test}/rep{block}: it may take 71s and 5s more, and the sweep has to end by second 1798000000\n"
+
+
+def until(rows, plan, label, blocks):
+    """The rows of a sweep that ends after `blocks` blocks of a pass, and the plans written by then."""
+    labels = list(plan)[:list(plan).index(label) + 1]
+    return [r for r in rows if r["label"] in labels[:-1] or r["label"] == label and r["rep"] <= blocks], {x: plan[x] for x in labels}
+
+
+@pytest.mark.parametrize("cut", ["0 bytes", "the head alone", "aws-unpinned", "aws-pinned", "aws-order"])
+def test_an_index_that_is_cut_off_is_refused(tmp_path, clean, capsys, cut):
+    """The plans are whole and status.txt has no word of a stop: nobody knows why the rest is not there."""
+    f = put(tmp_path, 1, *(clean[1] if cut[:3] != "aws" else (until(*clean[1], cut, 11)[0], clean[1][1])))
+    if cut[:3] != "aws":
+        with open(f) as fh:
+            head = fh.readline()
+        with open(f, "w") as fh:
+            fh.write(head if cut == "the head alone" else "")
+    refused([f], capsys, "host-1", "neither a record nor a failure", "no STOPPED line")
+
+
+@pytest.mark.parametrize("label", ["aws-unpinned", "aws-pinned"])
+def test_a_sweep_that_ended_itself_is_read(tmp_path, clean, capsys, label):
+    rows1, plan1 = until(*clean[1], label, 11)
+    first = plan1[label][11 * 127]
+    said = {"before": ended(first), "round": "STOPPED after round 11: no good run of rt2-base in it\n",
+            "remove": f"STOPPED: cannot remove results/p1/run.out or results/p1/{label}/tokio-base/spawn/rep12.json, which the next run would leave in its place\n"}
+    assert first.startswith("tokio-base|") and "|spawn|12" in first
+    for n, line in enumerate(said.values()):
+        got = v.read_index([put(tmp_path / str(n), 1, rows1, plan1, status=line)])
+        assert got.failed == [] and got.cut[0] == (1, dict(v.LABELS)[label], 5 * 127), line
+    # a line that ends another run, an earlier round or another pass does not say why these are gone
+    other = "aws-pinned" if label == "aws-unpinned" else "aws-unpinned"
+    for n, line in enumerate((ended(plan1[label][11 * 127 + 1]), ended(plan1[label][3]), said["round"].replace("11", "12"), said["remove"].replace(label, other))):
+        refused([put(tmp_path / f"no{n}", 1, rows1, plan1, status=line)], capsys, "neither a record nor a failure")
+    # the line is for one pass: the next one has a plan, and nothing says why it has no records
+    after = list(clean[1][1])[list(clean[1][1]).index(label) + 1]
+    refused([put(tmp_path / "next", 1, rows1, {**plan1, after: clean[1][1][after]}, status=said["before"])], capsys, "no STOPPED line")
+
+
+@pytest.mark.parametrize("label", ["aws-unpinned", "aws-pinned"])
+def test_a_pass_of_which_there_is_nothing_is_refused(tmp_path, clean, capsys, label):
+    rows1, plan1 = until(*clean[1], label, 16)
+    refused([put(tmp_path, 1, rows1, plan1)], capsys, "host-1", "neither a plan nor a record", {"aws-unpinned": "aws-pinned", "aws-pinned": "aws-order"}[label])
+
+
+def test_a_failure_excuses_one_run_of_one_pass(tmp_path, clean, capsys):
+    rows1, plan1 = clean[1]
+    kept = [r for r in rows1 if (r["trial"], r["workload"], r["rep"]) != ("smol-spin", "wake", 3)]
+    refused([put(tmp_path / "one", 1, kept, plan1, status="FAILED smol-spin/wake/rep3\n")], capsys, "1 run with neither a record nor a failure")
+    assert len(v.read_index([put(tmp_path / "two", 1, kept, plan1, status="FAILED smol-spin/wake/rep3\n" * 2)]).failed) == 2
+    # one of another test of the line says nothing either
+    refused([put(tmp_path / "test", 1, kept, plan1, status="FAILED smol-spin/spawn/rep3\n" * 2)], capsys, "aws-unpinned: 1 run with neither", "aws-pinned: 1 run with neither")
+    # a failure of rep 3 says nothing about rep 4
+    refused([put(tmp_path / "rep", 1, kept, plan1, status="FAILED smol-spin/wake/rep4\n" * 2)], capsys, "aws-unpinned: 1 run with neither", "aws-pinned: 1 run with neither")
+
+
+def test_a_run_that_is_planned_twice_is_refused(tmp_path, clean, capsys):
+    rows1, plan1 = copy.deepcopy(clean[1])
+    plan1["aws-pinned"].insert(9, plan1["aws-pinned"][3])
+    refused([put(tmp_path, 1, rows1, plan1)], capsys, "aws-pinned: a run is planned twice")
+
+
+def test_the_two_phases_of_a_host_tell_of_a_failure_once_each(tmp_path, clean, capsys):
+    """phase2 repeats what phase1 has: a line that both hold is one failure."""
+    rows1, plan1 = clean[1]
+    kept = [r for r in rows1 if (r["trial"], r["workload"], r["rep"]) != ("smol-spin", "wake", 3)]
+    second = put(tmp_path, 1, kept, plan1, status="FAILED smol-spin/wake/rep3\n")
+    first = second.replace("phase2", "phase1")
+    os.makedirs(os.path.dirname(first))
+    for name in os.listdir(os.path.dirname(second)):
+        with open(os.path.join(os.path.dirname(second), name)) as a, open(os.path.join(os.path.dirname(first), name), "w") as b:
+            b.write(a.read())
+    refused([first, second], capsys, "1 run with neither a record nor a failure")
+
+
+def test_a_record_without_a_row_is_refused(tmp_path, clean, capsys):
+    rows1, plan1 = copy.deepcopy(clean[1])
+    f = put(tmp_path, 1, rows1, plan1, status="FAILED rt2-base/wake/rep4\n", records=True)
+    assert len(v.read_index([f]).rows) == 4112
+    with open(f) as fh:
+        lines = fh.readlines()
+    with open(f, "w") as fh:
+        fh.writelines(ln for ln in lines if "aws-pinned/rt2-base/wake/rep4.json" not in ln)
+    refused([f], capsys, "aws-pinned/rt2-base/wake/rep4.json: a record without a row")
+
+
+def launch(root, clean, hosts, launched=None, **k):
+    if launched:
+        (root / "hosts_launched").write_text(f"{launched}\n")
+    return [put(root, h, *copy.deepcopy(clean[0] if h in (2, 4) else clean[h]), **k) for h in hosts]
+
+
+def turned_down(capsys, args, *words):
+    try:
+        code = v.main(args)
+    except SystemExit as e:
+        code = e.code
+    said = capsys.readouterr()
+    assert code == 2 and said.out == "", said
+    for w in words:
+        assert w in said.err, said.err[:3000]
+
+
+def test_a_host_that_is_not_given_is_named(tmp_path, clean, capsys):
+    """Leaving out a file is no way to lose a host: on host 1 a rival may be as fast as rt2."""
+    files = launch(tmp_path, clean, (0, 1, 3))
+    rest = ["--lost", "host-2=no capacity", "--lost", "host-4=no capacity"]
+    turned_down(capsys, [files[0], files[2], *rest], "host-1: launched or registered, and not among the files")
+    # nothing of host 2 is there, and nobody said so; hosts_launched may name one that is not registered
+    turned_down(capsys, [*files, *rest[2:]], "host-2: launched or registered")
+    (tmp_path / "hosts_launched").write_text("6\n")
+    turned_down(capsys, [*files, *rest], "host-5: launched or registered")
+    (tmp_path / "hosts_launched").write_text("many\n")
+    turned_down(capsys, [*files, *rest], "is not a number of hosts")
+
+
+def test_calling_a_host_lost_in_a_wrong_way(tmp_path, clean, capsys):
+    files = launch(tmp_path, clean, (0, 1, 3), launched=5, records=True)
+    others = ["--lost", "host-2=no capacity", "--lost", "host-4=no capacity"]
+    say = lambda *more, given=files, rest=others: [*given, *rest, *more]
+    turned_down(capsys, say("--lost", "host-1=it looked odd"), "host-1: called lost, and no run of it is missing")
+    # its file has to be given too, so that this can be seen; so does a tarball that nobody unpacked
+    turned_down(capsys, say("--lost", "host-1=it looked odd", given=[files[0], files[2]]), "host-1: called lost, but", "index.csv is there")
+    os.makedirs(tmp_path / "host-2")
+    (tmp_path / "host-2" / "phase2.tgz").write_text("x")
+    turned_down(capsys, say(), "host-2: called lost, but", "phase2.tgz is there")
+    os.remove(tmp_path / "host-2" / "phase2.tgz")
+    for reason in ("host-1=", "host-1=  ", "host-1", "=x"):
+        turned_down(capsys, say("--lost", reason), "--lost host-<i>=<reason>")
+    turned_down(capsys, say("--lost", "host-5=no capacity"), "host-5", "no host of this run")
+    turned_down(capsys, say("--lost", "host-2=twice"), "host-2", "twice")
+    turned_down(capsys, say("--lost"), "Usage")
+    turned_down(capsys, ["--records-only", *say()], "Usage")
+
+
+def test_a_host_that_ended_itself_is_read_and_not_called_lost(tmp_path, clean, capsys):
+    rows1, plan1 = until(*copy.deepcopy(clean[1]), "aws-pinned", 14)
+    f = put(tmp_path, 1, rows1, plan1, status=ended(plan1["aws-pinned"][14 * 127]), records=True)
+    others = [x for h in (0, 2, 3, 4) for x in ("--lost", f"host-{h}=no capacity")]
+    turned_down(capsys, [f, *others, "--lost", "host-1=it stopped"], "host-1: called lost, and it can be read as it is")
+
+
+def test_a_host_that_is_called_lost_is_out_for_every_line(tmp_path, clean, capsys, monkeypatch):
+    """Host 1 died in the quiet pass. All of it is out, and the reason stands at the top, whether its figures were good for rt2 or bad."""
+    monkeypatch.setattr(v, "_pooled_tests", lambda jobs: [(1.0, 0.99, 1.01, 1.0) if a == b else (0.8, 0.79, 0.81, 1e-9) for a, b, _ in jobs])
+    monkeypatch.setattr(v, "_tested", {})
+    data, said = tmp_path / "run", []
+    files = {h: put(data, h, *copy.deepcopy(clean[0 if h == 2 else h]), records=True) for h in (0, 2)}
+    for n, slow in enumerate((1.0, 0.5)):
+        rows1, plan1 = copy.deepcopy(clean[1])
+        for r in rows1:
+            if r["trial"].startswith("rt2-") and r["workload"] != "timer1ms":
+                r["p50_ns"] = round(r["p50_ns"] * slow)
+        cut = until(rows1, plan1, "aws-pinned", 11)[0]
+        d = tmp_path / f"one{n}"
+        f = put(d, 1, cut, plan1, records=True)
+        os.rename(d / "host-1", data / "host-1")
+        f = f.replace(str(d), str(data))
+        args = [files[0], f, files[2], "--lost", "host-3=no capacity", "--lost", "host-4=no capacity"]
+        turned_down(capsys, args, "host-1", "neither a record nor a failure")
+        assert v.main([*args, "--lost", "host-1=the machine went away"]) == 0
+        said.append(capsys.readouterr().out)
+        os.rename(data / "host-1", tmp_path / f"seen{n}")
+    assert said[0] == said[1]
+    top = said[0].split("## Intel")[0]
+    assert "- host-1, 8488C: CALLED LOST, nothing of it is used: the machine went away" in top and "- host-3, 7R13: CALLED LOST" in top
+    intel = said[0].split("## Intel")[1].split("## AMD")[0]
+    assert "ordinary pass: host-0, host-2; quiet pass: host-0, host-2." in intel and "Two machines, not three." in intel and "host-1" not in intel
 
 
 def test_more_than_16_blocks_or_a_sixth_host(tmp_path, clean, capsys):
@@ -734,9 +1002,14 @@ def cli(*args):
     return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "p1_verdict.py"), *args], capture_output=True, text=True)
 
 
+def alone(host):
+    """The other hosts, each called lost."""
+    return [x for h in range(5) if h != host for x in ("--lost", f"host-{h}=no capacity")]
+
+
 def test_the_command(tmp_path, clean):
     f = put(tmp_path, 3, *copy.deepcopy(clean[3]), records=True)
-    out = cli(f)
+    out = cli(f, *alone(3))
     assert out.returncode == 0, out.stderr
     amd = out.stdout.split("## AMD")[1].split("## 6975P")[0]
     assert "135 ahead" in amd and "NO RESULT" in out.stdout.split("## Intel")[1].split("## AMD")[0] and "not measured on AMD" not in out.stdout
@@ -746,10 +1019,10 @@ def test_the_command(tmp_path, clean):
         d = json.load(fh)
     with open(p, "w") as fh:
         json.dump({**d, "p99": 1}, fh)
-    out = cli(f)
+    out = cli(f, *alone(3))
     assert (out.returncode, out.stdout) == (2, "") and "rt2-base/wake/rep4" in out.stderr
     os.remove(p)
-    assert cli(f).returncode == 2
+    assert cli(f, *alone(3)).returncode == 2
 
 
 def rehearsal(rows, plan, blocks=1, cpu="x86_64-4cpu-AMD EPYC 9V74 80-Core Processor"):
@@ -769,7 +1042,7 @@ def test_records_only_gives_no_word_even_when_there_is_one(tmp_path, clean):
     no_word_and_no_ratio(out.stdout)
     for said in ("host-3 ordinary: 2032 of 2032 planned runs, 16 blocks", "host-3 quiet: 2032 of 2032", "host-3 aws-order: 48 of 48", "Nothing is missing"):
         assert said in out.stdout, out.stdout
-    assert "135 ahead" in cli(f).stdout      # the same records do give words
+    assert "135 ahead" in cli(f, *alone(3)).stdout      # the same records do give words
 
 
 def test_a_rehearsal_is_checked_and_the_normal_call_refuses_it(tmp_path, clean):
@@ -777,13 +1050,13 @@ def test_a_rehearsal_is_checked_and_the_normal_call_refuses_it(tmp_path, clean):
     out = cli("--records-only", f)
     assert out.returncode == 0 and "host-0 ordinary: 127 of 127 planned runs, 1 block," in out.stdout and "host-0 aws-order: 3 of 3" in out.stdout, out.stdout + out.stderr
     no_word_and_no_ratio(out.stdout)
-    out = cli(f)
+    out = cli(f, *alone(0))
     assert (out.returncode, out.stdout) == (2, "") and "not a 8488C" in out.stderr
 
 
 def test_a_rehearsal_on_the_right_cpu_is_refused_for_its_blocks(tmp_path, clean):
     f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0]), cpu=clean[0][0][0]["host"]), records=True)
-    out = cli(f)
+    out = cli(f, *alone(0))
     assert (out.returncode, out.stdout) == (2, "") and "registered, and not in the plan" in out.stderr
     assert cli("--records-only", f).returncode == 0
 
@@ -818,6 +1091,13 @@ def test_records_only_names_what_is_missing(tmp_path, clean):
                  "host-0 ordinary: no block for the cell rt2-base / smol-spin, wake p50, p99, p99.9\n", "host-0 quiet: no block for the cell rt2-prewake / tokio-ct, timer1ms p50, p99, p99.9\n"):
         assert said in out.stdout, (said, out.stdout[:3000])
     assert "no block for the cell rt2-park / tokio-ct, echo64" not in out.stdout      # its other block is there
+
+
+def test_records_only_names_a_host_that_was_launched_and_not_given(tmp_path, clean):
+    f = put(tmp_path, 0, *rehearsal(*copy.deepcopy(clean[0])), records=True)
+    (tmp_path / "hosts_launched").write_text("2\n")
+    out = cli("--records-only", f)
+    assert out.returncode == 2 and "- host-1: launched, and not among the files" in out.stdout and "host-2" not in out.stdout, out.stdout + out.stderr
 
 
 def test_records_only_says_which_runs_would_not_count(tmp_path, clean):
@@ -886,6 +1166,13 @@ def test_the_page_has_what_was_decided_before_the_run():
     assert "`monoio-final-defer`" in open_points and "`monoio-spin-null-defer`" in open_points and "rt2-planted-small" not in text
     per_pass = collections.Counter(c.metric for c in v.f_cells() if c.when == ORD)
     assert f"({per_pass['p50']} pairs) and in S, W and E its p99.9 ({per_pass['p99.9']} pairs): {sum(per_pass.values())} cells a pass" in text
+
+
+def test_the_page_says_when_a_host_is_lost_for_missing_data():
+    text = page()
+    for said in ("**Missing data is never silently a lost host.**", "`--lost host-<i>=<reason>`", "committed before the first scoring", "`STOPPED` line", "a record without a row",
+                 "a run that was measured for another time than registered", "Added on 2026-12-28, before any run of P1"):
+        assert said in text, said
 
 
 def test_the_page_has_the_hosts_and_the_named_tests():

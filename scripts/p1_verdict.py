@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """The rule of docs/p1-registration.md (the paid latency run P1): is rt2 ahead of, level with or behind each rival, and what did three changes do?
 
-Usage: p1_verdict.py [--records-only] INDEX_CSV...     the index.csv files of one launch, unpacked by round2_unpack.py: host-<i>/phase<n>/results/<round>/index.csv
+Usage: p1_verdict.py [--lost host-<i>=<reason>]... INDEX_CSV...     the index.csv files of one launch, unpacked by round2_unpack.py: host-<i>/phase<n>/results/<round>/index.csv
+       p1_verdict.py --records-only INDEX_CSV...
+
+Every registered host has to be among the files. One that died or sent nothing is named with --lost and a reason, and then nothing of it is used. That is
+refused for a host with all its records, and for one that can be read as it is.
 
 The 45 trials, the cells and the size of each family stand here and are not read from a file. Everything is checked before a line is printed. Records of
 another launch, trial, line, build, CPU or plan end the command with exit 2 and no word. A run that failed leaves its block out, and a host or a cell with
@@ -14,7 +18,7 @@ import array, bisect, collections, concurrent.futures, csv, functools, glob, jso
 from statistics import median
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency_tables import at_share, histogram
-from round2_verdict import PASSES as LABELS, hosts as host_folders, raw
+from round2_verdict import PASSES as LABELS, host_order, hosts as host_folders, raw, run_hosts
 from rt2_next_verdict import needed
 
 MARGIN, EVEN, CALL = 1.05, 1.10, 1.02                    # ahead and behind; level; worse and better
@@ -491,7 +495,9 @@ def refuse(faults):
     sys.exit(2)
 
 
-Index = collections.namedtuple("Index", "rows failed launch faults stopped hosts")   # rows: {(host, pass or order label, trial, test, block): (index.csv, row)}. stopped: {(host, run)} of status.txt
+# rows: {(host, pass or order label, trial, test, block): (index.csv, row)}. failed: such keys. failures: {(host, run): FAILED lines of status.txt}.
+# cut: [(host, pass, planned runs that were never made)] of the sweeps that ended themselves
+Index = collections.namedtuple("Index", "rows failed launch faults failures hosts cut")
 COLUMNS = ("runtime", "settings", "p50_ns", "p99_ns", "p999_ns", "count", "host", "commit", "file", "measure_s", "bin_sha256")
 FIELDS = ("runtime", "workload", "p50", "p99", "p999", "count")   # of a record; each test has more
 
@@ -503,17 +509,83 @@ def _figure(x):
         return False
 
 
+def _or_refuse(get, *args):
+    """What a helper of round2_verdict.py gives. Where it would end the command, this one refuses."""
+    try:
+        return get(*args)
+    except SystemExit as e:
+        refuse([str(e.code)])
+    except (OSError, ValueError) as e:
+        refuse([f"the folder of the run cannot be read: {e}"])
+
+
+def _folders(files):
+    """{index.csv: the name of its host folder}"""
+    if gone := [f for f in files if not os.path.isfile(f)]:
+        refuse([f"{f}: no such file" for f in gone])
+    return _or_refuse(host_folders, files)
+
+
+def _beside(at, host):
+    """What a host that was not given left next to those given: its index.csv files, and tarballs that may hold all its records."""
+    found = set()
+    for f, h in at.items():
+        p = os.path.dirname(os.path.abspath(f))
+        while os.path.basename(p) != h:
+            p = os.path.dirname(p)
+        run = os.path.dirname(p)
+        for d in {run, os.path.dirname(run) if os.path.basename(run) == "unpacked" else run}:
+            for name in (f"{host}/**/index.csv", f"{host}/phase*.tgz", f"partial-{host}/phase2.tgz"):
+                found |= set(glob.glob(os.path.join(glob.escape(d), name), recursive=True))
+    return sorted(found)
+
+
+def _not_lost(host, files):
+    """Why a host cannot be called lost, or None. Its other faults play no part: a host with all its records is judged or refused, and never left out."""
+    index, h = _collect(files), int(host[5:])
+    whole = [(h, label, name, test, b) for label in (*PASSES, ORDER_LABEL) for name, t in TRIALS.items() for test in t.tests if _belongs(label, test) for b in range(1, BLOCKS + 1)]
+    there = {k for k, x in index.rows.items() if raw(*x)}
+    gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in set(whole) - there)
+    if all(n <= index.failures[h, run] for run, n in gone.items()):
+        return "no run of it is missing"
+    return "it can be read as it is" if not index.faults and len(there) == len(index.rows) else None
+
+
+def whole_launch(files, lost):
+    """The files of the hosts that are judged. Each host that is registered or was launched is among the files or is called lost. lost: {host: reason}"""
+    at, known = _folders(files), {f"host-{h}" for h in MODELS}
+    if odd := [f"{f}: {h or 'no host folder'} is no host of this run" for f, h in at.items() if h not in known] + [f"--lost {h}: no host of this run" for h in lost if h not in known]:
+        refuse(odd)
+    launched, packed = _or_refuse(run_hosts, at)
+    faults = [f"{x}: collected, and not unpacked" for x in packed]
+    faults += [f"{h}: launched or registered, and not among the files. If it died or sent nothing, say so: --lost {h}=<reason>" for h in host_order((launched | known) - set(at.values()) - set(lost))]
+    for h in lost:
+        if mine := [f for f, x in at.items() if x == h]:
+            faults += [f"{h}: called lost, and {why}" for why in (_not_lost(h, mine),) if why]
+        else:
+            faults += [f"{h}: called lost, but {p} is there: unpack it if it is a tarball, and give its index.csv too" for p in _beside(at, h)[:1]]
+    if faults:
+        refuse(faults)
+    return [f for f, h in at.items() if h not in lost]
+
+
+def _belongs(label, test):
+    return (test == ORDER) == (label == ORDER_LABEL)
+
+
 def read_index(files, records_only=False):
     """The rows of all index.csv files. Whatever does not belong to one launch of the registered trials ends the command. With records_only it is listed in
     `faults`, every planned run without a record is in `failed`, and the CPU and the number of blocks are free."""
-    if gone := [f for f in files if not os.path.isfile(f)]:
-        refuse([f"{f}: no such file" for f in gone])
-    try:
-        at = host_folders(files)
-    except SystemExit as e:
-        refuse([str(e.code)])
-    names, faults, rows, plans, failures, launches = {**dict(LABELS), ORDER_LABEL: ORDER_LABEL}, [], {}, {}, collections.defaultdict(set), set()
-    here = lambda label, test: (test == ORDER) == (label == ORDER_LABEL)
+    index = _collect(files, records_only)
+    if index.faults and not records_only:
+        refuse(index.faults)
+    return index
+
+
+def _collect(files, records_only=False):
+    at = _folders(files)
+    names, faults, rows, plans, launches = {**dict(LABELS), ORDER_LABEL: ORDER_LABEL}, [], {}, {}, set()
+    failures, stops, rowed, records = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), set(), {}
     for f, folder in at.items():
         if folder not in {f"host-{h}" for h in MODELS}:
             faults.append(f"{f}: {folder or 'no host folder'} is no host of this run")
@@ -532,7 +604,10 @@ def read_index(files, records_only=False):
             faults.append(f"{folder}: its env.txt does not name its launch")
         if env.get("host_index") != str(h):
             faults.append(f"{folder}: its env.txt has host_index={env.get('host_index')}")
-        failures[h] |= {m[1] for ln in text["status.txt"] if (m := re.match(r"FAILED (\S+)", ln))}
+        # one line for each pass in which the run failed. phase2 repeats the lines of phase1, so the larger count of the two stands
+        failures[h] |= collections.Counter(m[1] for ln in text["status.txt"] if (m := re.match(r"FAILED (\S+)", ln)))
+        stops[h] |= collections.Counter(ln for ln in text["status.txt"] if ln.startswith("STOPPED"))
+        records |= {(h, os.path.relpath(p, d)): folder for p in glob.glob(os.path.join(glob.escape(d), "*", "*", "*", "rep*.json"))}
         for p in glob.glob(os.path.join(glob.escape(d), "order-*-seed*.txt")):
             label = re.fullmatch(r"order-(.+)-seed[^-]*\.txt", os.path.basename(p))[1]
             with open(p) as fh:
@@ -543,7 +618,8 @@ def read_index(files, records_only=False):
             for r in csv.DictReader(fh):
                 name, test, label = r.get("trial"), r.get("workload"), r.get("label")
                 what = f"{folder} {label} {name}/{test}/rep{r.get('rep')}"
-                if label not in names or name not in TRIALS or test not in TRIALS[name].tests or not here(label, test):
+                rowed.add((h, f"{label}/{name}/{test}/rep{r.get('rep')}.json"))
+                if label not in names or name not in TRIALS or test not in TRIALS[name].tests or not _belongs(label, test):
                     faults.append(f"{what}: not registered")
                     continue
                 if not re.fullmatch("[1-9][0-9]*", r.get("rep") or "") or int(r["rep"]) > BLOCKS and not records_only:
@@ -567,15 +643,26 @@ def read_index(files, records_only=False):
     if len(launches) > 1:
         faults.append(f"the hosts are of {len(launches)} launches: {', '.join(sorted(launches))}")
     faults += _builds(rows)
-    lost = []
-    for h, label in sorted({(k[0], k[1]) for k in rows} | {(h, names.get(label, label)) for h, label in plans}):
-        got, more = _planned(h, label, plans.get((h, next((x for x, n in names.items() if n == label), label))), rows, failures[h], here, records_only)
-        lost += got
-        faults += more
-    faults = list(dict.fromkeys(faults))
-    if faults and not records_only:
-        refuse(faults)
-    return Index(rows, lost, launches.pop() if launches else "", faults, {(h, run) for h, runs in failures.items() for run in runs}, sorted(failures))
+    faults += [f"{records[k]}: {k[1]}: a record without a row" for k in sorted(set(records) - rowed)]
+    faults += [f"host-{h}: a plan for {label}, which is no pass of this run" for h, label in plans if label not in names]
+    failed, cut, have = [], [], {k[:2] for k in rows}
+    for h in sorted(failures):
+        left, ended = failures[h].copy(), False
+        for label, when in names.items():
+            plan = plans.get((h, label))
+            if plan is None and (h, when) not in have:
+                if ended:      # the sweep before it ended the host
+                    cut.append((h, when, BLOCKS * sum(_belongs(when, test) for t in TRIALS.values() for test in t.tests)))
+                elif not records_only:
+                    faults.append(f"host-{h} {label}: neither a plan nor a record of this pass, and no STOPPED line in status.txt before it")
+                continue
+            got, never, more = _planned(h, label, when, plan, rows, left, stops[h], records_only)
+            failed += got
+            faults += more
+            if never:
+                cut.append((h, when, never))
+                ended = True
+    return Index(rows, failed, launches.pop() if launches else "", list(dict.fromkeys(faults)), collections.Counter({(h, run): n for h, runs in failures.items() for run, n in runs.items()}), sorted(failures), cut)
 
 
 def _builds(rows):
@@ -608,33 +695,53 @@ def _builds(rows):
     return faults
 
 
-def _planned(h, label, plan, rows, failures, here, records_only):
-    """(runs that failed, faults) of one pass on one host, from the list that the sweep writes before its first run. A trial that is not on it was never planned. A
-    planned run before the last record has a record or a failure; those after it were cut off. With records_only the plan says how many blocks there are, and
-    every planned run without a record is in the first list."""
+def _stopped_at(line, label, runs):
+    """The place in a plan at which a STOPPED line of scripts/knob_sweep.sh says that the pass ended, or None when the line is about another pass."""
+    if m := re.match(r"STOPPED after round ([0-9]{1,4}): ", line):
+        return next((i for i, run in enumerate(runs) if run[2] > int(m[1])), None)
+    if m := re.match(r"STOPPED before (\S+): ", line):
+        run = m[1]
+    elif m := re.match(rf"STOPPED: cannot remove \S+ or (?:\S+/)?{re.escape(label)}/(\S+)\.json, ", line):
+        run = m[1]
+    else:
+        return None
+    return next((i for i, (name, test, b) in enumerate(runs) if f"{name}/{test}/rep{b}" == run), None)
+
+
+def _planned(h, label, when, plan, rows, failures, stops, records_only):
+    """(runs that failed, how many were never made, faults) of one pass on one host, from the list that the sweep writes before its first run. A trial that is
+    not on it was never planned. Each planned run has a record or a line in failures, or comes after the place at which a line in stops ended the pass. Each
+    line is for one run or one pass, and is taken out of its counter. With records_only the plan says how many blocks there are, and every planned run
+    without a record is in the first list."""
     at = f"host-{h} {label}"
-    order_label = label == ORDER_LABEL
     if plan is None:
-        return [], [f"{at}{'' if order_label else ' (' + dict((n, x) for x, n in LABELS).get(label, label) + ')'}: no plan (order-*-seed*.txt) beside its records"]
+        return [], 0, [f"{at}: no plan (order-*-seed*.txt) beside its records"]
     blocks = max((int(m[1]) for ln in plan if (m := re.search(r"\|([1-9][0-9]{0,3})$", ln))), default=BLOCKS) if records_only else BLOCKS
-    want = {"|".join((name, t.binary, t.runtime, t.settings, test, str(b))): (name, test, b) for name, t in TRIALS.items() for test in t.tests if here(label, test) for b in range(1, blocks + 1)}
+    want = {"|".join((name, t.binary, t.runtime, t.settings, test, str(b))): (name, test, b) for name, t in TRIALS.items() for test in t.tests if _belongs(when, test) for b in range(1, blocks + 1)}
     faults = [f"{at}: planned, and not registered: {ln}" for ln in plan if ln not in want]
     if gone := sorted({want[ln][:2] for ln in set(want) - set(plan)}):
         faults.append(f"{at}: registered, and not in the plan: " + ", ".join("/".join(x) for x in gone))
     if len(set(plan)) != len(plan):
         faults.append(f"{at}: a run is planned twice")
     if faults and not records_only:
-        return [], faults
+        return [], 0, faults
     runs = [want[ln] for ln in dict.fromkeys(plan) if ln in want]
-    there = [(h, label, *run) in rows for run in runs]
+    there = [(h, when, *run) in rows for run in runs]
     if records_only:
-        return [(h, label, *run) for run, x in zip(runs, there) if not x], faults
-    last = max((i for i, x in enumerate(there) if x), default=0)
-    failed = [run for run, x in zip(runs[:last], there) if not x]
-    gone = [run for run in failed if f"{run[0]}/{run[1]}/rep{run[2]}" not in failures]
+        return [(h, when, *run) for run, x in zip(runs, there) if not x], 0, faults
+    tail = max((i for i, x in enumerate(there) if x), default=-1) + 1      # no run from here on has a record
+    end, line = next(((i, ln) for ln in stops if stops[ln] > 0 and (i := _stopped_at(ln, label, runs)) is not None and i >= tail), (len(runs), None))
+    stops[line] -= 1
+    failed, gone = [run for run, x in zip(runs[:end], there) if not x], []
+    for run in failed:
+        key = f"{run[0]}/{run[1]}/rep{run[2]}"
+        if failures[key] < 1:
+            gone.append(run)
+        failures[key] -= 1
     if gone:
-        faults.append(f"{at}: {len(gone)} runs with neither a record nor a failure in status.txt, of " + ", ".join(sorted({run[0] for run in gone})))
-    return [(h, label, *run) for run in failed], faults
+        faults.append(f"{at}: {len(gone)} run{'s' if len(gone) > 1 else ''} with neither a record nor a failure in status.txt" + (", and no STOPPED line there for the end of the pass" if line is None and tail < len(runs) else "")
+                      + ", of " + ", ".join(sorted({run[0] for run in gone})))
+    return [(h, when, *run) for run in failed], len(runs) - end, faults
 
 
 def read(files, records_only=False):
@@ -682,11 +789,12 @@ def check_records(files):
     order = [Cell(a, b, ORDER, "feeds' p50", ORDER_LABEL) for a, b in (("biased-at229", "biased-pre229"), ("biased-at229-aa", "biased-at229"))]
     cells = list(dict.fromkeys(f_cells() + pooled_cells() + c_cells() + control_cells() + copies + planted + order))
     L, missing, notes = ["# Records only: what is there and what is missing. Nothing is compared.", ""], list(index.faults), []
-    lost = collections.defaultdict(list)
+    at, lost = _folders(files), collections.defaultdict(list)
+    missing += [f"{h}: launched, and not among the files" for h in host_order(_or_refuse(run_hosts, at)[0] - set(at.values()))]
     for *run, b in index.failed:
         lost[tuple(run)].append(b)
     for (h, label, name, test), bs in lost.items():
-        missing.append(f"host-{h} {label} {name}/{test}: planned, and no record of block " + ", ".join(f"{b}{' (failed)' if (h, f'{name}/{test}/rep{b}') in index.stopped else ''}" for b in sorted(bs)))
+        missing.append(f"host-{h} {label} {name}/{test}: planned, and no record of block " + ", ".join(f"{b}{' (failed)' if (h, f'{name}/{test}/rep{b}') in index.failures else ''}" for b in sorted(bs)))
     for h in index.hosts:
         for label in (*PASSES, ORDER_LABEL):
             rows = [k for k in index.rows if k[:2] == (h, label)]
@@ -827,10 +935,11 @@ def _printed(got, feeds):
     return L + [""]
 
 
-def report(got, feeds=None, failed=()):
+def report(got, feeds=None, failed=(), lost=None, cut=()):
     L = ["# P1: rt2 against five runtimes, and three changes before and after", ""]
     for h, model in MODELS.items():
-        L.append(f"- host-{h}, {model}: " + ("no records" if h not in got.seen else "sees the planted wait" if got.seen[h] else "LOST: it does not see the planted wait, or has too few blocks in the quiet pass"))
+        L.append(f"- host-{h}, {model}: " + (f"CALLED LOST, nothing of it is used: {lost[f'host-{h}']}" if f"host-{h}" in (lost or {}) else "no records" if h not in got.seen else "sees the planted wait" if got.seen[h] else "LOST: it does not see the planted wait, or has too few blocks in the quiet pass"))
+    L += [f"- host-{h} {when}: the sweep ended itself, and {n} planned runs were never made" for h, when, n in cut]
     L += [f"- left out, failed: host-{h} {when} {name}/{test}, block {b}" for h, when, name, test, b in failed]
     blocks = collections.defaultdict(list)
     for *run, b in got.dropped_runs:
@@ -845,17 +954,24 @@ def report(got, feeds=None, failed=()):
 
 
 def main(args):
-    records_only = "--records-only" in args
-    args = [a for a in args if a != "--records-only"]
-    if not args or any(a.startswith("-") for a in args):
+    records_only, files, said, rest = "--records-only" in args, [], [], iter(a for a in args if a != "--records-only")
+    for a in rest:
+        if a == "--lost":
+            said.append(re.fullmatch(r"(host-[0-9]+)=\s*(\S.*)", next(rest, "")))
+        else:
+            files.append(a)
+    if not files or None in said or records_only and said or any(a.startswith("-") for a in files):
         print(__doc__, file=sys.stderr)
         return 2
     if records_only:
-        text, complete = check_records(args)
+        text, complete = check_records(files)
         print(text)
         return 0 if complete else 2
-    index, data, feeds = read(args)
-    print(report(score(data), feeds, index.failed))
+    lost = {m[1]: m[2] for m in said}
+    if len(lost) < len(said):
+        refuse([f"--lost {h}: called lost twice" for h, n in collections.Counter(m[1] for m in said).items() if n > 1])
+    index, data, feeds = read(whole_launch(files, lost))
+    print(report(score(data), feeds, index.failed, lost, index.cut))
     return 0
 
 
