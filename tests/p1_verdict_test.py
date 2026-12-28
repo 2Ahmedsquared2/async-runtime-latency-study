@@ -47,9 +47,9 @@ def test_ahead_and_behind():
         assert word(at(r, 39)) == said and word(at(r, 38)) == "cannot tell"
     # exactly 5% is not more than 5%
     assert word(three([1.05] * 16)) == "level" and word(three([1 / 1.05] * 16)) == "level"
-    # one host's median is level: 40 blocks agree and that is not enough
+    # 39 blocks agree, and one host's median is level
     for r in (0.9, 1.1):
-        assert word(three([r] * 16, [r] * 16, [r] * 8 + [1.0] * 8)) == ("cannot tell")
+        assert word(three([r] * 16, [r] * 16, [r] * 7 + [1.0] * 9)) == "cannot tell"
     # one host's copies are as far apart as the lead
     for r in (0.9, 1.1):
         assert word(three([r] * 16), {**F0, 2: 0.12}) == "cannot tell"
@@ -62,7 +62,7 @@ def test_level_is_shown_and_a_steady_gap_of_7_percent_is_not_level():
     # 7% in 38 blocks of 48: neither behind nor level
     assert word(three([1.07] * 13 + [1.0] * 3, [1.07] * 13 + [1.0] * 3, [1.07] * 12 + [1.0] * 4)) == "cannot tell"
     # 32 of 48 blocks have to be inside 10% on each side, and 31 do not do
-    wide = lambda far, r: three([1.0] * 10 + [r] * 6, [1.0] * 11 + [r] * 5, [1.0] * (21 - far) + [r] * (far - 5))
+    wide = lambda far, r: three([1.0] * 10 + [r] * 6, [1.0] * 11 + [r] * 5, [1.0] * (27 - far) + [r] * (far - 11))
     for r in (1.2, 0.8):
         assert word(wide(16, r)) == "level" and word(wide(17, r)) == "cannot tell"
     # copies that are over 5% apart on one host
@@ -106,7 +106,7 @@ def test_better_worse_within_and_open():
     assert say(three([1.02] * 16)) == "within" and say(three([1.03] * 16, [1.03] * 16, [1.0] * 9 + [1.03] * 7)) == "within"
     assert say(three([1.03] * 16), {**F0, 1: 0.04}) == "within" and say(three([0.97] * 16), {**F0, 1: 0.04}) == "within"
     # over the limit in 17 of 48 blocks: 31 are under it, and 32 are needed
-    far = lambda k: three([1.0] * 10 + [1.2] * 6, [1.0] * 11 + [1.2] * 5, [1.0] * (21 - k) + [1.2] * (k - 5))
+    far = lambda k: three([1.0] * 10 + [1.2] * 6, [1.0] * 11 + [1.2] * 5, [1.0] * (27 - k) + [1.2] * (k - 11))
     assert say(far(16)) == "within" and say(far(17)) == "open"
     # the copies are further apart than the limit
     assert say(three([1.0] * 16), {**F0, 0: 0.11}) == "open" and say(three([1.0] * 16), {**F0, 0: 0.11}, limit=0.15) == "within"
@@ -146,8 +146,14 @@ def test_copies_that_are_called_different():
 # --- the pooled p99.9 of timer1ms
 
 def ticks(tail, n=15000, over=30):
-    """One run: n + over samples, of which `over` lie at `tail`. Its p99.9 is `tail`."""
-    return ((500, n), (tail, over))
+    """One run: n + over samples, half of `over` at `tail` and the rest further out. With 15,030 samples its p99.9 is `tail`. The tail needs a spread: were all
+    of it at one value, a side with 9 slow runs of 16 would show the same p99.9 as one with 16, and no shuffle could tell them apart."""
+    return ((500, n), (tail, over // 2), (2 * tail, over // 3), (4 * tail, over // 6))
+
+
+def test_a_tail_at_one_value_cannot_be_told():
+    flat = lambda tail: tuple(((500, 15000), (tail, 30)) for _ in range(16))
+    assert v.pooled_test(flat(800), flat(1000), v.SEEDS[0])[3] > 0.3
 
 
 def test_a_pooled_percentile_adds_the_counts():
@@ -271,7 +277,7 @@ def made(change=(), hosts=range(5), rt2=0.8):
                     run = {m: BASE[m] * f[m] for m in BASE}
                     ends = v.sleep_bound(name, test)
                     run |= {"count": 15030 if test == "timer1ms" else 500000, "sleeps": 1.0 if ends and ends[0] else 0.0, "cpu": 1.0,
-                            "hist": ((500, 15000), (round(4000 * f["p99.9"]), 30)) if test == "timer1ms" else None}
+                            "hist": ticks(round(4000 * f["p99.9"])) if test == "timer1ms" else None}
                     out[h, when, name, test] = {b: dict(run) for b in range(1, 17)}
     return out
 
@@ -429,14 +435,14 @@ def test_the_wake_control_in_a_run(lead):
     assert [r.word for r in got.rows["Intel"]] == [r.word for r in lead.rows["Intel"]]
 
 
-def test_the_report_prints_behind_first_then_cannot_tell_level_and_ahead():
+def test_the_report_prints_behind_first_then_cannot_tell_level_and_ahead(lead):
     text = v.report(v.score(made({(None, None, "tokio-ct", "spawn", "p50"): 0.7, (None, None, "smol-pin", "spawn", "p50"): 0.8,
                                   (None, None, "compio-final", "spawn", "p50"): 0.85, (0, None, "compio-final", "spawn", "p50"): 0.95})))
     intel = text.split("## Intel")[1].split("## AMD")[0]
     said = [ln.split(" | ")[4] for ln in intel.splitlines() if re.match(r"\| rt2-\w+ \| (spawn|wake|timer1ms|echo64) \|", ln)]
     assert len(said) == 135 and list(dict.fromkeys(said)) == ["behind", "cannot tell", "level", "ahead"]
     assert "tokio-ct (ordinary)" in text and "over its sleeping form" in text
-    assert "may not be written" in intel and "may be written" in text.split("## AMD")[1]
+    assert "may not be written" in intel and "may be written" not in text and v.report(lead).count("may be written") == 3
     assert text.count("spawn, wake, timer1ms and echo64, and the order cell") >= 1 and "every metric" not in text
 
 
@@ -496,10 +502,9 @@ def put(root, host, rows, plan, env=None, status="", records=False):
         more = {"order_feed_delay_p50_ns": 7000} if r["label"] == "aws-order" else {}
         if r["workload"] == "timer1ms":
             # a p50 of 400 for rt2 and 500 for a rival, 520 with the planted wait
-            mid = {400: 400}.get(0, 500 if not r["trial"].startswith("rt2-") else 520 if r["trial"] == "rt2-planted" else 400)
-            r["p50_ns"] = r["p99_ns"] = mid
-            more = {"hist_base64_v2": histogram((mid, 15000), (r["p999_ns"] // 2, 30))}
-            r["p999_ns"] //= 2
+            mid = 500 if not r["trial"].startswith("rt2-") else 520 if r["trial"] == "rt2-planted" else 400
+            r["p50_ns"], r["p99_ns"], r["p999_ns"] = mid, mid, r["p999_ns"] // 4
+            more = {"hist_base64_v2": histogram((mid, 15000), (r["p999_ns"], 15), (r["p999_ns"] + 200, 10), (r["p999_ns"] + 300, 5))}
         p.write_text(json.dumps({"runtime": r["runtime"], "workload": r["workload"], "p50": r["p50_ns"], "p99": r["p99_ns"], "p999": r["p999_ns"], "max": 10 ** 9,
                                  "count": r["count"], "cpu_ms": 1000 * r["measure_s"], "measured_thread_vcsw": r["count"] if ends and ends[0] else 0, **more}))
     if records:
