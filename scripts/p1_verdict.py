@@ -629,7 +629,8 @@ def _kept(h, files):
                 (there if record(os.path.join(p[:-len("/".join(at))], "index.csv"), {"file": "/".join(at)}) else broken).add(key)
         elif name == "index.csv":
             indexes += 1
-            rowed |= {_run(h, r.get("label"), r.get("trial"), r.get("workload"), r.get("rep")) for r in _csv(p, []) if all(_figure(r.get(c)) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s"))}
+            rowed |= {_run(h, r.get("label"), r.get("trial"), r.get("workload"), r.get("rep")) for r in _csv(p, [])
+                      if all(r.get(c) for c in COLUMNS) and all(_figure(r[c]) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s"))}
         elif name == "status.txt":
             with contextlib.suppress(OSError), open(p, encoding="utf-8", errors="replace") as fh:
                 lines = fh.read().split("\n")

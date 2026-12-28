@@ -1220,7 +1220,7 @@ GONE = ["--lost", "host-3=no capacity", "--lost", "host-4=no capacity", "--lost"
 
 
 @pytest.fixture(scope="module")
-def three(tmp_path_factory, clean):
+def three_hosts(tmp_path_factory, clean):
     """Hosts 0 to 2 with every record. On host 1 a rival is as fast as rt2 in spawn, so losing it turns cannot tell into ahead."""
     root = tmp_path_factory.mktemp("three")
     for h in range(3):
@@ -1233,9 +1233,9 @@ def three(tmp_path_factory, clean):
 
 
 @pytest.fixture
-def run(three, tmp_path):
+def run(three_hosts, tmp_path):
     """The three hosts again, as links to the same files: a file is replaced and never written to."""
-    shutil.copytree(three, tmp_path / "run", copy_function=os.link)
+    shutil.copytree(three_hosts,tmp_path / "run", copy_function=os.link)
     return tmp_path / "run"
 
 
