@@ -463,8 +463,8 @@ fn a_task_that_only_reads_from_its_buffer_lets_other_tasks_and_timers_run() {
             reader.await;
             let (longest, at_timer) = (other.await, timer.await);
             assert!(longest <= 512, "{mode}: {longest} reads while another task was ready");
-            // Two polls of the reader fill a trip of the loop, and the timer's task is queued behind the next one.
-            assert!(at_timer <= 3 * 512, "{mode}: {at_timer} reads before the task of a due timer ran");
+            // The reader has one poll in the trip in which the timer falls due, and the timer's task is queued behind its next one.
+            assert!(at_timer <= 2 * 512, "{mode}: {at_timer} reads before the task of a due timer ran");
         });
     }
 }

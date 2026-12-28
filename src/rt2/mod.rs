@@ -691,8 +691,8 @@ pub(crate) struct LocalQueue {
     head: u32,
     tail: u32,
     fresh: u32,
-    /// The last task of this trip of the loop, `NIL` once it has left the queue. Its slot cannot be another task's by
-    /// then: a slot is not freed while it is queued.
+    /// The last task of this trip of the loop, `NIL` once the trip is over. If its spawner takes it back, the end is the
+    /// entry before it. Its slot cannot be another task's: a slot is not freed while it is queued.
     trip_end: u32,
 }
 
