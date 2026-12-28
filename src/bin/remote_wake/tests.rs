@@ -14,6 +14,10 @@ use crate::serve::Setup;
 /// One run at a time: each has five threads.
 static TURN: Mutex<()> = Mutex::new(());
 
+/// The second message of a link. For a fault in a closed loop with one message: how far that comes in a run depends on the machine, and beside
+/// other work the 100th of a link was never sent.
+const SECOND: u64 = 1;
+
 /// A short run, with a fault in the `nth` message from one runtime to another. What the checks say, and the counts.
 fn run(rt: &str, wl: &str, fault: Option<(usize, usize, u64, Fault)>) -> (String, Counts, Vec<Tally>) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
@@ -37,10 +41,10 @@ fn a_run_with_no_fault_passes() {
     }
 }
 
-/// In each load, and at the first message, one in the middle, and in a paced load the last one.
+/// In each load, and at the first message, a later one, and in a paced load the last one.
 #[test]
 fn a_lost_message_is_found() {
-    for (wl, from, to, nth) in [("ring4-idle", 1, 2, 100), ("pairs2-peak", 3, 2, 100), ("fanin-burst", 2, 0, 0), ("ring4-expected", 3, 0, 500), ("fanin-expected", 3, 0, 959)] {
+    for (wl, from, to, nth) in [("ring4-idle", 1, 2, SECOND), ("pairs2-peak", 3, 2, 100), ("fanin-burst", 2, 0, 0), ("ring4-expected", 3, 0, 500), ("fanin-expected", 3, 0, 959)] {
         let (why, c, _) = run("tokio", wl, Some((from, to, nth, Fault::Lost)));
         assert_eq!((c.sent - c.taken, c.issued - c.ended, c.finished), (1, 1, false), "{wl}: {why}: {c:?}");
         assert!(why.contains("did not end") && why.contains("sent messages were taken"), "{wl}: {why}");
@@ -51,7 +55,7 @@ fn a_lost_message_is_found() {
 
 #[test]
 fn a_doubled_message_is_found() {
-    for (wl, from, to, nth) in [("ring4-idle", 1, 2, 100), ("pairs2-peak", 3, 2, 100), ("fanin-burst", 2, 0, 0), ("fanin-expected", 3, 0, 959)] {
+    for (wl, from, to, nth) in [("ring4-idle", 1, 2, SECOND), ("pairs2-peak", 3, 2, 100), ("fanin-burst", 2, 0, 0), ("fanin-expected", 3, 0, 959)] {
         let (why, c, _) = run("tokio", wl, Some((from, to, nth, Fault::Twice)));
         assert_eq!(c.wrong, 1, "{wl}: {why}: {c:?}");
         assert!(why.contains("lost, doubled or out of order"), "{wl}: {why}");
@@ -75,15 +79,16 @@ fn a_wake_that_is_not_sent_is_found() {
         runtimes.push("rt2");
     }
     for rt in runtimes {
-        for (wl, from, to, nth) in [("ring4-idle", 1, 2, 100), ("pair1-busy-idle", 0, 1, 100), ("pair1-expected", 0, 1, 959)] {
+        for (wl, from, to, nth) in [("ring4-idle", 1, 2, SECOND), ("pair1-busy-idle", 0, 1, SECOND), ("pair1-expected", 0, 1, 959)] {
             let (why, c, _) = run(rt, wl, Some((from, to, nth, Fault::NoWake)));
             assert!(why.contains("did not end") && why.contains("took over 1 s"), "{rt} {wl}: {why}: {c:?}");
             assert_eq!((c.over_1s, c.wrong), (1, 0), "{rt} {wl}: {why}: {c:?}");
         }
     }
     // The control polls all the time and needs no wake: what is found above is the wake, not the message.
-    let (why, c, _) = run("floor", "ring4-idle", Some((1, 2, 100, Fault::NoWake)));
+    let (why, c, _) = run("floor", "ring4-idle", Some((1, 2, SECOND, Fault::NoWake)));
     assert_eq!(why, "", "{c:?}");
+    assert!(c.sent >= 7, "the message without a wake is the seventh, and the run ended before it: {c:?}");
 }
 
 /// The program turns this into a record with the reason. Only what begins with NOT RUN leaves none.
@@ -97,7 +102,7 @@ fn a_panic_in_a_runtime_is_a_failed_run() {
         let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
         let all = Arc::new(All::new(shape("pair1-idle").unwrap()));
         let mut nodes = Node::all(&all);
-        nodes[0].plant(1, 100, Fault::Panic);
+        nodes[0].plant(1, SECOND, Fault::Panic);
         let setup = Setup::new(rt, &Map::new(), None).unwrap();
         let ran = setup.run(&all, nodes, Duration::from_millis(32), Duration::from_millis(64));
         let why = ran.err().unwrap_or_else(|| panic!("{rt}: a good run"));

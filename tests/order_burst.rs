@@ -452,8 +452,9 @@ fn with_a_turn_the_marked_feed_is_asked_while_the_others_still_wait() {
             // matter of timing (2 to 6 so far), so no constant bounds it: the check of the waiting feeds above is the one for it.
             _ => continue,
         };
-        if p50 > 2 * most {
-            wrong.push(format!("{name}: {p50} messages before half of the orders, at most {most} expected"));
+        // Every order, not half of them: without its turn monoio had 0 before half of the orders and 2,601 before the worst.
+        if max > 2 * most {
+            wrong.push(format!("{name}: {max} messages before the worst order, at most {most} expected"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
