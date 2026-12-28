@@ -17,7 +17,8 @@ frozen text, so that output is marked exploratory, also when only some host-<i> 
 A host or a phase tarball of the run that is not in the report (refused by round2_unpack.py, or kept as partial-host-<i>) makes the title
 say INCOMPLETE RUN and name it. So does a host that uploaded nothing: it has no folder, but collect writes the number of hosts launched to
 hosts_launched in the run folder. A run collected before that file existed has no such record, and there it cannot be seen.
-A cell with fewer runs than the fullest one of its label and host is named in a WARNING line over the table. It changes no verdict."""
+A cell with fewer runs than the fullest one of its label and host is named in a WARNING line over the table, and one that has no run on any host in a "Not checked" line.
+Neither changes a verdict."""
 import collections, csv, glob, itertools, json, math, os, random, re, statistics, sys
 ALPHA, MARGIN, MIN_RUNS, NPERM, NBOOT, SEED, EXACT_MAX = 0.05, 0.10, 5, 20000, 4000, 20261211, 200000
 
@@ -227,9 +228,10 @@ def main(a):
     every, lost = run_hosts(host); left = host_order(every - set(by_host)); n = len(every)
     ext = a7_prepare(by_host, labels, act, wls, a7_groups(lines), not (left or lost), n, sent, only_in) if {"--a7", "--a22", "--a25"} & set(a) else {}
     both = a25_summary(ext, lines, wls, n, a25_short(host, by_host)) + a25_spin_p50(host) if RULES["a25"] and any(not x.endswith("-aa") for x, _ in act) else []
+    ran = {k[1:] for runs in by_host.values() for k in runs}
     gone = f"; INCOMPLETE RUN, missing: {', '.join(left + lost)}" if left or lost else ""
     if n <= 1:
-        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines)
+        L = report(by_host.popitem()[1], labels, act, nr, wls, pairs, *(ext.values() or [None]), lines, ran)
         if pairs: L[0] = f"# {name} verdicts: {EXPLICIT}"
         elif name not in ("Round-1", "Round-2"): L[0] = f"# {name} verdicts"
         if gone: L[:1] = [f"# {name} verdicts per host: 1 host, exploratory{gone}", "", "EXPLORATORY: part of the run is missing, so this is not the report that was planned before the run."]
@@ -239,7 +241,7 @@ def main(a):
              f"all {len(labels)} label(s): up to {min(1, n * len(labels) * ALPHA):.2f}. There is no combined verdict.\n")
         if left: t += f"Not given here: {', '.join(left)}.\n"
         if both: t += "\n" + "\n".join(both)
-        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h), lines)[2:]) + "\n"
+        for h, runs in by_host.items(): t += f"\n## {h or ', '.join(lost)}\n\n" + "\n".join(report(runs, labels, act, nr, wls, pairs, ext.get(h), lines, ran)[2:]) + "\n"
     print(t)
     if out:
         os.makedirs(out, exist_ok=True); open(out + "/VERDICTS.md", "w").write(t)
@@ -598,20 +600,30 @@ def uneven(counts):
     for (t, w), n in counts.items(): by.setdefault(w, {})[t] = n
     return most, "; ".join(f"{w}: " + (", ".join(f"{t} {n}" for t, n in ts.items() if n < most) if any(ts.values()) else "no runs") for w, ts in by.items() if min(ts.values()) < most)
 
-def warnings(res, twins=None):
-    """A line for each label with cells that have fewer runs than its fullest one. res: verdicts(). twins: {(label, trial, workload): runs} of the noise floor (A7)."""
-    out, count = [], {}
+def warnings(res, twins, ran):
+    """The lines for each label on cells that have fewer runs than its fullest one. res: verdicts(). twins: {(label, trial, workload): runs} of the noise floor (A7).
+    ran: every (trial, workload) with a run anywhere in the input. Not in it: a trial that ran in other workloads, or a workload where no trial ran. Such a cell may never
+    have been planned, so it is named apart. A trial that ran nowhere counts as missing, since the trials file has it."""
+    out, count, trials, wls = [], {}, {t for t, _ in ran}, {w for _, w in ran}
     for r in res:
         lb, kn, bs, w = r["key"]; count.setdefault(lb, {}).update({(kn, w): r["n"][0], (bs, w): r["n"][1]})
-    for (lb, t, w), n in (twins or {}).items(): count.setdefault(lb, {})[t, w] = n
-    for lb, cells in count.items():
-        most, short = uneven(cells); mine = [r for r in res if r["key"][0] == lb]; m = sum(r["m"] is not None for r in mine)
+    for (lb, t, w), n in twins.items(): count.setdefault(lb, {})[t, w] = n
+    for lb, cells in count.items() if ran else ():
+        nowhere = {}
+        for t, w in cells:
+            if (t, w) not in ran and (t in trials or w not in wls): nowhere.setdefault(w, []).append(t)
+        most, short = uneven({(t, w): n for (t, w), n in cells.items() if t not in nowhere.get(w, ())}); mine = [r for r in res if r["key"][0] == lb]; m = sum(r["m"] is not None for r in mine)
+        holm = f" Holm is over {m} of {len(mine)} pairs." if m < len(mine) else ""
+        if not any(cells.values()): out.append(f"WARNING: {lb}: no runs here, and there are some elsewhere in the input."); continue
         if short: out.append(f"WARNING: {lb}: fewer runs than the fullest cell, which has {most}. {short}. The missing runs may be the slow ones, so a verdict that rests on such a cell can be "
-                             "too good or too bad for its trial." + (f" Holm is over {m} of {len(mine)} pairs." if m < len(mine) else ""))
+                             "too good or too bad for its trial." + holm)
+        if nowhere: out.append(f"Not checked, whether runs of {lb} are missing: no host has one of " + "; ".join(f"{w}: {', '.join(ts) if w in wls else 'every trial'}" for w, ts in nowhere.items())
+                               + ". The input does not say whether these cells were never planned or lost all their runs, which could be the slow ones." + ("" if short else holm))
     return out
 
-def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
-    """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None. lines: the trials file, for the line about the pin (A22)."""
+def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None, ran=()):
+    """The lines of one family set: the whole input, or one host of it. a7: this host's part of a7_prepare, or None. lines: the trials file, for the line about the pin (A22).
+    ran: as in warnings()."""
     fam = family(runs, labels, act, wls, scope(lines or ()))
     L = ["# Round-2 confirmatory verdicts (pre-registered: docs/round2-preregistration.md)", "",
          f"Metric p99 per run; {EXPLICIT + ', the knob column against the base column' if pairs else 'each knob vs its own runtime base'}; margin {int(MARGIN*100)}%; Holm alpha {ALPHA} per label; seed {SEED}.", "",
@@ -624,7 +636,7 @@ def report(runs, labels, act, nr, wls, pairs=False, a7=None, lines=None):
             L[6:6] = [x for note in notes if note for x in (note, "")]
     res = a7["res"] if a7 else verdicts(fam)
     twins = {(lb, f"{s}-{x}", w): len(runs.get((lb, f"{s}-{x}", w), [])) for lb in labels for s in A7_TWIN.values() for x in ("base", "aa") for w in wls} if a7 else {}
-    L[-2:-2] = [x for line in warnings(res, twins) for x in (line, "")]   # over the head of the table
+    L[-2:-2] = [x for line in warnings(res, twins, ran) for x in (line, "")]   # over the head of the table
     more = lambda k: " " + " | ".join((*a7["cells"][k], a7["hosts"][k])) + " |" if a7 else ""
     for r in res:
         lb, kn, bs, w = r["key"]

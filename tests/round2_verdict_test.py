@@ -253,17 +253,39 @@ def short_run(tmp, short, trials=PLAIN, wls="spawn", hosts=1):
 def warned(text): return [l for l in text.splitlines() if "WARNING:" in l]
 
 
+def unknown(text): return [l for l in text.splitlines() if l.startswith("Not checked")]
+
+
 def test_cells_with_fewer_runs_than_the_others_are_named_over_the_table(tmp_path):
-    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,) = warned(o)
-    assert line.startswith("WARNING: L: fewer runs than the fullest cell, which has 10. spawn: a-all 6, b-all 0; wake: no runs. ") and line.endswith("Holm is over 2 of 6 pairs."), line
-    assert o.split("\n").index(line) + 2 == o.split("\n").index(next(l for l in o.split("\n") if l.startswith("| label |"))), o
+    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,), (other,) = warned(o), unknown(o)
+    assert line.startswith("WARNING: L: fewer runs than the fullest cell, which has 10. spawn: a-all 6, b-all 0. ") and line.endswith("Holm is over 2 of 6 pairs."), line
+    assert other.startswith("Not checked, whether runs of L are missing: no host has one of wake: every trial. ") and "Holm" not in other, other
+    at = o.split("\n").index; assert at(line) + 2 == at(other) == at(next(l for l in o.split("\n") if l.startswith("| label |"))) - 2, o
     line, = warned(short_run(tmp_path, {(0, "a-all"): 9})); assert ". spawn: a-all 9. " in line and "Holm" not in line, line
 
 
 def test_a_warning_changes_no_row_of_the_report(tmp_path):
     # The fixture is what the script printed for these runs before it knew the warning
-    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,) = warned(o)
-    with open(os.path.join(ROOT, "tests", "fixtures", "round2_verdict", "uneven_runs.md")) as fh: assert o.replace(line + "\n\n", "") == fh.read()
+    o = short_run(tmp_path, {(0, "a-all"): 6, (0, "b-all"): 0}, wls="spawn wake"); (line,), (other,) = warned(o), unknown(o)
+    with open(os.path.join(ROOT, "tests", "fixtures", "round2_verdict", "uneven_runs.md")) as fh: assert o.replace(line + "\n\n", "").replace(other + "\n\n", "") == fh.read()
+
+
+def test_a_cell_that_no_host_has_is_not_called_missing(tmp_path):
+    """b-all runs in spawn. In wake it may never have been planned, or both hosts lost it: the input does not tell. Where one host has it, the other lost it."""
+    tf = tmp_path / "trials"; tf.write_text(PLAIN); every = rows(ts=MEANS); every += [r[:4] + ["wake"] + r[5:] for r in every]
+    def said(*gone):
+        fs = []
+        for i in range(2):
+            d = tmp_path / f"host-{i}"; os.makedirs(d, exist_ok=True); fs.append(write(str(d), "index.csv", [r for r in every if (i, r[2], r[4]) not in gone]))
+        o = subprocess.run([sys.executable, SCRIPT, *fs, "--trials", str(tf), "--workloads", "spawn wake"], capture_output=True, text=True); assert o.returncode == 0, o.stderr
+        return [(warned(t), unknown(t)) for t in o.stdout.split("\n## host-")[1:]]
+    assert said() == [([], []), ([], [])]
+    line = ("Not checked, whether runs of L are missing: no host has one of wake: b-all. The input does not say whether these cells were never planned or lost all their runs, "
+            "which could be the slow ones. Holm is over 5 of 6 pairs.")
+    assert said((0, "b-all", "wake"), (1, "b-all", "wake")) == [([], [line])] * 2
+    (one, other), whole = said((0, "b-all", "wake")); assert whole == ([], []) and other == [] and ". wake: b-all 0. " in one[0], one
+    none = [(0, t, w) for t, _ in MEANS for w in ("spawn", "wake")]   # a host whose index has no row
+    (one, other), whole = said(*none); assert whole == ([], []) and one == ["WARNING: L: no runs here, and there are some elsewhere in the input."] and other == [], one
 
 
 def test_the_warning_is_per_host_and_leaves_out_what_was_never_planned(tmp_path):
