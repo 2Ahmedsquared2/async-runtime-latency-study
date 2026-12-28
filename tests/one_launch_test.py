@@ -76,6 +76,19 @@ def test_a_second_value_behind_an_odd_character_counts(tmp_path, before):
     assert one_launch.compare(hosts(tmp_path, f"sha=a\n{before}sha=b\n"))[0] == ["the env.txt of host 0 has 2 values of sha: a, b"]
 
 
+@pytest.mark.parametrize("odd", ["\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_what_follows_an_odd_line_break_belongs_to_the_value(tmp_path, odd):
+    """Python ends a line at each of these, and what came after it, such as -dirty, was lost. Both hosts have it here, so comparing them shows nothing."""
+    wrong, _ = one_launch.compare(hosts(tmp_path, *[env | {"sha": f"{'a' * 40}{odd}-dirty"} for env in SOUND]))
+    assert [w.split(": ")[0] for w in wrong] == ["the env.txt of host 0 has 2 values of sha", "the env.txt of host 1 has 2 values of sha"]
+    assert all("-dirty" in w for w in wrong), wrong
+
+
+def test_windows_line_ends_are_no_second_value(tmp_path):
+    text = ["".join(f"{k}={v}\r\n" for k, v in env.items()) for env in SOUND]
+    assert one_launch.compare(hosts(tmp_path, *text)) == ([], [])
+
+
 def test_the_same_line_twice_is_one_value(tmp_path):
     assert one_launch.compare(hosts(tmp_path, SOUND[0], "".join(f"{k}={v}\n" for k, v in SOUND[1].items()) * 2)) == ([], [])
 

@@ -106,7 +106,8 @@ RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("AWS resource id", pattern(r"(?<![a-z0-9])((i|r|vol|snap|ami|sg|subnet|vpc|vpce|eni|eipalloc|igw|rtb|lt|nat|acl)-[0-9a-f]{8}|sir-[a-z0-9]{8})|vol[0-9a-f]{17}")),   # the last: a volume's serial number
     # 21 characters and no more: a histogram in base64 has the same letters inside a longer word.
     ("AWS identity id", lambda text: re.search(r"(?<![A-Za-z0-9+])A(ROA|IDA|GPA|NPA|IPA)[A-Z0-9]{17}(?![A-Za-z0-9+/=])", text) is not None),
-    ("home folder", pattern(r"/(home|users)/(?!(ec2-user|runner)(?![\w.-]))[a-z0-9._-]")),   # the two that name nobody
+    # In this letter case only: base64 has "/hOME/" now and then. The two that may stand there name nobody.
+    ("home folder", lambda text: re.search(r"/(home|Users)/(?!(ec2-user|runner)(?![\w.-]))[A-Za-z0-9._-]", text) is not None),
     ("password", pattern(r"passw(or)?d[\"']?\s*[=:]\s*[^\s,;]")),
     ("IPv4 address with _ or -", pattern(r"(?<!\d)(?<!\d[_-])(?=(\d{1,3})([_-])\d{1,3}\2\d{1,3}\2\d{1,3}(?!\d)(?![_-]\d))((25[0-5]|2[0-4]\d|1?\d?\d)([_-]|(?!\d))){4}")),
     ("MAC address", pattern(r"(?<![0-9a-f])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")),

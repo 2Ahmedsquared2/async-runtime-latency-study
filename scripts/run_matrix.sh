@@ -2,7 +2,7 @@
 # Runs every (runtime, workload) cell RUNS times in a shuffled order and writes
 # data/<host_label>/<pinned|unpinned>/. Re-running with the same output dir
 # resumes: the saved order is reused and finished runs are skipped. It refuses to
-# when the commit, a binary, RUNS, WARMUP_S or MEASURE_S is not the one in resume.txt.
+# when the commit, a binary, the recording, PIN, RUNS, WARMUP_S or MEASURE_S is not the one in resume.txt.
 # Cells: tokio-mt/tokio-ct/smol x 8 workloads, ours x wake/spawn/timers (no I/O driver yet),
 #        hl-replay x hl1x/hl10x (REPLAY_BIN on HL_RECORDING). Tuned tiers are wired separately.
 # Env: RUNS (10), WARMUP_S (5), MEASURE_S (30), HOST_LABEL (local), PIN ("taskset -c 1" or empty),
@@ -24,16 +24,20 @@ if [ "$first" -eq 0 ]; then echo "run_matrix: PIN uses core 0 (IRQ core); pick a
 if [ -n "${OURS_CORE:-}" ] && [ "$OURS_CORE" != "$first" ]; then echo "run_matrix: OURS_CORE=$OURS_CORE differs from PIN core $first" >&2; exit 2; fi
 export OURS_CORE=$first
 sha() { local s; s=$(sha256sum "$1") && echo "${s%% *}"; }
+# An assignment each: inside the text below, a file that is not there would leave an empty checksum and not stop the script.
+bin=$(sha "$BIN"); replay=$(sha "$REPLAY_BIN"); recording=$(sha "$HL_RECORDING")
 now="commit=$(git rev-parse HEAD 2> /dev/null || echo unknown)
-bin_sha256=$(sha "$BIN")
-replay_sha256=$(sha "$REPLAY_BIN")
+bin_sha256=$bin
+replay_sha256=$replay
+recording_sha256=$recording
+pin=$PIN
 runs=$RUNS
 warmup_s=$WARMUP_S
 measure_s=$MEASURE_S"
 if [ -f "$OUT/order.txt" ]; then   # environment.json and the finished runs stay, so a run of something else cannot go on here
   [ -f "$OUT/resume.txt" ] || { echo "run_matrix: REFUSED: $OUT has no resume.txt, so it is not known what its runs were made with; use another DATA_DIR" >&2; exit 2; }
   if other=$(diff <(cat "$OUT/resume.txt") <(echo "$now")); then :; else
-    echo "run_matrix: REFUSED: $OUT was started with other values (< then, > now); use another DATA_DIR" $other >&2; exit 2; fi
+    echo "run_matrix: REFUSED: $OUT was started with other values (< then, > now); use another DATA_DIR ${other//$'\n'/ }" >&2; exit 2; fi
 else
   echo "$now" > "$OUT/resume.txt"
   SEED=${SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}

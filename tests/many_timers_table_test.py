@@ -414,6 +414,12 @@ def test_the_env_beside_the_folder_or_inside_it_is_read(tmp_path):
         assert said(table("--runs", 7, "--hosts", 1, one_host)) == [f"Commit: {SHA}"]
 
 
+def test_the_commit_is_printed_without_control_characters(tmp_path):
+    write(tmp_path)
+    env(tmp_path / "host-0", sha="\x1b[2J" + "z" * 100)
+    assert said(table("--runs", 7, "--hosts", 1, tmp_path / "host-0")) == ["Commit: \\x1b[2J" + "z" * 73]
+
+
 def test_one_host_without_a_commit_is_scored_and_it_is_said(tmp_path):
     r = report(tmp_path)
     one(r, "NO WHEEL")
