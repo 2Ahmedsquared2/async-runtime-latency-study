@@ -31,13 +31,20 @@ PLAN = {
     "tput": [("echo64r", s, "rt2", {}) for s in RT2],
 }
 SECONDS = {"bursts": 4, "basics": 3}
-# name, field, unit: divide by, True if higher is better
+# name, field, True if higher is better
 FIGURES = {
-    "bursts": [("order p99", "order_from_sent_p99_ns", 1000, False), ("order p50", "order_from_sent_p50_ns", 1000, False),
-               ("feed p99", "order_feed_delay_p99_ns", 1000, False), ("feed p50", "order_feed_delay_p50_ns", 1000, False)],
-    "basics": [("p50", "p50", 1000, False), ("p99", "p99", 1000, False), ("mean", "mean", 1000, False)],
-    "tput": [("most at p99 1 ms", "mst1ms", 1000, True), ("closed loop", "closed_ops_s", 1000, True)],
+    "bursts": [("order p99", "order_from_sent_p99_ns", False), ("order p50", "order_from_sent_p50_ns", False),
+               ("feed p99", "order_feed_delay_p99_ns", False), ("feed p50", "order_feed_delay_p50_ns", False)],
+    "basics": [("p50", "p50", False), ("p99", "p99", False), ("mean", "mean", False)],
+    "tput": [("most at p99 1 ms", "mst1ms", True), ("closed loop", "closed_ops_s", True)],
 }
+
+
+def unit(group, workload):
+    """What the figures are printed in, and what to divide them by for that. A spawn is 30 to 40 ns, too little for two decimals in us."""
+    if group == "tput":
+        return "1,000/s", 1000
+    return ("ns", 1) if workload == "spawn" else ("us", 1000)
 
 
 def cpus():
@@ -83,8 +90,9 @@ def one(group, workload, setup, rt, settings, rep):
         if group == "tput":
             out.write_text((p.stdout.strip().splitlines() or [""])[-1])
         r = json.loads(out.read_text())
-        figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, by, _ in FIGURES[group])
-        line = f"RUN {TAG} {setup} {workload} {rep} {figures} {mark(group, r)}"
+        what, by = unit(group, workload)
+        figures = " ".join(f"{name} {r[key] / by:.2f}" for name, key, _ in FIGURES[group])
+        line = f"RUN {TAG} {setup} {workload} {rep} in {what}: {figures} {mark(group, r)}"
     except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as e:
         out.unlink(missing_ok=True)   # a program that was stopped or failed may have written its file before that
         why = "over 90 s" if isinstance(e, subprocess.TimeoutExpired) else f"{type(e).__name__}: {e}"
@@ -133,8 +141,9 @@ def table():
             got = {s: {i: json.loads(f.read_text()) for i in reps if (f := file(group, workload, s, i)).exists()} for w, s, *_ in plan if w == workload}
             missing += sum(len(reps) - len(v) for v in got.values())
             marked = " ".join(f"{s}:{n}" for s, v in got.items() if (n := sum(mark(group, r) != "ok" for r in v.values())))
-            print(f"\nTABLE {TAG} {workload}, runs {min(map(len, got.values()))} to {max(map(len, got.values()))}, marked: {marked or 'none'}")
-            for name, key, by, up in FIGURES[group]:
+            what, by = unit(group, workload)
+            print(f"\nTABLE {TAG} {workload} in {what}, runs {min(map(len, got.values()))} to {max(map(len, got.values()))}, marked: {marked or 'none'}")
+            for name, key, up in FIGURES[group]:
                 def ratio(a, b):
                     return [got[a][i][key] / got[b][i][key] for i in reps if i in got[a] and i in got[b]]
 

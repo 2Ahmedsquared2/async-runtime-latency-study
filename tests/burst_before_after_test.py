@@ -52,6 +52,13 @@ def test_runs_are_compared_within_a_repetition_and_missing_ones_are_counted(tmp_
     assert "NOT MEASURED m7 bursts" in out and "NOT MEASURED m7 tput" in out
 
 
+def test_spawn_is_printed_in_ns_and_the_others_in_us(tmp_path):
+    out = table(tmp_path, {"before": (32.1, 32.1), "again": (32.1, 32.1), "after": (33.34, 33.34)})
+    assert "TABLE m7 spawn in ns, " in out and "TABLE m7 wake in us, " in out
+    assert "  mean: before 32.10 (32.10-32.10); again 32.10 (32.10-32.10); after 33.34 (33.34-33.34)\n" in out
+    assert "  mean: before 1.00 (1.00-1.00); again" in out
+
+
 @pytest.fixture
 def script(tmp_path, monkeypatch):
     """The script as a module, in an empty folder, with one repetition and without a look at this machine's CPUs."""
@@ -80,9 +87,11 @@ def basics(p50):
     return f"""echo '{{"p50": {p50}, "p99": 1, "mean": 1}}' > "$5" """
 
 
-def test_again_is_the_old_program_and_after_the_new_one(script):
+def test_again_is_the_old_program_and_after_the_new_one(script, capsys):
     programs(before=basics(1), after=basics(2))
     script.runs("basics")
+    out = capsys.readouterr().out
+    assert "RUN m0 after spawn 1 in ns: p50 2.00 " in out and "RUN m0 after wake 1 in us: p50 0.00 " in out
     ran = {s: json.loads(Path(f"out/basics.spawn.{s}.1.json").read_text())["p50"] for s in SETUPS}
     assert ran == {"before": 1, "again": 1, "after": 2}
 
