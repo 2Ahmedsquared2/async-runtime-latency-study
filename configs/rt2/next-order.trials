@@ -1,5 +1,6 @@
 # Registered in docs/rt2-next-registration.md, launch "order": name|binary|runtime|ENV=VAL;ENV2=VAL2
-# Three builds of rt2 on one host: main (target/release), change 1 (target/release-c1), change 2 (target/release-c2). Every rival runs the binary of main.
+# Four builds of rt2 on one host: main (target/release), change 1 (target/release-c1), change 2 (target/release-c2), and c0 (target/release-c0): main with a
+# change that does nothing, so that its code lies elsewhere in memory. Every rival runs the binary of main.
 # The feed thread of the mock exchange has CPU 2, its order thread CPU 4, the runtime CPU 3.
 # "buffered": the runtime's own buffered reader, 32 KiB, as much as rt2 reads ahead. "first": one task holds all feeds and asks the marked one first,
 # and every other feed hands the thread back after each message ("turn"), the same text for all six.
@@ -8,6 +9,7 @@
 # contrast: rt2-s1-planted|rt2-s1
 # contrast: rt2-base-aa|rt2-base
 # contrast: tokio-buffered-aa|tokio-buffered
+# contrast: c0-base|rt2-base
 # A small planted wait, 300 ns, reported beside rt2-base. Two rows, because a trial can be kept to one workload only.
 # only: rt2-planted-small|order-calm
 # only: rt2-planted-small-10|order-alone-10
@@ -60,6 +62,7 @@ rt2-park|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"idle":"park"};A
 rt2-planted-small|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"plant_order_ns":300};ARL_ORDER_CPUS=2,4
 rt2-planted-small-10|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"plant_order_ns":300};ARL_ORDER_CPUS=2,4
 rt2-noahead|target/release/order_burst|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false};ARL_ORDER_CPUS=2,4
+c0-base|target/release-c0/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
 c1-base|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3};ARL_ORDER_CPUS=2,4
 c1-first|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased","turn":true};ARL_ORDER_CPUS=2,4
 c1-biased|target/release-c1/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=2,4
