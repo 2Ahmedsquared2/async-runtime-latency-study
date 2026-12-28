@@ -63,7 +63,8 @@ All of it before a file is copied. The message names the file, the line and the 
 - **The run folder:** no `report/`, results of more than one round, a run id of another round, hosts with different commits, tarballs that do not
   match `unpacked/`, a host number above `hosts_launched`, a missing host or phase without `--incomplete`. Also an `index.csv` that does not fit the
   rest: a row that stands twice, that has no JSON file or other figures than that file, or that names another commit than `env.txt`; and an `env.txt`
-  with the id of another run. A JSON file without a row is not refused: `NOTE.md` counts them.
+  with the id of another run or a second commit. A JSON file without a row is not refused: `NOTE.md` counts them. Nor is an `env.txt` without a
+  `run_id`, which older hosts did not write: `NOTE.md` names it.
 - **The destination:** not a git checkout, a branch whose name does not start with `results-`, staged changes, a run id that is already
   there, a commit address that is not GitHub's no-reply one, a private value in the branch name. Git settings that would change the bytes
   show only after the copy; it is then taken back, and nothing is committed.

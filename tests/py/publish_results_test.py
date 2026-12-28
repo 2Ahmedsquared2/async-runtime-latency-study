@@ -575,17 +575,25 @@ class Refused(Case):
         """The row of repeat 1 has p50 1, p99 111122223333, p99.9 111122223334 and count 5, as its file has."""
         for what, old, new in (("p50", ',"",1,', ',"",7,'), ("p99", ",111122223333,", ",111122223339,"), ("p999", ",111122223334,", ",9,"), ("count", ",5,x86", ",6,x86"), ("p50", ',"",1,', ',"",,')):
             with self.subTest(what=what, new=new):
-                self.change(self.at("index.csv"), old, new); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep1", what, "JSON file"); self.phase(1, 1)
+                self.change(self.at("index.csv"), old, new); self.refused("host-1/phase1/index.csv", f"line 2 differs from its JSON file in {what}\n"); self.phase(1, 1)
         run = self.at("aws-unpinned/tokio-base/spawn/rep1.json")
         for text in ("{}", "[]", "not json"):
-            with self.subTest(text): self.put(run, text); self.refused("host-1/phase1/index.csv", "tokio-base/spawn/rep1", "JSON file"); self.phase(1, 1)
+            with self.subTest(text): self.put(run, text); self.refused("host-1/phase1/index.csv", "line 2 differs from its JSON file"); self.phase(1, 1)
 
     def test_a_row_without_its_json_file(self):
-        os.remove(os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep2.json"))); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep2", "no JSON file")
+        os.remove(os.path.join(self.run_dir, self.at("aws-unpinned/tokio-base/spawn/rep2.json"))); self.refused("host-1/phase1/index.csv", "line 3 has no JSON file")
 
     def test_a_row_that_stands_twice(self):
         with open(os.path.join(self.run_dir, self.at("index.csv"))) as fh: row = fh.read().splitlines()[1]
-        self.add(self.at("index.csv"), row + "\n"); self.refused("host-1/phase1/index.csv", "aws-unpinned/tokio-base/spawn/rep1", "twice")
+        self.add(self.at("index.csv"), row + "\n"); self.refused("host-1/phase1/index.csv", "line 4 is the run of line 2 again")
+
+    def test_a_refused_row_is_named_by_its_line_and_none_of_its_text_is_shown(self):
+        """A 12-digit number is allowed in a CSV, quoting can split an address so that no rule sees it, and a line break fakes a line of output."""
+        for value, field in ((ACCOUNT, ACCOUNT), (DOTS, f'"{DOTS[:5]}"{DOTS[5:]}'), ("\x1b[2J", "\x1b[2J"), ("made-up-line", '"a\nmade-up-line"'), ("z" * 5000, "z" * 5000)):
+            for change in ("label", "commit"):
+                with self.subTest(value[:12], change=change):
+                    self.change(self.at("index.csv"), *((",aws-unpinned,", f",{field},") if change == "label" else (f",{SHA},", f",{field},")))
+                    self.refused("host-1/phase1/index.csv", "no JSON file" if change == "label" else "another commit", secret=value); self.phase(1, 1)
 
     def test_a_row_of_another_commit(self):
         for commit in ("d" * 40, SHA + "-dirty", ""):
@@ -596,8 +604,20 @@ class Refused(Case):
 
     def test_an_env_txt_of_another_run_or_with_two_commits(self):
         self.add(self.at("env.txt"), "run_id=art2-r1-9-9\n"); self.refused("host-1/phase1/env.txt", "another run"); self.phase(1, 1)
-        self.add(self.at("env.txt"), f"sha={'d' * 40}\n"); self.refused("commit"); self.phase(1, 1)
-        self.add(self.at("env.txt"), f"run_id={self.id}\n"); self.assertEqual(self.publish().returncode, 0)
+        for line in ("run_id=art2-r1-9-9", " run_id=art2-r1-9-9", "run_id =art2-r1-9-9"):
+            with self.subTest(line): self.add(self.at("env.txt"), f"run_id={self.id}\n{line}\n"); self.refused("host-1/phase1/env.txt", "another run"); self.phase(1, 1)
+        for line in (f"sha={'d' * 40}", f"sha={'d' * 40}-dirty", f"sha={SHA}-dirty", f" sha={'d' * 40}", f"sha ={'d' * 40}", "sha="):
+            with self.subTest(line): self.add(self.at("env.txt"), line + "\n"); self.refused("do not give one commit"); self.phase(1, 1)
+
+    def test_the_note_says_which_env_txt_names_no_run(self):
+        """Hosts write run_id since December 2026, so an older run is published, and what was not checked is said."""
+        def said():
+            p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(self.dest, "results/round1", self.id, "NOTE.md")) as fh: return [l for l in fh.read().splitlines() if "Not checked" in l]
+        self.add(self.at("env.txt", 0), f"run_id={self.id}\n")
+        self.assertEqual(said(), ["- Not checked, whether the files are of this run: the env.txt of host-1/phase1 has no run_id"])
+        git(self.dest, "reset", "-q", "--hard", "HEAD~1")
+        self.add(self.at("env.txt"), f"run_id={self.id}\n"); self.assertEqual(said(), [])
 
     def test_the_note_names_a_json_file_without_a_row(self):
         self.put(self.at("aws-unpinned/tokio-base/spawn/rep3.json"), '{"p50": 1}\n'); p = self.publish(); self.assertEqual(p.returncode, 0, p.stderr)

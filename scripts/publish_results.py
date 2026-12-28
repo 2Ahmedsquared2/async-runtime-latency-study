@@ -353,6 +353,11 @@ def differs(row: dict[str, str], data: bytes) -> list[str]:
     return out
 
 
+def said(env: bytes, key: bytes) -> list[bytes]:
+    """Every value that an env.txt has for a key, as it stands there. A line with spaces around the key counts too: it must not hide a second value."""
+    return re.findall(rb"^[ \t]*" + key + rb"[ \t]*=(.*)$", env, re.MULTILINE)
+
+
 class Run:
     """A collected run folder: what of it is published, and what is wrong with it."""
 
@@ -367,6 +372,7 @@ class Run:
         self.left_out = 0
         self.repeated: list[tuple[str, str, int]] = []   # an earlier phase that stays behind, the one that holds it, its number of files
         self.without_row: dict[str, int] = {}   # host and phase -> its JSON files that index.csv does not name
+        self.no_run_id: list[str] = []   # host and phase whose env.txt does not name its run
         self.missing: dict[str, list[str]] = {}   # host -> what is not there
         self.hosts = self.launched()
         self.phases = self.unpacked()
@@ -461,39 +467,43 @@ class Run:
             self.take(partial, partial, KEEP_PARTIAL.fullmatch)
 
     def commit(self) -> str:
-        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name)
-                 for sha in re.findall(rb"^sha=([0-9a-f]{40})$", data, re.MULTILINE) or [None]}
-        if len(found) != 1 or None in found:
+        found = {sha for name, data in self.files.items() if re.fullmatch(r"host-\d+/phase\d+/env\.txt", name) for sha in said(data, b"sha") or [b""]}
+        if len(found) != 1 or not re.fullmatch(rb"[0-9a-f]{40}", sha := next(iter(found))):
             raise Refused("the env.txt files do not give one commit (sha=) for the whole run")
-        return next(iter(found)).decode()   # type: ignore[union-attr]
+        return sha.decode()
 
     def check_rows(self) -> None:
-        """Each row of an index.csv belongs to this run and has the figures of its JSON file. The messages name files and rows, so call it after
-        the files were checked."""
+        """Each row of an index.csv belongs to this run and has the figures of its JSON file. The messages give the line of a row and nothing that stands
+        in it, since a CSV can hold what the rules let through or cannot see."""
         sha = self.commit()
+        written = Counter("/".join(name.split("/")[:2]) for name in self.files if name.endswith(".json"))
         for at in [f"{host}/{phase}" for host, phases in self.phases.items() for phase in phases]:
-            for run in re.findall(rb"^run_id=(.*)$", self.files[f"{at}/env.txt"], re.MULTILINE):   # the hosts write it since December 2026
-                if run.decode().strip() != self.id:
-                    raise Refused(f"{at}/env.txt is of another run")
-            wrong, seen = [], set()
-            for row in csv.DictReader(io.StringIO(self.files[f"{at}/index.csv"].decode("utf-8"))):
+            runs = said(self.files[f"{at}/env.txt"], b"run_id")
+            if any(run.decode().strip() != self.id for run in runs):
+                raise Refused(f"{at}/env.txt is of another run")
+            if not runs:   # the hosts write it since December 2026
+                self.no_run_id.append(at)
+            wrong: list[str] = []
+            seen: dict[str, int] = {}   # the JSON file of a row -> its line
+            rows = csv.DictReader(io.StringIO(self.files[f"{at}/index.csv"].decode("utf-8")))
+            for row in rows:
                 if row.get("version") != self.round:
                     raise Refused(f"{at}/index.csv has rows of more than one round, or of another one")
-                name = f"{row.get('label')}/{row.get('trial')}/{row.get('workload')}/rep{row.get('rep')}"
+                name = f"{at}/{row.get('label')}/{row.get('trial')}/{row.get('workload')}/rep{row.get('rep')}.json"
                 if name in seen:
-                    wrong.append(f"{name} stands twice")
+                    wrong.append(f"line {rows.line_num} is the run of line {seen[name]} again")
                     continue
-                seen.add(name)
+                seen[name] = rows.line_num
                 if row.get("commit") != sha:
-                    wrong.append(f"{name} has another commit than env.txt")
-                if f"{at}/{name}.json" not in self.files:
-                    wrong.append(f"{name} has no JSON file")
-                elif other := differs(row, self.files[f"{at}/{name}.json"]):
-                    wrong.append(f"{name} differs from its JSON file in {', '.join(other)}")
+                    wrong.append(f"line {rows.line_num} has another commit than env.txt")
+                if name not in self.files:
+                    wrong.append(f"line {rows.line_num} has no JSON file")
+                elif other := differs(row, self.files[name]):
+                    wrong.append(f"line {rows.line_num} differs from its JSON file in {', '.join(other)}")
             if wrong:
                 more = [f"and {len(wrong) - MOST_FINDINGS} more"] if len(wrong) > MOST_FINDINGS else []
                 raise Refused("\n  ".join([f"{at}/index.csv does not fit the other files of the run:", *wrong[:MOST_FINDINGS], *more]))
-            self.without_row[at] = sum(name.startswith(f"{at}/") and name.endswith(".json") and name[len(at) + 1:-5] not in seen for name in self.files)
+            self.without_row[at] = written[at] - len(seen)   # each row has its file, or it was refused
 
     def runs_per_cell(self) -> str:
         cells: list[int] = []
@@ -515,6 +525,7 @@ class Run:
         gone = "".join(f"- INCOMPLETE RUN: {h} ({'no ' + ', '.join(p) if p else 'only a partial upload'})\n" for h, p in sorted(self.missing.items()))
         gone_phases = "".join(f"- Phase left out: {phase} ({n} files). {last} has each of them: byte for byte, or, for index.csv and status.txt, as its first lines\n"
                               for phase, last, n in self.repeated)
+        unsaid = f"- Not checked, whether the files are of this run: the env.txt of {', '.join(self.no_run_id)} has no run_id\n" if self.no_run_id else ""
         rows = ""   # one phase per host: there is nothing that it repeats
         if self.repeated:
             rows = "Only the last phase of each host is here, since it repeats the earlier one. "
@@ -527,7 +538,7 @@ class Run:
             made += ("The report was made before the repeated phases were left out. So `index_sha256` in `report/PERCENTILES.md`, a checksum of all the\n"
                      "`index.csv` files that were read, is not the one of the files here. A repeated row is counted once, so no other value depends on it.\n")
         return (f"# {name}, run {self.id}: {hosts}\n\n{gone}- Commit that was measured: {self.commit()}\n- Hosts launched: {self.hosts}\n"
-                f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n{gone_phases}\n"
+                f"- Runs per cell: {self.runs_per_cell()}\n- Bucket name: {bucket_check}\n{unsaid}{gone_phases}\n"
                 "`host-<i>/phase<n>/` has the raw files of each host: one JSON file per run, `index.csv`, the order of the runs, and the state\n"
                 f"of the host. {rows}{made}"
                 "Left out: the tarballs these files came in, and empty `.err` files. Every file is here byte for byte as it was collected;\n"
