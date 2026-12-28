@@ -71,6 +71,12 @@ One diagnostic run (`art2-r2-1797660779-96856`) on one c7i.2xlarge, 0.2 s warmup
 
 On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker through `block_on_driven`, the same position as the older `worker_driven` key. The output record carries `"position": "worker"` or `"position": "block_on"` so the two positions are never mixed. `driven` without `flavor` is refused; the message names the missing `flavor`.
 
+# A planted wait: `ARL_PLANT_NS` = N
+
+An environment variable, not an `ARL_KNOBS` field. In `wake` and `timer1ms` each sample waits at least N ns in a busy loop on `Instant`, the clock that times the samples. The wait is the last thing before the clock read that ends the sample, and it is the same function for every runtime and for the two controls. It is there to test the measuring: a comparison that does not call a runtime slower with 200 ns planted in it would not see a real loss of that size either.
+
+The record then has `planted_ns: N`. Without the variable it has no such field, and a sample pays for one load and one branch. The variable is read once, before the runtime starts. Any other workload refuses it, and so does a value that is not a positive whole number (exit 2, no record).
+
 # Ring flags (W3)
 
 These `ARL_KNOBS` fields apply to `uring-fixed`. Unknown keys and unknown values are refused (exit 2, no record). A kernel refusal of setup, `register_buffers`, or `register_files` is `NOT RUN` with exit 3, the same as the existing uring-fixed path. `uring-fixed` still needs `registered: true|false`.

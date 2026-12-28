@@ -43,7 +43,7 @@ macro_rules! workloads {
         match $wl {
             "spawn" => measure($w, $m, || async { let t = Instant::now(); $spawn(async {}).await; t.elapsed().as_nanos() as u64 }).await,
             "timer100us" | "timer1ms" => { let d = if $wl == "timer100us" { Duration::from_micros(100) } else { Duration::from_millis(1) };
-                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS) }).await }
+                measure($w, $m, || async move { let t = Instant::now(); $sleep(d).await; wl_lib::planted_wait(); wl_lib::timer_late_ns(t.elapsed(), d, &wl_lib::EARLY_WAKEUPS) }).await }
             "wake" => {
                 // Latency item 7: one long-lived notifier thread; it stamps the time, then
                 // notifies. The task reads the stamp after waking (no blocking recv on the executor).
@@ -58,7 +58,7 @@ macro_rules! workloads {
                     for () in rx {
                     st2.store(base.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Release); ev2.notify(1); } });
                 let h = measure($w, $m, || { let l = ev.listen(); tx.send(()).unwrap(); let stamp = stamp.clone(); async move {
-                    l.await; let now = base.elapsed().as_nanos() as u64;
+                    l.await; wl_lib::planted_wait(); let now = base.elapsed().as_nanos() as u64;
                     now.saturating_sub(stamp.load(std::sync::atomic::Ordering::Acquire)) } }).await;
                 drop(tx); th.join().unwrap();
                 h
@@ -157,12 +157,14 @@ fn main() {
         if a.len() != 3 { eprintln!("usage: <runtime> echo64r|echo4kr"); std::process::exit(2); }
         refuse_unknown_env();
         smol_helpers_ok("the throughput harness").unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+        wl_lib::plant_from_env(&a[2]).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         std::process::exit(async_runtime_latency::tput::run(&a[1], &a[2]));
     }
     if a.len() != 6 { eprintln!("usage: <runtime> <workload> <warmup_s> <measure_s> <out.json>"); std::process::exit(2); }
     refuse_unknown_env();
     let (rt, wl) = (a[1].as_str(), a[2].as_str());
     smol_helpers_ok(rt).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    let planted_ns = wl_lib::plant_from_env(wl).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     async_runtime_latency::t2o::reserve_cpu(wl).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); });
     let w = Duration::from_secs_f64(a[3].parse().unwrap()); let m = Duration::from_secs_f64(a[4].parse().unwrap());
     let mut tuned_meta: Option<serde_json::Value> = None;
@@ -412,6 +414,7 @@ fn main() {
         None => serde_json::to_value(async_runtime_latency::summarize(rt, wl, &h)).unwrap(),
     };
     if wl.starts_with("timer") { o["early_wakeups"] = wl_lib::EARLY_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed).into(); }
+    if let Some(ns) = planted_ns { o["planted_ns"] = ns.into(); }
     if let (Some(serde_json::Value::Object(t)), Some(obj)) = (tuned_meta, o.as_object_mut()) { obj.extend(t); }
     let timerfd_used = o.get("knobs").and_then(|k| k.get("timer")).and_then(|t| t.as_str()) == Some("timerfd");
     if timerfd_used {
@@ -514,6 +517,7 @@ async fn tokio_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64
         let d = Duration::from_millis(1);
         measure(w, m, || async {
             let deadline = async_runtime_latency::w2::tokio_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            wl_lib::planted_wait();
             async_runtime_latency::w2::late_after_deadline(deadline, d)
         }).await
     }
@@ -532,6 +536,7 @@ async fn smol_timer1ms(w: Duration, m: Duration) -> hdrhistogram::Histogram<u64>
         let d = Duration::from_millis(1);
         measure(w, m, || async {
             let deadline = async_runtime_latency::w2::smol_timerfd_sleep(&fd, d).await.unwrap_or_else(|e| knob_exit(&e));
+            wl_lib::planted_wait();
             async_runtime_latency::w2::late_after_deadline(deadline, d)
         }).await
     }
@@ -560,7 +565,7 @@ async fn smol_workloads(wl: &str, w: Duration, m: Duration) -> hdrhistogram::His
 /// An ARL_* variable this binary does not read is refused: a trial whose knob is not wired must fail,
 /// not measure its own baseline.
 fn refuse_unknown_env() {
-    const KNOWN: [&str; 18] = ["ARL_KNOBS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
+    const KNOWN: [&str; 19] = ["ARL_KNOBS", "ARL_PLANT_NS", "ARL_REPORT_THREADS", "ARL_FORCE_PIN_FAIL", "ARL_SMOL_PIN_CORE", "ARL_SMOL_NODELAY",
         "ARL_SMOL_RCVBUF", "ARL_SMOL_SNDBUF", "ARL_SMOL_BUSY_POLL_US", "ARL_SMOL_QUICKACK", "ARL_TIMERSLACK_NS",
         "ARL_TPUT_SERVER_CPU", "ARL_TPUT_GEN_CPUS", "ARL_TPUT_MODE", "ARL_TPUT_LADDER", "ARL_TPUT_BURST", "ARL_TRIAL", "ARL_T2O_CPU", "ARL_SMOL_HELPERS"];
     for (k, _) in std::env::vars_os() {

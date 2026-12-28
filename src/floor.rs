@@ -3,7 +3,7 @@
 //! `floor` is not a runtime. It times the same four operations the study
 //! already times, with the runtime taken out, so a runtime cell can be read
 //! against the cost that remains when nothing schedules, parks, or drives I/O.
-use crate::workloads::{hist, record_ns, timer_late_ns, EARLY_WAKEUPS};
+use crate::workloads::{hist, planted_wait, record_ns, timer_late_ns, EARLY_WAKEUPS};
 use hdrhistogram::Histogram;
 use std::future::Future;
 use std::hint::spin_loop;
@@ -105,6 +105,7 @@ fn timer_sample(d: Duration) -> u64 {
     while Instant::now() < deadline {
         spin_loop();
     }
+    planted_wait();
     timer_late_ns(t.elapsed(), d, &EARLY_WAKEUPS)
 }
 
@@ -146,6 +147,7 @@ fn wake(warm: Duration, meas: Duration) -> Histogram<u64> {
             spin_loop();
         }
         assert!(l.as_mut().poll(&mut cx).is_ready(), "floor wake: woken but the listener is not ready");
+        planted_wait();
         ns_u64(base.elapsed()).saturating_sub(stamp.load(Acquire))
     });
     drop(tx);
