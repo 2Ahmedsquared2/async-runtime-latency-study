@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-change-per-test knob sweep (docs/knob-sweep-plan.md).
-# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional). A line "# only: <trial>|<workload>" keeps a trial to one workload.
+# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional). A line "# only: <trial>|<workload>[,<workload>...]" keeps a trial to these workloads.
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
 # A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
@@ -28,21 +28,28 @@ while IFS='|' read -r name bin rest || [ -n "$name" ]; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
   [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
 done < "$TRIALS"
-# "# only: <trial>|<workload>" (A25): that trial runs in that workload alone; one line a trial. A line that is nearly one is refused, because read as
-# a comment it would run the trial everywhere. estimate() in scripts/round2_launch.sh has the same rule: change both.
-declare -A only=() names=()
+# "# only: <trial>|<workload>[,<workload>...]" (A25): that trial runs in these workloads alone; one line a trial. A line that is nearly one is refused,
+# because read as a comment it would run the trial everywhere. estimate() in scripts/round2_launch.sh has the same rule: change both.
+declare -A only=() names=()   # only: the workloads of a trial, with a space before and after each
+# The workloads of one line, separated by commas, into $list, or what is wrong with them into $why.
+read_list() { local wl; list=" "
+  [[ ",$1," != *,,* ]] || { why="an empty name between its commas"; return; }
+  while IFS= read -r wl; do
+    [[ "$list" != *" $wl "* ]] || { why="$wl is in it twice"; return; }
+    [[ " $WORKLOADS " = *" $wl "* ]] || { why="$wl is not one of the workloads of this run ($WORKLOADS)"; return; }
+    list+="$wl "
+  done <<< "${1//,/$'\n'}"; }
 while IFS= read -r line || [ -n "$line" ]; do
   case $line in ''|'#'*|'|'*) ;; *) names["${line%%|*}"]=1 ;; esac
 done < "$TRIALS"
 while IFS= read -r line || [ -n "$line" ]; do
   [[ "${line,,}" =~ ^#+[[:space:]]*only([^a-z]|$) ]] || continue
   why=""
-  if [[ ! "$line" =~ ^'# only: '([^|[:space:]]+)'|'([^|[:space:]]+)$ ]]; then why="not of the form '# only: trial|workload'"
-  else name=${BASH_REMATCH[1]} wl=${BASH_REMATCH[2]}
+  if [[ ! "$line" =~ ^'# only: '([^|[:space:]]+)'|'([^|[:space:]]+)$ ]]; then why="not of the form '# only: trial|workload,workload'"
+  else name=${BASH_REMATCH[1]} wls=${BASH_REMATCH[2]}
     if [ -z "${names["$name"]:-}" ]; then why="$name is not a trial of this file"
     elif [ -n "${only["$name"]:-}" ]; then why="$name has such a line already"
-    elif [[ " $WORKLOADS " != *" $wl "* ]]; then why="$wl is not one of the workloads of this run ($WORKLOADS)"
-    else only["$name"]=$wl; fi
+    else read_list "$wls"; [ -n "$why" ] || only["$name"]=$list; fi
   fi
   [ -z "$why" ] || { echo "$TRIALS: $line: $why" >&2; missing=1; }
 done < "$TRIALS"
@@ -70,7 +77,7 @@ while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
   for wl in $WORKLOADS; do
     # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
     if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
-    [ "${only["$name"]:-$wl}" = "$wl" ] || continue
+    [[ "${only["$name"]:- $wl }" = *" $wl "* ]] || continue
     rv="REPS_${wl//-/_}"
     for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
 done < "$TRIALS"

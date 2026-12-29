@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# "# only: <trial>|<workload>" in a trials file: that trial runs in that workload alone. scripts/knob_sweep.sh runs by it and estimate() of
+# "# only: <trial>|<test>[,<test>...]" in a trials file: that trial runs in these tests alone. scripts/knob_sweep.sh runs by it and estimate() of
 # scripts/round2_launch.sh counts by it, so both are asked here about the same files. A line that is nearly one must stop both:
 # read as a comment it would run the trial everywhere.
 # Expected numbers, by hand: spawn, wake, echo64 take 1 + 10 s and timer1ms 1 + 30 s, so a trial takes 64 s a run and a scoped one 31 s.
@@ -40,6 +40,16 @@ est "$Q/uring"; t "estimate without a scope: (11 + 64) x 30 s" eval '[ "$out" = 
 { row u uring-fixed; echo '# only: u|echo64'; } > "$Q/both"
 est "$Q/both"; t "estimate: a scope and the rule of uring-fixed together" eval '[ "$out" = "1 330" ]'
 
+# two tests in one line, in either order: the trial runs in both and in no other. A trial takes 64 s a run, this one 11 + 31 s
+for line in 'scoped|wake,timer1ms' 'scoped|timer1ms,wake'; do
+  { row plain; echo "# only: $line"; row scoped; } > "$Q/two"
+  sweep "$Q/two" "$ALL" 1; t "sweep of $line: in these two tests" eval '[ $rc = 0 ] && [ "$(grep scoped "$Q/cells" | tr "\n" " ")" = "scoped/timer1ms/1 scoped/wake/1 " ] && [ "$(grep -c plain "$Q/cells")" = 4 ]'
+  est "$Q/two"; t "estimate of $line: (64 + 42) x 30 s" eval '[ "$out" = "2 3180" ] || { echo "$out" >&2; false; }'
+done
+{ row plain; row scoped; echo '# only: scoped|spawn,wake,timer1ms,echo64'; } > "$Q/two"
+sweep "$Q/two" "$ALL" 1; t "sweep: a line with all four tests changes nothing" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 8 ]'
+est "$Q/two"; t "estimate: the same" eval '[ "$out" = "2 3840" ]'
+
 # nearly a scope line: both stop, name it, and nothing runs
 while IFS= read -r line; do
   { row plain; row scoped; printf '%s\n' "$line"; } > "$Q/near"
@@ -60,7 +70,18 @@ done <<'N'
 # only: |timer1ms
 # only: scoped|timer1ms|
 # only: scoped|timer1ms wake
-# only: scoped|timer1ms,wake
+# only: scoped|timer1ms, wake
+# only: scoped|timer1ms,
+# only: scoped|,timer1ms
+# only: scoped|timer1ms,,wake
+# only: scoped|,
+# only: scoped|wake,wake
+# only: scoped|wake,timer1ms,wake
+# only: scoped|wake,timer1m
+# only: scoped|t2o-steady,wake
+# only: scoped,plain|wake
+# only: scoped|wake|timer1ms
+# only: scoped|*
 # only: scoped |timer1ms
 # only: scoped|timer1m
 # only: scoped|t2o-steady
@@ -92,9 +113,9 @@ t "part A of the order burst: 7 trials, 1920 s" eval '[ "$out" = "7 1920" ] || {
 # order-alone-10 alone, 30 runs: 29 x 2160 + 4 x 180 + 330 s
 est configs/rt2/next-order.trials "order-calm order-alone-10 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
 t "the next order launch: 34 trials, 63690 s" eval '[ "$out" = "34 63690" ] || { echo "$out" >&2; false; }'
-# the paid run P1 names two tests in one scope, which neither script reads yet: both stop, so that no trial of it runs everywhere
-est configs/rt2/p1.trials; t "estimate stops at p1.trials, which has two tests in one scope" eval 'stopped "# only: rt2-planted|wake,timer1ms" && [ -z "$out" ]'
-sweep configs/rt2/p1.trials; t "sweep stops at p1.trials too, and nothing runs" eval '[ $rc = 2 ] && [ ! -e "$Q/r" ] && stopped "# only: rt2-planted|wake,timer1ms"'
+# the paid run P1 has trials for a test that is not in this run, which neither script takes yet
+est configs/rt2/p1.trials; t "estimate stops at p1.trials, which has a test of another run" eval 'stopped "# only: biased-at229|order-burst-32x200" && [ -z "$out" ]'
+sweep configs/rt2/p1.trials; t "sweep stops at p1.trials too, and nothing runs" eval '[ $rc = 2 ] && [ ! -e "$Q/r" ] && stopped "# only: biased-at229|order-burst-32x200"'
 # every other file: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
   case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials | configs/rt2/next-order.trials | configs/rt2/p1.trials) continue ;; esac
