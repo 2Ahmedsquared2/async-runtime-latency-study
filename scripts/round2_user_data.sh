@@ -1,18 +1,18 @@
 #!/bin/bash
-# Instance bootstrap of every round, under a line with the settings from round2_launch.sh. EC2 takes 16384 bytes of the two together.
+# Bootstrap of every round, under a line of settings from round2_launch.sh. EC2 takes 16384 bytes of both.
 # Phase 1 (unpinned) -> reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown. PHASES=1 stops after phase 1, with no reboot.
 # No set -x, and every upload goes through round2_put: this log is copied to the console, where no bucket name or run id may stand.
 set -eu
-# First, so that a failure in any line below ends the host. `finish` takes the trap over once it exists.
+# First: a failure in any line below ends the host. `finish` takes the trap over.
 trap 'shutdown -h now' EXIT
 shutdown -h +"${MAX_RUN_MIN:-600}"
-# cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
+# cloud-init leaves HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
 export ROUND=${ROUND:-} PHASES=${PHASES:-2} ROUND_DIR
-# Lines cloud-init had written to its log before this script started (its network table, host-key fingerprints): the FAILED marker leaves them out.
+# Lines in cloud-init's log before this script (its network table, host-key fingerprints): the FAILED marker leaves them out.
 log0=$({ wc -l < /var/log/cloud-init-output.log; } 2>/dev/null || echo 0); log0=${log0//[!0-9]/}; : "${log0:=0}"
 P2=   # set in the second boot, where the output goes to the journal of the phase-2 unit and not to that log
-# The same table as round_files in round2_launch.sh. A ROUND that is not in it stops the host below, once DONE and the shutdown are set up.
+# As round_files in round2_launch.sh. A ROUND not in it stops the host below, once DONE and the shutdown are set up.
 case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
@@ -30,7 +30,7 @@ case $TRIALS_FILE in */main.trials|*/p1.trials) export BINARIES=results/$ROUND_D
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
-# round2_put FILE KEY: the one way to the bucket, also for the trial hook. It needs PutObject and nothing else (no list, get or head).
+# round2_put FILE KEY: the one way to the bucket, also for the trial hook. Needs PutObject only.
 # What aws says on a failure holds the s3 URL, so only the kind of error is passed on.
 PUT=/usr/local/bin/round2_put
 cat > "$PUT" <<'PUTEOF'
@@ -47,13 +47,13 @@ exit 1
 PUTEOF
 chmod +x "$PUT"
 upload() {
-  # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
+  # Status 1: "file changed as we read it". Above it (a full disk): a cut-off archive, not sent.
   tar czf /tmp/results.tgz -C /opt/b results/$ROUND_DIR 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
   for i in 1 2 3; do "$PUT" /tmp/results.tgz "${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
-# Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial so a lost host loses at most one trial.
+# Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial, so a lost host loses one at most.
 # partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
 # Keys are trials/<label>/<trial>/<workload>/rep<n>.json.
 # An empty .err is not sent, so a good trial still costs two uploads.
