@@ -229,7 +229,7 @@ boot2; t "tune: host 3 without idle states runs its quiet pass and the order cel
 t "tune: tune.txt says plainly that none was found and none turned off, and why that is allowed" eval 'tune_txt phase2.tgz | grep -qx tune_exit=0 && tune_txt phase2.tgz | grep -qx "idle_states_off=0 of 0 on the pinned CPUs" &&
   tune_txt phase2.tgz | grep -qx "idle_states_missing=allowed for host 3 by configs/rt2/p1.hosts"'
 t "tune: the other settings of the quiet pass are made on it all the same" eval 'tune_txt phase2.tgz | grep -qx partition=root && tune_txt phase2.tgz | grep -qx workqueue_cpumask=00000011 && ran "^systemctl stop irqbalance"'
-cp "$q/host/opt/b/results/rt2-p1/tune.txt" "$q/tune.first"; boot2
+cp "$q/host/opt/b/results/rt2-p1/tune.txt" "$q/tune.first" || : > "$q/tune.first"; boot2   # no quiet pass, no file: the check is red, and those after it still run
 t "a reboot in the quiet pass ends the host, and no run is made twice" eval 'done_is 1 && [ "$(wc -l < "$q/host/sweeps")" -eq 3 ] && grep -q "the quiet pass was started before" "$q/host/log" && cmp -s "$q/tune.first" "$q/host/opt/b/results/rt2-p1/tune.txt"'
 for s in "0 1 2" 0; do fresh; states "$all" $s; host; t "early: host 3 that shows the states $s ends before any build" early66 "shows idle states"; done
 states "$all"; states 2 1; host; t "early: host 3 with a state on one of the three CPUs ends too" early66 "shows idle states"
@@ -247,6 +247,8 @@ t "early: it only reads: after the ordinary pass every idle state is as it was, 
 # the tuning, for a host that got through the first boot and is another one after it
 boot2 AS=4; t "tune: host 4 turns its states off, and tune.txt has nothing about an exception" eval 'quiet_ran && tune_txt phase2.tgz | grep -qx "idle_states_off=6 of 6 on the pinned CPUs" && ! tune_txt phase2.tgz | grep -q "^idle_states_missing="'
 fresh; states "$all" 0 1 2; host AS=4; states "$all"; boot2 AS=4; t "tune: host 4 without states has no quiet pass" no_quiet
+fresh; states "$all" 0 1 2; host AS=4; ln -sf /dev/null "$q/sys/cpu2/cpuidle/state2/disable"; boot2 AS=4
+t "tune: host 4 with one state of six that stays on has none either" eval 'no_quiet && tune_txt results.tgz | grep -qx "idle_states_off=5 of 6 on the pinned CPUs" && grep -q "only 5 of 6 idle states are off on the CPUs 1,2,3" "$q/host/log"'
 fresh; cpu "$xeon"; states "$all" 0 1 2; host AS=0; states "$all"; word 0 "|none" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2 AS=0; t "tune: nor has a c7i.2xlarge whose line says that it may" no_quiet
 cpu "$amd"; states "$all"
 for w in "|off" "|maybe" ""; do fresh; host; word 3 "$w" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2; t "tune: nor has host 3 with '$w' in its line" no_quiet; done
@@ -258,6 +260,8 @@ other() { rc=0; rm -f "$q/tune.other"; fresh; (cd "$q/repo"; env -u ROUND Q="$q"
 states "$all"; other ROUND=rt2 RT2_STAGE=p1; t "tune: host 3 of P1, asked directly" [ $rc = 0 ]
 for v in "ROUND=rt2 RT2_STAGE=main" "ROUND=rt2" "ROUND=5" "ROUND=order RT2_STAGE=p1" "HOST_INDEX=3" "ROUND=rt2 RT2_STAGE=p1 TUNE_ONLY=idle" "ROUND=rt2 RT2_STAGE=p1 HOST_INDEX=" "ROUND=rt2 RT2_STAGE=p1 HOST_INDEX=5"; do other $v
   t "tune: no exception for '$v'" eval '[ $rc = 1 ] && grep -q "no idle state is off on the CPUs 1,2,3 (0 found)" "$q/log" && grep -qx tune_exit=1 "$q/tune.other"'; done
+states "$all" 0 1 2; ln -sf /dev/null "$q/sys/cpu2/cpuidle/state2/disable"; for v in "ROUND=rt2 RT2_STAGE=main" "ROUND=5" "ROUND=rt2 RT2_STAGE=p1 TUNE_ONLY=idle"; do other $v
+  t "tune: one state that stays on ends no other pass, as before: '$v'" eval '[ $rc = 0 ] && grep -qx "idle_states_off=5 of 6 on the pinned CPUs" "$q/tune.other"'; done
 fi
 
 if [ "$1" = ends ]; then

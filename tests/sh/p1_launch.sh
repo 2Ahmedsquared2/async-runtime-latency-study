@@ -67,11 +67,15 @@ for v in sa-east-1 us-east-2 us-east-10 US-EAST-1 "us-east-1 "; do plan AWS_REGI
 echo AWS_REGION=sa-east-1 > "$Q/region.env"; plan AWS_ENV_FILE="$Q/region.env"
 t "plan: another region in the private file is refused too, and not shown" eval 'said "$region_no" && ! grep -q sa-east "$Q/err" "$Q/out"'
 
-# ---- bash 3.2, which macOS has as /bin/bash, reads a state file wrongly, so nothing is planned or started with it. This bash is newer: a copy is told that it is not ----
+# ---- bash 3.2, which macOS has as /bin/bash: nothing is planned or started with it. This bash is newer: a copy is told that it is not ----
 mkdir -p "$Q/old/docs"; cp -R scripts configs "$Q/old/"; cp docs/p1-registration.md "$Q/old/docs/"
 sed 's/"${BASH_VERSINFO\[0\]}"/3/' scripts/round2_launch.sh > "$Q/old/scripts/round2_launch.sh"
 run "$Q/old" plan; t "plan: bash 3 is refused" said "REFUSED: RT2_STAGE=p1: bash 4 or newer is needed"
 run "$Q/old" launch CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b; t "launch: bash 3 is refused, before any aws call" said "REFUSED: RT2_STAGE=p1: bash 4 or newer is needed"
+
+# with an empty format bash 3.2 leaves the old value in the variable, so status counted a line that the state file lacks as one that is there
+empty_format() { grep -nE "printf -v [^ ]+ (''|\"\")" scripts/*.sh; }
+t "no script empties a variable with an empty format" eval '! empty_format'
 
 # ---- no other number, by the table: it is the page's, word for word ----
 t "page: its last section has a date and the lines of the table" eval '[ "$(grep "^## " docs/p1-registration.md | tail -1)" = "## The hosts, line by line" ] &&
@@ -117,7 +121,7 @@ t "trials: a file that scripts/rt2_trials.py does not write is refused" said "do
 # ---- a pretend EC2 and S3. $Q/live has a line for each host that is up: <run id> <index> <instance id> ----
 mkdir -p "$Q/ec2"; cat > "$Q/ec2/aws" <<'A'
 #!/bin/bash
-echo "$@" >> "$Q/aws.log"; all=" $* "; touch "$Q/live"
+echo "$@" >> "$Q/aws.log"; echo "${AWS_REGION:-none}" >> "$Q/regions"; all=" $* "; touch "$Q/live"
 asked() { local v=${all#*Name=tag:run-id,Values=}; v=${v%% *}; while read -r run i id; do [[ $run != $v ]] || echo "$run $i $id"; done < "$Q/live"; }
 case "$1 $2" in
   "ec2 describe-instances") [ -z "${NO_LOOKUP:-}" ] || exit 255
@@ -137,7 +141,7 @@ case "$1 $2" in
 esac
 A
 chmod +x "$Q/ec2/aws"
-verb() { local v=$1; shift; rc=0; : > "$Q/aws.log"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 "$@" bash scripts/round2_launch.sh "$v" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+verb() { local v=$1; shift; rc=0; : > "$Q/aws.log"; : > "$Q/regions"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 "$@" bash scripts/round2_launch.sh "$v" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 ID=art2-rp1-1-1
 five() { rm -f "$Q/live"; for i in 0 1 2 3 4; do echo "$ID $i i-$i"; done > "$Q/live"; echo "art2-rrt2-1-1 0 i-other" >> "$Q/live"; }
 all_ended() { [ "$(sort "$Q/ended" | paste -sd' ' -)" = "i-0 i-1 i-2 i-3 i-4" ] && [ "$(cat "$Q/live")" = "art2-rrt2-1-1 0 i-other" ]; }
@@ -161,11 +165,24 @@ for s in "/^HOSTS/d" "/^START/d" "/^BUDGET_USD/d"; do state 60 "$s"; verb status
 # ---- teardown: all five by their tag, also without a state file, and never another run ----
 state 60; verb teardown RUN_ID=$ID; t "teardown: ends all five by tag, and no other host" eval '[ $rc = 0 ] && all_ended && grep -qx "terminated $ID in r" "$Q/out"'
 verb teardown RUN_ID=$ID; t "teardown: a second time there is nothing left" eval '[ $rc = 0 ] && [ ! -s "$Q/ended" ] && grep -qx "nothing running for $ID in r" "$Q/out"'
-state 60; rm "$Q/st/$ID.state"; verb teardown RUN_ID=$ID AWS_REGION=r2; t "teardown: without a state file it takes the region it is given" eval '[ $rc = 0 ] && all_ended && grep -qx "terminated $ID in r2" "$Q/out"'
-state 60; rm "$Q/st/$ID.state"; verb teardown RUN_ID=$ID; t "teardown: without a state file or a region it asks for one" eval '[ $rc = 64 ] && none_ended && grep -q "set AWS_REGION" "$Q/err"'
 state 60; verb teardown RUN_ID=$ID NO_LOOKUP=1; t "teardown: a lookup that fails is no teardown" eval '[ $rc = 1 ] && none_ended && grep -q "DISCOVERY FAILED for run-id $ID" "$Q/err"'
-for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state 60; verb teardown RUN_ID="$id" AWS_REGION=r
+for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state 60; verb teardown RUN_ID="$id" AWS_REGION=us-east-1
   t "teardown: $id is no run, and ends nothing" eval '[ $rc = 64 ] && none_ended && [ ! -s "$Q/aws.log" ]'; done
+
+# ---- when no state file names a region, a run of P1 is in us-east-1: in another one the answer would be "nothing running" with five hosts up ----
+in_region() { [ "$(sort -u "$Q/regions")" = "$1" ]; }
+# $1 what is lost: d the line, s/=.*/=/ its value, file the whole file; $2 seconds since the launch
+lost() { if [ "$1" = file ]; then state "$2"; rm "$Q/st/$ID.state"; else state "$2" "/^AWS_REGION/$1"; fi; }
+elsewhere() { [ $rc = 64 ] && none_ended && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: $ID is a run of P1" "$Q/err" && ! grep -q sa-east "$Q/err" "$Q/out"; }
+state 60; verb teardown RUN_ID=$ID AWS_REGION=sa-east-1; t "teardown: the region of the state file wins over a given one" eval '[ $rc = 0 ] && all_ended && in_region r'
+for l in file d 's/=.*/=/'; do
+  for v in AWS_REGION= AWS_REGION=us-east-1; do lost "$l" 60; verb teardown RUN_ID=$ID $v; t "teardown: no region in the state ($l), $v: ends all five in us-east-1" eval '[ $rc = 0 ] && all_ended && in_region us-east-1 && grep -qx "terminated $ID in us-east-1" "$Q/out"'; done
+  for v in AWS_REGION=sa-east-1 AWS_ENV_FILE="$Q/region.env"; do lost "$l" 60; verb teardown RUN_ID=$ID $v; t "teardown: no region in the state ($l), another one by ${v%%=*}: refused, and not shown" elsewhere; done
+done
+for v in AWS_REGION= AWS_REGION=us-east-1; do lost d 60; verb status RUN_ID=$ID $v; t "status: no region in the state, $v: looks in us-east-1" eval '[ $rc = 0 ] && none_ended && in_region us-east-1'; done
+lost 's/=.*/=/' 60; verb status RUN_ID=$ID; t "status: an empty region in the state: looks in us-east-1" eval '[ $rc = 0 ] && none_ended && in_region us-east-1'
+lost d 86800; verb status RUN_ID=$ID; t "status: no region in the state, over \$46: ends all five in us-east-1" eval '[ $rc = 3 ] && all_ended && in_region us-east-1'
+for v in AWS_REGION=sa-east-1 AWS_ENV_FILE="$Q/region.env"; do lost d 60; verb status RUN_ID=$ID $v; t "status: no region in the state, another one by ${v%%=*}: refused, and not shown" elsewhere; done
 
 # ---- collect, in the copy, so that nothing lands in this checkout. A host is finished when DONE begins with exit=0 and it sent a tarball for each pass of its line in the table, or with
 # exit=8: then its sweep ended itself in time, and results.tgz has the pass it was in. round2_unpack.py takes phase*.tgz only, so that file gets the name of its pass ----
