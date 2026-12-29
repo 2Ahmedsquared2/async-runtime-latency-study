@@ -14,15 +14,23 @@ mkdir -p "$Q/w/configs/rt2"; ln -s "$repo/scripts" "$Q/w/scripts"; cp "$FILE" "$
 printf '#!/bin/sh\necho "$0 $1 $2 $3 $4 cpus=${ARL_ORDER_CPUS-none}" >> "$Q/ran"\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' > "$Q/program"; chmod +x "$Q/program"
 for b in $(grep -v '^#' "$FILE" | cut -d'|' -f2 | sort -u); do mkdir -p "$Q/w/${b%/*}"; cp "$Q/program" "$Q/w/$b"; done
 # sweep <label> <VAR=value>...: exit status in rc. All parts write to one folder, as on a host
-sweep() { rc=0; (cd "$Q/w" && env Q="$Q" TRIALS="$FILE" LABEL="$1" VERSION=p1 SEED=11 REPS=16 STATUS_FILE=results/p1/status.txt "${@:2}" bash scripts/knob_sweep.sh) > /dev/null 2> "$Q/err" || rc=$?; }
+# END_BY=1 leaves no time for the first run, so the sweep ends with 8 when its plan is written; the order cell sets END_BY to nothing and runs
+sweep() { rc=0; (cd "$Q/w" && env END_BY=1 Q="$Q" TRIALS="$FILE" LABEL="$1" VERSION=p1 SEED=11 REPS=16 STATUS_FILE=results/p1/status.txt "${@:2}" bash scripts/knob_sweep.sh) > /dev/null 2> "$Q/err" || rc=$?; }
 R=$Q/w/results/p1
 
-# the two passes: END_BY=1 leaves no time for the first run, so the sweep ends with 8 when its plan is written
+# a planted wait belongs to the trials whose line has it. One in the sweep's own environment would be in every run: nothing starts, whatever it is set to
+for v in 200 0 ""; do
+  sweep aws-unpinned WORKLOADS="$ALL" ARL_PLANT_NS="$v"
+  t "ARL_PLANT_NS='$v' around the sweep is refused" eval '[ $rc = 2 ] && [ ! -e "$R" ] && [ ! -e "$Q/ran" ] && grep -q "ARL_PLANT_NS is set" "$Q/err"'
+  rm -rf "${R:?}" "$Q/ran"
+done
+
+# the two passes, planned only
 for label in aws-unpinned aws-pinned; do
-  sweep $label END_BY=1 WORKLOADS="$ALL" MEASURE_S=10 MEASURE_S_timer1ms=30
+  sweep $label WORKLOADS="$ALL" MEASURE_S=10 MEASURE_S_timer1ms=30
   t "$label: planned, and no run" eval '[ $rc = 8 ] && [ ! -e "$Q/ran" ] || { cat "$Q/err" >&2; false; }'
 done
-sweep aws-order WORKLOADS=$CELL MEASURE_S=32
+sweep aws-order END_BY= WORKLOADS=$CELL MEASURE_S=32
 t "the order cell: ran" eval '[ $rc = 0 ] || { cat "$Q/err" >&2; false; }'
 t "the order cell: 48 runs of 32 s, each with the CPUs of its own line" eval '[ "$(wc -l < "$Q/ran")" -eq 48 ] && [ "$(cut -d" " -f2- "$Q/ran" | sort -u)" = "rt2 $CELL 1 32 cpus=1,2" ]'
 t "the order cell: 48 rows, three trials with 16 blocks" eval '[ "$(awk -F, "NR > 1 {print \$2, \$3, \$5}" "$R/index.csv" | sort | uniq -c | tr -s " " | tr "\n" ";")" = " 16 aws-order biased-at229 $CELL; 16 aws-order biased-at229-aa $CELL; 16 aws-order biased-pre229 $CELL;" ]'

@@ -324,6 +324,14 @@ fn a_planted_wait_is_refused_where_it_would_not_be_measured_or_is_no_number() {
     for v in ["", "0", "00", "-1", "+5", " 5", "1.5", "2e3", "200ns", "18446744073709551616"] {
         for wl in ["wake", "timer1ms"] { refused("tokio-ct", wl, v, &["positive whole number"]); }
     }
+    // Above 1 s, a value in the wrong unit: a run would measure next to nothing in its time.
+    for v in ["1000000001", "18446744073709551615"] {
+        for wl in ["wake", "timer1ms"] { refused("tokio-ct", wl, v, &["at most 1000000000"]); }
+    }
+    let (mut c, f, turn) = command("tokio-ct", "timer1ms", "0.1", &[("ARL_PLANT_NS", "1000000000")]);
+    let v = take(c.output().unwrap(), &f, "1 s is taken");
+    drop(turn);   // the next command() waits for it
+    assert_eq!(v["planted_ns"], 1_000_000_000, "{v}");
     for wl in ["spawn", "timer100us", "echo64", "echo4k", "fanout64", "uneven", "t2o-steady", "t2o-burst"] {
         refused("tokio-ct", wl, "200", &["wake", "timer1ms", wl]);
     }
