@@ -92,9 +92,12 @@ t "part A of the order burst: 7 trials, 1920 s" eval '[ "$out" = "7 1920" ] || {
 # order-alone-10 alone, 30 runs: 29 x 2160 + 4 x 180 + 330 s
 est configs/rt2/next-order.trials "order-calm order-alone-10 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
 t "the next order launch: 34 trials, 63690 s" eval '[ "$out" = "34 63690" ] || { echo "$out" >&2; false; }'
+# the paid run P1 names two tests in one scope, which neither script reads yet: both stop, so that no trial of it runs everywhere
+est configs/rt2/p1.trials; t "estimate stops at p1.trials, which has two tests in one scope" eval 'stopped "# only: rt2-planted|wake,timer1ms" && [ -z "$out" ]'
+sweep configs/rt2/p1.trials; t "sweep stops at p1.trials too, and nothing runs" eval '[ $rc = 2 ] && [ ! -e "$Q/r" ] && stopped "# only: rt2-planted|wake,timer1ms"'
 # every other file: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
-  case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials | configs/rt2/next-order.trials) continue ;; esac
+  case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials | configs/rt2/next-order.trials | configs/rt2/p1.trials) continue ;; esac
   est "$f"; t "estimate takes $f" [ "$rc" = 0 ]
 done
 exit $bad

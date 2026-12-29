@@ -1,0 +1,214 @@
+# The paid latency run P1 (docs/p1-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2. Written by scripts/rt2_trials.py.
+# target/release is the launch commit. Each target/release-<name> is built from the commit that the page names for it.
+# A trial runs in spawn, wake, timer1ms and echo64, or where its "# only:" line says, with a comma between two tests.
+# scripts/knob_sweep.sh and scripts/round2_launch.sh take one test a line today and refuse this file until they read such a list.
+# TCP_NODELAY is on in every trial.
+# awake: tokio-base|never: sleeps when it has nothing to do
+# awake: tokio-aa|never: sleeps when it has nothing to do
+# awake: tokio-final|never: sleeps when it has nothing to do
+# awake: tokio-worker|never: sleeps when it has nothing to do
+# awake: tokio-awake|always: a task of the harness that never lets the thread sleep
+# awake: tokio-awake-pin|always: a task of the harness that never lets the thread sleep
+# awake: tokio-ct|never: sleeps when it has nothing to do
+# awake: tokio-ct-awake|always: a task of the harness that never lets the thread sleep
+# awake: smol-pin|never: sleeps when it has nothing to do
+# awake: smol-local|never: sleeps when it has nothing to do
+# awake: smol-spin|always: the harness's loop around the runtime, which never sleeps and takes events on every turn
+# awake: smol-spin-helper|always: the harness's loop around the runtime, which never sleeps, while smol's helper thread takes the events
+# awake: glommio-final|at times: the runtime itself, 7 us before it sleeps
+# awake: glommio-awake|always: the runtime itself, a setting (it spins for 1 s before it sleeps)
+# awake: monoio-final|never: sleeps when it has nothing to do
+# awake: monoio-final-defer|never: sleeps when it has nothing to do
+# awake: compio-final|never: sleeps when it has nothing to do
+# awake: compio-spin|always: the harness's loop around the runtime, which takes events on every turn, but not in timer1ms, where it slept in A25
+# awake: compio-spin-op|always: the runtime's own loop, which never sleeps because an operation of the harness is always done, and takes events on every turn
+# awake: tokio-worker-tfd|never: sleeps when it has nothing to do
+# awake: tokio-awake-tfd|always: a task of the harness that never lets the thread sleep
+# awake: tokio-awake-pin-tfd|always: a task of the harness that never lets the thread sleep
+# awake: tokio-ct-awake-tfd|always: a task of the harness that never lets the thread sleep
+# awake: monoio-awake|always: a task of the harness that keeps the thread awake for 1 ms after each wake, as long as a tick
+# awake: monoio-spin-op|always: the runtime's own loop, whose wait ends at once because an operation of the harness is always done: a poll for writing on a socket
+# awake: monoio-spin-null|always: the runtime's own loop, whose wait ends at once because an operation of the harness is always done: a poll for writing on /dev/null
+# awake: monoio-spin-null-defer|always: the runtime's own loop, whose wait ends at once because an operation of the harness is always done: a poll for writing on /dev/null
+# awake: rt2-base|always: the runtime itself, its default
+# awake: rt2-aa|always: the runtime itself, its default
+# awake: rt2-park|never: sleeps when it has nothing to do
+# awake: rt2-noahead|always: the runtime itself, its default
+# awake: rt2-park-noahead|never: sleeps when it has nothing to do
+# awake: rt2-prewake|at times: the runtime itself, from 300 us before the next deadline
+# awake: rt2-noahead-aa|always: the runtime itself, its default
+# awake: rt2-ahead-said|always: the runtime itself, its default
+# awake: rt2-base-padded|always: the runtime itself, its default
+# awake: rt2-planted|always: the runtime itself, its default
+# awake: rt2-pre223|always: the runtime itself, its default
+# awake: rt2-at223|always: the runtime itself, its default
+# awake: rt2-at225|always: the runtime itself, its default
+# awake: rt2-pre229|always: the runtime itself, its default
+# awake: rt2-at229|always: the runtime itself, its default
+# awake: biased-pre229|always: the runtime itself, its default
+# awake: biased-at229|always: the runtime itself, its default
+# awake: biased-at229-aa|always: the runtime itself, its default
+# only: tokio-worker-tfd|timer1ms
+# only: tokio-awake-tfd|timer1ms
+# only: tokio-awake-pin-tfd|timer1ms
+# only: tokio-ct-awake-tfd|timer1ms
+# only: monoio-awake|timer1ms
+# only: monoio-spin-op|wake,timer1ms
+# only: monoio-spin-null|wake,timer1ms
+# only: monoio-spin-null-defer|wake
+# only: rt2-noahead|wake,echo64
+# only: rt2-park-noahead|echo64
+# only: rt2-prewake|timer1ms
+# only: rt2-noahead-aa|wake
+# only: rt2-ahead-said|wake
+# only: rt2-base-padded|wake
+# only: rt2-planted|wake,timer1ms
+# only: biased-pre229|order-burst-32x200
+# only: biased-at229|order-burst-32x200
+# only: biased-at229-aa|order-burst-32x200
+tokio-base|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-aa|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread"}
+tokio-final|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1}
+tokio-worker|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true}
+tokio-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever"}
+tokio-awake-pin|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","pin_core":3}
+tokio-ct|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3}
+tokio-ct-awake|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3,"spinner_us":"forever"}
+smol-pin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3
+smol-local|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true}
+smol-spin|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"turn"}
+smol-spin-helper|target/release/async-runtime-latency|smol|ARL_SMOL_PIN_CORE=3;ARL_KNOBS={"local_executor":true,"awake":"helper"}
+glommio-final|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":7}
+glommio-awake|target/release/async-runtime-latency|glommio-knob|ARL_KNOBS={"pin_core":3,"spin_before_park_us":1000000}
+monoio-final|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true}
+monoio-final-defer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"defer_taskrun":true}
+compio-final|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3}
+compio-spin|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"turn"}
+compio-spin-op|target/release/async-runtime-latency|compio-knob|ARL_KNOBS={"event_interval":256,"pin_core":3,"awake":"op"}
+tokio-worker-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"timer":"timerfd"}
+tokio-awake-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","timer":"timerfd"}
+tokio-awake-pin-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"multi_thread","worker_threads":1,"driven":true,"spinner_us":"forever","pin_core":3,"timer":"timerfd"}
+tokio-ct-awake-tfd|target/release/async-runtime-latency|tokio-knob|ARL_KNOBS={"flavor":"current_thread","pin_core":3,"spinner_us":"forever","timer":"timerfd"}
+monoio-awake|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"spinner_us":1000}
+monoio-spin-op|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"awake":"op"}
+monoio-spin-null|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"coop_taskrun":true,"awake":"op-null"}
+monoio-spin-null-defer|target/release/async-runtime-latency|monoio-knob|ARL_KNOBS={"timer":"timerfd","pin_core":3,"defer_taskrun":true,"awake":"op-null"}
+rt2-base|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-park|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3}
+rt2-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
+rt2-park-noahead|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"park","pin_core":3,"read_ahead":false}
+rt2-prewake|target/release/async-runtime-latency|rt2|ARL_KNOBS={"idle":"prewake","pin_core":3}
+rt2-noahead-aa|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":false}
+rt2-ahead-said|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3,"read_ahead":true }
+rt2-base-padded|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3                   }
+rt2-planted|target/release/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3};ARL_PLANT_NS=200
+rt2-pre223|target/release-rt2-pre223/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-at223|target/release-rt2-at223/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-at225|target/release-rt2-at225/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-pre229|target/release-rt2-pre229/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+rt2-at229|target/release-rt2-at229/async-runtime-latency|rt2|ARL_KNOBS={"pin_core":3}
+biased-pre229|target/release-rt2-pre229/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=1,2
+biased-at229|target/release-rt2-at229/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=1,2
+biased-at229-aa|target/release-rt2-at229/order_burst|rt2|ARL_KNOBS={"pin_core":3,"urgent":"biased"};ARL_ORDER_CPUS=1,2
+# contrast: rt2-base|tokio-base
+# contrast: rt2-base|tokio-final
+# contrast: rt2-base|tokio-worker
+# contrast: rt2-base|tokio-awake
+# contrast: rt2-base|tokio-awake-pin
+# contrast: rt2-base|tokio-ct
+# contrast: rt2-base|tokio-ct-awake
+# contrast: rt2-base|smol-pin
+# contrast: rt2-base|smol-local
+# contrast: rt2-base|smol-spin
+# contrast: rt2-base|smol-spin-helper
+# contrast: rt2-base|glommio-final
+# contrast: rt2-base|glommio-awake
+# contrast: rt2-base|monoio-final
+# contrast: rt2-base|monoio-final-defer
+# contrast: rt2-base|compio-final
+# contrast: rt2-base|compio-spin
+# contrast: rt2-base|compio-spin-op
+# contrast: rt2-base|tokio-worker-tfd
+# contrast: rt2-base|tokio-awake-tfd
+# contrast: rt2-base|tokio-awake-pin-tfd
+# contrast: rt2-base|tokio-ct-awake-tfd
+# contrast: rt2-base|monoio-awake
+# contrast: rt2-base|monoio-spin-op
+# contrast: rt2-base|monoio-spin-null
+# contrast: rt2-base|monoio-spin-null-defer
+# contrast: rt2-park|tokio-final
+# contrast: rt2-park|tokio-worker
+# contrast: rt2-park|tokio-ct
+# contrast: rt2-park|smol-pin
+# contrast: rt2-park|smol-local
+# contrast: rt2-park|glommio-final
+# contrast: rt2-park|monoio-final
+# contrast: rt2-park|monoio-final-defer
+# contrast: rt2-park|compio-final
+# contrast: rt2-park|tokio-worker-tfd
+# contrast: rt2-prewake|tokio-base
+# contrast: rt2-prewake|tokio-final
+# contrast: rt2-prewake|tokio-worker
+# contrast: rt2-prewake|tokio-awake
+# contrast: rt2-prewake|tokio-awake-pin
+# contrast: rt2-prewake|tokio-ct
+# contrast: rt2-prewake|tokio-ct-awake
+# contrast: rt2-prewake|smol-pin
+# contrast: rt2-prewake|smol-local
+# contrast: rt2-prewake|smol-spin
+# contrast: rt2-prewake|smol-spin-helper
+# contrast: rt2-prewake|glommio-final
+# contrast: rt2-prewake|glommio-awake
+# contrast: rt2-prewake|monoio-final
+# contrast: rt2-prewake|monoio-final-defer
+# contrast: rt2-prewake|compio-final
+# contrast: rt2-prewake|compio-spin
+# contrast: rt2-prewake|compio-spin-op
+# contrast: rt2-prewake|tokio-worker-tfd
+# contrast: rt2-prewake|tokio-awake-tfd
+# contrast: rt2-prewake|tokio-awake-pin-tfd
+# contrast: rt2-prewake|tokio-ct-awake-tfd
+# contrast: rt2-prewake|monoio-awake
+# contrast: rt2-prewake|monoio-spin-op
+# contrast: rt2-prewake|monoio-spin-null
+# contrast: rt2-noahead|tokio-base
+# contrast: rt2-noahead|tokio-final
+# contrast: rt2-noahead|tokio-worker
+# contrast: rt2-noahead|tokio-awake
+# contrast: rt2-noahead|tokio-awake-pin
+# contrast: rt2-noahead|tokio-ct
+# contrast: rt2-noahead|tokio-ct-awake
+# contrast: rt2-noahead|smol-pin
+# contrast: rt2-noahead|smol-local
+# contrast: rt2-noahead|smol-spin
+# contrast: rt2-noahead|smol-spin-helper
+# contrast: rt2-noahead|glommio-final
+# contrast: rt2-noahead|glommio-awake
+# contrast: rt2-noahead|monoio-final
+# contrast: rt2-noahead|monoio-final-defer
+# contrast: rt2-noahead|compio-final
+# contrast: rt2-noahead|compio-spin
+# contrast: rt2-noahead|compio-spin-op
+# contrast: rt2-park-noahead|tokio-final
+# contrast: rt2-park-noahead|tokio-worker
+# contrast: rt2-park-noahead|tokio-ct
+# contrast: rt2-park-noahead|smol-pin
+# contrast: rt2-park-noahead|smol-local
+# contrast: rt2-park-noahead|glommio-final
+# contrast: rt2-park-noahead|monoio-final
+# contrast: rt2-park-noahead|monoio-final-defer
+# contrast: rt2-park-noahead|compio-final
+# contrast: tokio-aa|tokio-base
+# contrast: rt2-aa|rt2-base
+# contrast: rt2-noahead-aa|rt2-noahead
+# contrast: rt2-planted|rt2-base
+# contrast: rt2-noahead|rt2-base
+# contrast: rt2-ahead-said|rt2-noahead
+# contrast: rt2-base-padded|rt2-base
+# contrast: rt2-at223|rt2-pre223
+# contrast: rt2-at225|rt2-at223
+# contrast: rt2-at229|rt2-pre229
+# contrast: rt2-at229|rt2-base
+# contrast: biased-at229|biased-pre229
+# contrast: biased-at229-aa|biased-at229
