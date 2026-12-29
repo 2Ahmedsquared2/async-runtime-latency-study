@@ -18,6 +18,8 @@ WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}";
 # A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
 TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"; KILL_S=5   # KILL_S: a trial that ignores the first signal is killed this much later
 [[ "${END_BY:-0}" =~ ^[0-9]+$ ]] || { echo "END_BY='$END_BY' is not a number of seconds" >&2; exit 2; }
+# A planted wait belongs to the trials whose line has it. In the environment of the sweep it would be in every run, also those it is compared with.
+[ -z "${ARL_PLANT_NS+set}" ] || { echo "ARL_PLANT_NS is set to '$ARL_PLANT_NS' around the sweep: only a trial's own line may set it" >&2; exit 2; }
 # Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
 # A line that begins with white space or holds a carriage return is refused, also a comment or an empty one, as scripts/round3_trials.py does.
 # Both loops also read a last line that has no line end.

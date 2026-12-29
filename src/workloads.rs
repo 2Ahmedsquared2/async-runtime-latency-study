@@ -77,14 +77,16 @@ struct OwnLines(AtomicU64);
 static PLANT_NS: OwnLines = OwnLines(AtomicU64::new(0));
 
 /// Read `ARL_PLANT_NS`, a known delay that a run has to show (docs/knobs.md). Call once, before the runtime starts.
-/// Refused where no [`planted_wait`] lies in the timed span, and for what is no positive whole number.
+/// Refused where no [`planted_wait`] lies in the timed span, for what is no positive whole number, and above one second.
 pub fn plant_from_env(wl: &str) -> Result<Option<u64>, String> {
+    const MOST: u64 = 1_000_000_000;
     let Some(raw) = std::env::var_os("ARL_PLANT_NS") else { return Ok(None) };
     if !matches!(wl, "wake" | "timer1ms") { return Err(format!("ARL_PLANT_NS is a setting of wake and timer1ms, not of {wl}")); }
     // `parse` alone would take a plus sign.
     let digits = raw.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
     let ns = digits.and_then(|s| s.parse().ok()).filter(|&ns| ns > 0)
         .ok_or_else(|| format!("ARL_PLANT_NS must be a positive whole number of nanoseconds, got {raw:?}"))?;
+    if ns > MOST { return Err(format!("ARL_PLANT_NS must be at most {MOST} ns, one second, got {ns}")); }
     PLANT_NS.0.store(ns, Ordering::Relaxed);
     Ok(Some(ns))
 }
