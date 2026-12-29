@@ -8,7 +8,7 @@ unset BINARIES TRIALS_FILE END_BY TRIAL_GRACE_S PIN ISOLATE STATUS_FILE TRIAL_HO
 q=$(mktemp -d "${TMPDIR:-/tmp}/p1-host.XXXXXX"); trap 'rm -rf "${q:?}"' EXIT
 bad=0
 # The parts need nothing of each other. Without an argument all of them run side by side, each with a mock machine of its own.
-parts="builds hosts boots cpu ends counters passes"
+parts="builds hosts boots cpu ends counters passes sweep"
 if [ $# = 0 ]; then
   for p in $parts; do { rc=0; bash tests/sh/p1_host.sh "$p" > "$q/$p.log" 2>&1 || rc=$?; echo $rc > "$q/$p.rc"; } & done; wait
   for p in $parts; do cat "$q/$p.log"; [ "$(cat "$q/$p.rc")" = 0 ] || { echo "FAIL part $p"; bad=1; }; done
@@ -69,7 +69,7 @@ case $me in
     [ -z "${NO_ORDER:-}" ] || rm "$d/release/order_burst" ;;
 esac
 S
-printf '#!/bin/bash\necho "$0 $* ${ARL_KNOBS:-}" >> "$Q/host/runs"\n[ -z "${FAIL_RUN:-}" ] || exit 3\necho "{}" > "$5"\n' > "$q/fakebin"
+printf '#!/bin/bash\necho "$0 $* ${ARL_KNOBS:-}" >> "$Q/host/runs"\n[ -z "${FAIL_RUN:-}" ] || exit 3\necho "{\\"p50\\":1,\\"p99\\":2,\\"p999\\":3,\\"count\\":9}" > "$5"\n' > "$q/fakebin"
 chmod +x "$q/bin/stub" "$q/fakebin"; for c in $STUBS; do ln -s stub "$q/bin/$c"; done
 
 # ---- scripts/p1_build.sh in a checkout of its own ----
@@ -134,7 +134,7 @@ echo "$LABEL" >> $d/index.csv; echo plan > "$d/order-$LABEL-seed$SEED.txt"
 [ "${STOP_IN:-}" != "$LABEL" ] || { echo "STOPPED before x/y/rep9: too late" >> "$STATUS_FILE"; exit 8; }
 S
 printf '#!/bin/bash\necho tune >> "$Q/host/sweeps"; echo tuned > "$TUNE_FILE"\n' > "$q/repo/scripts/round2_host_tune.sh"
-{ echo '#!/bin/bash'; echo "export RUN_ID=r RUNS=16 GIT_SHA=$SHA RESULTS_BUCKET=b MAX_RUN_MIN=\${MINUTES:-1440} RUST_VERSION=1.88.0 HOST_INDEX=\${AS:-3} ROUND=rt2 PHASES=2 RT2_STAGE='p1' MEASURE_S='10' MEASURE_S_timer1ms='30' WARMUP_S='1' WORKLOADS='spawn wake timer1ms echo64' SEED=\${SEEDED:-\$((11+\${AS:-3}))}"
+{ echo '#!/bin/bash'; echo "export RUN_ID=r RUNS=\${BLOCKS:-16} GIT_SHA=$SHA RESULTS_BUCKET=b MAX_RUN_MIN=\${MINUTES:-1440} RUST_VERSION=1.88.0 HOST_INDEX=\${AS:-3} ROUND=rt2 PHASES=2 RT2_STAGE='p1' MEASURE_S='10' MEASURE_S_timer1ms='30' WARMUP_S='1' WORKLOADS='spawn wake timer1ms echo64' SEED=\${SEEDED:-\$((11+\${AS:-3}))}"
   tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
 sedargs=(); for p in /tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
 sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
@@ -208,6 +208,29 @@ host STOP_IN=aws-unpinned; t "an ordinary pass that ends itself: exit 8, results
 for l in aws-pinned aws-order; do host; : > "$q/host/sweeps"; boot2 STOP_IN=$l
   t "$l ends itself: exit 8, results.tgz with its line, nothing after it" eval 'done_is 8 && [ -s "$q/host/s3/phase1.tgz" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && from results.tgz status.txt | grep -q "^STOPPED " && [ "$(tail -1 "$q/host/sweeps" | cut -d"|" -f1)" = $l ] && [ ! -s "$q/host/runs" ]'
 done
+fi
+
+# Both boots once more with the real scripts/knob_sweep.sh and one block: 127 runs a pass, 3 of the order cell, then the 10 of the counters.
+if [ "$1" = sweep ]; then
+cp scripts/knob_sweep.sh "$q/repo/scripts/knob_sweep.sh"
+D=$q/host/opt/b/results/rt2-p1
+rows() { python3 - "$D/index.csv" "$D/binaries.txt" "$q/repo/$T" <<'P'
+import collections, csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+built = {p: (c, s) for p, c, s in (ln.strip().split("|") for ln in open(sys.argv[2]))}
+binary = {ln.split("|")[0]: ln.split("|")[1] for ln in open(sys.argv[3]) if ln.strip() and ln[0] != "#"}
+wrong = [r["trial"] for r in rows if (r["commit"], r["bin_sha256"]) != built[binary[r["trial"]]] or r["seed"] != "14"]
+print(*(f"{k}={n}" for k, n in sorted(collections.Counter(r["label"] for r in rows).items())), *(f"wrong={t}" for t in wrong))
+P
+}
+timed() { [ "$(sed -E 's/^.* (spawn|wake|timer1ms|echo64|order-burst-32x200) ([0-9]+ [0-9]+) .*/\1 \2/' "$q/host/runs" | sort -u | paste -sd, -)" = "$1" ]; }
+host BLOCKS=1
+t "real sweep, first boot: a block of the ordinary pass, each row with the commit and hash of its own build" eval 'ran "^reboot" && [ ! -e "$q/host/s3/DONE" ] && [ "$(rows)" = "aws-unpinned=127" ]'
+t "real sweep, first boot: 10 s a run, 30 s for timer1ms" timed "echo64 1 10,spawn 1 10,timer1ms 1 30,wake 1 10"
+boot2 BLOCKS=1
+t "real sweep, second boot: a block of the quiet pass and of the order cell, and no run failed" eval 'done_is 0 && [ "$(rows)" = "aws-order=3 aws-pinned=127 aws-unpinned=127" ] && ! grep -q "^FAILED" "$D/status.txt"'
+t "real sweep, second boot: 32 s for the order cell, and the counters after it" eval 'timed "echo64 1 10,order-burst-32x200 1 32,spawn 1 10,timer1ms 1 30,wake 1 10" && [ "$(wc -l < "$q/host/runs" | tr -d " ")" = 267 ] && grep -qx "10 of 10 runs" "$C/notes.txt"'
+t "real sweep: phase2.tgz has the three plans and all 257 rows" eval '[ "$(tar tzf "$q/host/s3/phase2.tgz" | grep -cE "/order-aws-(unpinned|pinned|order)-seed14[.]txt\$")" = 3 ] && [ "$(from phase2.tgz index.csv | wc -l | tr -d " ")" = 258 ]'
 fi
 
 if [ "$1" = counters ]; then
