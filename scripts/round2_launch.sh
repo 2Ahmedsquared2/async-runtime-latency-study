@@ -32,7 +32,8 @@
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
 #      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
 #      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken.
-#      launch needs its commit and the five it builds on main, and is refused after another launch of P1 unless the page has a dated line for that one (p1_first). Run ids art2-rp1-. launch is still closed, and collect is not built.
+#      launch needs its commit and the five it builds on main, and is refused after another launch of P1 unless the page has a dated line for that one (p1_first). Run ids art2-rp1-. launch is still closed.
+#      collect takes a host for finished when DONE begins with exit=0, or with exit=8 (its sweep ended itself in time), and it sent each pass of its line in the table. It names the others. collect is still closed.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
 #      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
@@ -458,7 +459,7 @@ p1_plan() { local n s on os h i type cpu est lim seed min passes
 P1_DISK_GB=20   # the image has 8, of which 6.6 are free before the toolchain, six builds and the records of two passes
 # What the hosts of P1 run and what will score them is what the launch commit has, and that commit and the five others they build are on main.
 p1_registered() { local f commits
-  for f in docs/p1-registration.md "$TRIALS" configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict}.py \
+  for f in docs/p1-registration.md "$TRIALS" configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict,round2_unpack}.py \
     scripts/{p1_host,p1_build,built_from,knob_sweep,host_state,cpu_state,round2_host_tune,round2_pick_cpus,round2_user_data,round2_launch,round2_budget_guard}.sh; do
     git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
   done
@@ -487,6 +488,30 @@ p1_first() { local up said n id line seed page=docs/p1-registration.md ids=() di
     for seed in ${line%%.*}; do
       [[ $seeds != *" $seed "* ]] || p1_no "another launch needs new seeds, and $id had $seed"; done
   done; }
+# What collect asks of each host: its passes, from the table of this checkout.
+p1_passes() { local tab n passes f=configs/rt2/p1.hosts; P1_PASSES=()
+  p1_stage || p1_no "the state file of $RUN_ID is not one of P1"
+  tab=$(scripts/p1_host.sh table) || p1_no "$f cannot be read"
+  while IFS='|' read -r n _ _ _ _ _ _ passes; do
+    [ "$n" = ${#P1_PASSES[@]} ] && [[ $passes =~ ^(ordinary,quiet|ordinary|quiet)$ ]] || p1_no "line ${#P1_PASSES[@]} of $f has another index or no such passes"
+    P1_PASSES+=("$passes"); done <<<"$tab"
+  [ ${#P1_PASSES[@]} = "$HOSTS" ] || p1_no "$f has ${#P1_PASSES[@]} hosts, and $HOSTS were launched"; }
+# Host $1, downloaded into $stg. Sets need, the files it has to have, and ok=0 when the first line of DONE does not say that it is finished.
+# exit=8: its sweep ended itself before the deadline. What it has then is in results.tgz, which gets the name of its pass here, because round2_unpack.py takes phase*.tgz only.
+p1_sent() { local first="" as=phase1
+  need="DONE phase1.tgz phase2.tgz"; [ "${P1_PASSES[$1]}" != ordinary ] || need="DONE phase1.tgz"
+  [ -f "$stg/DONE" ] || return 0   # collect says MISSING DONE
+  IFS= read -r first < "$stg/DONE" || true
+  case $first in
+    exit=0) ;;
+    exit=8) [ ! -e "$stg/phase1.tgz" ] || as=phase2
+      if [ -s "$stg/results.tgz" ] && [ ! -e "$stg/phase2.tgz" ] && [[ " $need " == *" $as.tgz "* ]]; then
+        mv "$stg/results.tgz" "$stg/$as.tgz"; need="DONE phase1.tgz $as.tgz"
+        echo "host-$1: its sweep ended itself before the deadline (exit=8); results.tgz is $as.tgz here"
+      else ok=0; echo "host-$1: exit=8, and its tarballs do not show in which pass" >&2; fi ;;
+    exit=[0-9]|exit=[0-9][0-9]|exit=[0-9][0-9][0-9]) ok=0; echo "host-$1: DONE says $first" >&2 ;;
+    *) ok=0; echo "host-$1: DONE does not begin with an exit status" >&2 ;;
+  esac; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
 order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
   for v in "${!MEASURE_S_order_@}" MEASURE_S_timer1ms MEASURE_S_timer100us; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
@@ -680,21 +705,28 @@ case "$VERB" in
     [[ $RUN_ID != art2-rp1-* ]] || HOSTS=1
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$now_s" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
-    [[ ${RUN_ID:-} != art2-rp1-* ]] || p1_no "collect is not built yet; the bucket keeps what the hosts sent"
-    load_state; check HOSTS '[1-9][0-9]{0,5}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
+    [[ ${RUN_ID:-} != art2-rp1-* ]] || p1_no "collect is closed until its tests have been seen to pass"   # P1 COLLECT CLOSED: tests/sh/p1_launch.sh takes this line out of its copy
+    load_state; check HOSTS '[1-9][0-9]{0,5}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; round_files
+    P1=""; [[ $RUN_ID != art2-rp1-* ]] || { P1=1; p1_passes; }   # before anything is fetched or written
+    out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0 left=""
     echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"
     for ((i=0; i<HOSTS; i++)); do
       stg="$out/.staging-host-$i"; rm -rf "$stg"; mkdir -p "$stg"
-      if ! aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$stg/" >/dev/null; then echo "host-$i: DOWNLOAD FAILED" >&2; miss=1; rm -rf "$stg"; continue; fi
-      ok=1; for f in $need; do [ -s "$stg/$f" ] || [ "$f" = DONE -a -f "$stg/$f" ] || { echo "host-$i: MISSING $f" >&2; ok=0; }; done
+      if ! aws s3 cp --recursive "s3://$RESULTS_BUCKET/$RUN_ID/host-$i/" "$stg/" >/dev/null; then echo "host-$i: DOWNLOAD FAILED" >&2; miss=1 left="$left host-$i"; rm -rf "$stg"; continue; fi
+      ok=1; [ -z "$P1" ] || p1_sent "$i"
+      for f in $need; do [ -s "$stg/$f" ] || [ "$f" = DONE -a -f "$stg/$f" ] || { echo "host-$i: MISSING $f" >&2; ok=0; }; done
       part="$out/partial-host-$i"   # not host-<i>: an incomplete host must not be read as a finished one
       if [ $ok = 1 ]; then rm -rf "$out/host-$i" "$part"; mv "$stg" "$out/host-$i"; continue; fi
-      miss=1; [ -n "$(ls -A "$stg")" ] || { rm -rf "$stg"; continue; }
+      miss=1 left="$left host-$i"; [ -n "$(ls -A "$stg")" ] || { rm -rf "$stg"; continue; }
       rm -rf "$part"; mv "$stg" "$part"; echo "host-$i: incomplete, kept in $part" >&2
       [ ! -s "$part/results.tgz" ] || echo "host-$i: a phase failed; its results so far are in results.tgz, its exit status in DONE" >&2
     done
-    echo "collected into $out"; exit $((miss*2)) ;;
+    echo "collected into $out"
+    if [ -n "$P1" ]; then
+      if [ $miss = 0 ]; then echo "complete: all $HOSTS hosts are finished; next: python3 scripts/round2_unpack.py $out"; else echo "NOT COMPLETE:$left" >&2; fi
+    fi
+    exit $((miss*2)) ;;
   teardown)
     : "${RUN_ID:?set RUN_ID}"; check_run_id; f="$STATE_DIR/$RUN_ID.state"
     if [ -f "$f" ]; then r=$(sed -n 's/^AWS_REGION=//p' "$f"); AWS_REGION=${r:-${AWS_REGION:-}}; fi   # only this line: teardown must not depend on the rest
