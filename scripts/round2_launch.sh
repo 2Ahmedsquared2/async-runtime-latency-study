@@ -163,7 +163,7 @@ load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STA
   done < "$f"
   use_region; }
 # EC2 filter values take * and ?: let through only a run-id written below.
-check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rtput|rorder|rtimers|rwake)-[0-9]+-[0-9]+'; }   # rnext, rcmp and rtput, not next, cmp and tput: the host role may upload only under art2-r*
+check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rp1|rtput|rorder|rtimers|rwake)-[0-9]+-[0-9]+'; }   # rnext, rcmp and rtput, not next, cmp and tput: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-5]|cmp|next|rt2|tput|order|timers|wake)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
   case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; AA=configs/comparison/aa.trials; RID=rcmp ;;
@@ -626,7 +626,8 @@ case "$VERB" in
     # Nothing here may refuse: a refusal would also stop the teardown below. A value that is not what it should be counts toward the teardown, never toward leaving the run up.
     # The rate must look like a number (awk would compare 'abc' as text) and is at least the registered one (0.714 for a tput, order or wake run id, else 0.357); the budget is at most the launcher's ceiling of 50, and 0 if it is no number.
     num='^[0-9]{1,6}([.][0-9]{1,6})?$'; now_s=$(date +%s); unreadable=0
-    RATE=0.357; case $RUN_ID in art2-rtput-*|art2-rorder-*|art2-rwake-*) RATE=0.714 ;; esac
+    # P1: its hosts have different prices, so HOURLY_USD is the sum of all five at their limit prices, never under 1.911, and it is counted once.
+    RATE=0.357; case $RUN_ID in art2-rtput-*|art2-rorder-*|art2-rwake-*) RATE=0.714 ;; art2-rp1-*) RATE=1.911 ;; esac
     [[ $HOURLY_USD =~ $num ]] && awk -v r="$HOURLY_USD" -v m=$RATE 'BEGIN{exit !(r>=m)}' || HOURLY_USD=$RATE
     if [[ $BUDGET_USD =~ $num ]]; then awk -v b="$BUDGET_USD" 'BEGIN{exit !(b<=50)}' || BUDGET_USD=50; else BUDGET_USD=0; fi
     [[ $START =~ ^[0-9]{1,12}$ ]] && [ "$((10#$START))" -le "$now_s" ] || unreadable=1
@@ -637,8 +638,10 @@ case "$VERB" in
     echo "done_hosts=$done_n/$HOSTS"
     [ $unreadable = 0 ] || { echo "state: START or HOSTS is not usable: counted as over budget"; echo "budget hit: tearing down"; teardown; exit 3; }
     [[ $RUN_ID != art2-rorder-* ]] || order_stopped
+    [[ $RUN_ID != art2-rp1-* ]] || HOSTS=1
     scripts/round2_budget_guard.sh "$START" "$HOURLY_USD" "$BUDGET_USD" "$now_s" "$HOSTS" || { echo "budget hit: tearing down"; teardown; exit 3; } ;;
   collect)
+    [[ ${RUN_ID:-} != art2-rp1-* ]] || p1_no "collect is not built yet; the bucket keeps what the hosts sent"
     load_state; check HOSTS '[1-9][0-9]{0,5}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'; round_files; out="results/$DIR/$RUN_ID"; mkdir -p "$out"; miss=0
     echo "$HOSTS" > "$out/hosts_launched"   # a host that uploaded nothing leaves no folder: round2_verdict.py and round2_all.sh read this count
     need="DONE phase1.tgz phase2.tgz"; [ "$PHASES" != 1 ] || need="DONE phase1.tgz"

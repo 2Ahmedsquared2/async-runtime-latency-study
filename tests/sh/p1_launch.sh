@@ -93,7 +93,55 @@ rm "$H"; run "$R" plan; t "table: none is refused" said "REFUSED: configs/rt2/p1
 sed '/^# awake: tokio-aa|/d' configs/rt2/p1.trials > "$R/configs/rt2/p1.trials"; run "$R" plan
 t "trials: a file that scripts/rt2_trials.py does not write is refused" said "does not pass configs/rt2/p1.trials"; cp configs/rt2/p1.trials "$R/configs/rt2/"
 
-# ---- launch is not built yet: with every setting it could ask for it starts nothing, and it does not get as far as a plan ----
+# ---- a pretend EC2 and S3. $Q/live has a line for each host that is up: <run id> <index> <instance id> ----
+mkdir -p "$Q/ec2"; cat > "$Q/ec2/aws" <<'A'
+#!/bin/bash
+echo "$@" >> "$Q/aws.log"; all=" $* "; touch "$Q/live"
+asked() { local v=${all#*Name=tag:run-id,Values=}; v=${v%% *}; while read -r run i id; do [[ $run != $v ]] || echo "$run $i $id"; done < "$Q/live"; }
+case "$1 $2" in
+  "ec2 describe-instances") [ -z "${NO_LOOKUP:-}" ] || exit 255
+    case $all in *InstanceId*) asked | awk '{printf "%s\t", $3}' ;; *) asked | awk '{print $2 "\trunning"}' ;; esac ;;
+  "ec2 terminate-instances") echo "$4" >> "$Q/ended"; awk -v id="$4" '$3!=id' "$Q/live" > "$Q/live.new"; mv "$Q/live.new" "$Q/live" ;;
+  "s3 ls") k=${3%/DONE}; [[ " ${FINISHED:-} " == *" ${k##*-} "* ]] ;;
+  *) exit 99 ;;
+esac
+A
+chmod +x "$Q/ec2/aws"
+verb() { local v=$1; shift; rc=0; : > "$Q/aws.log"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 "$@" bash scripts/round2_launch.sh "$v" > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+ID=art2-rp1-1-1
+five() { rm -f "$Q/live"; for i in 0 1 2 3 4; do echo "$ID $i i-$i"; done > "$Q/live"; echo "art2-rrt2-1-1 0 i-other" >> "$Q/live"; }
+all_ended() { [ "$(sort "$Q/ended" | paste -sd' ' -)" = "i-0 i-1 i-2 i-3 i-4" ] && [ "$(cat "$Q/live")" = "art2-rrt2-1-1 0 i-other" ]; }
+none_ended() { [ ! -s "$Q/ended" ] && [ "$(wc -l < "$Q/live")" -eq 6 ]; }
+# $1 seconds since the launch, $2 a sed script for the state file
+state() { mkdir -p "$Q/st"; printf "RUN_ID=$ID\nSTART=%s\nHOSTS=5\nHOURLY_USD='1.91100'\nBUDGET_USD='46'\nRESULTS_BUCKET=b\nAWS_REGION=r\nROUND=rt2\nPHASES=2\nRT2_STAGE=p1\n" "$(($(date +%s) - $1))" |
+  sed "${2:-}" > "$Q/st/$ID.state"; five; }
+
+# ---- status: 5 hosts cost 1.911 an hour together: 24 h are $45.86, and 46 are reached after 24.07 h ----
+state 86400; verb status RUN_ID=$ID FINISHED="1 3"
+t "status: 24 h in, five hosts are left alone, at the sum of their prices" eval '[ $rc = 0 ] && none_ended && grep -Eqx "spent_usd=45\.8[67][0-9]* cap_usd=46 hosts=1" "$Q/out"'
+t "status: says how many are done and what each host does" eval 'grep -qx "done_hosts=2/5" "$Q/out" && [ "$(grep -c "running" "$Q/out")" = 5 ]'
+state 86800; verb status RUN_ID=$ID; t "status: over \$46, all five are ended, and no other host" eval '[ $rc = 3 ] && all_ended'
+state 86400 "s/1.91100/9/"; verb status RUN_ID=$ID; t "status: a higher rate in the state counts" eval '[ $rc = 3 ] && all_ended'
+for s in "s/1.91100/0.357/" "s/1.91100/1.910/" "/^HOURLY_USD/d" "s/1.91100/abc/"; do
+  state 86800 "$s"; verb status RUN_ID=$ID; t "status: with $s in the state it still counts 1.911" eval '[ $rc = 3 ] && all_ended'
+  state 86400 "$s"; verb status RUN_ID=$ID; t "status: with $s in the state it counts no more than 1.911" eval '[ $rc = 0 ] && none_ended'
+done
+for s in "/^HOSTS/d" "/^START/d" "/^BUDGET_USD/d"; do state 60 "$s"; verb status RUN_ID=$ID; t "status: with $s in the state all five are ended" eval '[ $rc = 3 ] && all_ended'; done
+
+# ---- teardown: all five by their tag, also without a state file, and never another run ----
+state 60; verb teardown RUN_ID=$ID; t "teardown: ends all five by tag, and no other host" eval '[ $rc = 0 ] && all_ended && grep -qx "terminated $ID in r" "$Q/out"'
+verb teardown RUN_ID=$ID; t "teardown: a second time there is nothing left" eval '[ $rc = 0 ] && [ ! -s "$Q/ended" ] && grep -qx "nothing running for $ID in r" "$Q/out"'
+state 60; rm "$Q/st/$ID.state"; verb teardown RUN_ID=$ID AWS_REGION=r2; t "teardown: without a state file it takes the region it is given" eval '[ $rc = 0 ] && all_ended && grep -qx "terminated $ID in r2" "$Q/out"'
+state 60; rm "$Q/st/$ID.state"; verb teardown RUN_ID=$ID; t "teardown: without a state file or a region it asks for one" eval '[ $rc = 64 ] && none_ended && grep -q "set AWS_REGION" "$Q/err"'
+state 60; verb teardown RUN_ID=$ID NO_LOOKUP=1; t "teardown: a lookup that fails is no teardown" eval '[ $rc = 1 ] && none_ended && grep -q "DISCOVERY FAILED for run-id $ID" "$Q/err"'
+for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state 60; verb teardown RUN_ID="$id" AWS_REGION=r
+  t "teardown: $id is no run, and ends nothing" eval '[ $rc = 64 ] && none_ended && [ ! -s "$Q/aws.log" ]'; done
+
+# ---- collect is not built:it says so and takes nothing ----
+state 60; verb collect RUN_ID=$ID
+t "collect: refused for a run of P1, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: RT2_STAGE=p1: collect is not built yet; the bucket keeps what the hosts sent" "$Q/err"'
+
+# ---- launch is not built yet:with every setting it could ask for it starts nothing, and it does not get as far as a plan ----
 for c in no yes; do
   run . launch CONFIRM_LAUNCH=$c AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
   t "launch: refused with CONFIRM_LAUNCH=$c, no aws call" said "REFUSED: RT2_STAGE=p1: launch is not built yet, only plan"
