@@ -260,3 +260,17 @@ Not by the script yet, because the harness does not record them: on which CPU th
 The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The trials file is there, `configs/rt2/p1.trials`, written by `scripts/rt2_trials.py` and held to the script by `tests/rt2_p1_trials_test.py`. Some of its lines run in two of the four tests, `# only: <trial>|wake,timer1ms`, and since 2026-12-28 `scripts/knob_sweep.sh` runs and `estimate()` in `scripts/round2_launch.sh` counts such a list; `tests/sh/knob_sweep_p1.sh` holds both to the 4,112 runs of this page. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
 
 This page is changed only with a dated line, and not after the first run of P1.
+
+## The hosts, line by line
+
+Added on 2026-12-29, before any run of P1. These are the lines of `configs/rt2/p1.hosts`, and `scripts/round2_launch.sh` plans nothing when the two differ. In order: host, type, CPU model, USD an hour in the estimate, USD an hour in the limit, seed, minutes until the host ends itself, passes.
+
+```
+0|c7i.2xlarge|8488C|0.357|0.357|11|1440|ordinary,quiet
+1|c7i.2xlarge|8488C|0.357|0.357|12|1440|ordinary,quiet
+2|c7i.2xlarge|8488C|0.357|0.357|13|1440|ordinary,quiet
+3|c6a.2xlarge|7R13|0.306|0.42|14|1440|ordinary,quiet
+4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet
+```
+
+A host is expected to need about 1,327 minutes, and the five together $38.75. If all of them run to their deadline at the limit prices, they cost $45.86. The limit is $46.00.

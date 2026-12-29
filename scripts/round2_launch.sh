@@ -31,6 +31,7 @@
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
 #      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
+#      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken. Only plan is built; launch refuses it.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
 #      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
@@ -70,13 +71,24 @@ case "$VERB:${ROUND:-2}" in plan:[345]|launch:[345]|plan:cmp|launch:cmp)
   registered HOURLY_USD 0.357 ;;   # a hand-typed higher rate is a DEVIATION line; a lower one and another type are refused below, whatever the page says. The rate sets the deadline (MAX_RUN_MIN) and the budget guard: 0.05 would run ~120 h, ~$128 at the real rate
 esac
 REST="spawn timer1ms echo64 t2o-steady t2o-burst"   # A27: the tests of the second latency launch, as in scripts/rt2_before_after.py
-case "$VERB:${ROUND:-2}" in plan:rt2|launch:rt2)   # A22
+# P1 (docs/p1-registration.md): its hosts differ, so type, prices, seed and minutes come from the table, and any other number is refused, whatever a page says
+p1_stage() { [ "${ROUND:-}:${RT2_STAGE:-}" = rt2:p1 ]; }
+p1_no() { echo "REFUSED: RT2_STAGE=p1: $1" >&2; exit 1; }
+case "$VERB:${ROUND:-2}:${RT2_STAGE:-}" in launch:rt2:p1) p1_no "launch is not built yet, only plan" ;;
+plan:rt2:p1)
+  for v in SEED HOURLY_USD MAX_RUN_MIN; do [ -z "${!v:-}" ] || p1_no "$v comes from configs/rt2/p1.hosts"; done
+  [ "$INSTANCE_TYPE" = $TYPE ] || p1_no "INSTANCE_TYPE comes from configs/rt2/p1.hosts"
+  for v in MEASURE_S_timer100us REPS_wake; do [ -z "${!v:-}" ] || p1_no "$v is not used"; done
+  registered BUDGET_USD 46; registered RUNS 16; registered PHASES 2; registered HOSTS 5; registered WORKLOADS "spawn wake timer1ms echo64"; registered WARMUP_S 1
+  registered MEASURE_S 10; registered MEASURE_S_timer1ms 30; registered RUST_VERSION 1.88.0
+  [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; p1_no "no other number is taken"; } ;;
+plan:rt2:*|launch:rt2:*)   # A22
   case ${RT2_STAGE:-} in latency) n=15 b=16.90 w="spawn wake timer1ms echo64" ;; t2o) n=20 b=8 w="t2o-steady t2o-burst" ;;
     main) n=12; case ${WORKLOADS:-} in wake) b=2.17; registered REPS_wake 24 ;; "$REST") b=5.46 ;;   # A27: A24's numbers, 24 repeats of wake, and wake in a launch before the others
         *) echo "REFUSED: RT2_STAGE=main has two launches: WORKLOADS=wake, and after its answer WORKLOADS=\"$REST\"; not '${WORKLOADS:-}'" >&2; exit 1 ;; esac; w=$WORKLOADS ;;
     rivals) n=15 b=18.50 w="spawn wake timer1ms echo64" ;;   # A25
     helpers) n=30 b=6.00 w="spawn wake echo64" ;;   # A29
-    *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o, main, rivals or helpers" >&2; exit 1 ;; esac
+    *) echo "REFUSED: ROUND=rt2: RT2_STAGE=${RT2_STAGE:-} is not latency, t2o, main, rivals or helpers, nor p1" >&2; exit 1 ;; esac
   [ -z "${MEASURE_S_timer100us:-}" ] || { echo "REFUSED: ROUND=rt2: MEASURE_S_timer100us is set, and no stage has that test" >&2; exit 1; }
   # The first launch of either stage gives its hosts the seeds 1, 2 and 3
   case $RT2_STAGE:${SEED:-} in rivals:[0123]|helpers:[0123]) echo "REFUSED: ROUND=rt2: SEED=$SEED gives a host an order of runs that the first launch had (its hosts have 1, 2 and 3); a repeat takes 4 or more" >&2; exit 1 ;; esac
@@ -155,7 +167,7 @@ check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rtput|rorder|rtimers
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
 round_files() { check ROUND '([1-5]|cmp|next|rt2|tput|order|timers|wake)'; DIR=round$ROUND; TRIALS=configs/round$ROUND/trials; RID=r$ROUND
   case $ROUND in 1) TRIALS=configs/round1/screening.trials ;; cmp) DIR=comparison; TRIALS=configs/comparison/trials; AA=configs/comparison/aa.trials; RID=rcmp ;;
-    rt2) DIR=rt2-${RT2_STAGE:-latency}; TRIALS=configs/rt2/${RT2_STAGE:-latency}.trials; AA=configs/rt2/${RT2_STAGE:-latency}-aa.trials; RID=rrt2 ;;
+    rt2) DIR=rt2-${RT2_STAGE:-latency}; TRIALS=configs/rt2/${RT2_STAGE:-latency}.trials; AA=configs/rt2/${RT2_STAGE:-latency}-aa.trials; RID=rrt2; ! p1_stage || RID=rp1 ;;
     next) DIR=screening-next; TRIALS=configs/screening-next/passes; RID=rnext ;;
     order) DIR=order-burst; TRIALS=configs/order-burst/trials; RID=rorder ;;
     timers) DIR=many-timers; TRIALS=scripts/timers_run.sh; RID=rtimers ;;
@@ -416,6 +428,30 @@ wake_answered() { local LC_ALL=C no="REFUSED: WAKE_ANSWER:" a id c
 rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wake) b=2.17 ;; main:*) b=5.46 ;; rivals:*) b=18.50 ;; helpers:*) b=6.00 ;; esac
   [ "$HOSTS" = 3 ] || { echo "REFUSED: ROUND=rt2: HOSTS=$HOSTS is not the registered 3" >&2; exit 1; }
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
+# The hosts of P1 from configs/rt2/p1.hosts, which has to be the table at the end of its page -> P1_HOSTS, a line each. P1_EST and P1_LIMIT: USD an hour of all of them
+# together, as estimated and at most. No 10% off as in the other rounds: the page gives a host 1,440 minutes, and that long at the limit prices has to fit the budget.
+p1_ready() { local tab line page=docs/p1-registration.md; P1_HOSTS=()
+  tab=$(scripts/p1_host.sh table) && [ "$tab" = "$(awk '/^## /{on=($0=="## The hosts, line by line")} on && /^[0-9]+[|]/' $page)" ] ||
+    { echo "REFUSED: configs/rt2/p1.hosts is not the table at the end of $page" >&2; exit 1; }
+  while IFS= read -r line; do   # the fields go into the lines that a root shell reads
+    [[ "$line" =~ ^${#P1_HOSTS[@]}\|[a-z0-9]{2,8}[.][a-z0-9]{2,10}\|[0-9A-Z]{4,8}(\|0[.][0-9]{1,5}){2}\|[1-9][0-9]{0,4}\|1440\|ordinary,quiet$ ]] ||
+      p1_no "line ${#P1_HOSTS[@]} of configs/rt2/p1.hosts is not <index>|<type>|<CPU>|<USD>|<USD>|<seed>|1440|ordinary,quiet"
+    P1_HOSTS+=("$line"); done <<<"$tab"
+  [ ${#P1_HOSTS[@]} = "$HOSTS" ] || p1_no "configs/rt2/p1.hosts has ${#P1_HOSTS[@]} hosts and not the registered $HOSTS"
+  read -r P1_EST P1_LIMIT < <(awk -F'|' '{e+=$4; l+=$5} END{printf "%.5f %.5f\n", e, l}' <<<"$tab")
+  MAX_RUN_MIN=1440; P1_MOST=$(awk -v r="$P1_LIMIT" -v m=$MAX_RUN_MIN 'BEGIN{printf "%.2f", r*m/60}')
+  awk -v r="$P1_LIMIT" -v m=$MAX_RUN_MIN -v b="$BUDGET_USD" 'BEGIN{exit !(r*m/60<=b)}' || p1_no "$HOSTS hosts can cost \$$P1_MOST by their deadline, more than \$$BUDGET_USD"; }
+# Each run takes 2.11 s more than its warm-up and measuring, the six builds 25 minutes, and the order cell 30.
+p1_plan() { local n s on os h i type cpu est lim seed min passes
+  read -r n s < <(WARMUP_S=1 MEASURE_S=0 MEASURE_S_timer1ms=0 estimate "$WORKLOADS" "$TRIALS")
+  read -r on os < <(PHASES=1 WARMUP_S=1 MEASURE_S=0 estimate order-burst-32x200 "$TRIALS")
+  echo "PLAN run_id=$RUN_ID hosts=$HOSTS blocks=$RUNS passes=$PHASES limit=\$$(printf %.2f "$BUDGET_USD") total"
+  for h in "${P1_HOSTS[@]}"; do IFS='|' read -r i type cpu est lim seed min passes <<<"$h"
+    echo "HOST $i type=$type cpu=$cpu seed=$seed estimate=\$$est/h limit=\$$lim/h max_run_min=$min passes=$passes"; done
+  awk -v f="$TRIALS" -v n=$((n+on)) -v s="$EST_S" -v k="$s" -v o="$os" -v r="$P1_EST" 'BEGIN{m=(s+k*2.11)/60+55
+    printf "ESTIMATE trials_file=%s trials=%d runs_per_host=%d expected_min=%.0f with the builds and the order cell, est_cost_usd=%.2f\n", f, n, k+o, m, m/60*r}'
+  echo "LIMIT at most \$$P1_MOST when all $HOSTS hosts run to their deadline at the limit prices, budget \$$(printf %.2f "$BUDGET_USD")"
+  echo "NOT READY: the launch of P1 is not built yet, and the verb launch refuses it"; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
 order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
   for v in "${!MEASURE_S_order_@}" MEASURE_S_timer1ms MEASURE_S_timer100us; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
@@ -492,7 +528,7 @@ case "$VERB" in
     PHASES=${PHASES:-2}; POS='[1-9][0-9]{0,5}'; PASS=""
     round_files; check PHASES '[12]'; check RUNS "$POS"; check HOSTS "$POS"; RUST_VERSION=${RUST_VERSION:-1.88.0}
     [ "$ROUND" != tput ] || { tput_ready; PASS="$PASS TPUT_STAGE='$TPUT_STAGE'"; }
-    [ "$ROUND" != rt2 ] || { rt2_ready; PASS="$PASS RT2_STAGE='$RT2_STAGE'"; }
+    [ "$ROUND" != rt2 ] || { if p1_stage; then p1_ready; else rt2_ready; fi; PASS="$PASS RT2_STAGE='$RT2_STAGE'"; }
     ! pair_stage || pair_commits
     [ "$ROUND" != order ] || order_ready
     case $ROUND in timers|wake) fixed_ready ;; esac
@@ -519,6 +555,7 @@ case "$VERB" in
       [ "$INSTANCE_TYPE" = $TYPE ] || { echo "REFUSED: ROUND=$ROUND: INSTANCE_TYPE=$INSTANCE_TYPE is not the registered $TYPE" >&2; exit 1; }
       [ "$HOURLY_USD" = $RATE ] || { echo "REFUSED: ROUND=$ROUND: HOURLY_USD=$HOURLY_USD is not the registered $RATE" >&2; exit 1; } ;; esac
     CAP_MIN=$(awk -v b="$BUDGET_USD" -v r="$HOURLY_USD" -v h="$HOSTS" 'BEGIN{printf "%d", b*54/(r*h)}')   # 60 min/h less 10% headroom, all hosts
+    ! p1_stage || CAP_MIN=$MAX_RUN_MIN   # p1_ready has held it to the budget, at the price of each host
     MAX_HOURS=$((CAP_MIN/60)); MAX_RUN_MIN=${MAX_RUN_MIN:-$CAP_MIN}
     if [ "$MAX_RUN_MIN" != "$CAP_MIN" ]; then
       check MAX_RUN_MIN "$POS"
@@ -534,7 +571,7 @@ case "$VERB" in
       read -r N EST_S < <(tput_estimate "$TRIALS" "$sec"); WLS=$WORKLOADS
       [ "$TPUT_STAGE" != floor ] || EST_S=$((EST_S+4800))   # counts and profiles after the runs, scripts/floor_run.sh: 2160 s of measuring, and at worst 45 s of perf script for each of the 48 profiles
     elif [ "$ROUND" = order ]; then unbuilt "$IDLE_ON"; unbuilt "$TRIALS"; order_estimate "$TRIALS"; N=$T EST_S=$S
-    else unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi
+    else p1_stage || unbuilt "$TRIALS"; read -r N EST_S < <(estimate "$WLS" "$TRIALS"); fi   # P1: p1_build.sh holds the trials to its six builds
     EST_USD=$(awk -v s="$EST_S" -v h="$HOSTS" -v r="$HOURLY_USD" 'BEGIN{printf "%.2f",h*s/3600*r}')
     # A host that reaches its deadline loses the whole stage. main, from the file times of A24: 2.0 s more for each run of rt2 (tput's 86 s hold it) and 3.5 minutes until both versions are built.
     # rivals, from those of A22's latency stage: 2.2115 s more for each run, and 179 s for the build and the reboot. helpers: the same, and 30 minutes more for the builds.
@@ -544,6 +581,7 @@ case "$VERB" in
       [ $((HOST_MIN + 30)) -le "$MAX_RUN_MIN" ] || { echo "REFUSED: a host needs about $HOST_MIN min with its builds, and fewer than 30 are left before the deadline of $MAX_RUN_MIN min" >&2; exit 1; }; fi
     RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
+    ! p1_stage || { p1_plan; echo "TAGS {$TAGS}"; exit 0; }
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
     echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS${REPS_wake:+ REPS_wake=$REPS_wake} phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
     [ -z "$HOST_MIN" ] || echo "HOST TIME expected_min=$HOST_MIN with the builds, max_run_min=$MAX_RUN_MIN"
