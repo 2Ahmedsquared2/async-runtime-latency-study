@@ -65,6 +65,7 @@ b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
 b-asan  need  tests/rt2_spawn.rs
+b-asan  need  src/rt2/channel/ring.rs
 b-asan  need  tests/rt2_channel.rs
 b-asan  need  tests/rt2_program.rs
 b-asan  need  tests/rt2_drop_panic.rs
@@ -88,6 +89,7 @@ d       need  tests/rt2_channel.rs
 d       need  tests/rt2_program.rs
 d-miri  need  tests/rt2_program.rs
 d-miri  need  tests/rt2_dns.rs
+d-chan  need  src/rt2/channel/ring.rs
 d-chan  need  tests/rt2_channel.rs
 e       need  src/rt2/dns.rs
 e       need  tests/rt2_dns.rs
@@ -418,6 +420,7 @@ case "$how" in
     # The seeds run side by side and write into each other's lines, so nothing is counted here: a seed that fails fails the command.
     [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program
     [ "$piece" != d-chan ] || miriflags="$miriflags -Zmiri-many-seeds=1..64 -Zmiri-many-seeds-keep-going"
+    [ "$piece" != d-chan ] || run env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --features "$features" --lib -- rt2::channel::ring
     [ "$piece" != d-chan ] || run env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_channel ;;
   asan)
     nightly

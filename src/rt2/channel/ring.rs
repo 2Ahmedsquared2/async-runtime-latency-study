@@ -1,9 +1,18 @@
 //! The bounded queue of the channel: any number of senders, one receiver at a time.
+//!
+//! It is Dmitry Vyukov's bounded queue in the form that `crossbeam_queue::ArrayQueue` 0.3.14 gave it: the stamp of a slot
+//! that holds lap and index, and the shape of `push`, are taken from there (Copyright (c) 2019 The Crossbeam Project
+//! Developers, MIT OR Apache-2.0). With one receiver neither side needs a fence, and `pop` has no locked instruction.
+//!
+//! A place is a number: the index of a slot in its low bits, the lap above them. `tail` is the next place to claim, `head`
+//! the next one to take. The stamp of a slot is the place it is free for, or that place plus one once it is filled. A lap
+//! is longer than the buffer, so the two never look the same, and every capacity from one is exact.
 
 use std::cell::UnsafeCell;
+use std::hint::spin_loop;
 use std::mem::MaybeUninit;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// On its own 128 bytes, so that the senders' end and the receiver's end share no cache line, nor two that are
 /// fetched together.
@@ -35,21 +44,111 @@ impl<T> UnwindSafe for Ring<T> {}
 impl<T> RefUnwindSafe for Ring<T> {}
 
 impl<T> Ring<T> {
-    pub(super) fn new(_capacity: usize) -> Self {
-        todo!()
+    /// Room for exactly `capacity` values, at least one.
+    pub(super) fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "a ring without room");
+        Ring {
+            head: Own(AtomicUsize::new(0)),
+            tail: Own(AtomicUsize::new(0)),
+            one_lap: (capacity + 1).next_power_of_two(),
+            buffer: (0..capacity)
+                .map(|i| Slot { stamp: AtomicUsize::new(i), value: UnsafeCell::new(MaybeUninit::uninit()) })
+                .collect(),
+        }
     }
 
-    /// From any thread. `Err` gives the value back: the ring is full.
-    pub(super) fn push(&self, _value: T) -> Result<(), T> {
-        todo!()
+    fn slot(&self, place: usize) -> &Slot<T> {
+        &self.buffer[place & (self.one_lap - 1)]
     }
 
-    /// The oldest value, or `None` if there is none.
+    /// The place after `place`: the next index, or index 0 of the next lap.
+    fn next(&self, place: usize) -> usize {
+        if (place & (self.one_lap - 1)) + 1 < self.buffer.len() {
+            place + 1
+        } else {
+            (place & !(self.one_lap - 1)).wrapping_add(self.one_lap)
+        }
+    }
+
+    /// From any thread. `Err` gives the value back: the ring is full. A `pop` that has not returned yet may count as not
+    /// done; one that happened before this call always counts.
+    pub(super) fn push(&self, value: T) -> Result<(), T> {
+        let mut tail = self.tail.0.load(Ordering::Relaxed);
+        let mut looks = 0;
+        loop {
+            let slot = self.slot(tail);
+            let stamp = slot.stamp.load(Ordering::Acquire);
+            if stamp == tail {
+                // SeqCst: one half of the handshake of the channel, see `Chan::notify`. The other half is in `pop`.
+                match self.tail.0.compare_exchange_weak(tail, self.next(tail), Ordering::SeqCst, Ordering::Relaxed) {
+                    Ok(_) => {
+                        // SAFETY: the stamp said that the slot is free for this place, and only the sender that moves
+                        // `tail` from it gets the place. The receiver reads the slot after the store below. The Acquire
+                        // load of the stamp comes after the receiver's Release store, so its read of the last value is over.
+                        unsafe { slot.value.get().write(MaybeUninit::new(value)) };
+                        slot.stamp.store(tail + 1, Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(now) => {
+                        tail = now;
+                        spin_loop();
+                    }
+                }
+            } else if stamp.wrapping_add(self.one_lap) == tail + 1 {
+                // Filled a lap ago and not taken.
+                return Err(value);
+            } else {
+                // Another sender has this place, or had it a lap ago and has not filled it yet.
+                wait(&mut looks);
+                tail = self.tail.0.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The oldest value, or `None` if no sender has claimed a place. Waits for a sender that has claimed the next place
+    /// and not filled it yet.
     ///
     /// # Safety
     /// One call at a time: each has to happen before the next one, also when they come from different threads.
     pub(super) unsafe fn pop(&self) -> Option<T> {
-        todo!()
+        let head = self.head.0.load(Ordering::Relaxed);
+        let slot = self.slot(head);
+        let mut looks = 0;
+        loop {
+            if slot.stamp.load(Ordering::Acquire) == head + 1 {
+                // SAFETY: the stamp says that the slot is filled, and the Acquire load comes after the sender's write. No
+                // other call takes the value, by the contract of this function, and no sender writes here before the
+                // store below.
+                let value = unsafe { slot.value.get().read().assume_init() };
+                slot.stamp.store(head.wrapping_add(self.one_lap), Ordering::Release);
+                self.head.0.store(self.next(head), Ordering::Relaxed);
+                return Some(value);
+            }
+            // SeqCst: the other half of the handshake. A receiver that has said that it waits and does not see the claim
+            // of a sender here is before that claim, and the sender then sees that it waits.
+            if self.tail.0.load(Ordering::SeqCst) == head {
+                return None;
+            }
+            wait(&mut looks);
+        }
+    }
+}
+
+impl<T> Drop for Ring<T> {
+    fn drop(&mut self) {
+        // SAFETY: `&mut self`, so there is no other call, and all earlier ones happened before.
+        while unsafe { self.pop() }.is_some() {}
+    }
+}
+
+/// Between two looks at a slot that another thread is about to fill. That takes a few instructions, unless the kernel has
+/// stopped the thread: after 64 looks this one gives its time away.
+fn wait(looks: &mut u32) {
+    *looks = looks.saturating_add(1);
+    if *looks < 64 {
+        spin_loop();
+    } else {
+        std::thread::yield_now();
     }
 }
 
@@ -59,6 +158,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// On the test's own thread.
     fn pop<T>(ring: &Ring<T>) -> Option<T> {
         // SAFETY: each test takes values on its own thread only.
         unsafe { ring.pop() }
