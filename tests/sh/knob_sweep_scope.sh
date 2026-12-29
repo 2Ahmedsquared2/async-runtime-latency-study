@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# "# only: <trial>|<workload>" in a trials file: that trial runs in that workload alone. scripts/knob_sweep.sh runs by it and estimate() of
+# "# only: <trial>|<test>[,<test>...]" in a trials file: that trial runs in these tests alone. scripts/knob_sweep.sh runs by it and estimate() of
 # scripts/round2_launch.sh counts by it, so both are asked here about the same files. A line that is nearly one must stop both:
 # read as a comment it would run the trial everywhere.
 # Expected numbers, by hand: spawn, wake, echo64 take 1 + 10 s and timer1ms 1 + 30 s, so a trial takes 64 s a run and a scoped one 31 s.
@@ -14,6 +14,10 @@ ALL="spawn wake timer1ms echo64"
 sweep() { rc=0; rm -rf "${Q:?}/r"; : > "$Q/cells"
   TRIALS="$1" WORKLOADS="${2:-$ALL}" REPS="${3:-2}" RESULTS="$Q/r" LABEL=local WARMUP_S=0 MEASURE_S=0 bash scripts/knob_sweep.sh > /dev/null 2> "$Q/err" || rc=$?
   [ ! -f "$Q/r/v1/index.csv" ] || awk -F, 'NR > 1 {print $3 "/" $5 "/" $6}' "$Q/r/v1/index.csv" | sort > "$Q/cells"; }
+# plan <trials file> [workloads] [runs]: only what the sweep would run, in $Q/plan. Every program is the made-up one, and there is no time for the first run: exit 8
+plan() { rc=0; rm -rf "${Q:?}/r"; : > "$Q/plan"; sed -E "s@[|]target/[^|]*[|]@|$Q/bin|@" "$1" > "$Q/planned"
+  END_BY=1 TRIALS="$Q/planned" WORKLOADS="${2:-$ALL}" REPS="${3:-1}" RESULTS="$Q/r" LABEL=local bash scripts/knob_sweep.sh > /dev/null 2> "$Q/err" || rc=$?
+  [ ! -f "$Q/r/v1/order-local-seed1.txt" ] || cp "$Q/r/v1/order-local-seed1.txt" "$Q/plan"; }
 # est <trials file> [workloads]: the function alone, with the numbers of the latency stage: 15 runs in 2 passes
 fn=$(sed -n '/^estimate()/,/"\$2"; }$/p' scripts/round2_launch.sh)
 est() { rc=0; out=$(PHASES=2 RUNS=15 MEASURE_S_timer1ms=30 WLS="${2:-$ALL}" F="$1" bash -c "set -euo pipefail; $fn
@@ -40,6 +44,36 @@ est "$Q/uring"; t "estimate without a scope: (11 + 64) x 30 s" eval '[ "$out" = 
 { row u uring-fixed; echo '# only: u|echo64'; } > "$Q/both"
 est "$Q/both"; t "estimate: a scope and the rule of uring-fixed together" eval '[ "$out" = "1 330" ]'
 
+# two tests in one line, in either order: the trial runs in both and in no other. A trial takes 64 s a run, this one 11 + 31 s
+for line in 'scoped|wake,timer1ms' 'scoped|timer1ms,wake'; do
+  { row plain; echo "# only: $line"; row scoped; } > "$Q/two"
+  sweep "$Q/two" "$ALL" 1; t "sweep of $line: in these two tests" eval '[ $rc = 0 ] && [ "$(grep scoped "$Q/cells" | tr "\n" " ")" = "scoped/timer1ms/1 scoped/wake/1 " ] && [ "$(grep -c plain "$Q/cells")" = 4 ]'
+  est "$Q/two"; t "estimate of $line: (64 + 42) x 30 s" eval '[ "$out" = "2 3180" ] || { echo "$out" >&2; false; }'
+done
+{ row plain; row scoped; echo '# only: scoped|spawn,wake,timer1ms,echo64'; } > "$Q/two"
+sweep "$Q/two" "$ALL" 1; t "sweep: a line with all four tests changes nothing" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 8 ]'
+est "$Q/two"; t "estimate: the same" eval '[ "$out" = "2 3840" ]'
+
+# a run of a part of the tests: a known test that is not in it is no fault, and the trial runs in those that are left, or not at all
+{ row plain; row two; row gone; echo '# only: two|wake,timer1ms'; echo '# only: gone|echo64'; } > "$Q/part"
+sweep "$Q/part" "spawn wake" 1; t "sweep of spawn and wake: a trial with one of its two tests, and one with none" eval '[ $rc = 0 ] && [ "$(tr "\n" " " < "$Q/cells")" = "plain/spawn/1 plain/wake/1 two/wake/1 " ]'
+est "$Q/part" "spawn wake"; t "estimate: the same, 2 trials, 3 x 11 x 30 s" eval '[ "$out" = "2 990" ] || { echo "$out" >&2; false; }'
+for w in spawn echo64r; do
+  { row gone; echo '# only: gone|echo64'; } > "$Q/none"
+  sweep "$Q/none" "$w"; t "sweep of $w stops when no trial is left" eval '[ $rc = 2 ] && [ ! -e "$Q/r" ] && stopped "no trial of this file runs in"'
+  est "$Q/none" "$w"; t "estimate of $w: the same" eval 'stopped "no trial of this file runs in" && [ -z "$out" ]'
+done
+
+# order-burst-*: as soon as a line names one, only the trials that name it run in it, whichever of them the line names. The other tests stay as they were
+{ row plain; row cell; echo '# only: cell|order-burst-32x200'; } > "$Q/cell"
+sweep "$Q/cell" "wake order-burst-32x200 order-burst-8x10" 1; t "sweep: an order-burst test runs in the trials that name it" eval '[ $rc = 0 ] && [ "$(tr "\n" " " < "$Q/cells")" = "cell/order-burst-32x200/1 plain/wake/1 " ]'
+est "$Q/cell" "wake order-burst-32x200 order-burst-8x10"; t "estimate: the same, 2 x 11 x 30 s" eval '[ "$out" = "2 660" ] || { echo "$out" >&2; false; }'
+sweep "$Q/cell" order-burst-32x200 1; t "sweep of the order test alone: one trial" eval '[ $rc = 0 ] && [ "$(cat "$Q/cells")" = cell/order-burst-32x200/1 ]'
+est "$Q/cell" order-burst-32x200; t "estimate: the same" eval '[ "$out" = "1 330" ] || { echo "$out" >&2; false; }'
+{ row plain; row cell; echo '# only: cell|order-calm'; } > "$Q/cell"
+sweep "$Q/cell" "order-calm order-burst-32x200" 1; t "sweep: without such a line every trial runs in it that has no line, as before" eval '[ $rc = 0 ] && [ "$(tr "\n" " " < "$Q/cells")" = "cell/order-calm/1 plain/order-burst-32x200/1 plain/order-calm/1 " ]'
+est "$Q/cell" "order-calm order-burst-32x200"; t "estimate: the same, (6 + 6 + 11) x 30 s" eval '[ "$out" = "2 690" ] || { echo "$out" >&2; false; }'
+
 # nearly a scope line: both stop, name it, and nothing runs
 while IFS= read -r line; do
   { row plain; row scoped; printf '%s\n' "$line"; } > "$Q/near"
@@ -60,7 +94,18 @@ done <<'N'
 # only: |timer1ms
 # only: scoped|timer1ms|
 # only: scoped|timer1ms wake
-# only: scoped|timer1ms,wake
+# only: scoped|timer1ms, wake
+# only: scoped|timer1ms,
+# only: scoped|,timer1ms
+# only: scoped|timer1ms,,wake
+# only: scoped|,
+# only: scoped|wake,wake
+# only: scoped|wake,timer1ms,wake
+# only: scoped|wake,timer1m
+# only: scoped|t2o-steady,wake
+# only: scoped,plain|wake
+# only: scoped|wake|timer1ms
+# only: scoped|*
 # only: scoped |timer1ms
 # only: scoped|timer1m
 # only: scoped|t2o-steady
@@ -92,9 +137,9 @@ t "part A of the order burst: 7 trials, 1920 s" eval '[ "$out" = "7 1920" ] || {
 # order-alone-10 alone, 30 runs: 29 x 2160 + 4 x 180 + 330 s
 est configs/rt2/next-order.trials "order-calm order-alone-10 order-alone-64x10 order-alone-32x200 order-burst-8x10 order-burst-64x10 order-burst-32x200"
 t "the next order launch: 34 trials, 63690 s" eval '[ "$out" = "34 63690" ] || { echo "$out" >&2; false; }'
-# the paid run P1 names two tests in one scope, which neither script reads yet: both stop, so that no trial of it runs everywhere
-est configs/rt2/p1.trials; t "estimate stops at p1.trials, which has two tests in one scope" eval 'stopped "# only: rt2-planted|wake,timer1ms" && [ -z "$out" ]'
-sweep configs/rt2/p1.trials; t "sweep stops at p1.trials too, and nothing runs" eval '[ $rc = 2 ] && [ ! -e "$Q/r" ] && stopped "# only: rt2-planted|wake,timer1ms"'
+# the paid run P1 (tests/sh/knob_sweep_p1.sh has its numbers): three of its trials are for a test that is not in this run, and that is no fault
+est configs/rt2/p1.trials; t "estimate takes p1.trials: 42 of its 45 trials run in the four tests" eval '[ $rc = 0 ] && [ "${out% *}" = 42 ] || { echo "$out" >&2; false; }'
+plan configs/rt2/p1.trials; t "sweep takes p1.trials" eval '[ $rc = 8 ] && [ "$(cut -d"|" -f1 "$Q/plan" | sort -u | wc -l)" -eq 42 ]'
 # every other file: no line of them reads as a scope
 for f in $(git ls-files 'configs/*.trials' 'configs/*/trials'); do
   case $f in configs/rt2/rivals.trials | configs/order-burst/idle-on.trials | configs/rt2/next-order.trials | configs/rt2/p1.trials) continue ;; esac
