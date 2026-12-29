@@ -6,7 +6,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import ours_poll_before_after as script
 
-NOISE = [(i * 7 % 21 - 10) / 10 for i in range(21)]  # -1.0 to 1.0, each step once
+NOISE = [(i * 8 % 21 - 10) / 10 for i in range(21)]  # -1.0 to 1.0, each step once
 
 
 def runs(after, control=0.0):
