@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-change-per-test knob sweep (docs/knob-sweep-plan.md).
-# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional). A line "# only: <trial>|<workload>" keeps a trial to one workload.
+# TRIALS file: one line per trial: name|binary|runtime|ENV=VAL;ENV2=VAL2 (env optional). A line "# only: <trial>|<workload>[,<workload>...]" keeps a trial to these workloads.
 # Writes raw JSON to $RESULTS/$VERSION/$LABEL/<trial>/<workload>/rep<k>.json and one
 # row per run to $RESULTS/$VERSION/index.csv. LABEL is "local" or "aws"; never mix.
 # A3: MEASURE_S_<workload> overrides MEASURE_S for that workload (size it from measured rates of the slowest runtime for >=100,000
@@ -18,6 +18,8 @@ WORKLOADS="${WORKLOADS:-spawn wake timer1ms echo64}"; WARMUP_S="${WARMUP_S:-1}";
 # A trial that runs longer than warmup + measure + TRIAL_GRACE_S is stopped and recorded as FAILED.
 TRIAL_GRACE_S="${TRIAL_GRACE_S:-60}"; KILL_S=5   # KILL_S: a trial that ignores the first signal is killed this much later
 [[ "${END_BY:-0}" =~ ^[0-9]+$ ]] || { echo "END_BY='$END_BY' is not a number of seconds" >&2; exit 2; }
+# A planted wait belongs to the trials whose line has it. In the environment of the sweep it would be in every run, also those it is compared with.
+[ -z "${ARL_PLANT_NS+set}" ] || { echo "ARL_PLANT_NS is set to '$ARL_PLANT_NS' around the sweep: only a trial's own line may set it" >&2; exit 2; }
 # Every trial's binary must be there before the first run (2026-12-10: the mimalloc one was not, 0 rows).
 # A line that begins with white space or holds a carriage return is refused, also a comment or an empty one, as scripts/round3_trials.py does.
 # Both loops also read a last line that has no line end.
@@ -28,25 +30,48 @@ while IFS='|' read -r name bin rest || [ -n "$name" ]; do
   [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
   [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
 done < "$TRIALS"
-# "# only: <trial>|<workload>" (A25): that trial runs in that workload alone; one line a trial. A line that is nearly one is refused, because read as
-# a comment it would run the trial everywhere. estimate() in scripts/round2_launch.sh has the same rule: change both.
-declare -A only=() names=()
+# "# only: <trial>|<workload>[,<workload>...]" (A25): that trial runs in these workloads alone; one line a trial. A line that is nearly one is refused,
+# because read as a comment it would run the trial everywhere. A sweep may run a part of the workloads of a file: a line may also name one of KNOWN that this
+# sweep does not run, and its trial runs in those that are left, or not at all. As soon as a line names an order-burst-* workload, these run only in the
+# trials that name them: P1 has three such trials beside 42 for the other tests. estimate() in scripts/round2_launch.sh has the same rules: change both.
+KNOWN="spawn wake timer1ms echo64 order-burst-32x200"
+declare -A only=() names=(); named_burst=""   # only: the workloads of a trial, with a space before and after each
+# The workloads of one line, separated by commas, into $list, or what is wrong with them into $why.
+read_list() { local wl; list=" "
+  [[ ",$1," != *,,* ]] || { why="an empty name between its commas"; return; }
+  while IFS= read -r wl; do
+    [[ "$list" != *" $wl "* ]] || { why="$wl is in it twice"; return; }
+    [[ " $WORKLOADS $KNOWN " = *" $wl "* ]] || { why="$wl is not one of the workloads of this run ($WORKLOADS) and no other known one"; return; }
+    [[ "$wl" != order-burst-* ]] || named_burst=yes
+    list+="$wl "
+  done <<< "${1//,/$'\n'}"; }
 while IFS= read -r line || [ -n "$line" ]; do
   case $line in ''|'#'*|'|'*) ;; *) names["${line%%|*}"]=1 ;; esac
 done < "$TRIALS"
 while IFS= read -r line || [ -n "$line" ]; do
   [[ "${line,,}" =~ ^#+[[:space:]]*only([^a-z]|$) ]] || continue
   why=""
-  if [[ ! "$line" =~ ^'# only: '([^|[:space:]]+)'|'([^|[:space:]]+)$ ]]; then why="not of the form '# only: trial|workload'"
-  else name=${BASH_REMATCH[1]} wl=${BASH_REMATCH[2]}
+  if [[ ! "$line" =~ ^'# only: '([^|[:space:]]+)'|'([^|[:space:]]+)$ ]]; then why="not of the form '# only: trial|workload,workload'"
+  else name=${BASH_REMATCH[1]} wls=${BASH_REMATCH[2]}
     if [ -z "${names["$name"]:-}" ]; then why="$name is not a trial of this file"
     elif [ -n "${only["$name"]:-}" ]; then why="$name has such a line already"
-    elif [[ " $WORKLOADS " != *" $wl "* ]]; then why="$wl is not one of the workloads of this run ($WORKLOADS)"
-    else only["$name"]=$wl; fi
+    else read_list "$wls"; [ -n "$why" ] || only["$name"]=$list; fi
   fi
   [ -z "$why" ] || { echo "$TRIALS: $line: $why" >&2; missing=1; }
 done < "$TRIALS"
 [ "$missing" = 0 ] || exit 2
+cells=()
+while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
+  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+  for wl in $WORKLOADS; do
+    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
+    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
+    if [ -n "${only["$name"]:-}" ]; then [[ "${only["$name"]}" = *" $wl "* ]] || continue
+    elif [ -n "$named_burst" ] && [[ "$wl" = order-burst-* ]]; then continue; fi
+    rv="REPS_${wl//-/_}"
+    for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
+done < "$TRIALS"
+[ "${#cells[@]}" -gt 0 ] || { echo "$TRIALS: no trial of this file runs in $WORKLOADS" >&2; exit 2; }
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 # A record only: without it the runs go on. One for each pass, also those of ROUND=next, which have labels of their own. The pinned pass has tune.txt,
 # and must leave the env.txt of the first pass as it is. The label aws alone, of the wake round and of the order round after its first part, gets none: these
@@ -64,16 +89,6 @@ host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null 
 # Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
 commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 [ "$commit" = unknown ] || git diff --quiet HEAD -- src Cargo.toml Cargo.lock scripts || commit="$commit-dirty"
-cells=()
-while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
-  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
-  for wl in $WORKLOADS; do
-    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
-    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
-    [ "${only["$name"]:-$wl}" = "$wl" ] || continue
-    rv="REPS_${wl//-/_}"
-    for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
-done < "$TRIALS"
 # Randomised complete blocks: block r runs every trial x workload once (rep r), each block
 # shuffled from one seeded stream; the seed is in the order file name and every index row.
 mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3-)

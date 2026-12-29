@@ -31,7 +31,7 @@ record() { local c s off=0 all=0
   done; done
   echo "tune_exit=$1"; [ "$ONLY" = all ] || echo "tune_only=$ONLY"; echo "isolated_cpus=$ISO"; echo "pinned_cpus=$PIN"
   echo "partition=$(rd "$part")"; echo "effective_cpus=$(rd "${part%.partition}.effective")"; echo "workqueue_cpumask=$(rd "$wq")"
-  echo "idle_states_off=$off of $all on the pinned CPUs"
+  echo "idle_states_off=$off of $all on the pinned CPUs"; [ -z "$MISSING" ] || echo "idle_states_missing=$MISSING"
   echo "governors=$(for c in "$CPU"/cpu*/cpufreq/scaling_governor; do [ ! -e "$c" ] || rd "$c"; done | sort | uniq -c | awk '{printf "%s%s x%s", (NR > 1 ? "," : ""), $2, $1} END {if (!NR) printf "none"}')"
 }
 on_exit() { local rc=$?; set +e
@@ -39,6 +39,11 @@ on_exit() { local rc=$?; set +e
   # a pinned pass whose settings are not on record is not worth paying for
   { mkdir -p "$(dirname "$TUNE_FILE")" && record $rc > "$TUNE_FILE"; } || { echo "cannot write $TUNE_FILE" >&2; [ $rc != 0 ] || rc=1; }
   exit $rc; }
+MISSING=""   # why a pass without a single idle state is allowed, for the record
+p1() { [ "${ROUND:-}:${RT2_STAGE:-}:$ONLY" = rt2:p1:all ]; }   # the quiet pass of P1 (docs/p1-registration.md)
+# A record of an earlier boot: the machine went down in the quiet pass. From its start again the index would have runs twice, and scripts/p1_verdict.py neither reads such a host
+# nor lets it be given up. Before the trap, so that the record of the first start stays.
+! p1 || [ -z "${TUNE_FILE:-}" ] || [ ! -e "$TUNE_FILE" ] || { echo "the quiet pass was started before, in an earlier boot; it is not run twice" >&2; exit 1; }
 trap on_exit EXIT
 if [ "$ONLY" = all ]; then
 run sh -c "echo root > $part"
@@ -62,11 +67,19 @@ fi
 # C-states off: every idle state but state0, which is polling, on each CPU the benchmark runs on. Not on their SMT siblings:
 # a sibling that polls instead of sleeping takes time from the same core. Some instance types do not show the states.
 # Without a single one that reads back as off the pass is not a pinned one, so the script fails.
+# One exception: a host of P1 whose line in configs/rt2/p1.hosts says that its guest shows none, and whose pinned CPUs do show none. States that are there and stay on still end it.
 n=0; off=0
 for c in $(cpulist "$PIN"); do for s in "$CPU/cpu$c"/cpuidle/state[1-9]*/disable; do
   [ -e "$s" ] || continue; run sh -c "echo 1 > $s"; n=$((n+1)); [ "$(rd "$s")" != 1 ] || off=$((off+1))
 done; done
 echo "C-states: $n idle states turned off on CPUs $PIN"
+# shellcheck disable=SC2046 # one argument a CPU
+if [ $n = 0 ] && p1 && SYSFS_CPU=$CPU "$(dirname "$0")/p1_host.sh" no_idle $(cpulist "$PIN"); then
+  MISSING="allowed for host $HOST_INDEX by configs/rt2/p1.hosts"; echo "C-states: none found, $MISSING"
+else
 [ "$off" != 0 ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no idle state is off on the CPUs $PIN ($n found)" >&2; exit 1; }
+# In P1 all of them have to be off. The c7i.2xlarge (9 states on three CPUs) and the c8i.2xlarge (12) looked at so far turned all of theirs off.
+! p1 || [ "$off" = "$n" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "only $off of $n idle states are off on the CPUs $PIN" >&2; exit 1; }
+fi
 # busy_poll sysctls intentionally NOT set here: they belong only to a wired nic-busypoll trial (one change per comparison).
 [ "$ONLY" != all ] || run systemctl stop irqbalance || true

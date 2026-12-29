@@ -242,6 +242,10 @@ By the script: sleeps for each sample and CPU use of every line, as one median f
 
 Not by the script yet, because the harness does not record them: on which CPU the notifier of `wake` ran, and the performance counters of `spawn` before and after #229.
 
+Added on 2026-12-29, before the launch, no result seen: both are recorded now. The harness writes on which CPU the notifier of `wake` ran into the record of the run (#236), and `scripts/p1_host.sh` takes the counters after the order cell. The script still prints neither.
+
+Added on 2026-12-29, before the launch, no result seen: host 3 gives no hardware counters. On one c6a.2xlarge (EPYC 7R13), `perf` answered `<not supported>` for cycles and instructions, and on one c8i.2xlarge (Xeon 6975P-C) it counted both. So the counters of `spawn` before and after #229 will be missing on host 3. That is not a zero.
+
 ## What it cannot say
 
 - Loopback, one thread, no work for each message, three types of machine. `echo4k` and `timer100us` are not in it.
@@ -253,7 +257,7 @@ Not by the script yet, because the harness does not record them: on which CPU th
 
 ## Not checked
 
-- The CPU models of hosts 3 and 4, and whether they give performance counters.
+- The CPU models of hosts 3 and 4, and whether they give performance counters. (Added on 2026-12-29, before the launch: read on one machine of each type. The models are those of the table, and the type of host 3 gives no hardware counters, that of host 4 does. Each host of the run compares its own model with the table before it builds.)
 - Whether CPUs 1 and 2 are right for the order cell on a host with 8 CPUs. The program refuses a wrong pair.
 - The sample counts of A25 on two of its three hosts.
 - Why `compio-spin` slept in a tenth or more of its samples in T in 89 of 90 runs of A25. It has no bound there now ([above](#controls-and-what-has-no-result)). No other line that ran in A25 broke its bound in any run.
@@ -261,6 +265,37 @@ Not by the script yet, because the harness does not record them: on which CPU th
 
 ## What is not built yet
 
-The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The trials file is there, `configs/rt2/p1.trials`, written by `scripts/rt2_trials.py` and held to the script by `tests/rt2_p1_trials_test.py`. Some of its lines run in two of the four tests, `# only: <trial>|wake,timer1ms`, and `scripts/knob_sweep.sh` and `scripts/round2_launch.sh` refuse such a list until they are taught it. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
+The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The trials file is there, `configs/rt2/p1.trials`, written by `scripts/rt2_trials.py` and held to the script by `tests/rt2_p1_trials_test.py`. Some of its lines run in two of the four tests, `# only: <trial>|wake,timer1ms`, and since 2026-12-28 `scripts/knob_sweep.sh` runs and `estimate()` in `scripts/round2_launch.sh` counts such a list; `tests/sh/knob_sweep_p1.sh` holds both to the 4,112 runs of this page. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
+
+Added on 2026-12-29, before any run of P1: the launcher for the five hosts and the six builds is built, `RT2_STAGE=p1` in `scripts/round2_launch.sh`, with its tests in `tests/sh/p1_launch.sh` and `tests/sh/p1_host.sh`.
+
+Added on 2026-12-29, before any run of P1: the planted wait is built too (#236), `ARL_PLANT_NS` in `src/workloads.rs`, with its tests in `tests/measured_thread.rs`.
 
 This page is changed only with a dated line, and not after the first run of P1.
+
+## The hosts, line by line
+
+Added on 2026-12-29, before any run of P1. These are the lines of `configs/rt2/p1.hosts`, and `scripts/round2_launch.sh` plans nothing when the two differ. In order: host, type, CPU model, USD an hour in the estimate, USD an hour in the limit, seed, minutes until the host ends itself, passes, idle states in the quiet pass (`off`: turned off, `none`: the guest shows none).
+
+```
+0|c7i.2xlarge|8488C|0.357|0.357|11|1440|ordinary,quiet|off
+1|c7i.2xlarge|8488C|0.357|0.357|12|1440|ordinary,quiet|off
+2|c7i.2xlarge|8488C|0.357|0.357|13|1440|ordinary,quiet|off
+3|c6a.2xlarge|7R13|0.306|0.42|14|1440|ordinary,quiet|none
+4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet|off
+```
+
+A host is expected to need about 1,327 minutes, and the five together $38.75. If all of them run to their deadline at the limit prices, they cost $45.86. The limit is $46.00.
+
+Added on 2026-12-29, before the launch, no result seen: **the quiet pass of host 3 does not turn idle states off.** The last column above came in with this line.
+
+- What was read: one c6a.2xlarge (EPYC 7R13) and one c8i.2xlarge (Xeon 6975P-C), each started once with the image that was the newest on 2026-12-29, kernel 6.18.65. `launch` takes the one that is the newest at that moment. In the c6a.2xlarge Linux has no idle driver and shows no idle state on CPUs 1, 2 and 3, so there is nothing to turn off. In the c8i.2xlarge it shows four besides polling, and all of them turn off. No program of P1 ran on either.
+- On host 3 "quiet" therefore means the CPU partition and the other settings of the quiet pass, but not idle states off. What the host below the guest does when a CPU halts is not known, and this run does not change it.
+- All programs of a block run under the same condition there, so the ratios and the words are formed as registered. The size of a gap to a program that sleeps can be another one than with idle states off, and so can the word.
+- **Every sentence on AMD's quiet pass has to say this.** `tune.txt` of the host says `0 of 0` and that the table allows it.
+- A host whose CPUs show something else than its line says ends before any build. No other host, type or run goes without idle states off.
+- No rule, count, seed, trial or price changes with this.
+
+Added on 2026-12-29, before the launch, no result seen: a host that goes down and comes up again in its quiet pass ends there. Until now it would have started that pass again, and a run that is in the index twice is refused. It then has too few runs and no `STOPPED` line, and falls under "a host that died without that line" above.
+
+Added on 2026-12-29, before the launch, no result seen: the prices are those of us-east-1, and P1 is launched in no other region. The $45.86 leaves out the disks (about $0.26), the public addresses and the uploads: about $0.86 together.

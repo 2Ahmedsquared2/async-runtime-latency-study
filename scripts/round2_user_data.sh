@@ -1,25 +1,23 @@
 #!/bin/bash
-# Instance bootstrap of every round. Launcher prepends: RUN_ID RUNS GIT_SHA RESULTS_BUCKET MAX_RUN_MIN RUST_VERSION HOST_INDEX ROUND PHASES, and the sweep settings that were set.
-# Two phases: phase 1 (unpinned) -> reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown.
-# PHASES=1 stops after phase 1: upload, shutdown, no reboot. ROUND picks the trials file and the results folder.
-# No set -x, and every upload goes through round2_put: this log is copied to the console output, and set -x or a message of
-# aws would write the bucket name and run id there.
+# Bootstrap of every round, under a line of settings from round2_launch.sh. EC2 takes 16384 bytes of both.
+# Phase 1 (unpinned) -> reboot -> phase 2 (pinned, via systemd unit) -> upload -> shutdown. PHASES=1 stops after phase 1, with no reboot.
+# No set -x, and every upload goes through round2_put: this log is copied to the console, where no bucket name or run id may stand.
 set -eu
-# First, so that a failure in any line below ends the host. `finish` takes the trap over once it exists.
+# First: a failure in any line below ends the host. `finish` takes the trap over.
 trap 'shutdown -h now' EXIT
 shutdown -h +"${MAX_RUN_MIN:-600}"
-# cloud-init runs user-data with HOME unset; under set -u the rustup env file would abort the script
+# cloud-init leaves HOME unset; under set -u the rustup env file would abort the script
 export HOME=/root
 export ROUND=${ROUND:-} PHASES=${PHASES:-2} ROUND_DIR
-# Lines cloud-init had written to its log before this script started (its network table, host-key fingerprints): the FAILED marker leaves them out.
+# Lines in cloud-init's log before this script (its network table, host-key fingerprints): the FAILED marker leaves them out.
 log0=$({ wc -l < /var/log/cloud-init-output.log; } 2>/dev/null || echo 0); log0=${log0//[!0-9]/}; : "${log0:=0}"
 P2=   # set in the second boot, where the output goes to the journal of the phase-2 unit and not to that log
-# The same table as round_files in round2_launch.sh. A ROUND that is not in it stops the host below, once DONE and the shutdown are set up.
+# As round_files in round2_launch.sh. A ROUND not in it stops the host below, once DONE and the shutdown are set up.
 case $ROUND in
   1) ROUND_DIR=round1 TRIALS_FILE=configs/round1/screening.trials ;;
   [2345]) ROUND_DIR=round$ROUND TRIALS_FILE=configs/round$ROUND/trials ;;
   cmp) ROUND_DIR=comparison TRIALS_FILE=configs/comparison/trials ;;
-  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals|helpers) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
+  rt2) case ${RT2_STAGE:-} in latency|t2o|main|rivals|helpers|p1) ROUND_DIR=rt2-$RT2_STAGE TRIALS_FILE=configs/rt2/$RT2_STAGE.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   next) ROUND_DIR=screening-next TRIALS_FILE=configs/screening-next/passes ;;
   order) ROUND_DIR=order-burst TRIALS_FILE=configs/order-burst/trials ;;
   timers) ROUND_DIR=many-timers TRIALS_FILE=scripts/timers_run.sh ;;
@@ -27,12 +25,12 @@ case $ROUND in
   tput) case ${TPUT_STAGE:-} in t0|t1|nagle|rounds|rt2|floor|options|joined|main) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/$TPUT_STAGE.trials ;; cal) ROUND_DIR=throughput TRIALS_FILE=configs/throughput/t0.trials ;; *) ROUND_DIR=unknown TRIALS_FILE="" ;; esac ;;
   *) ROUND_DIR=unknown TRIALS_FILE="" ;;
 esac
-# A24, two commits on one host: the runners check every binary against this list, in both boots.
-case $TRIALS_FILE in */main.trials) export BINARIES=results/$ROUND_DIR/binaries.txt ;; esac
+# A24 and P1, several commits on one host: the runners check every binary against this list, in both boots.
+case $TRIALS_FILE in */main.trials|*/p1.trials) export BINARIES=results/$ROUND_DIR/binaries.txt ;; esac
 MARK=/var/lib/round2.phase1.done
 DEADLINE=/var/lib/round2.deadline
 ENVF=/opt/round2.env
-# round2_put FILE KEY: the one way to the bucket, also for the trial hook. It needs PutObject and nothing else (no list, get or head).
+# round2_put FILE KEY: the one way to the bucket, also for the trial hook. Needs PutObject only.
 # What aws says on a failure holds the s3 URL, so only the kind of error is passed on.
 PUT=/usr/local/bin/round2_put
 cat > "$PUT" <<'PUTEOF'
@@ -49,13 +47,13 @@ exit 1
 PUTEOF
 chmod +x "$PUT"
 upload() {
-  # Status 1 is "file changed as we read it". Anything above (a full disk) is a cut-off archive: do not send it.
+  # Status 1: "file changed as we read it". Above it (a full disk): a cut-off archive, not sent.
   tar czf /tmp/results.tgz -C /opt/b results/$ROUND_DIR 2>/dev/null || [ $? = 1 ] || { echo "round2: TAR FAILED, no upload" >&2; return 1; }
   for i in 1 2 3; do "$PUT" /tmp/results.tgz "${PHASE_KEY:-results}.tgz" && return 0; sleep 5; done
   echo "round2: UPLOAD FAILED after 3 tries" | tee /dev/console | logger -t round2
   return 1
 }
-# Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial so a lost host loses at most one trial.
+# Per-trial upload: knob_sweep.sh and round2_tput_run.sh call this after each trial, so a lost host loses one at most.
 # partial.tgz holds the small files (index, status, order, env): the final upload races the deadline shutdown.
 # Keys are trials/<label>/<trial>/<workload>/rep<n>.json.
 # An empty .err is not sent, so a good trial still costs two uploads.
@@ -130,8 +128,8 @@ else
   [ "$left" -gt 1 ] || { echo "deadline passed" >&2; exit 0; }
   shutdown -h +"$left"
 fi
-# A25, A29: the sweep ends 300 s before the deadline (exit 8): no upload races the shutdown. A hung run gets 15 s.
-case $ROUND:${RT2_STAGE:-} in rt2:rivals|rt2:helpers) END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15 ;; esac
+# A25, A29, P1: the sweep ends 300 s before the deadline (exit 8): no upload races the shutdown. A hung run gets 15 s.
+case $ROUND:${RT2_STAGE:-} in rt2:rivals|rt2:helpers|rt2:p1) END_BY=$(( $(cat "$DEADLINE") - 300 )); export END_BY TRIAL_GRACE_S=15 ;; esac
 source /root/.cargo/env 2>/dev/null || true
 if [ ! -f "$MARK" ]; then
   # Prove the bucket is writable before any paid work. Up to a minute: the role can lag behind the boot.
@@ -147,8 +145,10 @@ if [ ! -f "$MARK" ]; then
   git checkout "$GIT_SHA"
   head=$(git rev-parse HEAD)
   [ "$head" = "$GIT_SHA" ]
-  # tput, rt2 and order: one build for every trial, with mini-knob and rt2; no mimalloc build. Other rounds keep the two binaries below.
-  if [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
+  run=both; [ "${RT2_STAGE:-}" != p1 ] || run=$(scripts/p1_host.sh check)   # P1: the passes of this host; ends one with another CPU
+  # tput, rt2 and order: one build for every trial, no mimalloc build. Other rounds keep the two binaries below.
+  if [ "${RT2_STAGE:-}" = p1 ]; then TRIALS_FILE=$TRIALS_FILE scripts/p1_build.sh
+  elif [ -n "${BINARIES:-}" ]; then TRIALS_FILE=$TRIALS_FILE scripts/before_after_build.sh
   elif [ "$ROUND:${TPUT_STAGE:-}" = tput:floor ]; then scripts/floor_run.sh build
   elif [ "$ROUND:${TPUT_STAGE:-}" = tput:joined ] || [ "$ROUND:${TPUT_STAGE:-}" = tput:options ]; then cargo build --release --locked --features mini-knob,rt2,floor
   elif [ "$ROUND" = timers ] || [ "$ROUND" = wake ]; then scripts/${ROUND}_run.sh build
@@ -161,8 +161,8 @@ if [ ! -f "$MARK" ]; then
   fi
   mkdir -p results/$ROUND_DIR; { printf '%s\n' "sha=$head" "host_index=$HOST_INDEX" "run_id=$RUN_ID"; rustc -V; uname -r; } > results/$ROUND_DIR/env.txt
   [ -z "${BINARIES:-}" ] || cat "$BINARIES" >> results/$ROUND_DIR/env.txt
-  # ROUND=next: the passes file has one line a pass, label|trials file|WORKLOADS|settings. Each pass runs in a subshell, so a setting reaches that pass only. A failed tune or sweep stops the host with its status.
-  # The rule for a line is the one written above read_passes in scripts/round2_launch.sh. The whole file is checked before the first pass: a line that breaks it ends the host with exit 64.
+  [ "${RT2_STAGE:-}" != p1 ] || scripts/p1_host.sh env >> results/$ROUND_DIR/env.txt
+  # ROUND=next: one line a pass, by the rule above read_passes in round2_launch.sh; all are checked before the first pass. A setting reaches its pass only.
   check_passes() {
     local line label tf wl settings word='(TRIAL_GRACE_S=[0-9]{1,4}|TUNE_ONLY=idle)' wlw='(spawn|wake|timer1ms|echo64)' n=0 labels=" "
     while IFS= read -r line || [ -n "$line" ]; do
@@ -203,9 +203,9 @@ if [ ! -f "$MARK" ]; then
     RUNS=${RUNS:-} SEED=${SEED:-1} scripts/round2_tput_run.sh || exit $?; PHASE_KEY=phase1; exit 0; fi
   # The trials name their own CPUs. Two stages: the host ends after plain and plain-held when plain is not within its limit.
   if [ "$ROUND" = order ]; then TRIALS=$TRIALS_FILE VERSION=$ROUND_DIR REPS=${RUNS:-20} STAGE_HOOK=$PUT scripts/order_run.sh run || exit $?; PHASE_KEY=phase1; exit 0; fi
-  TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
+  [ "$run" = quiet ] || TRIALS=$TRIALS_FILE MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} LABEL=aws-unpinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
   # Only after the sweep: collect takes a host with phase1.tgz for a finished one. A sweep that was cut off leaves results.tgz.
-  if [ "$PHASES" = 1 ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
+  if [ "$PHASES" = 1 ] || [ "$run" = ordinary ]; then PHASE_KEY=phase1; exit 0; fi  # finish (EXIT trap) uploads phase1.tgz and DONE, then shuts down
   eval "$(scripts/round2_pick_cpus.sh)"; echo "ISOLATE=$ISOLATE" >> "$ENVF"; echo "PIN=$PIN" >> "$ENVF"
   # Phase 2 runs in bench.slice, which owns the isolated CPUs; round2_host_tune.sh makes it a partition root.
   # The sweep's own steps run there too, but only between trials.
@@ -236,4 +236,5 @@ cd /opt/b
 # tune.txt, the settings read back, is in both.
 TUNE_FILE=results/$ROUND_DIR/tune.txt ISOLATED_CPUS=$ISOLATE PIN_CPUS=$PIN scripts/round2_host_tune.sh || { rc=$?; echo "host tune failed; pinned pass skipped" >&2; exit $rc; }
 MEASURE_S=${MEASURE_S:-10} MEASURE_S_timer1ms=${MEASURE_S_timer1ms:-240} MEASURE_S_timer100us=${MEASURE_S_timer100us:-150} PIN_CPUS=$PIN TRIALS=$TRIALS_FILE LABEL=aws-pinned VERSION=$ROUND_DIR REPS=${RUNS:-10} scripts/knob_sweep.sh
+[ "${RT2_STAGE:-}" != p1 ] || PIN=$PIN scripts/p1_host.sh rest
 PHASE_KEY=phase2  # finish (EXIT trap) uploads phase2.tgz and DONE

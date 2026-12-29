@@ -75,7 +75,7 @@ On `tokio-knob`, `driven=true` runs the measuring future on a runtime worker thr
 
 An environment variable, not an `ARL_KNOBS` field. In `wake` and `timer1ms` each sample waits at least N ns in a busy loop on `Instant`, the clock that times the samples. The wait is the last thing before the clock read that ends the sample, and it is the same function for every runtime and for the two controls. It is there to test the measuring: a comparison that does not call a runtime slower with 200 ns planted in it would not see a real loss of that size either.
 
-The record then has `planted_ns: N`. Without the variable it has no such field, and a sample pays for one load and one branch. The variable is read once, before the runtime starts. Any other workload refuses it, and so does a value that is not a positive whole number (exit 2, no record).
+The record then has `planted_ns: N`. Without the variable it has no such field, and a sample pays for one load and one branch. The variable is read once, before the runtime starts. Any other workload refuses it, and so does a value that is not a positive whole number or is above 1000000000, one second (exit 2, no record). `scripts/knob_sweep.sh` takes it from a trial's own line only: set around the sweep it would be in every run, and the sweep ends with exit 2 before the first.
 
 # Where the notifier ran: `notifier_wakes_per_cpu`
 
