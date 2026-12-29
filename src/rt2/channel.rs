@@ -7,6 +7,8 @@
 //! If the kernel stops a sending thread in the few instructions in which it stores a value, a receiver that has come to
 //! that value spins until the thread runs again: give senders and the runtime different cores.
 
+mod ring;
+
 use crossbeam_queue::ArrayQueue;
 use std::future::poll_fn;
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};

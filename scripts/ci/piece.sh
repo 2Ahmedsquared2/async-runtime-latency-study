@@ -81,6 +81,7 @@ c-asan  need  tests/rt2_soak_local.rs
 c-asan  need  tests/rt2_lib_limits.rs
 c-asan  need  tests/rt2_channels.rs
 c-asan  need  tests/rt2_deadline.rs
+d       need  src/rt2/channel/ring.rs
 d       need  tests/rt2_program.rs
 d-miri  need  tests/rt2_program.rs
 d-miri  need  tests/rt2_dns.rs
