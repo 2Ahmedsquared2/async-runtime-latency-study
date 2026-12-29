@@ -1616,7 +1616,7 @@ def test_a_stop_that_names_an_unknown_run_or_trial_is_no_line_of_the_host(run, c
     stopped_after_14(run)
     one_record_gone(run)
     status_is(run, line)
-    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {home(run) / 'status.txt'} has a line that no script writes: {line[:60]}")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {home(run) / 'status.txt'} has a line that no script writes: {line.strip()[:60]}")
 
 
 DAMAGED_LINES = {      # {what happened to the line of the stop: the change}
