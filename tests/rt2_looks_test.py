@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 PATH = Path(__file__).resolve().parents[1] / "scripts/rt2_looks/measure.py"
 spec = importlib.util.spec_from_file_location("rt2_looks", PATH)
 measure = importlib.util.module_from_spec(spec)
@@ -60,6 +62,16 @@ def test_fewer_machines_than_asked_for_are_not_judged():
     assert any("NO PAIRS" in x for x in measure.table(measure.timed(lines), machines=4))
 
 
+@pytest.mark.parametrize("setup", measure.SETUPS)
+@pytest.mark.parametrize("more_is_better", [False, True])
+def test_a_figure_of_0_gets_no_verdict(setup, more_is_better):
+    # A look or a reply that took no time was not measured. Half the time everywhere would be BETTER, or WORSE for replies.
+    m = machines(*[(1.0, 0.5)] * 4)
+    m["m2"][setup][3] = 0
+    got = measure.judge(m, more_is_better)
+    assert got["word"] == f"NO VERDICT, 0 in m2 {setup}" and got["change"]["m2"] is None and got["change"]["m1"] is not None
+
+
 def plans(reps=2, machines=4):
     """The first line of `time` on each machine."""
     return [f'2026 PLAN {json.dumps({"machine": f"m{m}", "reps": reps})}' for m in range(machines)]
@@ -99,6 +111,28 @@ def test_logs_that_all_stop_at_the_same_repetition_end_with_1(tmp_path, capsys):
 def test_a_machine_that_only_said_its_plan_is_named(tmp_path, capsys):
     status, out = command(tmp_path, capsys, [x for x in whole() if "PLAN" in x or '"m2"' not in x])
     assert status == 1 and "MISSING m2 look 0 base: 0 of 2 repetitions" in out and out.count("MISSING") == 12 * 3
+
+
+def test_a_plan_of_0_repetitions_ends_with_1(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, plans(reps=0))
+    assert status == 1 and [x for x in out.splitlines() if "MISSING" in x] == [f"MISSING m{m}: no run at all, planned 0" for m in range(4)]
+
+
+def test_the_largest_plan_counts_for_every_machine(tmp_path, capsys):
+    # m3 was started with 1 repetition and the others with 2. It made all of its own, and has half the pairs of the others.
+    lines = plans(reps=2, machines=3) + ['PLAN {"machine": "m3", "reps": 1}'] + [
+        x for x in whole() if "PLAN" not in x and not ('"m3"' in x and '"rep": 2' in x)]
+    status, out = command(tmp_path, capsys, lines)
+    assert status == 1 and "MISSING m3 look 0 base: 1 of 2 repetitions" in out and out.count("MISSING") == 12 * 3
+    # Nobody made the largest plan: every machine is short.
+    status, out = command(tmp_path, capsys, [x.replace('"reps": 2', '"reps": 3') if '"m0"' in x else x for x in whole()])
+    assert status == 1 and "MISSING m1 look 0 base: 2 of 3 repetitions" in out and out.count("MISSING") == 4 * 12 * 3
+
+
+def test_a_control_character_in_a_log_does_not_reach_the_terminal(tmp_path, capsys):
+    status, out = command(tmp_path, capsys, [*whole(), 'PLAN {"machine": "\\u001b[2J", "reps": 1}', "FAILED m1 look 8 head 2: it's \x1b[2J \"C:\\x\""])
+    assert status == 1 and "\x1b" not in out
+    assert "MISSING \\x1b[2J look 0 base: 0 of 2 repetitions" in out and "FAILED m1 look 8 head 2: it's \\x1b[2J \"C:\\x\"" in out
 
 
 def test_older_logs_without_a_plan_are_read_and_the_table_says_what_it_did_not_check(tmp_path, capsys):
