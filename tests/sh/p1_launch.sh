@@ -12,7 +12,7 @@ bad=0
 t() { local name=$1; shift; if "$@"; then echo "ok   $name"; else echo "FAIL $name"; bad=1; fi; }
 
 # ---- the table and the size of what a host is started with ----
-t "table: host 4 has the price of the registration, and the comment says so" eval 'grep -qx "4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet" configs/rt2/p1.hosts &&
+t "table: host 4 has the price of the registration, and the comment says so" eval 'grep -qx "4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet|off" configs/rt2/p1.hosts &&
   grep -q "^# .*0.375 for host 4 is the price of the registration" configs/rt2/p1.hosts'
 # the longest header: a bucket name of 63 letters and a process id of 7 digits
 { echo "#!/bin/bash"
@@ -37,13 +37,13 @@ t "plan: no aws call and no state" eval '[ ! -s "$Q/aws.log" ] && [ ! -e "$Q/sta
 t "plan: 5 hosts, 16 blocks, the limit" grep -Eqx 'PLAN run_id=art2-rp1-[0-9]+-[0-9]+ hosts=5 blocks=16 passes=2 limit=\$46\.00 total' "$Q/out"
 sed -n '/^HOST /p' "$Q/out" > "$Q/hosts"
 cat > "$Q/want" <<'W'
-HOST 0 type=c7i.2xlarge cpu=8488C seed=11 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet
-HOST 1 type=c7i.2xlarge cpu=8488C seed=12 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet
-HOST 2 type=c7i.2xlarge cpu=8488C seed=13 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet
-HOST 3 type=c6a.2xlarge cpu=7R13 seed=14 estimate=$0.306/h limit=$0.42/h max_run_min=1440 passes=ordinary,quiet
-HOST 4 type=c8i.2xlarge cpu=6975P seed=15 estimate=$0.375/h limit=$0.42/h max_run_min=1440 passes=ordinary,quiet
+HOST 0 type=c7i.2xlarge cpu=8488C seed=11 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet idle_states=off
+HOST 1 type=c7i.2xlarge cpu=8488C seed=12 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet idle_states=off
+HOST 2 type=c7i.2xlarge cpu=8488C seed=13 estimate=$0.357/h limit=$0.357/h max_run_min=1440 passes=ordinary,quiet idle_states=off
+HOST 3 type=c6a.2xlarge cpu=7R13 seed=14 estimate=$0.306/h limit=$0.42/h max_run_min=1440 passes=ordinary,quiet idle_states=none
+HOST 4 type=c8i.2xlarge cpu=6975P seed=15 estimate=$0.375/h limit=$0.42/h max_run_min=1440 passes=ordinary,quiet idle_states=off
 W
-t "plan: each host with its type, CPU, seed, prices and deadline" cmp "$Q/want" "$Q/hosts"
+t "plan: each host with its type, CPU, seed, prices, deadline and idle states" cmp "$Q/want" "$Q/hosts"
 t "plan: 4,112 runs and 1,327 minutes a host, \$38.75" grep -qxF 'ESTIMATE trials_file=configs/rt2/p1.trials trials=45 runs_per_host=4112 expected_min=1327 with the builds and the order cell, est_cost_usd=38.75' "$Q/out"
 t "plan: at most \$45.86, against \$46.00" grep -qxF 'LIMIT at most $45.86 when all 5 hosts run to their deadline at the limit prices, budget $46.00' "$Q/out"
 # 5 x 20 GB x $0.08 a month x 24 h / 730 h = $0.26
@@ -59,6 +59,19 @@ for v in SEED=11 SEED=16 HOURLY_USD=0.357 HOURLY_USD=0.5 MAX_RUN_MIN=1440 MAX_RU
   plan "$v"; t "plan: $v is refused, because the table has it for each host" said "REFUSED: RT2_STAGE=p1: ${v%%=*} comes from configs/rt2/p1.hosts"
 done
 for v in MEASURE_S_timer100us=150 REPS_wake=24; do plan "$v"; t "plan: $v is refused" said "REFUSED: RT2_STAGE=p1: ${v%%=*} is not used"; done
+
+# ---- one region: the prices of the table are those of us-east-1. The value can come from the private file, so no message shows it ----
+region_no="REFUSED: RT2_STAGE=p1: AWS_REGION is not us-east-1"
+plan AWS_REGION=us-east-1; t "plan: us-east-1 is taken" eval '[ $rc = 0 ] && cmp -s "$Q/want" <(sed -n "/^HOST /p" "$Q/out")'
+for v in sa-east-1 us-east-2 us-east-10 US-EAST-1 "us-east-1 "; do plan AWS_REGION="$v"; t "plan: the region '$v' is refused" said "$region_no"; done
+echo AWS_REGION=sa-east-1 > "$Q/region.env"; plan AWS_ENV_FILE="$Q/region.env"
+t "plan: another region in the private file is refused too, and not shown" eval 'said "$region_no" && ! grep -q sa-east "$Q/err" "$Q/out"'
+
+# ---- bash 3.2, which macOS has as /bin/bash, reads a state file wrongly, so nothing is planned or started with it. This bash is newer: a copy is told that it is not ----
+mkdir -p "$Q/old/docs"; cp -R scripts configs "$Q/old/"; cp docs/p1-registration.md "$Q/old/docs/"
+sed 's/"${BASH_VERSINFO\[0\]}"/3/' scripts/round2_launch.sh > "$Q/old/scripts/round2_launch.sh"
+run "$Q/old" plan; t "plan: bash 3 is refused" said "REFUSED: RT2_STAGE=p1: bash 4 or newer is needed"
+run "$Q/old" launch CONFIRM_LAUNCH=yes AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b; t "launch: bash 3 is refused, before any aws call" said "REFUSED: RT2_STAGE=p1: bash 4 or newer is needed"
 
 # ---- no other number, by the table: it is the page's, word for word ----
 t "page: its last section has a date and the lines of the table" eval '[ "$(grep "^## " docs/p1-registration.md | tail -1)" = "## The hosts, line by line" ] &&
@@ -76,18 +89,24 @@ $2
   run "$R" plan; t "table and page: $1 is refused" said "$3"; back; }
 table "a host less" '/^4|/d'
 table "a host more" '$a\
-5|c7i.2xlarge|8488C|0.357|0.357|16|1440|ordinary,quiet'
+5|c7i.2xlarge|8488C|0.357|0.357|16|1440|ordinary,quiet|off'
 table "another type" '/^3|/s/c6a/c7a/'
 table "another CPU" '/^4|/s/6975P/8573C/'
 table "another estimate price" '/^4|/s/0\.375/0.37484/'
 table "another limit price" '/^4|/s/0\.42/0.43/'
 table "another seed" '/^0|/s/|11|/|21|/'
 table "another deadline" '/^0|/s/|1440|/|1439|/'
-table "one pass less" '/^3|/s/,quiet$//'
+table "one pass less" '/^3|/s/,quiet|/|/'
+table "another word for the idle states" '/^0|/s/|off$/|none/'
 table "two hosts in another order" '/^0|/{h;d;};/^1|/G'
 both "a host less" '/^4|/d' "REFUSED: RT2_STAGE=p1: configs/rt2/p1.hosts has 4 hosts and not the registered 5"
 both "a limit price that costs more than the budget" '/^4|/s/0\.42/0.43/' 'REFUSED: RT2_STAGE=p1: 5 hosts can cost $46.10 by their deadline, more than $46'
-both "one pass less" '/^3|/s/,quiet$//' "REFUSED: RT2_STAGE=p1: line 3 of configs/rt2/p1.hosts"
+both "one pass less" '/^3|/s/,quiet|/|/' "REFUSED: RT2_STAGE=p1: line 3 of configs/rt2/p1.hosts"
+# only the c6a.2xlarge with an EPYC 7R13 was seen to show no idle states (2026-12-29)
+for i in 0 4; do both "a host $i that may go without idle states" "/^$i|/s/|off\$/|none/" "REFUSED: RT2_STAGE=p1: line $i of configs/rt2/p1.hosts: only a c6a.2xlarge with a 7R13 can have none"; done
+both "a c6a.2xlarge with another CPU that may go without them" '/^3|/s/7R13/9R14/' "REFUSED: RT2_STAGE=p1: line 3 of configs/rt2/p1.hosts: only a c6a.2xlarge with a 7R13 can have none"
+both "an unknown word for the idle states" '/^3|/s/|none$/|maybe/' "REFUSED: RT2_STAGE=p1: line 3 of configs/rt2/p1.hosts is not"
+both "no word for the idle states" '/^3|/s/|none$//' "REFUSED: RT2_STAGE=p1: line 3 of configs/rt2/p1.hosts is not"
 both "another deadline" '/^0|/s/|1440|/|1439|/' "REFUSED: RT2_STAGE=p1: line 0 of configs/rt2/p1.hosts"
 both "a command in a line" '/^2|/s/|13|/|$(id)|/' "REFUSED: RT2_STAGE=p1: line 2 of configs/rt2/p1.hosts"
 sed 's/^## The hosts, line by line/## Hosts again/' docs/p1-registration.md > "$P"; run "$R" plan; t "page: without its table nothing is planned" said "is not the table at the end of"; back
@@ -198,18 +217,18 @@ for x in "exit=0 phase1" "exit=0 phase2" "exit=0 phase1 results" "exit=0" "exit=
 fresh; : > "$Q/bucket/host-3/phase2.tgz"; take; t "collect: an empty tarball is none" short "host-0 host-1 host-2 host-4 partial-host-3" host-3
 
 # the passes are those of the table
-sed '/^3|/s/,quiet$//' configs/rt2/p1.hosts > "$H"
+sed '/^3|/s/,quiet|/|/' configs/rt2/p1.hosts > "$H"
 fresh; sent 3 exit=0 phase1; take; t "collect: a host with the ordinary pass alone needs no phase2.tgz" complete
 sent 4 exit=0 phase1; take; t "collect: the others still do" eval '[ $rc = 2 ] && grep -qxF "NOT COMPLETE: host-4" "$Q/err"'
 fresh; sent 3 exit=8 results; take; t "collect: such a host can end itself too" eval 'complete && holds host-3/phase1.tgz results'
 fresh; sent 3 exit=8 phase1 results; take; t "collect: it has no second pass that could be left" short "host-0 host-1 host-2 host-4 partial-host-3" host-3
-sed '/^3|/s/ordinary,quiet$/quiet/' configs/rt2/p1.hosts > "$H"   # its first boot sends phase1.tgz all the same, without a run in it
+sed '/^3|/s/ordinary,quiet|/quiet|/' configs/rt2/p1.hosts > "$H"   # its first boot sends phase1.tgz all the same, without a run in it
 fresh; sent 3 exit=0 phase1; take; t "collect: a host with the quiet pass alone needs phase2.tgz" short "host-0 host-1 host-2 host-4 partial-host-3" host-3; back
 
 # refused before anything is fetched or written
 none() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ ! -e "$R/results" ] && grep -qF "REFUSED: RT2_STAGE=p1: $1" "$Q/err"; }
 fresh; sed '/^4|/d' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a table of four" none "configs/rt2/p1.hosts has 4 hosts, and 5 were launched"
-sed '/^2|/s/ordinary,quiet$/loud/' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a pass that does not exist" none "line 2 of configs/rt2/p1.hosts"
+sed '/^2|/s/ordinary,quiet|/loud|/' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a pass that does not exist" none "line 2 of configs/rt2/p1.hosts"
 sed '/^0|/{h;d;};/^1|/G' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a table in another order" none "line 0 of configs/rt2/p1.hosts"
 rm "$H"; take; t "collect: refused without the table" none "configs/rt2/p1.hosts cannot be read"; back
 state 60 "s/HOSTS=5/HOSTS=4/"; take; t "collect: refused when the state has four hosts" none "configs/rt2/p1.hosts has 5 hosts, and 4 were launched"
@@ -228,7 +247,7 @@ for c in $(bash scripts/p1_build.sh list | cut -d'|' -f2); do
 save "the builds of the copy"; good=$(g rev-parse HEAD)
 t "copy: five commits of its own" eval '[ $k = 5 ] && ! grep -qF "$(bash scripts/p1_build.sh list | cut -d"|" -f2)" "$R/scripts/p1_build.sh"'
 
-go() { rm -f "$Q"/ud-*; rc=0; : > "$Q/aws.log"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes \
+go() { rm -f "$Q"/ud-*; rc=0; : > "$Q/aws.log"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 AWS_REGION=us-east-1 INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes \
   ROUND=rt2 RT2_STAGE=p1 "$@" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
 launch() { rm -rf "$Q/st"; : > "$Q/live"; go "$@"; }   # with nothing before it
 calls() { grep -c "^$1" "$Q/aws.log" || true; }
@@ -243,6 +262,8 @@ each() { [ "$(grep -c -- "^ec2 run-instances .*$1" "$Q/aws.log")" = 5 ]; }
 
 launch CONFIRM_LAUNCH=no; t "launch: without the confirmation it is a plan, and no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -e "$Q/st" ] && grep -q "^DRY RUN: nothing launched" "$Q/out" && sed -n "/^HOST /p" "$Q/out" | cmp -s - "$Q/want"'
 for v in AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET; do launch $v=; t "launch: without $v no aws call" no_call "$v"; done
+# status, collect and teardown are not asked for a region of their own: above they work for a run in the region r
+for v in sa-east-1 us-east-2; do launch AWS_REGION=$v; t "launch: in $v nothing is started, and no aws call is made" no_call "$region_no"; done
 launch
 t "launch: the five hosts, each with its type, its seed, 1,440 minutes and the commit" started 11
 t "launch: says what it will cost first, and names its commit" eval 'grep -qF "est_cost_usd=38.75" "$Q/out" && grep -qF "LIMIT at most \$45.86" "$Q/out" && grep -qx "commit $good" "$Q/out" && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err"'
@@ -252,7 +273,7 @@ t "launch: every host ends itself by terminating" each '--instance-initiated-shu
 t "launch: every host has a root disk of 20 GB, gp3, that goes with it" each '--block-device-mappings DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,DeleteOnTermination=true} '
 run_id=$(awk 'NR==1 {print $1}' "$Q/live")
 t "launch: one run id, art2-rp1-, on every host" eval '[[ $run_id =~ ^art2-rp1-[0-9]+-[0-9]+$ ]] && [ "$(cut -d" " -f1 "$Q/live" | sort -u)" = "$run_id" ] && grep -q "^launched 5 host(s) run_id=$run_id;" "$Q/out"'
-t "launch: the state has the summed limit price, the budget and the stage" eval '[ "$(grep -v ^START= "$Q/st/$run_id.state" | paste -sd" " -)" = "RUN_ID=$run_id HOSTS=5 HOURLY_USD='"'1.91100'"' BUDGET_USD='"'46'"' RESULTS_BUCKET=b AWS_REGION=r ROUND=rt2 PHASES=2 RT2_STAGE=p1" ]'
+t "launch: the state has the summed limit price, the budget and the stage" eval '[ "$(grep -v ^START= "$Q/st/$run_id.state" | paste -sd" " -)" = "RUN_ID=$run_id HOSTS=5 HOURLY_USD='"'1.91100'"' BUDGET_USD='"'46'"' RESULTS_BUCKET=b AWS_REGION=us-east-1 ROUND=rt2 PHASES=2 RT2_STAGE=p1" ]'
 verb status RUN_ID="$run_id"; t "launch, then status: reads that state, and leaves the hosts alone" eval '[ $rc = 0 ] && [ ! -s "$Q/ended" ] && grep -Eq "^spent_usd=0\.[0-9]+ cap_usd=46 hosts=1\$" "$Q/out"'
 go; t "launch: refused while the hosts of another one are up" eval 'no_host "REFUSED: RT2_STAGE=p1: hosts of another launch are up" && [ "$(wc -l < "$Q/live")" -eq 5 ]'
 verb teardown RUN_ID="$run_id"; t "launch, then teardown: all five are ended" eval '[ $rc = 0 ] && [ ! -s "$Q/live" ] && [ "$(wc -l < "$Q/ended")" -eq 5 ]'
@@ -275,6 +296,10 @@ for l in '' 'None\tNone' 'null' '1\tNone' '0\tart2-rp1-1-1/' '2\tart2-rp1-1-1/' 
 launch LISTED='1\tart2-rp1-1-1/'; t "launch: refused after another one, by the bucket alone" no_host "REFUSED: RT2_STAGE=p1: art2-rp1-1-1 was launched before"
 launch LISTED='1\tart2-rp1-old/'; t "launch: refused when the bucket has a folder that is no run id" no_host "left something that is no run id"
 : > "$Q/file"; launch STATE_DIR="$Q/file"; t "launch: refused when the state folder is no folder" no_host "cannot be read"
+# without a state file five hosts would have to be ended again, and their first files in the bucket would stand in the way of the next launch
+launch CONFIRM_LAUNCH=no; mkdir -p "$Q/st"; chmod 555 "$Q/st"; go; chmod 755 "$Q/st"
+t "launch: refused when the state folder cannot be written, before the first host" no_host "REFUSED: RT2_STAGE=p1: the state folder $Q/st cannot be written"
+launch; t "launch: the try to write there leaves nothing behind" eval 'started 11 && [ "$(ls -A "$Q/st" | wc -l)" -eq 1 ]'
 # $1 lines for the end of the page; with $2=new the seeds are 21 to 25, in the table and on the page. Committed, because the launch reads the commit
 page() { local s='s/|1\([1-5]\)|1440|/|2\1|1440|/'; [ "${2:-}" = new ] || s=''; sed "$s" configs/rt2/p1.hosts > "$H"; { sed "$s" docs/p1-registration.md; printf '\n%b\n' "$1"; } > "$P"; save "another page"; }
 after() { echo "another launch after $1, which had the seeds 11 12 13 14 15. The first one was stopped."; }

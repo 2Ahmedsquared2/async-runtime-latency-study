@@ -8,7 +8,7 @@ unset BINARIES TRIALS_FILE END_BY TRIAL_GRACE_S PIN ISOLATE STATUS_FILE TRIAL_HO
 q=$(mktemp -d "${TMPDIR:-/tmp}/p1-host.XXXXXX"); trap 'rm -rf "${q:?}"' EXIT
 bad=0
 # The parts need nothing of each other. Without an argument all of them run side by side, each with a mock machine of its own.
-parts="builds hosts boots cpu ends counters passes sweep"
+parts="builds hosts boots cpu idle ends counters passes sweep"
 if [ $# = 0 ]; then
   for p in $parts; do { rc=0; bash tests/sh/p1_host.sh "$p" > "$q/$p.log" 2>&1 || rc=$?; echo $rc > "$q/$p.rc"; } & done; wait
   for p in $parts; do cat "$q/$p.log"; [ "$(cat "$q/$p.rc")" = 0 ] || { echo "FAIL part $p"; bad=1; }; done
@@ -112,10 +112,13 @@ if [ "$1" = hosts ]; then
 t "hosts: five, of the types of the page" [ "$(table | cut -d'|' -f1,2 | tr '\n' ' ')" = "0|c7i.2xlarge 1|c7i.2xlarge 2|c7i.2xlarge 3|c6a.2xlarge 4|c8i.2xlarge " ]
 t "hosts: their CPU models and seeds are those of the scorer" [ "$(table | cut -d'|' -f1,3,6)" = "$(cd scripts && python3 -c 'import p1_verdict as p; print(*(f"{h}|{m}|{p.FIRST_SEED + h}" for h, m in p.MODELS.items()), sep="\n")')" ]
 t "hosts: each runs both passes and ends itself after 1,440 minutes" [ "$(table | cut -d'|' -f7,8 | sort -u)" = "1440|ordinary,quiet" ]
+t "hosts: the c6a.2xlarge alone may go without idle states" [ "$(table | cut -d'|' -f2,9 | paste -sd' ' -)" = "c7i.2xlarge|off c7i.2xlarge|off c7i.2xlarge|off c6a.2xlarge|none c8i.2xlarge|off" ]
 fi
 # made-up machines with 8 CPUs on 4 cores: the siblings of a core are 4 apart, or beside each other
 cores() { local c; rm -rf "$q/sys"; for c in {0..7}; do mkdir -p "$q/sys/cpu$c/topology"
   if [ "$1" = apart ]; then echo "$((c%4)),$((c%4+4))"; else echo "$((c/2*2))-$((c/2*2+1))"; fi > "$q/sys/cpu$c/topology/thread_siblings_list"; done; }
+# the idle states of that machine: $1 the CPUs, the rest the numbers of the states, all of them on. Without a number the CPU has no cpuidle folder, as on the c6a.2xlarge
+states() { local c s on=$1; shift; for c in $on; do rm -rf "$q/sys/cpu$c/cpuidle"; for s; do mkdir -p "$q/sys/cpu$c/cpuidle/state$s"; echo 0 > "$q/sys/cpu$c/cpuidle/state$s/disable"; done; done; }
 says() { PATH="$q/bin:$PATH" Q=$q SYSFS_CPU=$q/sys bash $H env 2>&1; }
 if [ "$1" = hosts ]; then
 cores apart
@@ -134,7 +137,9 @@ d=results/$VERSION; [ -f $d/index.csv ] || echo head > $d/index.csv
 echo "$LABEL" >> $d/index.csv; echo plan > "$d/order-$LABEL-seed$SEED.txt"
 [ "${STOP_IN:-}" != "$LABEL" ] || { echo "STOPPED before x/y/rep9: too late" >> "$STATUS_FILE"; exit 8; }
 S
-printf '#!/bin/bash\necho tune >> "$Q/host/sweeps"; echo tuned > "$TUNE_FILE"\n' > "$q/repo/scripts/round2_host_tune.sh"
+[ "$1" = idle ] || printf '#!/bin/bash\necho tune >> "$Q/host/sweeps"; echo tuned > "$TUNE_FILE"\n' > "$q/repo/scripts/round2_host_tune.sh"   # the part "idle" has the real one
+# what the real one needs of /sys beside the CPUs
+mkdir -p "$q/sysfs/devices/system" "$q/sysfs/devices/virtual/workqueue" "$q/sysfs/fs/cgroup/bench.slice"; ln -s "$q/sys" "$q/sysfs/devices/system/cpu"
 { echo '#!/bin/bash'; echo "export RUN_ID=r RUNS=\${BLOCKS:-16} GIT_SHA=$SHA RESULTS_BUCKET=b MAX_RUN_MIN=\${MINUTES:-1440} RUST_VERSION=1.88.0 HOST_INDEX=\${AS:-3} ROUND=rt2 PHASES=2 RT2_STAGE='p1' MEASURE_S='10' MEASURE_S_timer1ms='30' WARMUP_S='1' WORKLOADS='spawn wake timer1ms echo64' SEED=\${SEEDED:-\$((11+\${AS:-3}))}"
   tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
 sedargs=(); for p in /tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
@@ -144,7 +149,7 @@ left=$(tail -n +2 "$q/ud.local" | sed "s#$q##g" | grep -v '^ *#' | grep -oE '(^|
 for c in $STUBS; do [ "$(PATH="$q/bin:$PATH" command -v "$c")" = "$q/bin/$c" ] || die "$c is not the stub"; done
 cpu() { printf 'processor : 0\nmodel name\t: %s\n' "$1" > "$q/cpuinfo"; }
 boot() { local ud=$1; shift
-  (cd "$q/host"; env Q="$q" CPUINFO="$q/cpuinfo" SYSFS_CPU="$q/sys" PATH="$q/bin:$PATH" "$@" bash "$ud" < /dev/null > "$q/host/log" 2>&1) || true; }
+  (cd "$q/host"; env Q="$q" CPUINFO="$q/cpuinfo" SYSFS_CPU="$q/sys" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" "$@" bash "$ud" < /dev/null > "$q/host/log" 2>&1) || true; }
 host() { rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
   echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; : > "$q/host/sweeps"; : > "$q/host/builds"; boot "$q/ud.local" "$@"; }
 boot2() { : > "$q/host/cmds"; boot "$q/host/opt/round2_user_data.sh" $(cat "$q/host/opt/round2.env") "$@"; }
@@ -174,6 +179,9 @@ five() { local n k; for n in rt2-pre229 rt2-at229; do [ "$(grep -c "target/relea
   for k in 1 2 3 4 5; do [ -s "$C/$n-$k.txt" ] || return 1; done; done; [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = 10 ]; }
 t "counters: five spawn runs of each of the two, with the settings of their trials" five
 t "counters: under perf with the five counters, on the CPUs of the quiet pass" eval '[ "$(grep -c "^perf stat .*-e cycles,instructions,branches,branch-misses,L1-dcache-load-misses " "$q/host/cmds")" = 10 ] && [ "$(grep -c "^taskset -c 1,2,3 perf stat" "$q/host/cmds")" = 10 ]'
+# the length of that name alone moves a program's times (A27), and "pre" is a letter longer than "at"
+t "counters: all ten write their record to one name, and each record is kept under its own" eval '[ "$(sed -n "s/^.* rt2 spawn 1 10 \([^ ]*\) .*/\1/p" "$q/host/runs" | sort | uniq -c | awk "{print \$1}")" = 10 ] &&
+  [ "$(cd "$C" && ls *.json | paste -sd" " -)" = "$(for n in rt2-at229 rt2-pre229; do for k in 1 2 3 4 5; do echo $n-$k.json; done; done | paste -sd" " -)" ]'
 t "counters: neither of the two always goes first" eval '[ "$(sed -n "s#^.*target/release-rt2-\([a-z]*\)229/.*#\1#p" "$q/host/runs" | paste -sd" " -)" = "pre at at pre pre at at pre pre at" ]'
 t "counters: they are in phase2.tgz and not in index.csv, and no file of them looks like a record" eval '[ "$(tar tzf "$q/host/s3/phase2.tgz" | grep -c "/counters/rt2-.*txt\$")" = 10 ] && [ "$(from phase2.tgz index.csv | wc -l | tr -d " ")" = 4 ] && [ -z "$(find "$C" -name "rep*")" ]'
 t "counters: the note says that they are there" grep -qx "10 of 10 runs" "$C/notes.txt"
@@ -181,7 +189,7 @@ fi
 
 # The table says which passes a host runs. Another plan is another table: the page has both passes on each host.
 if [ "$1" = passes ]; then
-has() { sed -E "s/^(3[|].*[|])[a-z,]*\$/\1$1/" configs/rt2/p1.hosts > "$q/repo/configs/rt2/p1.hosts"; }
+has() { sed -E "s/^(3[|].*[|])[a-z,]*[|]none\$/\1$1|none/"configs/rt2/p1.hosts > "$q/repo/configs/rt2/p1.hosts"; }
 has ordinary; host
 t "ordinary alone: the ordinary pass, then the host is finished, with no reboot" eval 'done_is 0 && ! ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(cut -d"|" -f1 "$q/host/sweeps")" = aws-unpinned ] && [ ! -s "$q/host/runs" ]'
 has quiet; host
@@ -198,9 +206,58 @@ for c in "0|$amd" "2|Intel(R) Xeon(R) Platinum 8375C CPU" "3|Intel(R) Xeon(R) Pl
   t "host ${c%%|*} with '${c#*|}': ends before any build, with a clear line" eval 'done_is 66 && none && ! ran "^reboot" && grep -q "host ${c%%|*}: a .* has to have a .* nothing was built or measured" "$q/host/log" && [ -s "$q/host/s3/FAILED" ] && [ ! -e "$q/host/s3/phase1.tgz" ]'
 done
 cpu "$amd"; host AS=5; t "a host that is not in the table ends before any build" eval 'done_is 66 && none'
-for c in "0|Intel(R) Xeon(R) Platinum 8488C" "4|Intel(R) Xeon(R) 6975P-C"; do cpu "${c#*|}"; host AS="${c%%|*}"; t "host ${c%%|*} with '${c#*|}' runs" eval 'ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ]'; done
-cpu "$amd"
+for c in "0|Intel(R) Xeon(R) Platinum 8488C" "4|Intel(R) Xeon(R) 6975P-C"; do cpu "${c#*|}"; states "0 1 2 3 4 5 6 7" 0 1 2; host AS="${c%%|*}"; t "host ${c%%|*} with '${c#*|}' runs" eval 'ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ]'; done
+cpu "$amd"; states "0 1 2 3 4 5 6 7"
 for w in SEEDED=11 MINUTES=1300; do host $w; t "a host that was started with $w, which is not in the table, ends before any build" eval 'done_is 66 && none'; done
+fi
+
+# The idle states, with the real scripts/round2_host_tune.sh. Host 3, a c6a.2xlarge, shows none (read on 2026-12-29) and runs its quiet pass without turning any off. The four others have
+# to turn theirs off. Looked at before the build, so that no host pays for an ordinary pass that has no quiet one after it.
+if [ "$1" = idle ]; then
+xeon="Intel(R) Xeon(R) Platinum 8488C" granite="Intel(R) Xeon(R) 6975P-C" all="0 1 2 3 4 5 6 7" hosts=$q/repo/configs/rt2/p1.hosts
+fresh() { cp configs/rt2/p1.hosts "$hosts"; echo member > "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition"; echo ff > "$q/sysfs/devices/virtual/workqueue/cpumask"; }
+word() { sed -E "s/^($1[|].*[|]ordinary,quiet)[|](off|none)\$/\1$2/" configs/rt2/p1.hosts; }   # $1 host, $2 what stands after its passes
+early66() { done_is 66 && none && ! ran "^reboot" && grep -qF "$1" "$q/host/log" && grep -q "nothing was built or measured" "$q/host/log"; }
+paid() { ran "^reboot" && [ "$(cut -d"|" -f1 "$q/host/sweeps")" = aws-unpinned ]; }   # the first boot went through
+tune_txt() { from "$1" tune.txt; }
+quiet_ran() { done_is 0 && [ "$(cut -d"|" -f1 "$q/host/sweeps" | paste -sd" " -)" = "aws-unpinned aws-pinned aws-order" ]; }
+no_quiet() { done_is 1 && [ "$(cut -d"|" -f1 "$q/host/sweeps")" = aws-unpinned ] && [ ! -e "$q/host/s3/phase2.tgz" ] && tune_txt results.tgz | grep -qx tune_exit=1 && ! tune_txt results.tgz | grep -q "^idle_states_missing="; }
+
+# early
+fresh; cpu "$amd"; states "$all"; host; t "early: host 3 without idle states goes on" paid
+boot2; t "tune: host 3 without idle states runs its quiet pass and the order cell" quiet_ran
+t "tune: tune.txt says plainly that none was found and none turned off, and why that is allowed" eval 'tune_txt phase2.tgz | grep -qx tune_exit=0 && tune_txt phase2.tgz | grep -qx "idle_states_off=0 of 0 on the pinned CPUs" &&
+  tune_txt phase2.tgz | grep -qx "idle_states_missing=allowed for host 3 by configs/rt2/p1.hosts"'
+t "tune: the other settings of the quiet pass are made on it all the same" eval 'tune_txt phase2.tgz | grep -qx partition=root && tune_txt phase2.tgz | grep -qx workqueue_cpumask=00000011 && ran "^systemctl stop irqbalance"'
+cp "$q/host/opt/b/results/rt2-p1/tune.txt" "$q/tune.first"; boot2
+t "a reboot in the quiet pass ends the host, and no run is made twice" eval 'done_is 1 && [ "$(wc -l < "$q/host/sweeps")" -eq 3 ] && grep -q "the quiet pass was started before" "$q/host/log" && cmp -s "$q/tune.first" "$q/host/opt/b/results/rt2-p1/tune.txt"'
+for s in "0 1 2" 0; do fresh; states "$all" $s; host; t "early: host 3 that shows the states $s ends before any build" early66 "shows idle states"; done
+states "$all"; states 2 1; host; t "early: host 3 with a state on one of the three CPUs ends too" early66 "shows idle states"
+for h in "0|$xeon" "4|$granite"; do cpu "${h#*|}"
+  states "$all"; host AS="${h%%|*}"; t "early: host ${h%%|*} without idle states ends before any build" early66 "shows no idle state that can be turned off"
+  states "$all" 0; host AS="${h%%|*}"; t "early: host ${h%%|*} with state0 alone, which is polling, ends too" early66 "shows no idle state that can be turned off"
+  states "$all" 0 1 2; states 3; host AS="${h%%|*}"; t "early: host ${h%%|*} without them on CPU 3 alone ends too" early66 "CPU 3 shows no idle state that can be turned off"
+done
+cpu "$xeon"; states "$all"; word 0 "|none" > "$hosts"; host AS=0; t "early: a c7i.2xlarge may not go without them, whatever its line says" early66 "shows no idle state that can be turned off"
+cpu "$amd"; for w in "|off" "|maybe" "|None" "|none|none" ""; do word 3 "$w" > "$hosts"; host; t "early: host 3 with '$w' in its line needs idle states" early66 "shows no idle state that can be turned off"; done
+fresh; cpu "$granite"; states "$all" 0 1 2; host AS=4
+t "early: it only reads: after the ordinary pass every idle state is as it was, and so are the partition and the workqueues" eval 'paid && [ "$(cat "$q"/sys/cpu*/cpuidle/state*/disable | paste -sd" " - | tr -d " 0")" = "" ] &&
+  [ "$(cat "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition" "$q/sysfs/devices/virtual/workqueue/cpumask" | paste -sd" " -)" = "member ff" ]'
+
+# the tuning, for a host that got through the first boot and is another one after it
+boot2; t "tune: host 4 turns its states off, and tune.txt has nothing about an exception" eval 'quiet_ran && tune_txt phase2.tgz | grep -qx "idle_states_off=6 of 6 on the pinned CPUs" && ! tune_txt phase2.tgz | grep -q "^idle_states_missing="'
+fresh; states "$all" 0 1 2; host AS=4; states "$all"; boot2; t "tune: host 4 without states has no quiet pass" no_quiet
+fresh; cpu "$xeon"; states "$all" 0 1 2; host AS=0; states "$all"; word 0 "|none" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2; t "tune: nor has a c7i.2xlarge whose line says that it may" no_quiet
+cpu "$amd"; states "$all"
+for w in "|off" "|maybe" ""; do fresh; host; word 3 "$w" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2; t "tune: nor has host 3 with '$w' in its line" no_quiet; done
+fresh; host; states "1 2 3" 0 1 2; for c in 1 2 3; do for s in 1 2; do ln -sf /dev/null "$q/sys/cpu$c/cpuidle/state$s/disable"; done; done; boot2
+t "tune: host 3 with states that stay on has no quiet pass" eval 'no_quiet && tune_txt results.tgz | grep -qx "idle_states_off=0 of 6 on the pinned CPUs"'
+fresh; states "$all"; host; states 2 0; boot2; t "tune: host 3 with state0 on one CPU is not one without idle states" no_quiet
+# no other round and no other stage. The table is there for all of them
+other() { rc=0; rm -f "$q/tune.other"; fresh; (cd "$q/repo"; env -u ROUND Q="$q" SYSFS="$q/sysfs" PATH="$q/bin:$PATH" HOST_INDEX=3 PIN_CPUS=1,2,3 ISOLATED_CPUS=1,2,3,5,6,7 TUNE_FILE="$q/tune.other" "$@" bash scripts/round2_host_tune.sh) > "$q/log" 2>&1 || rc=$?; }
+states "$all"; other ROUND=rt2 RT2_STAGE=p1; t "tune: host 3 of P1, asked directly" [ $rc = 0 ]
+for v in "ROUND=rt2 RT2_STAGE=main" "ROUND=rt2" "ROUND=5" "ROUND=order RT2_STAGE=p1" "HOST_INDEX=3" "ROUND=rt2 RT2_STAGE=p1 TUNE_ONLY=idle" "ROUND=rt2 RT2_STAGE=p1 HOST_INDEX=" "ROUND=rt2 RT2_STAGE=p1 HOST_INDEX=5"; do other $v
+  t "tune: no exception for '$v'" eval '[ $rc = 1 ] && grep -q "no idle state is off on the CPUs 1,2,3 (0 found)" "$q/log" && grep -qx tune_exit=1 "$q/tune.other"'; done
 fi
 
 if [ "$1" = ends ]; then
