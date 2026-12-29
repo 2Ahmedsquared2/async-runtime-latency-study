@@ -1,7 +1,14 @@
 //! A bounded channel into the runtime's thread, from any thread.
 //!
-//! Values go through `crossbeam_queue::ArrayQueue`. While values keep coming, neither side takes a lock: the mutex
+//! Values go through a small ring in `channel/ring.rs`. While values keep coming, neither side takes a lock: the mutex
 //! around the receiver's waker is touched only when the receiver has to wait, and by the one sender that ends the wait.
+//!
+//! No wake is lost because each side writes first and then looks at what the other one writes. The receiver swaps
+//! `waiting` to true and then reads the ring's `tail` (in `Ring::pop`) and `closed`. A sender moves `tail` (in
+//! `Ring::push`), or the last one swaps `closed`, and then reads `waiting`. All of these are `SeqCst`, so they have one
+//! order that every thread agrees on, and in it one of the two writes comes first: the other side sees it. A receiver
+//! that goes away does the same with a sender: it swaps `closed` and then reads `tail`, the sender moves `tail` and then
+//! reads `closed`. For this every write of `waiting`, `closed` and `tail` has to be `SeqCst`, and those looks.
 //!
 //! Sending never waits. A task that wants to wait for room uses a channel of `tokio::sync`, which runs on `rt2` as it is.
 //! If the kernel stops a sending thread in the few instructions in which it stores a value, a receiver that has come to
@@ -9,16 +16,17 @@
 
 mod ring;
 
-use crossbeam_queue::ArrayQueue;
+use ring::Ring;
 use std::future::poll_fn;
-use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 /// Why a value was not sent, with the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrySendError<T> {
-    /// The receiver is behind by the channel's whole capacity.
+    /// The receiver is behind by the channel's whole capacity. A receive on another thread that has not returned yet may
+    /// count as not done.
     Full(T),
     /// The receiver is gone.
     Closed(T),
@@ -36,7 +44,9 @@ impl<T> std::fmt::Display for TrySendError<T> {
 impl<T: std::fmt::Debug> std::error::Error for TrySendError<T> {}
 
 struct Chan<T> {
-    queue: ArrayQueue<T>,
+    queue: Ring<T>,
+    /// Held for each value that `clear` takes, because the ring gives values to one thread at a time.
+    drain: Mutex<()>,
     senders: AtomicUsize,
     /// No sender is left, or the receiver is gone.
     closed: AtomicBool,
@@ -46,17 +56,27 @@ struct Chan<T> {
 }
 
 impl<T> Chan<T> {
-    /// Drop what nobody can receive any more. Several threads may do it at the same time.
+    /// Drop what nobody can receive any more: for the receiver that goes, and for a sender that has read `closed` as true.
+    /// Several threads may do it at the same time.
     fn clear(&self) {
         /// Goes on when the `Drop` of a value panics.
-        struct Rest<'a, T>(&'a ArrayQueue<T>);
+        struct Rest<'a, T>(&'a Chan<T>);
         impl<T> Drop for Rest<'_, T> {
             fn drop(&mut self) {
-                while self.0.pop().is_some() {}
+                while self.0.take_left().is_some() {}
             }
         }
-        let rest = Rest(&self.queue);
-        while rest.0.pop().is_some() {}
+        let rest = Rest(self);
+        while rest.0.take_left().is_some() {}
+    }
+
+    /// One value for `clear`. The lock is free again when it returns, so no code of a value runs under it.
+    fn take_left(&self) -> Option<T> {
+        let _one = self.drain.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the lock puts the calls from here one after another. The receiver's own calls came before all of them:
+        // it is the one that goes, or this is a sender that has read the `closed` which the receiver wrote after its last
+        // call. The last sender writes `closed` too, but then there is no sender left to read it.
+        unsafe { self.queue.pop() }
     }
 
     fn waker(&self) -> MutexGuard<'_, Option<Waker>> {
@@ -65,9 +85,8 @@ impl<T> Chan<T> {
 
     /// To be called after a change that the receiver must see.
     fn notify(&self) {
-        // Pairs with the fence in `poll_recv`: either the receiver sees the change, or this sees `waiting`.
-        fence(Ordering::SeqCst);
-        if self.waiting.load(Ordering::Relaxed) && self.waiting.swap(false, Ordering::AcqRel) {
+        // Pairs with the swap in `look`: either the receiver sees the change, which was `SeqCst` too, or this sees `waiting`.
+        if self.waiting.load(Ordering::SeqCst) && self.waiting.swap(false, Ordering::SeqCst) {
             // Cloned under the lock, because `look` counts on it staying there. Only a waker whose `clone` itself uses this
             // channel could wait for this lock on the same thread; a waker has no reason to.
             let waker = self.waker().clone();
@@ -91,7 +110,8 @@ pub struct Receiver<T> {
 /// A channel that holds at most `capacity` values (at least one).
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let chan = Arc::new(Chan {
-        queue: ArrayQueue::new(capacity.max(1)),
+        queue: Ring::new(capacity.max(1)),
+        drain: Mutex::new(()),
         senders: AtomicUsize::new(1),
         closed: AtomicBool::new(false),
         waiting: AtomicBool::new(false),
@@ -110,8 +130,8 @@ impl<T> Sender<T> {
         self.0.queue.push(value).map_err(TrySendError::Full)?;
         self.0.notify();
         // The receiver may have gone after the look above and before the push, and then it has not dropped this value.
-        // Pairs with the fence in its `Drop`: either it sees the value, or this sees `closed`.
-        if self.0.closed.load(Ordering::Acquire) {
+        // Pairs with the swap in its `Drop`: either it sees that `push` has moved `tail`, or this sees `closed`.
+        if self.0.closed.load(Ordering::SeqCst) {
             self.0.clear();
         }
         Ok(())
@@ -128,7 +148,7 @@ impl<T> Clone for Sender<T> {
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if self.0.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.closed.store(true, Ordering::Release);
+            self.0.closed.swap(true, Ordering::SeqCst);
             self.0.notify();
         }
     }
@@ -144,7 +164,13 @@ impl<T> Receiver<T> {
 
     /// A value if one is there. `None` says nothing about the senders.
     pub fn try_recv(&mut self) -> Option<T> {
-        self.chan.queue.pop()
+        self.take()
+    }
+
+    fn take(&mut self) -> Option<T> {
+        // SAFETY: `&mut self` puts the receiver's calls one after another, and nobody else takes a value while it lives:
+        // `clear` runs after its `Drop` has begun.
+        unsafe { self.chan.queue.pop() }
     }
 
     /// See [`recv`](Self::recv).
@@ -163,7 +189,7 @@ impl<T> Receiver<T> {
     }
 
     fn look(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        if let Some(v) = self.chan.queue.pop() {
+        if let Some(v) = self.take() {
             return Poll::Ready(Some(v));
         }
         if !self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
@@ -172,14 +198,13 @@ impl<T> Receiver<T> {
             let old = self.chan.waker().replace(shared);
             drop((old, self.waker.replace(own)));
         }
-        self.chan.waiting.store(true, Ordering::Relaxed);
-        // Pairs with the fence in `notify`. `ArrayQueue::pop` happens to have one too, but after the look at `closed`.
-        fence(Ordering::SeqCst);
+        // Pairs with the look in `notify`: whoever has not seen this has sent or closed before the two looks below.
+        self.chan.waiting.swap(true, Ordering::SeqCst);
         // `closed` before the last look: what was sent before the close is then in the queue.
-        let closed = self.chan.closed.load(Ordering::Acquire);
-        match self.chan.queue.pop() {
+        let closed = self.chan.closed.load(Ordering::SeqCst);
+        match self.take() {
             Some(v) => {
-                self.chan.waiting.store(false, Ordering::Relaxed);
+                self.chan.waiting.store(false, Ordering::SeqCst);
                 Poll::Ready(Some(v))
             }
             None if closed => Poll::Ready(None),
@@ -190,9 +215,9 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        self.chan.closed.store(true, Ordering::Release);
-        // Pairs with the fence in `notify`, which every `try_send` passes between its push and its last look at `closed`.
-        fence(Ordering::SeqCst);
+        // Pairs with the last look at `closed` in `try_send`, which comes after its push: a sender that has not seen this
+        // has claimed its place before `clear` looks, and `clear` waits for the value and drops it.
+        self.chan.closed.swap(true, Ordering::SeqCst);
         // Taken before the values go, so that it goes too if the `Drop` of a value panics.
         let _waker = self.chan.waker().take();
         self.chan.clear();

@@ -253,7 +253,7 @@ for x in a b c d e f g h i; do
   on="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=true .*CHECKS=true cargo test ' || true)" off="$(bash "$p" --show "$x" | grep -c '^+ .*ASSERTIONS=false .*CHECKS=false cargo test ' || true)"
   [ "$on" = "$off" ] || fail "piece $x runs $off commands plain and $on with assertions"
 done
-# the channel relies on fences: under Miri it runs once with its tests counted, then in seven more thread orders, one per seed; the whole file, not a part of it
+# the channel relies on the order of its atomics: under Miri it runs once with its tests counted, then in seven more thread orders, one per seed; the whole file, not a part of it
 [ "$(bash "$p" --show d-miri | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going)? cargo .* --test rt2_program$')" = 2 ] || fail "piece d-miri does not run rt2_program counted and in seven more thread orders: $(bash "$p" --show d-miri)"
 # the channel alone and its ring: the same, in 64 thread orders
 [ "$(bash "$p" --show d-chan | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..64 -Zmiri-many-seeds-keep-going)? cargo .* --lib -- rt2::channel::ring$')" = 2 ] || fail "piece d-chan does not run the ring counted and in 63 more thread orders: $(bash "$p" --show d-chan)"
