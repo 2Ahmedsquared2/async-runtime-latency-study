@@ -71,6 +71,34 @@ pub fn timer_late_ns(elapsed: Duration, d: Duration, early: &AtomicU64) -> u64 {
     elapsed.saturating_sub(d).as_nanos() as u64
 }
 
+/// Has cache lines of its own, because the measured thread reads it in every sample.
+#[repr(align(128))]
+struct OwnLines(AtomicU64);
+static PLANT_NS: OwnLines = OwnLines(AtomicU64::new(0));
+
+/// Read `ARL_PLANT_NS`, a known delay that a run has to show (docs/knobs.md). Call once, before the runtime starts.
+/// Refused where no [`planted_wait`] lies in the timed span, and for what is no positive whole number.
+pub fn plant_from_env(wl: &str) -> Result<Option<u64>, String> {
+    let Some(raw) = std::env::var_os("ARL_PLANT_NS") else { return Ok(None) };
+    if !matches!(wl, "wake" | "timer1ms") { return Err(format!("ARL_PLANT_NS is a setting of wake and timer1ms, not of {wl}")); }
+    // `parse` alone would take a plus sign.
+    let digits = raw.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+    let ns = digits.and_then(|s| s.parse().ok()).filter(|&ns| ns > 0)
+        .ok_or_else(|| format!("ARL_PLANT_NS must be a positive whole number of nanoseconds, got {raw:?}"))?;
+    PLANT_NS.0.store(ns, Ordering::Relaxed);
+    Ok(Some(ns))
+}
+
+/// The wait that `ARL_PLANT_NS` asks for: the last thing before the clock read that ends a sample. Without it, one load and one branch.
+#[inline(always)]
+pub fn planted_wait() {
+    let ns = PLANT_NS.0.load(Ordering::Relaxed);
+    if ns != 0 { plant(ns); }
+}
+#[cold]
+#[inline(never)]
+fn plant(ns: u64) { burn_ns(ns); }
+
 /// Start smol's own threads: its pool starts on the first `spawn`, the `async-io` thread on the
 /// first use of the reactor. A thread inherits the mask of the thread that starts it, so call
 /// this before pinning the block_on thread.
