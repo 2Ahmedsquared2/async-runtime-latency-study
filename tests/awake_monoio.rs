@@ -288,3 +288,57 @@ fn a_panic_in_the_body_reaches_the_caller() {
         assert_eq!(r.unwrap_err().downcast_ref::<&str>(), Some(&"from the body"), "{way:?}");
     }
 }
+
+/// The program with at most `files` open files: its exit code, its stderr, and whether it left a record.
+fn run_with_few_files(way: &str, files: libc::rlim_t) -> (Option<i32>, String, bool) {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let out = std::env::temp_dir().join(format!("awake-monoio-{}-{way}-{files}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_async-runtime-latency"));
+    c.args(["monoio-knob", "timer1ms", "0.01", "0.05", out.to_str().unwrap()]).env("ARL_KNOBS", format!(r#"{{"awake":"{way}"}}"#));
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    // SAFETY: one system call with a value of its own, between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            let limit = libc::rlimit { rlim_cur: files, rlim_max: files };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        });
+    }
+    let (mut child, start) = (c.spawn().unwrap(), Instant::now());
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() { break s; }
+        if start.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{way} with {files} files does not end");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let record = out.exists();
+    let _ = std::fs::remove_file(&out);
+    (status.code(), err, record)
+}
+
+/// Without its file the task that keeps the thread awake cannot run, and the thread would sleep and be measured as awake. So the program
+/// ends with 2, names the call and leaves no record. Which limit hits that call depends on what is open by then, so all small ones are tried.
+#[test]
+fn without_the_file_it_polls_the_program_ends_with_2_and_no_record() {
+    for (way, call) in [("op", "awake: socketpair:"), ("op-null", "awake: /dev/null:")] {
+        let (mut hit, mut whole) = (Vec::new(), 0);
+        for files in 4..=24 {
+            let (code, err, record) = run_with_few_files(way, files);
+            assert_eq!(code == Some(0), record, "{way} with {files} files: exit {code:?}, a record: {record}, {err}");
+            if err.contains(call) {
+                assert_eq!(code, Some(2), "{way} with {files} files: {err}");
+                hit.push(files);
+            }
+            whole += u32::from(record);
+        }
+        println!("{way}: '{call}' with {hit:?} files, {whole} whole runs");
+        assert!(!hit.is_empty(), "{way}: no limit made the call fail");
+        assert!(whole > 0, "{way}: no limit let the program run");
+    }
+}
