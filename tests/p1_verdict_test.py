@@ -1214,7 +1214,8 @@ def test_a_host_that_is_called_lost_is_out_for_every_line(tmp_path, clean, capsy
 #                                    runs missing with a FAILED line each, also when status.txt has a byte that is not UTF-8
 #   refused, all of it is explained: the sweep ended itself with a STOPPED line, index whole or cut, one copy of a plan sound and the other not
 #   refused, nobody can tell:        a STOPPED line and no sound plan to place it in; a status.txt that cannot be read or is cut inside a line
-#   refused, it cannot be counted:   a tarball that is not unpacked, whole or damaged, under any name, or whose files on the disk differ from it;
+#   refused, the host ended itself:  the marker FAILED begins with exit=6, 7 or 8 or has a whole STOPPED line, whatever status.txt has
+#   refused, it cannot be counted:  a tarball that is not unpacked, whole or damaged, under any name, or whose files on the disk differ from it;
 #                                    a link, a pipe, a folder that cannot be read
 #   lost, with the number:           nothing sent; the first phase alone, its tarball still beside it; broken off in the middle; one record missing or damaged
 
@@ -1295,7 +1296,7 @@ INDEXES = {
 def test_a_host_with_all_its_records_is_not_lost_whatever_its_index_says(run, capsys, index):
     f = home(run) / "index.csv"
     rewrite(f, INDEXES[index])
-    said = [] if index == "whole" else ["its index.csv is damaged or cut off", "unpack its tarball again"]
+    said = [] if index == "whole" else ["its index.csv is damaged or cut off", "fetch it again"]
     turned_down(capsys, given(run, f), "host-1: called lost, and no run of it is missing: 4,112 of 4,112 records were there", *said)
 
 
@@ -1359,14 +1360,14 @@ def stopped_after_14(run):
 EXPLAINED = "and every run that is missing has its line in status.txt: 3,810 of 4,112 records were there"
 STOPPED_HOST = {      # {what happened to its files: (file, change or None when it is deleted, what the refusal of --lost says)}
     "nothing": (None, None, ["and it can be read as it is"]),
-    "the plan gone": ("order-aws-pinned-seed12.txt", None, ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
-    "the plan empty": ("order-aws-pinned-seed12.txt", lambda old: b"", ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
-    "one byte of the plan": ("order-aws-pinned-seed12.txt", lambda old: old.replace(b"rt2-base", b"rt2-bose", 1), ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
-    "the last line of the plan cut": ("order-aws-pinned-seed12.txt", lambda old: old[:-20], ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
-    "the plan and the index cut": ("order-aws-pinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
-    "the ordinary plan cut": ("order-aws-unpinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-unpinned-seed12.txt", "unpack its tarball again"]),
+    "the plan gone": ("order-aws-pinned-seed12.txt", None, ["STOPPED line", "order-aws-pinned-seed12.txt", "fetch it again"]),
+    "the plan empty": ("order-aws-pinned-seed12.txt", lambda old: b"", ["STOPPED line", "order-aws-pinned-seed12.txt", "fetch it again"]),
+    "one byte of the plan": ("order-aws-pinned-seed12.txt", lambda old: old.replace(b"rt2-base", b"rt2-bose", 1), ["STOPPED line", "order-aws-pinned-seed12.txt", "fetch it again"]),
+    "the last line of the plan cut": ("order-aws-pinned-seed12.txt", lambda old: old[:-20], ["STOPPED line", "order-aws-pinned-seed12.txt", "fetch it again"]),
+    "the plan and the index cut": ("order-aws-pinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-pinned-seed12.txt", "fetch it again"]),
+    "the ordinary plan cut": ("order-aws-unpinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-unpinned-seed12.txt", "fetch it again"]),
     "the ordinary plan empty, its copy in phase1 sound": ("order-aws-unpinned-seed12.txt", lambda old: b"", [EXPLAINED]),
-    "status.txt cut": ("status.txt", lambda old: old[:20], ["status.txt is cut off", "unpack its tarball again"]),
+    "status.txt cut": ("status.txt", lambda old: old[:20], ["status.txt is cut off", "fetch it again"]),
 }
 
 
@@ -1420,7 +1421,279 @@ def test_a_status_that_cannot_be_read_stops_the_loss(run, capsys, what):
         rewrite(status, lambda old: old[:20])
     else:
         status.chmod(0)
-    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {status} ", "is cut off" if what == "cut" else "cannot be read", "unpack its tarball again")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {status} ", "is cut off" if what == "cut" else "cannot be read", "fetch it again")
+
+
+def one_record_gone(run):
+    (home(run) / "aws-pinned/rt2-base/wake/rep4.json").unlink()
+
+
+def status_is(run, text):
+    rewrite(home(run) / "status.txt", lambda old: text.encode())
+
+
+def stopped_in_order_pass(run):
+    """Host 1 ended itself after block 14 of its last pass, so all three plans are sound."""
+    drop(run, lambda label, b: label != "aws-order" or b <= 14)
+    status_is(run, ended((home(run) / "order-aws-order-seed12.txt").read_text().splitlines()[14 * 3]))
+
+
+def lost(run, capsys, *more):
+    """What the report says of host 1, which is called lost and may be."""
+    code = v.main(given(run, home(run) / "index.csv", *more))
+    said = capsys.readouterr()
+    assert code == 0, said.err
+    lines = said.out.splitlines()
+    return lines[lines.index("- host-1, 8488C: CALLED LOST, nothing of it is used: the machine went away") + 1]
+
+
+NO_DONE = "; no DONE of it was there"
+FULL = """FAILED rt2-base/wake/rep3
+FAILED rt2-base/wake/rep5 (stopped after 71s)
+FAILED monoio-spin-op/wake/rep5 (killed: over 71s, or out of memory)
+FAILED tokio-ct/echo64/rep16 (unreadable json)
+FAILED biased-at229-aa/order-burst-32x200/rep1 (another binary)
+"""
+
+
+@pytest.mark.parametrize("end", ["exit=143 phase=results\n", "exit=5 phase=results\n", "exit=0 phase=phase2\n", ""])
+@pytest.mark.parametrize("done", [False, True])
+def test_the_lines_that_the_host_writes_do_not_stop_an_honest_loss(run, capsys, end, done):
+    """Each form of scripts/knob_sweep.sh and of finish() in scripts/round2_user_data.sh."""
+    one_record_gone(run)
+    status_is(run, FULL + end)
+    if done:
+        (run / "host-1" / "DONE").write_text((end.split()[0] if end else "exit=143") + "\n" + FULL + end)
+    assert lost(run, capsys) == "  - when it was called lost, 4,111 of 4,112 records were there" + ("" if done else NO_DONE)
+
+
+def test_a_stop_in_done_and_in_status_and_one_record_missing_besides_can_be_lost(run, capsys):
+    """As before: the STOPPED line has its place, and a record is gone that it does not account for."""
+    stopped_after_14(run)
+    one_record_gone(run)
+    status = (home(run) / "status.txt").read_text() + "exit=8 phase=results\n"
+    status_is(run, status)
+    (run / "host-1" / "DONE").write_text("exit=8\n" + status)
+    assert lost(run, capsys) == "  - when it was called lost, 3,809 of 4,112 records were there"
+
+
+@pytest.mark.parametrize("folder, status", [("host-1", "older"), ("partial-host-1", "older"), ("partial-host-1", "empty"), ("partial-host-1", "gone")])
+def test_a_stop_that_only_done_tells_of_stops_the_loss(run, capsys, folder, status):
+    """results.tgz never arrived. partial.tgz has the status.txt from before the stop, and DONE has the line."""
+    stopped_after_14(run)
+    line, done = (home(run) / "status.txt").read_text(), run / folder / "DONE"
+    done.parent.mkdir(exist_ok=True)
+    done.write_text(f"exit=8\n{line}exit=8 phase=results\n")
+    status_is(run, "FAILED rt2-base/wake/rep15\n" if status == "older" else "")
+    if status == "gone":
+        (home(run) / "status.txt").unlink()
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {done} has a STOPPED line that no status.txt of it has", "the host ended itself")
+    # what the page allows: a status.txt made by hand from DONE without its first line
+    (home(run) / "status.txt").write_text(done.read_text().split("\n", 1)[1])
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, and it can be read as it is")
+
+
+LOG = "round2: passes 2 of 3\nFAILED rt2-ba\n\x1b[0m warning: \ufffd\n"      # lines of a log that status.txt never has
+
+
+@pytest.mark.parametrize("folder", ["host-1", "partial-host-1"])
+@pytest.mark.parametrize("status", ["older", "empty", "gone"])
+@pytest.mark.parametrize("first, stop, says", [("exit=6", False, "exit=6"), ("exit=7", False, "exit=7"), ("exit=8", False, "exit=8"), ("exit=8", True, "exit=8"), ("exit=x", True, "STOPPED before")])
+def test_a_stop_that_only_the_marker_failed_tells_of_stops_the_loss(run, capsys, folder, status, first, stop, says):
+    """finish() sends FAILED first. The network went before results.tgz and DONE."""
+    stopped_after_14(run)
+    line, marker = (home(run) / "status.txt").read_text(), run / folder / "FAILED"
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text(f"{first} phase=results host_index=1\n{LOG}{line if stop else ''}")
+    status_is(run, "FAILED rt2-base/wake/rep15\n" if status == "older" else "")
+    if status == "gone":
+        (home(run) / "status.txt").unlink()
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {marker} tells of a stop, so the host ended itself: {says}")
+    marker.unlink()
+    assert "3,810 of 4,112" in lost(run, capsys)
+
+
+def test_a_marker_of_a_stop_stops_the_loss_also_when_status_has_the_stop_and_a_record_is_gone(run, capsys):
+    stopped_after_14(run)
+    one_record_gone(run)
+    (run / "host-1" / "FAILED").write_text("exit=8 phase=results host_index=1\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), "so the host ended itself: exit=8 phase=results host_index=1")
+
+
+@pytest.mark.parametrize("text", [f"exit={n} phase=start host_index=1\n{LOG}" for n in (1, 3, 5, 10, 64, 65, 66, 101, 128, 143)] + [
+    "", "\n", "exit=", "exit=66", "exit=80 phase=results\n", "exit=143 phase=results\nexit=8 phase=results\n", "exit=5 phase=results\nSTOPPED before rt2-base/wake/rep15: it\n",
+    "exit=5 phase=results\nSTOPPED after round 14: no good run of rt2-bose in it\n", "exit=5 phase=results\nsaid: STOPPED after round 14: no good run of rt2-base in it\n", "\0\xff" * 50])
+def test_a_marker_that_tells_of_no_stop_does_not_stop_an_honest_loss(run, capsys, text):
+    """It has up to 40 lines of the log of the host, so nothing else in it counts."""
+    one_record_gone(run)
+    (run / "host-1" / "FAILED").write_bytes(text.encode("latin-1", "replace"))
+    assert "4,111 of 4,112" in lost(run, capsys)
+
+
+def test_a_marker_changes_nothing_for_a_host_that_is_not_called_lost(run, capsys):
+    """The normal call reads neither FAILED nor DONE."""
+    args, said = [str(home(run, h) / "index.csv") for h in (0, 1, 2)] + GONE[:4], []
+    stopped_after_14(run)
+    for marker in (None, "exit=8 phase=results host_index=1\n", "exit=66 phase=start host_index=1\n"):
+        if marker:
+            (run / "host-1" / "FAILED").write_text(marker)
+        code = v.main(args)
+        said.append((code, *capsys.readouterr()))
+    assert said[0][0] == 0 and said[0] == said[1] == said[2]
+
+
+@pytest.mark.parametrize("text, said", [
+    ("", "is empty"), ("exit=143\nFAILED rt2-ba", "is cut off inside a line"), ("exit=8\nexit=8 phase=results\n", "has exit=8 and no STOPPED line"), ("exit=6\n", "has exit=6 and no STOPPED line"),
+    ("exit=143\nSTOPPFD before rt2-base/wake/rep15: it\n", "has a line that no script writes")])
+def test_a_damaged_done_stops_the_loss(run, capsys, text, said):
+    one_record_gone(run)
+    done = run / "host-1" / "DONE"
+    done.write_text(text)
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {done} {said}", "fetch it again")
+
+
+@pytest.mark.parametrize("phase", ["phase1", "phase2"])
+def test_a_status_that_is_missing_in_one_phase_is_in_the_report(run, capsys, phase):
+    one = first_phase(run, "exit=0 phase=phase1\n")
+    status_is(run, "exit=143 phase=results\n")
+    one_record_gone(run)
+    (home(run, phase=phase) / "status.txt").unlink()
+    if phase == "phase1":      # its plan tells of the folder too
+        (one / "index.csv").unlink()
+    more = [one / "index.csv"] if phase == "phase2" else []
+    assert lost(run, capsys, *more) == f"  - when it was called lost, 4,111 of 4,112 records were there; no status.txt of it was in host-1/{phase}/results/p1{NO_DONE}"
+
+
+def test_a_status_that_is_empty_in_one_phase_is_in_the_report_without_its_folder(run, capsys):
+    one = first_phase(run)
+    status_is(run, "exit=143 phase=results\n")
+    one_record_gone(run)
+    assert lost(run, capsys, one / "index.csv") == f"  - when it was called lost, 4,111 of 4,112 records were there; one status.txt of it is empty{NO_DONE}"
+
+
+def test_a_missing_status_and_an_empty_one_are_both_in_the_report(run, capsys):
+    one = first_phase(run)
+    one_record_gone(run)
+    (home(run) / "status.txt").unlink()
+    assert lost(run, capsys, one / "index.csv").endswith("; no status.txt of it was in host-1/phase2/results/p1; its status.txt is empty" + NO_DONE)
+
+
+STOPS = {
+    "time": "STOPPED before {next}: it may take 71s and 5s more, and the sweep has to end by second 1798000000\n",
+    "round": "STOPPED after round 14: no good run of rt2-base in it\n",
+    "file": "STOPPED: cannot remove results/p1/run.out or results/p1/aws-pinned/{next}.json, which the next run would leave in its place\n",
+}
+
+
+@pytest.mark.parametrize("line", STOPS)
+def test_each_form_of_a_stop_has_its_place(run, capsys, line):
+    stopped_after_14(run)
+    status_is(run, STOPS[line].format(next=(home(run) / "status.txt").read_text().split()[2][:-1]))
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, and it can be read as it is")
+    one_record_gone(run)
+    assert "3,809 of 4,112" in lost(run, capsys)
+
+
+@pytest.mark.parametrize("line", [STOPS["time"].format(next="rt2-base/wake/rep3"), STOPS["round"].replace("14", "4"), STOPS["file"].format(next="rt2-base/wake/rep3"),
+                                  STOPS["file"].format(next="biased-at229/order-burst-32x200/rep15").replace("pinned", "ordfr")])
+def test_a_stopped_line_that_fits_no_plan_stops_the_loss(run, capsys, line):
+    """Each is a full line, and there are records behind the place that it names, or no such pass."""
+    stopped_in_order_pass(run)
+    status_is(run, line)
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, but its status.txt has a STOPPED line that fits no plan of it: STOPPED")
+
+
+def test_a_stop_that_is_there_in_two_copies_has_its_place(run, capsys):
+    """A collect that was broken off leaves a second folder with the same files."""
+    stopped_after_14(run)
+    one_record_gone(run)
+    shutil.copytree(run / "host-1", run / "partial-host-1", copy_function=os.link)
+    assert "3,809 of 4,112" in lost(run, capsys)
+
+
+@pytest.mark.parametrize("line", [STOPS["file"].format(next="rt2-bose/wake/rep15"), STOPS["file"].format(next="rt2-base/wake/rep17"), STOPS["round"].replace("rt2-base", "rt2-bose")])
+def test_a_stop_that_names_an_unknown_run_or_trial_is_no_line_of_the_host(run, capsys, line):
+    stopped_after_14(run)
+    one_record_gone(run)
+    status_is(run, line)
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {home(run) / 'status.txt'} has a line that no script writes: {line.strip()[:60]}")
+
+
+DAMAGED_LINES = {      # {what happened to the line of the stop: the change}
+    "the word": lambda s: s.replace("STOPPED", "STOPPFD"), "the trial": lambda s: s.replace(" before ", " before x"), "the block": lambda s: s.replace("/rep", "/rfp"),
+    "the text behind the run": lambda s: s.replace("it may", "it mby"), "the second": lambda s: s.replace("179800", "1798x0"), "a line end in it": lambda s: s.replace(" and ", "\n", 1),
+    "Windows line ends": lambda s: s.replace("\n", "\r\n"), "zeros behind it": lambda s: s + "\0\0\n", "an empty line": lambda s: s + "\n"}
+
+
+@pytest.mark.parametrize("what", DAMAGED_LINES)
+def test_a_line_of_status_in_no_known_form_stops_the_loss(run, capsys, what):
+    """After a stop in the last pass all three plans are sound, so nothing but the line itself tells of it. A record is gone besides, or some of these are still read as the stop."""
+    stopped_in_order_pass(run)
+    one_record_gone(run)
+    rewrite(home(run) / "status.txt", lambda old: DAMAGED_LINES[what](old.decode()).encode())
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {home(run) / 'status.txt'} has a line that no script writes: ", "fetch it again")
+
+
+@pytest.mark.parametrize("line", ["FAILED rt2-bose/wake/rep4", "FAILED rt2-base/wake/rep17", "FAILED rt2-planted/spawn/rep4", "FAILED rt2-base/wake/rep5 (stopped after", "FAILED rt2-base", "exit=0", "exit=0 phase=",
+                                  "exit=x phase=results", "note"])
+def test_a_damaged_failure_or_exit_line_stops_the_loss(run, capsys, line):
+    """With the run in a FAILED line damaged, one run has no line, and that alone would let a host be lost that ended itself."""
+    one_record_gone(run)
+    status_is(run, line + "\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, but", f"has a line that no script writes: {line}")
+
+
+@pytest.mark.parametrize("code, stops", [(6, True), (7, True), (8, True), (5, False), (66, False), (143, False)])
+def test_an_exit_of_a_stop_without_its_line_stops_the_loss(run, capsys, code, stops):
+    stopped_after_14(run)
+    status_is(run, f"exit={code} phase=results\n")
+    if stops:
+        turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, but", f"has exit={code} and no STOPPED line")
+    else:
+        assert "3,810 of 4,112" in lost(run, capsys)
+
+
+def test_a_tarball_is_spoken_of_only_when_there_is_one(run, capsys):
+    one_record_gone(run)
+    status_is(run, "note\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), "no tarball of it is here: fetch it again")
+    pack(run)
+    turned_down(capsys, given(run, home(run) / "index.csv"), "unpack its tarball again")
+
+
+@pytest.mark.parametrize("what", ["another order", "a line twice"])
+def test_a_plan_that_nobody_can_be_sure_of_places_no_stop(run, capsys, what):
+    stopped_after_14(run)
+    one, plan = first_phase(run), "order-aws-pinned-seed12.txt"
+    lines = (home(run) / plan).read_text().splitlines(True)
+    if what == "another order":
+        (one / plan).write_text("".join(lines[::-1]))
+    else:
+        rewrite(home(run) / plan, lambda old: old + lines[0].encode())
+    turned_down(capsys, given(run, home(run) / "index.csv", one / "index.csv"), "host-1: called lost, but its status.txt has a STOPPED line, and", f"{plan}, the plan to place it in, is missing or damaged")
+
+
+@pytest.mark.parametrize("phase", ["phase1", "phase2"])
+def test_a_tarball_is_compared_with_every_folder_that_may_be_its_own(run, capsys, phase):
+    """Whichever of the two folders is looked at first: the files of one are those of the tarball, and that is enough."""
+    one_record_gone(run)
+    pack(run)
+    shutil.copytree(home(run), home(run, phase="phase1"), copy_function=os.link)
+    rewrite(home(run, phase=phase) / "env.txt", lambda old: b"x" + old[1:])
+    assert "4,111 of 4,112" in lost(run, capsys, home(run, phase="phase1") / "index.csv")
+
+
+@pytest.mark.parametrize("who", ["biased-pre229", "rt2-bose", "rt2-planted", ""])
+def test_a_stop_after_the_last_round_names_a_trial_of_its_pass(tmp_path, clean, capsys, who):
+    """The quiet and the order pass are gone. A line about the order pass, or about nobody, must not stand for the ordinary one."""
+    rows1, plan1 = until(*clean[1], "aws-unpinned", 16)
+    sound = [r for r in rows1 if (r["trial"], r["rep"]) != ("rt2-planted", 16)]
+    failed = "".join(f"FAILED rt2-planted/{test}/rep16\n" for test in v.TRIALS["rt2-planted"].tests)
+    f = put(tmp_path, 1, sound, plan1, status=failed + f"STOPPED after round 16: no good run of {who} in it\n")
+    if who == "rt2-planted":
+        assert v.read_index([f]).cut == [(1, QUIET, 16 * 127), (1, "aws-order", 48)]
+    else:
+        refused([f], capsys, "aws-pinned: neither a plan nor a record of this pass")
 
 
 @pytest.mark.parametrize("what", ["a link to itself", "a link to its records", "the host is a link", "a pipe", "a folder that cannot be read"])
@@ -1579,8 +1852,8 @@ def test_an_honest_loss_passes_and_the_report_says_how_much_was_there(run, capsy
     out = capsys.readouterr().out
     top = out.split("## Intel")[0].splitlines()
     at = top.index("- host-1, 8488C: CALLED LOST, nothing of it is used: the machine went away")
-    assert code == 0 and top[at + 1] == f"  - when it was called lost, {said}"
-    assert top[at + 4:at + 7:2] ==["  - when it was called lost, 0 of 4,112 records were there"] * 2
+    assert code == 0 and top[at + 1] == f"  - when it was called lost, {said}{NO_DONE}"
+    assert top[at + 4:at + 7:2] ==[f"  - when it was called lost, 0 of 4,112 records were there{NO_DONE}"] * 2
 
 
 def test_a_stop_after_the_last_round_of_a_pass_is_a_sound_stop(tmp_path, clean, capsys):
@@ -1918,9 +2191,12 @@ def test_the_page_says_when_a_host_may_be_called_lost():
     for said in ("**The records of a lost host are counted on the disk.**", "Changed on 2026-12-28, before any run of P1", "whatever its `index.csv` says", "N of 4,112 records were there",
                  "One missing record is enough", "a tarball that is not unpacked", "follows no link", "The refusal names the file, or the host, the pass and the run",
                  "two values of `run_id`, `sha` or `host_index`", "whatever its name is", "Added on 2026-12-29, before any run of P1", "no sound plan to place it in",
-                 "`partial.tgz` and `phase1.tgz`", "each into a folder of its own"):
+                 "`partial.tgz` and `phase1.tgz`", "each into a folder of its own", "Changed on 2026-12-29, before any run of P1", "in `DONE` alone", "fits no plan of the host",
+                 "and no `STOPPED` line", "is planned there and has no good run in that round", "whether a `status.txt` was empty, and whether it was missing, in both phases or in one, whose folder it then names",
+                 "when the marker `FAILED` begins with `exit=6`, `7` or `8`", "cut off between two lines or older than the stop", "look for `DONE` and `FAILED` before a host is called lost",
+                 "from a sound `DONE` without its first line", "A `status.txt` or `DONE` that is damaged in the bucket too is moved away", "A damaged plan, or a `status.txt` that cannot be read or is cut off inside a line, is no way"):
         assert said in text, said
-    assert "The refusal names the file." not in text
+    assert "The refusal names the file." not in text and "A damaged file is no way" not in text
 
 
 def test_the_page_says_that_the_planted_wait_is_judged_for_each_test():

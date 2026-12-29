@@ -663,12 +663,57 @@ def _run(h, label, name, test, rep):
         return h, LABELS_ALL[label], name, test, int(rep)
 
 
+# The lines of status.txt in full, as scripts/knob_sweep.sh and finish() in scripts/round2_user_data.sh write them
+WRITTEN = re.compile(r"FAILED (?P<failed>\S+)(?: \((?:stopped after [0-9.]+s|killed: over [0-9.]+s, or out of memory|another binary|unreadable json)\))?"
+                     r"|STOPPED before (?P<before>\S+): it may take [0-9.]+s and [0-9]+s more, and the sweep has to end by second [0-9]+"
+                     r"|STOPPED after round [0-9]{1,4}: no good run of (?P<trial>\S+) in it"
+                     r"|STOPPED: cannot remove \S+/run\.out or \S+/(?P<file>[^/\s]+/[^/\s]+/[^/\s]+)\.json, which the next run would leave in its place"
+                     r"|exit=[0-9]+ phase=(?:results|phase[12])")
+
+
+def _written(line):
+    """Whether a line of status.txt is one that the host writes, about a registered run or trial."""
+    if not (m := WRITTEN.fullmatch(line)):
+        return False
+    if m["trial"]:
+        return m["trial"] in TRIALS
+    if not (run := m["failed"] or m["before"] or m["file"]):
+        return True
+    name, test, rep = (run.split("/") + ["", ""])[:3]
+    return name in TRIALS and test in TRIALS[name].tests and run in {f"{name}/{test}/rep{b}" for b in range(1, BLOCKS + 1)}
+
+
+def _status(p):
+    """(the lines of a status.txt or a DONE, what is wrong with it, or ""). DONE is a line exit=<n> and then status.txt."""
+    if (text := _bytes(p)) is None:
+        return [], "cannot be read"
+    lines = text.decode(errors="replace").split("\n")
+    if not text.strip():
+        return lines, "is empty"
+    if not text.endswith(b"\n"):      # every line is written whole, so a last one without its end is cut off
+        return lines, "is cut off inside a line"
+    first = os.path.basename(p) == "DONE" and re.fullmatch("exit=[0-9]+", lines[0]) is not None
+    if (odd := next((ln for ln in lines[first:-1] if not _written(ln)), None)) is not None:
+        return lines, f"has a line that no script writes: {odd[:100]}"
+    # the sweep ends with these three, each behind its STOPPED line
+    if (code := next((m[0] for ln in lines if (m := re.match(r"exit=[678]\b", ln))), None)) and not any(ln.startswith("STOPPED") for ln in lines):
+        return lines, f"has {code} and no STOPPED line"
+    return lines, ""
+
+
+def _marked(p):
+    """The line of a marker FAILED that tells of a stop: its first one with exit=6, 7 or 8, or a whole STOPPED line. Else "". The marker has up to 40 lines of the
+    log of the host as well, so nothing else in it counts."""
+    lines = (_bytes(p) or b"").decode(errors="replace").split("\n")
+    return lines[0] if re.match(r"exit=[678]\b", lines[0]) else next((ln for ln in lines if ln.startswith("STOPPED") and _written(ln)), "")
+
+
 def _kept(h, files):
     """What is left of a host, by its files and not by its index: (runs with a record that can be read, runs with one that cannot, runs with a sound row in an
     index.csv, whether there is an index.csv, {(host, label): sound plan}, {label: a file of a pass that has no sound plan}, FAILED lines, STOPPED lines,
-    {status.txt: what is wrong with it, or ""})."""
+    {status.txt: what is wrong with it, or ""}, {DONE: the same}, {STOPPED line: a DONE that has it}, folders with an index.csv or a plan and no status.txt)."""
     there, broken, rowed, indexes, failures, stops, status = set(), set(), set(), 0, collections.Counter(), collections.Counter(), {}
-    found, sound = {}, collections.defaultdict(list)
+    found, sound, done, told, homes = {}, collections.defaultdict(list), {}, {}, set()
     for p in sorted(files):
         at, name = p.split("/")[-4:], os.path.basename(p)
         if (m := re.fullmatch(r"rep(\d+)\.json", name)) and len(at) == 4 and (key := _run(h, *at[:3], m[1])):
@@ -676,21 +721,24 @@ def _kept(h, files):
                 (there if record(os.path.join(p[:-len("/".join(at))], "index.csv"), {"file": "/".join(at)}) else broken).add(key)
         elif name == "index.csv":
             indexes += 1
+            homes.add(os.path.dirname(p))
             rowed |= {_run(h, r.get("label"), r.get("trial"), r.get("workload"), r.get("rep")) for r in _csv(p, [])
                       if all(r.get(c) for c in COLUMNS) and all(_figure(r[c]) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s"))}
         elif name == "status.txt":
-            text = _bytes(p)
-            # every line of it is written whole, so a last one without its end is cut off
-            status[p] = "cannot be read" if text is None else "is empty" if not text.strip() else "" if text.endswith(b"\n") else "is cut off inside a line"
-            lines = (text or b"").decode(errors="replace").split("\n")
+            lines, status[p] = _status(p)
             failures |= collections.Counter(m[1] for ln in lines if (m := re.match(r"FAILED (\S+)", ln)))
             stops |= collections.Counter(ln for ln in lines if ln.startswith("STOPPED"))
+        elif name == "DONE":
+            lines, done[p] = _status(p)
+            told |= {ln: p for ln in lines if ln.startswith("STOPPED")}
         elif (m := re.fullmatch(r"order-(.+)-seed[0-9]{1,9}\.txt", name)) and m[1] in LABELS_ALL:
+            homes.add(os.path.dirname(p))
             found[m[1]], plan = p, [ln for ln in _lines(p, []) if ln.strip()]
             if sorted(plan) == sorted(_registered(LABELS_ALL[m[1]])) and plan not in sound[m[1]]:
                 sound[m[1]].append(plan)
     plans = {(h, label): copies[0] for label, copies in sound.items() if len(copies) == 1}      # two orders for one pass: nobody knows which one was run
-    return there, broken - there, rowed, indexes, plans, {label: p for label, p in found.items() if (h, label) not in plans}, failures, stops, status
+    bare = sorted(homes - {os.path.dirname(p) for p in status})
+    return there, broken - there, rowed, indexes, plans, {label: p for label, p in found.items() if (h, label) not in plans}, failures, stops, status, done, told, bare
 
 
 def _thrown_away(at, host):
@@ -699,10 +747,12 @@ def _thrown_away(at, host):
     files, odd = _on_disk(at, host)
     if odd:
         return [f"but {odd[0]} is a link, a folder that cannot be read or no plain file, and cannot be searched: put the files themselves there, or move it away and say so in the reason"], ""
-    if packed := next(((p, why) for p in sorted(files) if _is_packed(p) and (why := _unpacked(p, files))), None):
+    tarballs = [p for p in sorted(files) if _is_packed(p)]
+    if packed := next(((p, why) for p in tarballs if (why := _unpacked(p, files))), None):
         return [f"but {packed[0]} is there and {packed[1]}: unpack it again, into a folder of its own, or, if it cannot be unpacked, move it away and say so in the reason"], ""
     h, mine = int(host[5:]), [f for f, x in at.items() if x == host]
-    there, broken, rowed, indexes, plans, damaged, failures, stops, status = _kept(h, files)
+    there, broken, rowed, indexes, plans, damaged, failures, stops, status, done, told, bare = _kept(h, files)
+    anew = "unpack its tarball again" if tarballs else "no tarball of it is here: fetch it again"
     every = {k for label in LABELS_ALL for name, t in TRIALS.items() for test in t.tests for b in range(1, BLOCKS + 1) if (k := _run(h, label, name, test, str(b)))}
     said = f"{len(there):,} of {len(every):,} records were there" + (f", and {len(broken):,} that cannot be read" if broken else "")
     if there and not indexes:
@@ -711,15 +761,20 @@ def _thrown_away(at, host):
         said += f"; its index.csv is damaged or cut off: it has no sound row for {len(there - rowed):,} of them"
     if files and not status:
         said += "; no status.txt of it was there"
-    elif "is empty" in status.values():
+    elif bare:
+        said += "; no status.txt of it was in " + plain(", ".join(re.sub(rf".*/((?:partial-|\.staging-)?{host}(?:/|$))", r"\1", d) for d in bare))
+    if "is empty" in status.values():
         said += "; its status.txt is empty" if len(set(status.values())) == 1 else "; one status.txt of it is empty"
+    if not done:
+        said += "; no DONE of it was there"
     known = {os.path.realpath(f) for f in mine}
     aside = next((d for d in _aside(host) if any(d in p.split("/") for p in files)), None)
     why = [f"but {p} is there: give it too" for p in sorted(files) if os.path.basename(p) == "index.csv" and not {*_aside(host)} & {*p.split("/")} and os.path.realpath(p) not in known][:1]
     gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in every - there)
-    again = "" if there <= rowed else ". For a sound index.csv, unpack its tarball again"
+    again = "" if there <= rowed else f". For a sound index.csv, {anew}"
     again += f". A folder {aside} is read when it is named {host}" if aside else ""
-    _, never, faults = _passes(h, plans, there, failures, stops.copy())      # it takes out the lines that it has used
+    left = stops.copy()
+    _, never, faults = _passes(h, plans, there, failures, left)      # it takes out the lines that it has used
     # a pass without a sound plan, unless the sweep had ended the host before it
     unknown = [damaged.get(label) or f"order-{label}-seed{FIRST_SEED + h}.txt" for label, when in LABELS_ALL.items() if (h, label) not in plans and (label in damaged or when not in {x[1] for x in never})]
     if all(n <= failures[run] for run, n in gone.items()):
@@ -729,9 +784,17 @@ def _thrown_away(at, host):
     elif not faults:
         why.append(f"and every run that is missing has its line in status.txt: {said}" + again)
     elif bad := next(((p, x) for p, x in status.items() if x not in ("", "is empty")), None):
-        why.append(f"but {bad[0]} {bad[1]}: unpack its tarball again, or, if it is like that in there too, move it away and say so in the reason")
+        why.append(f"but {bad[0]} {bad[1]}: {anew}, or, if it is like that there too, move it away and say so in the reason")
+    elif bad := next(((p, x) for p, x in done.items() if x), None):      # no tarball holds it
+        why.append(f"but {bad[0]} {bad[1]}: fetch it again, or, if it is like that there too, move it away and say so in the reason")
+    elif only := next((ln for ln in told if ln not in stops), None):
+        why.append(f"but {told[only]} has a STOPPED line that no status.txt of it has, so the host ended itself: {only}")
     elif stops and unknown:
-        why.append(f"but its status.txt has a STOPPED line, and {unknown[0]}, the plan to place it in, is missing or damaged: unpack its tarball again")
+        why.append(f"but its status.txt has a STOPPED line, and {unknown[0]}, the plan to place it in, is missing or damaged: {anew}")
+    elif over := next((ln for ln in stops if left[ln] > 0), None):
+        why.append(f"but its status.txt has a STOPPED line that fits no plan of it: {over}")
+    elif mark := next(((p, ln) for p in sorted(files) if os.path.basename(p) == "FAILED" and (ln := _marked(p))), None):
+        why.append(f"but {mark[0]} tells of a stop, so the host ended itself: {mark[1]}")
     return why, said
 
 
@@ -898,8 +961,9 @@ def _stopped_at(line, label, runs, there):
     there: for each run of the plan, whether it has a record."""
     if m := re.match(r"STOPPED after round ([0-9]{1,4}): (?:no good run of (\S+) in it$)?", line):
         n = int(m[1])
-        # Behind the last round no run of this pass is missing, and the line does not name its pass. It is about this one only if the trial has no good run in that round
-        last = n == max(run[2] for run in runs) and m[2] and not any(x and (run[0], run[2]) == (m[2], n) for run, x in zip(runs, there))
+        # Behind the last round no run of this pass is missing, and the line does not name its pass. It is about this one only if the trial is planned in it and has no
+        # good run in that round
+        last = n == max(run[2] for run in runs) and m[2] in {run[0] for run in runs} and not any(x and (run[0], run[2]) == (m[2], n) for run, x in zip(runs, there))
         return next((i for i, run in enumerate(runs) if run[2] > n), len(runs) if last else None)
     if m := re.match(r"STOPPED before (\S+): ", line):
         run = m[1]
