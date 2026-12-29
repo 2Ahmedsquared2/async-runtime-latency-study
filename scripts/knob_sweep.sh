@@ -29,14 +29,18 @@ while IFS='|' read -r name bin rest || [ -n "$name" ]; do
   [ -f "$bin" ] && [ -x "$bin" ] || { echo "missing binary, $name: $bin" >&2; missing=1; }
 done < "$TRIALS"
 # "# only: <trial>|<workload>[,<workload>...]" (A25): that trial runs in these workloads alone; one line a trial. A line that is nearly one is refused,
-# because read as a comment it would run the trial everywhere. estimate() in scripts/round2_launch.sh has the same rule: change both.
-declare -A only=() names=()   # only: the workloads of a trial, with a space before and after each
+# because read as a comment it would run the trial everywhere. A sweep may run a part of the workloads of a file: a line may also name one of KNOWN that this
+# sweep does not run, and its trial runs in those that are left, or not at all. As soon as a line names an order-burst-* workload, these run only in the
+# trials that name them: P1 has three such trials beside 42 for the other tests. estimate() in scripts/round2_launch.sh has the same rules: change both.
+KNOWN="spawn wake timer1ms echo64 order-burst-32x200"
+declare -A only=() names=(); named_burst=""   # only: the workloads of a trial, with a space before and after each
 # The workloads of one line, separated by commas, into $list, or what is wrong with them into $why.
 read_list() { local wl; list=" "
   [[ ",$1," != *,,* ]] || { why="an empty name between its commas"; return; }
   while IFS= read -r wl; do
     [[ "$list" != *" $wl "* ]] || { why="$wl is in it twice"; return; }
-    [[ " $WORKLOADS " = *" $wl "* ]] || { why="$wl is not one of the workloads of this run ($WORKLOADS)"; return; }
+    [[ " $WORKLOADS $KNOWN " = *" $wl "* ]] || { why="$wl is not one of the workloads of this run ($WORKLOADS) and no other known one"; return; }
+    [[ "$wl" != order-burst-* ]] || named_burst=yes
     list+="$wl "
   done <<< "${1//,/$'\n'}"; }
 while IFS= read -r line || [ -n "$line" ]; do
@@ -54,6 +58,18 @@ while IFS= read -r line || [ -n "$line" ]; do
   [ -z "$why" ] || { echo "$TRIALS: $line: $why" >&2; missing=1; }
 done < "$TRIALS"
 [ "$missing" = 0 ] || exit 2
+cells=()
+while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
+  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+  for wl in $WORKLOADS; do
+    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
+    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
+    if [ -n "${only["$name"]:-}" ]; then [[ "${only["$name"]}" = *" $wl "* ]] || continue
+    elif [ -n "$named_burst" ] && [[ "$wl" = order-burst-* ]]; then continue; fi
+    rv="REPS_${wl//-/_}"
+    for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
+done < "$TRIALS"
+[ "${#cells[@]}" -gt 0 ] || { echo "$TRIALS: no trial of this file runs in $WORKLOADS" >&2; exit 2; }
 idx="$RESULTS/$VERSION/index.csv"; mkdir -p "$RESULTS/$VERSION"
 # A record only: without it the runs go on. One for each pass, also those of ROUND=next, which have labels of their own. The pinned pass has tune.txt,
 # and must leave the env.txt of the first pass as it is. The label aws alone, of the wake round and of the order round after its first part, gets none: these
@@ -71,16 +87,6 @@ host="$(uname -m)-$(nproc)cpu-$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null 
 # Full SHA of the measured tree; "-dirty" marks uncommitted source changes (CI/CD r1, PR #26).
 commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 [ "$commit" = unknown ] || git diff --quiet HEAD -- src Cargo.toml Cargo.lock scripts || commit="$commit-dirty"
-cells=()
-while IFS='|' read -r name bin rt envs || [ -n "$name" ]; do
-  [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
-  for wl in $WORKLOADS; do
-    # uring-fixed is a raw echo pair: it refuses spawn/wake/timer*, so only echo64/echo4k cells exist.
-    if [ "$rt" = uring-fixed ]; then case "$wl" in echo64|echo4k) ;; *) continue ;; esac; fi
-    [[ "${only["$name"]:- $wl }" = *" $wl "* ]] || continue
-    rv="REPS_${wl//-/_}"
-    for r in $(seq 1 "${!rv:-$REPS}"); do cells+=("$name|$bin|$rt|$envs|$wl|$r"); done; done
-done < "$TRIALS"
 # Randomised complete blocks: block r runs every trial x workload once (rep r), each block
 # shuffled from one seeded stream; the seed is in the order file name and every index row.
 mapfile -t order < <(printf '%s\n' "${cells[@]}" | awk -F'|' -v s="$SEED" 'BEGIN{srand(s)}{print $NF"\t"rand()"\t"$0}' | sort -k1,1n -k2,2g | cut -f3-)
