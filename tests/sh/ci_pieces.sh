@@ -140,7 +140,7 @@ done < "$t/list"
 # a test of rt2 that no piece names would run in no job: `harness` builds without the feature
 while read -r f; do
   awk -v f="$f" '$3 == f {ok = 1} END {exit !ok}' "$t/table" || fail "$f has tests of rt2 and no piece in $p names it"
-done < <(grep -lE '^#!\[cfg\(feature = "rt2' tests/*.rs; grep -rl '#\[test\]' src/rt2)
+done < <(grep -lE '^#!\[cfg\(feature = "rt2|cfg!\(feature = "rt2' tests/*.rs; grep -rl '#\[test\]' src/rt2)
 
 # ---- presence is looked up, in a copy of the scripts with other files around them ----
 copy() { rm -rf "$t/r"; mkdir -p "$t/r/scripts" "$t/r/tests" "$t/r/src"; cp -R scripts/ci "$t/r/scripts/"; cp Cargo.toml "$t/r/"; cp tests/*.rs "$t/r/tests/"; cp -R src/rt2 src/tput "$t/r/src/"; }
