@@ -257,6 +257,6 @@ Not by the script yet, because the harness does not record them: on which CPU th
 
 ## What is not built yet
 
-The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The trials file is there, `configs/rt2/p1.trials`, written by `scripts/rt2_trials.py` and held to the script by `tests/rt2_p1_trials_test.py`. Some of its lines run in two of the four tests, `# only: <trial>|wake,timer1ms`, and `scripts/knob_sweep.sh` and `scripts/round2_launch.sh` refuse such a list until they are taught it. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
+The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six builds. The trials file is there, `configs/rt2/p1.trials`, written by `scripts/rt2_trials.py` and held to the script by `tests/rt2_p1_trials_test.py`. Some of its lines run in two of the four tests, `# only: <trial>|wake,timer1ms`, and since 2026-12-28 `scripts/knob_sweep.sh` runs and `estimate()` in `scripts/round2_launch.sh` counts such a list; `tests/sh/knob_sweep_p1.sh` holds both to the 4,112 runs of this page. The script expects the order cell under the label `aws-order`, in the same folder as the two passes.
 
 This page is changed only with a dated line, and not after the first run of P1.

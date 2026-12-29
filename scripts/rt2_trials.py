@@ -209,7 +209,7 @@ def p1_files():
     head = ["The paid latency run P1 (docs/p1-registration.md): name|binary|runtime|ENV=VAL;ENV2=VAL2. Written by scripts/rt2_trials.py.",
             "target/release is the launch commit. Each target/release-<name> is built from the commit that the page names for it.",
             "A trial runs in spawn, wake, timer1ms and echo64, or where its \"# only:\" line says, with a comma between two tests.",
-            "scripts/knob_sweep.sh and scripts/round2_launch.sh take one test a line today and refuse this file until they read such a list.",
+            "A sweep runs either these four tests or order-burst-32x200. That one runs in the three trials that name it and in no other.",
             "TCP_NODELAY is on in every trial."]
     out = [f"# {l}" for l in head] + [f"# awake: {t}|{awake.get(t, NEVER)}" for t, *_ in trials] + [f"# only: {t}|{P1_ONLY[t]}" for t, *_ in trials if t in P1_ONLY]
     out += ["|".join(t) for t in trials] + [f"# contrast: {a}|{b}" for a, b in p1_pairs(trials)]
