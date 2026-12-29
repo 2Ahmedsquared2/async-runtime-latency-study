@@ -112,6 +112,8 @@ case "$1 $2" in
   "ssm get-parameter") [ -z "${NO_IMAGE:-}" ] || exit 255; echo ami-1 ;;
   "s3api list-objects-v2") [ -z "${NO_LISTING:-}" ] || exit 254; printf '%b\n' "${LISTED-0\tNone}" ;;
   "s3 ls") k=${3%/DONE}; [[ " ${FINISHED:-} " == *" ${k##*-} "* ]] ;;
+  "s3 cp") k=${4#s3://b/art2-rp1-1-1/}; [ "$3" = --recursive ] && [ "$k" != "$4" ] || exit 99   # as the CLI: a folder with nothing in it is no error
+    [ ! -d "$Q/bucket/$k" ] || cp -R "$Q/bucket/$k." "$5"; [ "$k" != "${BROKEN:-}/" ] ;;
   *) exit 99 ;;
 esac
 A
@@ -146,9 +148,78 @@ state 60; verb teardown RUN_ID=$ID NO_LOOKUP=1; t "teardown: a lookup that fails
 for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state 60; verb teardown RUN_ID="$id" AWS_REGION=r
   t "teardown: $id is no run, and ends nothing" eval '[ $rc = 64 ] && none_ended && [ ! -s "$Q/aws.log" ]'; done
 
-# ---- collect is not built:it says so and takes nothing ----
+# ---- collect is closed in this checkout. Whoever opens it takes out the line in the launcher and this part ----
 state 60; verb collect RUN_ID=$ID
-t "collect: refused for a run of P1, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: RT2_STAGE=p1: collect is not built yet; the bucket keeps what the hosts sent" "$Q/err"'
+t "collect: closed for a run of P1, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: RT2_STAGE=p1: collect is closed until its tests have been seen to pass" "$Q/err"'
+t "collect: one line closes it" [ "$(grep -c '# P1 COLLECT CLOSED:' scripts/round2_launch.sh)" = 1 ]
+
+# ---- collect, in the copy without that line. A host is finished when DONE begins with exit=0 and it sent a tarball for each pass of its line in the table, or with
+# exit=8: then its sweep ended itself in time, and results.tgz has the pass it was in. round2_unpack.py takes phase*.tgz only, so that file gets the name of its pass ----
+sed '/# P1 COLLECT CLOSED:/d' scripts/round2_launch.sh > "$R/scripts/round2_launch.sh"; C=$R/results/rt2-p1/$ID
+# $1 host, $2 the first line of its DONE (none when empty), the rest the tarballs it sent. Each holds its own name, so that a renamed one is told from another
+sent() { local h=$Q/bucket/host-$1 first=$2 x; shift 2; rm -rf "$h"; mkdir -p "$h" "$Q/pack/results/rt2-p1"
+  [ -z "$first" ] || printf '%s\nexit=0 phase=phase1\n' "$first" > "$h/DONE"   # the lines of status.txt follow, and only the first one is the host's
+  for x; do echo "$x" > "$Q/pack/results/rt2-p1/index.csv"; tar czf "$h/$x.tgz" -C "$Q/pack" results; done; }
+fresh() { local h; rm -rf "$Q/bucket" "$R/results"; for h in 0 1 2 3 4; do sent $h exit=0 phase1 phase2; done; }
+take() { rc=0; : > "$Q/aws.log"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RUN_ID=$ID "$@" bash "$R/scripts/round2_launch.sh" collect > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+folders() { [ "$(cd "$C" && ls -d host-* partial-host-* 2>/dev/null | paste -sd' ' -)" = "$1" ]; }
+holds() { [ "$(tar xzOf "$C/$1" results/rt2-p1/index.csv 2>/dev/null)" = "$2" ]; }
+complete() { [ $rc = 0 ] && folders "host-0 host-1 host-2 host-3 host-4" && [ ! -s "$Q/err" ] &&
+  grep -qxF "complete: all 5 hosts are finished; next: python3 scripts/round2_unpack.py results/rt2-p1/$ID" "$Q/out"; }
+# $1 the folders that are there, $2 the hosts that are named
+short() { [ $rc = 2 ] && folders "$1" && grep -qxF "NOT COMPLETE: $2" "$Q/err" && ! grep -q '^complete' "$Q/out"; }
+unpack() { python3 scripts/round2_unpack.py "$C" > /dev/null 2>&1; }
+score() { python3 scripts/p1_verdict.py "$C"/unpacked/host-*/phase*/results/rt2-p1/index.csv > "$Q/said" 2>&1 || true; }
+
+fresh; take; t "collect: five finished hosts are complete" complete
+t "collect: one download a host, and nothing else is asked" eval '[ "$(wc -l < "$Q/aws.log")" -eq 5 ] && [ "$(grep -c "^s3 cp --recursive s3://b/$ID/host-[0-4]/ " "$Q/aws.log")" = 5 ]'
+t "collect: the scorer finds how many were launched" eval '[ "$(cat "$C/hosts_launched")" = 5 ]'
+
+fresh; sent 1 exit=8 phase1 results; sent 2 exit=8 results; take
+t "collect: a sweep that ended itself in time is a finished host, in either pass" complete
+t "collect: what it left is the second pass when the first is there" eval 'holds host-1/phase1.tgz phase1 && holds host-1/phase2.tgz results && [ ! -e "$C/host-1/results.tgz" ]'
+t "collect: and the first pass when nothing is there" eval 'holds host-2/phase1.tgz results && [ ! -e "$C/host-2/phase2.tgz" ] && [ ! -e "$C/host-2/results.tgz" ]'
+t "collect: says so for these two, and for no other" eval '[ "$(grep "ended itself" "$Q/out")" = "host-1: its sweep ended itself before the deadline (exit=8); results.tgz is phase2.tgz here
+host-2: its sweep ended itself before the deadline (exit=8); results.tgz is phase1.tgz here" ]'
+t "collect, then unpack: every pass of every host, where the scorer looks" eval 'unpack && [ "$(cd "$C/unpacked" && ls -d host-*/phase*/results/rt2-p1/index.csv | cut -d/ -f1,2 | paste -sd" " -)" = "host-0/phase1 host-0/phase2 host-1/phase1 host-1/phase2 host-2/phase1 host-3/phase1 host-3/phase2 host-4/phase1 host-4/phase2" ]'
+# the made-up files have no env.txt: the scorer gets as far as asking for it, so the hosts and the tarballs were right
+score; t "collect, then the scorer: no host and no tarball is missing" eval 'grep -qF "host-0: its env.txt does not name its launch" "$Q/said" && ! grep -Eq "not among the files|not unpacked" "$Q/said"'
+take; t "collect: a second time it is the same, beside what was unpacked" eval 'complete && holds host-1/phase2.tgz results && unpack'
+
+fresh; sent 0 "" phase1; rm -r "$Q/bucket/host-1"; sent 3 exit=143 phase1 results; take BROKEN=host-4
+t "collect: a host that still runs, one that sent nothing, one that was cut off and one that did not come down are each named" short "host-2 partial-host-0 partial-host-3" "host-0 host-1 host-3 host-4"
+t "collect: and why" eval '[ "$(grep -cxE "host-0: MISSING DONE|host-1: MISSING DONE|host-3: DONE says exit=143|host-4: DOWNLOAD FAILED" "$Q/err")" = 4 ]'
+t "collect: results.tgz of a host that was cut off keeps its name" eval 'holds partial-host-3/results.tgz results && [ ! -e "$C/partial-host-3/phase2.tgz" ]'
+unpack || true; score
+t "collect, then the scorer: these four are not among the files" [ "$(sed -n 's/^ *\(host-[0-9]\): launched or registered, and not among the files.*/\1/p' "$Q/said" | paste -sd' ' -)" = "host-0 host-1 host-3 host-4" ]
+for x in 0 1 3 4; do sent $x exit=0 phase1 phase2; done; take; t "collect: complete once they are finished, and no part is left" complete
+
+# host 3 sent everything, so only the first line of DONE can tell
+for x in "" exit=1 exit=10 exit=66 exit=80 exit=143 exit=8x "exit=0 phase=phase1" "exit 0"; do fresh; sent 3 "$x" phase1 phase2; take
+  t "collect: DONE with '$x' is no finished host" short "host-0 host-1 host-2 host-4 partial-host-3" host-3; done
+fresh; : > "$Q/bucket/host-3/DONE"; take; t "collect: an empty DONE is no finished host" short "host-0 host-1 host-2 host-4 partial-host-3" host-3
+for x in "exit=0 phase1" "exit=0 phase2" "exit=0 phase1 results" "exit=0" "exit=8 phase1" "exit=8 phase1 phase2" "exit=8 phase1 phase2 results" "exit=8 phase2 results" "exit=8"; do fresh; sent 3 $x; take
+  t "collect: DONE and tarballs '$x' are no finished host" short "host-0 host-1 host-2 host-4 partial-host-3" host-3; done
+fresh; : > "$Q/bucket/host-3/phase2.tgz"; take; t "collect: an empty tarball is none" short "host-0 host-1 host-2 host-4 partial-host-3" host-3
+
+# the passes are those of the table
+sed '/^3|/s/,quiet$//' configs/rt2/p1.hosts > "$H"
+fresh; sent 3 exit=0 phase1; take; t "collect: a host with the ordinary pass alone needs no phase2.tgz" complete
+sent 4 exit=0 phase1; take; t "collect: the others still do" eval '[ $rc = 2 ] && grep -qxF "NOT COMPLETE: host-4" "$Q/err"'
+fresh; sent 3 exit=8 results; take; t "collect: such a host can end itself too" eval 'complete && holds host-3/phase1.tgz results'
+fresh; sent 3 exit=8 phase1 results; take; t "collect: it has no second pass that could be left" short "host-0 host-1 host-2 host-4 partial-host-3" host-3
+sed '/^3|/s/ordinary,quiet$/quiet/' configs/rt2/p1.hosts > "$H"   # its first boot sends phase1.tgz all the same, without a run in it
+fresh; sent 3 exit=0 phase1; take; t "collect: a host with the quiet pass alone needs phase2.tgz" short "host-0 host-1 host-2 host-4 partial-host-3" host-3; back
+
+# refused before anything is fetched or written
+none() { [ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && [ ! -e "$R/results" ] && grep -qF "REFUSED: RT2_STAGE=p1: $1" "$Q/err"; }
+fresh; sed '/^4|/d' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a table of four" none "configs/rt2/p1.hosts has 4 hosts, and 5 were launched"
+sed '/^2|/s/ordinary,quiet$/loud/' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a pass that does not exist" none "line 2 of configs/rt2/p1.hosts"
+sed '/^0|/{h;d;};/^1|/G' configs/rt2/p1.hosts > "$H"; take; t "collect: refused with a table in another order" none "line 0 of configs/rt2/p1.hosts"
+rm "$H"; take; t "collect: refused without the table" none "configs/rt2/p1.hosts cannot be read"; back
+state 60 "s/HOSTS=5/HOSTS=4/"; take; t "collect: refused when the state has four hosts" none "configs/rt2/p1.hosts has 5 hosts, and 4 were launched"
+for s in "s/RT2_STAGE=p1/RT2_STAGE=main/" "s/ROUND=rt2/ROUND=5/"; do state 60 "$s"; take; t "collect: refused when the state is of another round: $s" none "the state file of $ID is not one of P1"; done
+rm -rf "$R/results" "$Q/bucket"
 
 # ---- launch is closed in this checkout. Whoever opens it takes out the line in the launcher and this part ----
 for c in no yes; do
@@ -236,7 +307,7 @@ for v in HOSTS=4 HOSTS=6 RUNS=15 PHASES=1 BUDGET_USD=45 BUDGET_USD=47 WARMUP_S=2
 sed '/^4|/s/|15|/|16|/' configs/rt2/p1.hosts > "$H"; save "another table"; launch; t "launch: a table that is not the page's starts nothing, also when it is committed" no_call "is not the table at the end of"; back; save "the table again"
 
 # ---- every file that the hosts run or that scores them is the one of the commit ----
-for f in docs/p1-registration.md configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict}.py \
+for f in docs/p1-registration.md configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict,round2_unpack}.py \
   scripts/{p1_host,p1_build,built_from,knob_sweep,host_state,cpu_state,round2_host_tune,round2_pick_cpus,round2_user_data,round2_launch,round2_budget_guard}.sh; do
   echo "# changed and not committed" >> "$R/$f"; launch; t "launch: refused with a $f that is not the one in the commit" no_call "REFUSED: $f is not the one in $(g rev-parse HEAD)"; g checkout -q -- "$f"; done
 echo "# changed" >> "$R/configs/rt2/p1.trials"; launch; t "launch: refused with trials that scripts/rt2_trials.py does not write" no_call "does not pass configs/rt2/p1.trials"; g checkout -q -- configs
