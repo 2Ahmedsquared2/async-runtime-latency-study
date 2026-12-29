@@ -31,7 +31,7 @@
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
 #      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
-#      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken.
+#      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46, us-east-1. No other number and no other region is taken.
 #      launch needs its commit and the five it builds on main, and is refused after another launch of P1 unless the page has a dated line for that one (p1_first). Run ids art2-rp1-.
 #      collect takes a host for finished when DONE begins with exit=0 and it sent each pass of its line in the table, or with exit=8 (its sweep ended itself in time) and it sent
 #      the pass it was in and any before that. If that was the ordinary pass, it has no quiet pass, and scripts/p1_verdict.py counts it as lost. collect names the hosts that are not finished.
@@ -78,6 +78,7 @@ REST="spawn timer1ms echo64 t2o-steady t2o-burst"   # A27: the tests of the seco
 p1_stage() { [ "${ROUND:-}:${RT2_STAGE:-}" = rt2:p1 ]; }
 p1_no() { echo "REFUSED: RT2_STAGE=p1: $1" >&2; exit 1; }
 case "$VERB:${ROUND:-2}:${RT2_STAGE:-}" in plan:rt2:p1|launch:rt2:p1)
+  [ "${BASH_VERSINFO[0]}" -ge 4 ] || p1_no "bash 4 or newer is needed: with 3.2, the /bin/bash of macOS, status does not notice when the state file lacks a line"
   for v in SEED HOURLY_USD MAX_RUN_MIN; do [ -z "${!v:-}" ] || p1_no "$v comes from configs/rt2/p1.hosts"; done
   [ "$INSTANCE_TYPE" = $TYPE ] || p1_no "INSTANCE_TYPE comes from configs/rt2/p1.hosts"
   for v in MEASURE_S_timer100us REPS_wake; do [ -z "${!v:-}" ] || p1_no "$v is not used"; done
@@ -434,24 +435,27 @@ rt2_ready() { local b=16.90; case $RT2_STAGE:$WORKLOADS in t2o:*) b=8 ;; main:wa
   awk -v b="$BUDGET_USD" -v m=$b 'BEGIN{exit !(b<=m)}' || { echo "REFUSED: ROUND=rt2: BUDGET_USD=$BUDGET_USD is above the registered $b" >&2; exit 1; }; }
 # The hosts of P1 from configs/rt2/p1.hosts, which has to be the table at the end of its page -> P1_HOSTS, a line each. P1_EST and P1_LIMIT: USD an hour of all of them
 # together, as estimated and at most. No 10% off as in the other rounds: the page gives a host 1,440 minutes, and that long at the limit prices has to fit the budget.
+# The prices are those of us-east-1, so launch takes no other region, and plan none that is set. A run that is there keeps its own (status, collect, teardown).
 p1_ready() { local tab line page=docs/p1-registration.md; P1_HOSTS=()
+  [ "${AWS_REGION:-us-east-1}" = us-east-1 ] || p1_no "AWS_REGION is not us-east-1, and the prices of configs/rt2/p1.hosts are those of us-east-1"
   tab=$(scripts/p1_host.sh table) && [ "$tab" = "$(awk '/^## /{on=($0=="## The hosts, line by line")} on && /^[0-9]+[|]/' $page)" ] ||
     { echo "REFUSED: configs/rt2/p1.hosts is not the table at the end of $page" >&2; exit 1; }
   while IFS= read -r line; do   # the fields go into the lines that a root shell reads
-    [[ "$line" =~ ^${#P1_HOSTS[@]}\|[a-z0-9]{2,8}[.][a-z0-9]{2,10}\|[0-9A-Z]{4,8}(\|0[.][0-9]{1,5}){2}\|[1-9][0-9]{0,4}\|1440\|ordinary,quiet$ ]] ||
-      p1_no "line ${#P1_HOSTS[@]} of configs/rt2/p1.hosts is not <index>|<type>|<CPU>|<USD>|<USD>|<seed>|1440|ordinary,quiet"
+    [[ "$line" =~ ^${#P1_HOSTS[@]}\|[a-z0-9]{2,8}[.][a-z0-9]{2,10}\|[0-9A-Z]{4,8}(\|0[.][0-9]{1,5}){2}\|[1-9][0-9]{0,4}\|1440\|ordinary,quiet\|(off|none)$ ]] ||
+      p1_no "line ${#P1_HOSTS[@]} of configs/rt2/p1.hosts is not <index>|<type>|<CPU>|<USD>|<USD>|<seed>|1440|ordinary,quiet|<off or none>"
+    [[ "$line" != *"|none" || "$line" == *"|c6a.2xlarge|7R13|"* ]] || p1_no "line ${#P1_HOSTS[@]} of configs/rt2/p1.hosts: only a c6a.2xlarge with a 7R13 can have none"
     P1_HOSTS+=("$line"); done <<<"$tab"
   [ ${#P1_HOSTS[@]} = "$HOSTS" ] || p1_no "configs/rt2/p1.hosts has ${#P1_HOSTS[@]} hosts and not the registered $HOSTS"
   read -r P1_EST P1_LIMIT < <(awk -F'|' '{e+=$4; l+=$5} END{printf "%.5f %.5f\n", e, l}' <<<"$tab")
   MAX_RUN_MIN=1440; P1_MOST=$(awk -v r="$P1_LIMIT" -v m=$MAX_RUN_MIN 'BEGIN{printf "%.2f", r*m/60}')
   awk -v r="$P1_LIMIT" -v m=$MAX_RUN_MIN -v b="$BUDGET_USD" 'BEGIN{exit !(r*m/60<=b)}' || p1_no "$HOSTS hosts can cost \$$P1_MOST by their deadline, more than \$$BUDGET_USD"; }
 # Each run takes 2.11 s more than its warm-up and measuring, the six builds 25 minutes, and the order cell 30.
-p1_plan() { local n s on os h i type cpu est lim seed min passes
+p1_plan() { local n s on os h i type cpu est lim seed min passes idle
   read -r n s < <(WARMUP_S=1 MEASURE_S=0 MEASURE_S_timer1ms=0 estimate "$WORKLOADS" "$TRIALS")
   read -r on os < <(PHASES=1 WARMUP_S=1 MEASURE_S=0 estimate order-burst-32x200 "$TRIALS")
   echo "PLAN run_id=$RUN_ID hosts=$HOSTS blocks=$RUNS passes=$PHASES limit=\$$(printf %.2f "$BUDGET_USD") total"
-  for h in "${P1_HOSTS[@]}"; do IFS='|' read -r i type cpu est lim seed min passes <<<"$h"
-    echo "HOST $i type=$type cpu=$cpu seed=$seed estimate=\$$est/h limit=\$$lim/h max_run_min=$min passes=$passes"; done
+  for h in "${P1_HOSTS[@]}"; do IFS='|' read -r i type cpu est lim seed min passes idle <<<"$h"
+    echo "HOST $i type=$type cpu=$cpu seed=$seed estimate=\$$est/h limit=\$$lim/h max_run_min=$min passes=$passes idle_states=$idle"; done
   awk -v f="$TRIALS" -v n=$((n+on)) -v s="$EST_S" -v k="$s" -v o="$os" -v r="$P1_EST" 'BEGIN{m=(s+k*2.11)/60+55
     printf "ESTIMATE trials_file=%s trials=%d runs_per_host=%d expected_min=%.0f with the builds and the order cell, est_cost_usd=%.2f\n", f, n, k+o, m, m/60*r}'
   echo "LIMIT at most \$$P1_MOST when all $HOSTS hosts run to their deadline at the limit prices, budget \$$(printf %.2f "$BUDGET_USD")"
@@ -492,7 +496,7 @@ p1_first() { local up said n id line seed page=docs/p1-registration.md ids=() di
 p1_passes() { local tab n passes f=configs/rt2/p1.hosts; P1_PASSES=()
   p1_stage || p1_no "the state file of $RUN_ID is not one of P1"
   tab=$(scripts/p1_host.sh table) || p1_no "$f cannot be read"
-  while IFS='|' read -r n _ _ _ _ _ _ passes; do
+  while IFS='|' read -r n _ _ _ _ _ _ passes _; do
     [ "$n" = ${#P1_PASSES[@]} ] && [[ $passes =~ ^(ordinary,quiet|ordinary|quiet)$ ]] || p1_no "line ${#P1_PASSES[@]} of $f has another index or no such passes"
     P1_PASSES+=("$passes"); done <<<"$tab"
   [ ${#P1_PASSES[@]} = "$HOSTS" ] || p1_no "$f has ${#P1_PASSES[@]} hosts, and $HOSTS were launched"; }
@@ -664,6 +668,8 @@ case "$VERB" in
     ! p1_stage || p1_first
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
+    # the state file is written once all hosts are up: when that fails they are ended again, and what they sent by then counts as a launch (p1_first)
+    ! p1_stage || { try=$(mktemp "$STATE_DIR/.try.XXXXXX") && rm "$try"; } || p1_no "the state folder $STATE_DIR cannot be written"
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
       S=""; case $ROUND in cmp|rt2|tput|order|timers|wake) S=" SEED='$((${SEED:-1}+i))'" ;; esac

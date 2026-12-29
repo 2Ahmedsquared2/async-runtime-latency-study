@@ -1,9 +1,11 @@
 # The hosts of the paid latency run P1 (docs/p1-registration.md). scripts/round2_launch.sh and the host itself read them here and nowhere else.
-# index|type|CPU model|USD an hour in the estimate|USD an hour in the limit|seed|minutes until the host ends itself|passes
+# index|type|CPU model|USD an hour in the estimate|USD an hour in the limit|seed|minutes until the host ends itself|passes|idle states in the quiet pass
 # passes: ordinary,quiet (a reboot between them), ordinary, or quiet (built and rebooted as well). The order cell and the counters belong to the quiet pass.
+# idle states: off (the CPUs of the quiet pass show some, and they are turned off) or none (the guest shows none, so none is turned off). Only a c6a.2xlarge with a 7R13 can
+# have none, read on one on 2026-12-29. A host that shows something else than its line says ends before any build.
 # The estimate has the prices of us-east-1 of 2026-12-28; 0.375 for host 4 is the price of the registration. The limit counts hosts 3 and 4 at 0.42. A higher price or another CPU is a new decision.
-0|c7i.2xlarge|8488C|0.357|0.357|11|1440|ordinary,quiet
-1|c7i.2xlarge|8488C|0.357|0.357|12|1440|ordinary,quiet
-2|c7i.2xlarge|8488C|0.357|0.357|13|1440|ordinary,quiet
-3|c6a.2xlarge|7R13|0.306|0.42|14|1440|ordinary,quiet
-4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet
+0|c7i.2xlarge|8488C|0.357|0.357|11|1440|ordinary,quiet|off
+1|c7i.2xlarge|8488C|0.357|0.357|12|1440|ordinary,quiet|off
+2|c7i.2xlarge|8488C|0.357|0.357|13|1440|ordinary,quiet|off
+3|c6a.2xlarge|7R13|0.306|0.42|14|1440|ordinary,quiet|none
+4|c8i.2xlarge|6975P|0.375|0.42|15|1440|ordinary,quiet|off
