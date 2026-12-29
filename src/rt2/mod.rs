@@ -13,6 +13,8 @@ mod task;
 mod timer;
 #[cfg(test)]
 mod fair_tests;
+#[cfg(test)]
+mod wake_tests;
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::future::Future;
@@ -151,8 +153,9 @@ struct Shared {
     inbox: Inbox,
     ready: ReadyFlag,
     parked: AtomicBool,
-    /// Set by a remote wake that found the inbox full. The owner then re-queues every live task.
-    overflow: AtomicBool,
+    /// Set by a remote wake that found the inbox full. The owner then re-queues every live task. No cell of the inbox
+    /// carries what such a thread wrote before its wake, only this flag and `ready` do.
+    overflow: ReadyFlag,
     idle: Idle,
     /// The eventfd that ends a park. Registered edge-triggered, so every write is a new edge and nothing reads it.
     #[cfg(target_os = "linux")]
@@ -265,7 +268,7 @@ impl Runtime {
             inbox: Inbox::new(INBOX_CAP),
             ready: ReadyFlag::new(),
             parked: AtomicBool::new(false),
-            overflow: AtomicBool::new(false),
+            overflow: ReadyFlag::new(),
             idle: cfg.idle,
             #[cfg(target_os = "linux")]
             efd,
@@ -455,7 +458,7 @@ impl Runtime {
     fn drain_inbox(&self) -> usize {
         // Take the flag before draining: a wake dropped after this swap sets it again and
         // `ready`, so the next pass sees it. Everything dropped before it is covered below.
-        let overflowed = self.shared.overflow.load(Ordering::SeqCst) && self.shared.overflow.swap(false, Ordering::SeqCst);
+        let overflowed = self.shared.overflow.load() && self.shared.overflow.take();
         let mut taken = 0;
         while taken < INBOX_PER_TURN {
             let Some(v) = self.shared.inbox.pop() else { break };
@@ -946,15 +949,18 @@ pub(crate) fn unpack_inbox(v: u64) -> (u32, u32) {
     (generation, index)
 }
 
-/// Ready flag the owner loads every spin loop. Set by a remote wake.
+/// A flag that any thread sets and only the owner takes: `ready`, which the owner loads every spin loop, and `overflow`.
 pub(crate) struct ReadyFlag(AtomicBool);
 
 impl ReadyFlag {
     pub(crate) fn new() -> Self {
         ReadyFlag(AtomicBool::new(false))
     }
+    /// A swap, because a store is not enough: of two stores the owner's `take` may read only the second, and then it is
+    /// ordered after that thread alone and need not see what the first one wrote. A swap reads the flag as well, so the
+    /// second setter hands on what came before it.
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.swap(true, Ordering::SeqCst);
     }
     pub(crate) fn take(&self) -> bool {
         self.0.swap(false, Ordering::SeqCst)
@@ -989,7 +995,7 @@ pub(crate) fn schedule_wake(runtime_id: u8, generation: u32, index: u32) {
     }
     with_shared(runtime_id, |shared| {
         if !shared.inbox.try_push(pack_inbox(generation, index)) {
-            shared.overflow.store(true, Ordering::SeqCst);
+            shared.overflow.set();
         }
         shared.ready.set();
         if idle_parks(shared.idle) && shared.parked.load(Ordering::SeqCst) {

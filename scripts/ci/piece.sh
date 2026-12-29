@@ -23,7 +23,7 @@ d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eigh
 e       |test|rt2-dns |host lookup on other threads
 f       |test|rt2-full|the example feed: a recording of the exchange, and servers that fail
 g       |test|rt2     |tick to order, many timers, the turns of a task, an order in a flood of feeds, and every trial of the stage rivals
-h       |test|rt2     |rt2 in the throughput harness
+h       |test|rt2     |rt2 in the throughput harness, and where the measured thread and the notifier of the latency harness run
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 wake    |own |rt2     |a wake from one core to another: its test program, and the locked instructions that rt2 runs for one
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
@@ -42,6 +42,7 @@ timing  |own |        |the load-sensitive tests of timing-tests.txt, alone; does
 TABLE='
 a       need  src/rt2/mod.rs
 a       need  src/rt2/task.rs
+a       need  src/rt2/wake_tests.rs
 a       need  tests/rt2.rs
 a       need  tests/rt2_owner_restore.rs
 a       need  tests/rt2_panic_hook.rs
@@ -52,6 +53,7 @@ a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
 a-miri  need  src/rt2/net/events.rs
 a-miri  need  src/rt2/fair_tests.rs
+a-miri  need  src/rt2/wake_tests.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
@@ -95,6 +97,7 @@ h       need  src/tput/echo_std.rs
 h       need  tests/tput_echo_std.rs
 h       need  tests/tput_run.rs
 h       need  tests/tput_floor.rs
+h       need  tests/measured_thread.rs
 i       need  tests/rt2_io.rs
 i       need  tests/rt2_net.rs
 i       need  src/rt2/hyper_io.rs
