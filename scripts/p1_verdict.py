@@ -782,7 +782,7 @@ def _thrown_away(at, host):
         why.append(f"but {told[only]} has a STOPPED line that no status.txt of it has, so the host ended itself: {only}")
     elif stops and unknown:
         why.append(f"but its status.txt has a STOPPED line, and {unknown[0]}, the plan to place it in, is missing or damaged: {anew}")
-    elif over := next((ln for ln, n in stops.items() if left[ln] == n), None):      # a second copy of a status.txt has the same line once more
+    elif over := next((ln for ln in stops if left[ln] > 0), None):
         why.append(f"but its status.txt has a STOPPED line that fits no plan of it: {over}")
     return why, said
 
