@@ -261,6 +261,8 @@ The planted wait (`ARL_PLANT_NS`), and the launcher for five hosts and six build
 
 Added on 2026-12-29, before any run of P1: the launcher for the five hosts and the six builds is built, `RT2_STAGE=p1` in `scripts/round2_launch.sh`, with its tests in `tests/sh/p1_launch.sh` and `tests/sh/p1_host.sh`.
 
+Added on 2026-12-29, before any run of P1: the planted wait is built too (#236), `ARL_PLANT_NS` in `src/workloads.rs`, with its tests in `tests/measured_thread.rs`.
+
 This page is changed only with a dated line, and not after the first run of P1.
 
 ## The hosts, line by line

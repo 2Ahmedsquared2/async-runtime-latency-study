@@ -33,7 +33,8 @@
 #      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
 #      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken.
 #      launch needs its commit and the five it builds on main, and is refused after another launch of P1 unless the page has a dated line for that one (p1_first). Run ids art2-rp1-.
-#      collect takes a host for finished when DONE begins with exit=0, or with exit=8 (its sweep ended itself in time), and it sent each pass of its line in the table. It names the others.
+#      collect takes a host for finished when DONE begins with exit=0 and it sent each pass of its line in the table, or with exit=8 (its sweep ended itself in time) and it sent
+#      the pass it was in and any before that. If that was the ordinary pass, it has no quiet pass, and scripts/p1_verdict.py counts it as lost. collect names the hosts that are not finished.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
 #      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
