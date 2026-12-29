@@ -4,9 +4,15 @@
 //! tasks, then fires due timers. I/O (epoll, zero-timeout) is a later PR.
 //!
 //! No lost wakeups: a task's `queued` flag is cleared *before* it is polled,
-//! so a wake that races with the poll re-queues it. A finished task's flag is
-//! left set forever and its slot generation is bumped, so stale wakers do
-//! nothing. Wakes from any thread go through one lock-free queue per core.
+//! so a wake that comes after that re-queues it. A wake that came before finds
+//! the flag set and pushes nothing, so the poll has to see what the waking
+//! thread wrote. That is why the flag is cleared with a swap: it reads what the
+//! wakes left there. A store reads nothing, and the poll could miss it. (Not
+//! covered: `block_on` inside `block_on` of the same runtime. The inner loop
+//! drops wakes of the future or task around it.)
+//! A finished task's flag is left set forever and its slot generation is
+//! bumped, so stale wakers do nothing; no poll follows, so a store is enough
+//! there. Wakes from any thread go through one lock-free queue per core.
 #![forbid(unsafe_code)]
 use crossbeam_queue::SegQueue;
 use std::cell::{Cell, RefCell};
@@ -115,7 +121,7 @@ impl Runtime {
                 let Some((slot, gen)) = l.inbox.pop() else { break };
                 if slot == MAIN {
                     polls += 1;
-                    main.queued.store(false, Ordering::Release);
+                    main.queued.swap(false, Ordering::AcqRel);
                     if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&main_w)) {
                         l.max_polls.set(l.max_polls.get().max(polls));
                         return v;
@@ -129,7 +135,7 @@ impl Runtime {
                     match s.task.take() { Some(t) => (t, s.flag.clone().unwrap()), None => continue }
                 };
                 polls += 1;
-                flag.queued.store(false, Ordering::Release);
+                flag.queued.swap(false, Ordering::AcqRel);
                 let w = Waker::from(flag.clone());
                 let done = task.as_mut().poll(&mut Context::from_waker(&w)).is_ready();
                 let mut s = l.slots.borrow_mut();
