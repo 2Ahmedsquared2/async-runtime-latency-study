@@ -31,7 +31,8 @@
 #      and <stage>-aa.trials, checked by scripts/rt2_trials.py. Other numbers, times and workloads are DEVIATION lines, as in cmp. Run ids art2-rrt2-.
 #      RT2_STAGE=rivals (A25): RUNS 15, BUDGET_USD 18.50, HOSTS 3, both phases. Refused when a host would have fewer than 30 minutes to spare. A repeat needs SEED=4 or more, a third launch 7 or more (only the first of the two is checked). launch prints the commit.
 #      RT2_STAGE=helpers (A29): RUNS 30, BUDGET_USD 6, HOSTS 3, both phases, spawn wake echo64. Minutes to spare, SEED and commit as in rivals. launch needs scripts/helpers_verdict.py in the commit.
-#      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken. Only plan is built; launch refuses it.
+#      RT2_STAGE=p1 (docs/p1-registration.md): five hosts, each with type, prices, seed and minutes from configs/rt2/p1.hosts. RUNS 16, BUDGET_USD 46. No other number is taken.
+#      launch needs its commit and the five it builds on main, and is refused after another launch of P1 unless the page has a dated line for that one (p1_first). Run ids art2-rp1-. launch is still closed, and collect is not built.
 #      ROUND=order (exploratory, docs/order-burst.md): configs/order-burst/trials and idle-on.trials, c7i.4xlarge, HOSTS 2, RUNS 20, SEED 3, BUDGET_USD 20, MAX_RUN_MIN 730, one phase, no reboot. No other number is taken.
 #      Three parts (scripts/order_run.sh): idle-on.trials with the idle states on, then plain and plain-held, then the rest. Each host stops after plain and plain-held when plain is not within its limit, and status then ends the other one (exit 4). Run ids art2-rorder-.
 #      ROUND=timers (docs/many-timers.md): exploratory, on no registration page. HOSTS 2, one phase, RUNS 20 (BUDGET_USD 4) or, for the one repeat, 40 (6); no other
@@ -74,8 +75,8 @@ REST="spawn timer1ms echo64 t2o-steady t2o-burst"   # A27: the tests of the seco
 # P1 (docs/p1-registration.md): its hosts differ, so type, prices, seed and minutes come from the table, and any other number is refused, whatever a page says
 p1_stage() { [ "${ROUND:-}:${RT2_STAGE:-}" = rt2:p1 ]; }
 p1_no() { echo "REFUSED: RT2_STAGE=p1: $1" >&2; exit 1; }
-case "$VERB:${ROUND:-2}:${RT2_STAGE:-}" in launch:rt2:p1) p1_no "launch is not built yet, only plan" ;;
-plan:rt2:p1)
+[ "$VERB" != launch ] || ! p1_stage || p1_no "launch is closed until its tests have been seen to pass"   # P1 CLOSED: tests/sh/p1_launch.sh takes this line out of its copy
+case "$VERB:${ROUND:-2}:${RT2_STAGE:-}" in plan:rt2:p1|launch:rt2:p1)
   for v in SEED HOURLY_USD MAX_RUN_MIN; do [ -z "${!v:-}" ] || p1_no "$v comes from configs/rt2/p1.hosts"; done
   [ "$INSTANCE_TYPE" = $TYPE ] || p1_no "INSTANCE_TYPE comes from configs/rt2/p1.hosts"
   for v in MEASURE_S_timer100us REPS_wake; do [ -z "${!v:-}" ] || p1_no "$v is not used"; done
@@ -281,12 +282,14 @@ pair_commits() { local LC_ALL=C c f=scripts/before_after_build.sh
 # 40 zeros stand for a commit that is not on main yet: plan takes them, launch does not.
 unnamed() { [[ ! "$AFTER" =~ [1-9a-f] ]]; }
 # After on_origin, which has checked the URL. A commit of another branch is not enough here: only what was merged is compared.
-pair_on_main() { local c url tip
+pair_on_main() {
   ! unnamed || { echo "REFUSED: after is a placeholder; put the merge commit in scripts/before_after_build.sh, scripts/rt2_before_after.py and the table of A27" >&2; exit 1; }
+  on_main "$BEFORE" "$AFTER"; }
+on_main() { local c url tip   # each commit given is on main of the repository that the host clones
   url=$(sed -n 's/^ *git clone \(https:[^ ]*\) .*/\1/p' scripts/round2_user_data.sh)
   tip=$(git ls-remote "$url" refs/heads/main) || { echo "REFUSED: cannot read main of $url" >&2; exit 1; }
   tip=${tip%%[[:space:]]*}
-  for c in "$BEFORE" "$AFTER"; do
+  for c; do
     git merge-base --is-ancestor "$c" "$tip" 2>/dev/null || { echo "REFUSED: $c is not on main of origin, as far as this checkout knows; git fetch origin, or name a merged commit" >&2; exit 1; }
   done; }
 # The host builds these two binaries and no other (round2_user_data.sh); in ROUND=order the trials run a third, order_burst, and in ROUND=wake only remote_wake. In the stage main it builds the pair and no other.
@@ -451,7 +454,39 @@ p1_plan() { local n s on os h i type cpu est lim seed min passes
   awk -v f="$TRIALS" -v n=$((n+on)) -v s="$EST_S" -v k="$s" -v o="$os" -v r="$P1_EST" 'BEGIN{m=(s+k*2.11)/60+55
     printf "ESTIMATE trials_file=%s trials=%d runs_per_host=%d expected_min=%.0f with the builds and the order cell, est_cost_usd=%.2f\n", f, n, k+o, m, m/60*r}'
   echo "LIMIT at most \$$P1_MOST when all $HOSTS hosts run to their deadline at the limit prices, budget \$$(printf %.2f "$BUDGET_USD")"
-  echo "NOT READY: the launch of P1 is not built yet, and the verb launch refuses it"; }
+  echo "DISK $P1_DISK_GB GB gp3 for each host, deleted with it: about \$0.26 for all $HOSTS in 24 hours, in neither sum above"; }
+P1_DISK_GB=20   # the image has 8, of which 6.6 are free before the toolchain, six builds and the records of two passes
+# What the hosts of P1 run and what will score them is what the launch commit has, and that commit and the five others they build are on main.
+p1_registered() { local f commits
+  for f in docs/p1-registration.md "$TRIALS" configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict}.py \
+    scripts/{p1_host,p1_build,built_from,knob_sweep,host_state,cpu_state,round2_host_tune,round2_pick_cpus,round2_user_data,round2_launch,round2_budget_guard}.sh; do
+    git show "$GIT_SHA:$f" 2>/dev/null | cmp -s - "$f" || { echo "REFUSED: $f is not the one in $GIT_SHA; commit and push it" >&2; exit 1; }
+  done
+  same_source
+  commits=$(scripts/p1_build.sh list | cut -d'|' -f2) && [ "$(grep -cxE '[0-9a-f]{40}' <<<"$commits")" = 5 ] || p1_no "scripts/p1_build.sh does not list five commits"
+  on_main "$GIT_SHA" $commits; }
+# One launch. Another one needs, for each run before it, a line on the page: "Added on <date>: another launch after <run id>, which had the seeds <five>.", and a table
+# with none of those seeds. The runs before it are those of the state folder and of the bucket. Whatever cannot be read is a refusal, and so is a host of P1 that is up.
+p1_first() { local up said n id line seed page=docs/p1-registration.md ids=() dir=$STATE_DIR seeds
+  seeds=" $(printf '%s\n' "${P1_HOSTS[@]}" | cut -d'|' -f6 | tr '\n' ' ')"
+  up=$(RUN_ID='art2-rp1-*' ids_by_tag) || p1_no "cannot tell whether hosts of another launch are up"
+  [ -z "$up" ] || [ "$up" = None ] || p1_no "hosts of another launch are up; end them with teardown first"
+  # --no-paginate: only the plain answer has KeyCount, which tells an empty bucket from an answer that cannot be read. With the delimiter it counts the run folders.
+  said=$(aws s3api list-objects-v2 --bucket "$RESULTS_BUCKET" --prefix art2-rp1- --delimiter / --no-paginate \
+    --query '[[to_string(KeyCount)], CommonPrefixes[].Prefix][]' --output text) || p1_no "the bucket cannot be listed, so an earlier launch cannot be ruled out"
+  read -r n said <<<"$(tr '\t\n' '  ' <<<"$said")"
+  for id in $said; do [ "$id" = None ] || ids+=("${id%/}"); done
+  [[ $n =~ ^[0-9]{1,3}$ ]] && [ "$n" = ${#ids[@]} ] || p1_no "the listing of the bucket cannot be read, so an earlier launch cannot be ruled out"
+  [ ! -e "$dir" ] || { [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]; } || p1_no "the state folder $dir cannot be read"
+  for id in "$dir"/art2-rp1-*; do [ ! -e "$id" ] || { id=${id##*/}; ids+=("${id%.state}"); }; done
+  for id in ${ids[@]+"${ids[@]}"}; do
+    [[ $id =~ ^art2-rp1-[0-9]+-[0-9]+$ ]] || p1_no "an earlier launch left something that is no run id"
+    line=$(grep -m1 -E "^Added on 20[0-9]{2}-[0-9]{2}-[0-9]{2}: another launch after $id, which had the seeds( [0-9]+){5}[.]" $page) ||
+      p1_no "$id was launched before, and $page has no dated line for another launch after it"
+    line=${line#*which had the seeds }
+    for seed in ${line%%.*}; do
+      [[ $seeds != *" $seed "* ]] || p1_no "another launch needs new seeds, and $id had $seed"; done
+  done; }
 # ROUND=order (docs/order-burst.md): exactly the numbers above, and the files of GIT_SHA.
 order_ready() { [ -z "$DEVIATIONS" ] || { printf %s "$DEVIATIONS" >&2; echo "REFUSED: ROUND=order takes no other numbers" >&2; exit 1; }
   for v in "${!MEASURE_S_order_@}" MEASURE_S_timer1ms MEASURE_S_timer100us; do [ -z "${!v:-}" ] || { echo "REFUSED: ROUND=order: $v is fixed" >&2; exit 1; }; done
@@ -581,9 +616,9 @@ case "$VERB" in
       [ $((HOST_MIN + 30)) -le "$MAX_RUN_MIN" ] || { echo "REFUSED: a host needs about $HOST_MIN min with its builds, and fewer than 30 are left before the deadline of $MAX_RUN_MIN min" >&2; exit 1; }; fi
     RUN_ID="art2-$RID-$(date +%s)-$$"
     TAGS="Key=project,Value=art2},{Key=round,Value=$ROUND},{Key=run-id,Value=$RUN_ID},{Key=auto-terminate,Value=true"
-    ! p1_stage || { p1_plan; echo "TAGS {$TAGS}"; exit 0; }
+    if p1_stage; then p1_plan; HOURLY_USD=$P1_LIMIT; else   # P1: the state file gets the price of all five together, and status counts it once
     echo "PLAN run_id=$RUN_ID type=$INSTANCE_TYPE hosts=$HOSTS rate=\$$HOURLY_USD/h/host (PLACEHOLDER until priced) cap=\$$BUDGET_USD total max_hours=$MAX_HOURS runs/cell=$RUNS"
-    echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS${REPS_wake:+ REPS_wake=$REPS_wake} phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"
+    echo "ESTIMATE trials_file=$TRIALS trials=$N workloads=\"$WLS\" reps=$RUNS${REPS_wake:+ REPS_wake=$REPS_wake} phases=$PHASES est_s_per_host=$EST_S est_cost_usd=$EST_USD (lower bound: builds and per-run overhead not counted) max_run_min=$MAX_RUN_MIN"; fi
     [ -z "$HOST_MIN" ] || echo "HOST TIME expected_min=$HOST_MIN with the builds, max_run_min=$MAX_RUN_MIN"
     [ "$ROUND:${RT2_STAGE:-}" != rt2:helpers ] || awk -v n="$n" -v s="$HOST_S" -v h="$HOSTS" -v r="$HOURLY_USD" -v b="$BUDGET_USD" 'BEGIN{printf "RUNS a host: %d; expected cost $%.2f with the builds, limit $%.2f\n", n, h*s/3600*r, b}'
     ! pair_stage || { echo "PAIR before=$BEFORE after=$AFTER"; ! unnamed || echo "NOT READY: after is a placeholder, and launch refuses it"; }
@@ -598,17 +633,21 @@ case "$VERB" in
     [ "$EST_S" -lt $((MAX_RUN_MIN*60)) ] || { echo "REFUSED: $EST_S s of measuring does not fit the on-box deadline of $MAX_RUN_MIN min; lower RUNS or MEASURE_S*, or raise MAX_RUN_MIN or the budget" >&2; exit 1; }
     on_origin
     ! pair_stage || { pair_on_main; pair_registered; }
-    case $ROUND in [12]) ;; next) next_registered ;; rt2) rt2_registered ;; order) order_committed ;; timers|wake) fixed_committed ;; tput) tput_registered ;; *) as_registered ;; esac
+    case $ROUND in [12]) ;; next) next_registered ;; rt2) if p1_stage; then p1_registered; else rt2_registered; fi ;; order) order_committed ;; timers|wake) fixed_committed ;; tput) tput_registered ;; *) as_registered ;; esac
     ! own_source || same_source
     use_region; check GIT_SHA '[0-9a-f]{1,40}'; check RUST_VERSION '[0-9]+([.][0-9]+){1,2}'; check RESULTS_BUCKET '[a-z0-9.-]{1,63}'
+    ! p1_stage || p1_first
     AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
     mkdir -p "$STATE_DIR"; IDS=""; UD=""
     trap 'undo_launch || true; [ -z "$UD" ] || rm -f "$UD"' EXIT  # removed once every host is up, so reaching it means the launch failed or was killed
     for ((i=0; i<HOSTS; i++)); do
       S=""; case $ROUND in cmp|rt2|tput|order|timers|wake) S=" SEED='$((${SEED:-1}+i))'" ;; esac
+      host_type=$INSTANCE_TYPE; DISK=()
+      if p1_stage; then IFS='|' read -r _ host_type _ _ _ seed _ <<<"${P1_HOSTS[i]}"; S=" SEED='$seed'"
+        DISK=(--block-device-mappings "DeviceName=/dev/xvda,Ebs={VolumeSize=$P1_DISK_GB,VolumeType=gp3,DeleteOnTermination=true}"); fi   # /dev/xvda: the root disk of this image
       UD=$(mktemp "${TMPDIR:-/tmp}/user-data.XXXXXX"); { echo "#!/bin/bash"; echo "export RUN_ID=$RUN_ID RUNS=$RUNS GIT_SHA=$GIT_SHA RESULTS_BUCKET=$RESULTS_BUCKET MAX_RUN_MIN=$MAX_RUN_MIN RUST_VERSION=$RUST_VERSION HOST_INDEX=$i ROUND=$ROUND PHASES=$PHASES$PASS$S"; tail -n +2 scripts/round2_user_data.sh; } > "$UD"
-      id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --instance-initiated-shutdown-behavior terminate \
-        --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
+      id=$(aws ec2 run-instances --image-id "$AMI" --instance-type "$host_type" --instance-initiated-shutdown-behavior terminate \
+        ${DISK[@]+"${DISK[@]}"} --metadata-options HttpTokens=required --iam-instance-profile Name="$INSTANCE_PROFILE" \
         --tag-specifications "ResourceType=instance,Tags=[{$TAGS},{Key=host-index,Value=$i}]" \
         --user-data "file://$UD" --query 'Instances[0].InstanceId' --output text)
       [ -n "$id" ] && [ "$id" != None ] || { echo "host $i: run-instances gave no id" >&2; exit 1; }
@@ -619,7 +658,7 @@ case "$VERB" in
     [ "$ROUND" != rt2 ] || echo "RT2_STAGE=$RT2_STAGE" >> "$STATE_DIR/$RUN_ID.state"   # collect: the results folder of the stage
     [ "$ROUND:${RT2_STAGE:-}:${WORKLOADS:-}" != rt2:main:wake ] || echo "A27_LAUNCH=wake" >> "$STATE_DIR/$RUN_ID.state"   # wake_answered
     trap - EXIT
-    case "$ROUND:${RT2_STAGE:-}:${TPUT_STAGE:-}" in rt2:rivals:*|rt2:helpers:*|tput:*:options|tput:*:joined|order:*) echo "commit $GIT_SHA" ;; esac
+    case "$ROUND:${RT2_STAGE:-}:${TPUT_STAGE:-}" in rt2:rivals:*|rt2:helpers:*|rt2:p1:*|tput:*:options|tput:*:joined|order:*) echo "commit $GIT_SHA" ;; esac
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
     load_state; check_run_id

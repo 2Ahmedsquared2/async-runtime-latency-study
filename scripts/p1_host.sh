@@ -4,7 +4,7 @@
 #   check   prints the passes of host HOST_INDEX: both, ordinary or quiet. Exit 66, before any build, when its CPU is not the one of the table, or
 #           when SEED or MAX_RUN_MIN, which the launcher took from its own copy of the table, are others
 #   env     lines for env.txt: glibc (before 2.35 the notifier's CPU count costs more, outside the timed span), and whether CPUs 1 and 2 (the feeds of
-#           the order cell) and 3 (the program) are free in the quiet pass. When they are not, that is on record and the host goes on.
+#           the order cell) and 3 (the program) are free in the quiet pass. When they are not, that is on record and the host goes on. The free disk space after the builds.
 #   rest    second boot, after the quiet pass and in its state: the order cell, then the counters of spawn before and after #229
 # Env of rest: PIN, RUNS, END_BY, BINARIES. The counters are outside index.csv, and whatever goes wrong with them is written down and costs the host nothing.
 set -euo pipefail
@@ -23,7 +23,8 @@ env_lines() { local PIN="" c free=free
   echo "glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
   eval "$(scripts/round2_pick_cpus.sh)"
   for c in 1 2 3; do [[ ",$PIN," == *",$c,"* ]] || free="NOT FREE"; done
-  echo "quiet_pass_cpus=$PIN"; echo "cpus_1_2_3=$free"; }
+  echo "quiet_pass_cpus=$PIN"; echo "cpus_1_2_3=$free"
+  echo "disk_free_gb=$(df -Pk . | awk 'NR==2 {printf "%.1f", $4*1024/1e9}')"; }
 
 # Five runs of each, one after the other in the order a b b a a b b a a b. At worst 10 runs of 1 + 10 + 15 + 5 s and 125 s for the installation.
 counters() { local n k bin rt env got=0 all=0 need=435 a=rt2-pre229 b=rt2-at229

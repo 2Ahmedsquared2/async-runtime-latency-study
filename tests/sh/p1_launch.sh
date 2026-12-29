@@ -46,7 +46,9 @@ W
 t "plan: each host with its type, CPU, seed, prices and deadline" cmp "$Q/want" "$Q/hosts"
 t "plan: 4,112 runs and 1,327 minutes a host, \$38.75" grep -qxF 'ESTIMATE trials_file=configs/rt2/p1.trials trials=45 runs_per_host=4112 expected_min=1327 with the builds and the order cell, est_cost_usd=38.75' "$Q/out"
 t "plan: at most \$45.86, against \$46.00" grep -qxF 'LIMIT at most $45.86 when all 5 hosts run to their deadline at the limit prices, budget $46.00' "$Q/out"
-t "plan: says that launch is not there yet" grep -q '^NOT READY: .*launch' "$Q/out"
+# 5 x 20 GB x $0.08 a month x 24 h / 730 h = $0.26
+t "plan: the disks stand in a line of their own" grep -qxF 'DISK 20 GB gp3 for each host, deleted with it: about $0.26 for all 5 in 24 hours, in neither sum above' "$Q/out"
+t "plan: is a dry run" grep -q '^DRY RUN: nothing launched' "$Q/out"
 
 # ---- no other number, by a setting ----
 for v in HOSTS=4 HOSTS=6 RUNS=15 RUNS=17 PHASES=1 BUDGET_USD=45 BUDGET_USD=47 WARMUP_S=2 MEASURE_S=11 MEASURE_S_timer1ms=240 RUST_VERSION=1.89.0 \
@@ -102,6 +104,13 @@ case "$1 $2" in
   "ec2 describe-instances") [ -z "${NO_LOOKUP:-}" ] || exit 255
     case $all in *InstanceId*) asked | awk '{printf "%s\t", $3}' ;; *) asked | awk '{print $2 "\trunning"}' ;; esac ;;
   "ec2 terminate-instances") echo "$4" >> "$Q/ended"; awk -v id="$4" '$3!=id' "$Q/live" > "$Q/live.new"; mv "$Q/live.new" "$Q/live" ;;
+  "ec2 run-instances") n=$(ls "$Q" | grep -c '^ud-' || true); run=${all#*Key=run-id,Value=}; run=${run%%\}*}
+    for a; do case $a in file://*) cp "${a#file://}" "$Q/ud-$n" ;; esac; done
+    [ "$n" != "${REFUSED_AT:-}" ] || exit 254
+    echo "$run $n i-$n" >> "$Q/live"
+    [ "$n" != "${LOST_AT:-}" ] || exit 255; [ "$n" != "${NONE_AT:-}" ] || { echo None; exit; }; echo "i-$n" ;;
+  "ssm get-parameter") [ -z "${NO_IMAGE:-}" ] || exit 255; echo ami-1 ;;
+  "s3api list-objects-v2") [ -z "${NO_LISTING:-}" ] || exit 254; printf '%b\n' "${LISTED-0\tNone}" ;;
   "s3 ls") k=${3%/DONE}; [[ " ${FINISHED:-} " == *" ${k##*-} "* ]] ;;
   *) exit 99 ;;
 esac
@@ -141,9 +150,108 @@ for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state
 state 60; verb collect RUN_ID=$ID
 t "collect: refused for a run of P1, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: RT2_STAGE=p1: collect is not built yet; the bucket keeps what the hosts sent" "$Q/err"'
 
-# ---- launch is not built yet:with every setting it could ask for it starts nothing, and it does not get as far as a plan ----
+# ---- launch is closed in this checkout. Whoever opens it takes out the line in the launcher and this part ----
 for c in no yes; do
   run . launch CONFIRM_LAUNCH=$c AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
-  t "launch: refused with CONFIRM_LAUNCH=$c, no aws call" said "REFUSED: RT2_STAGE=p1: launch is not built yet, only plan"
+  t "launch: closed with CONFIRM_LAUNCH=$c, no aws call" said "REFUSED: RT2_STAGE=p1: launch is closed until its tests have been seen to pass"
 done
+t "launch: one line closes it" [ "$(grep -c '# P1 CLOSED:' scripts/round2_launch.sh)" = 1 ]
+
+# ---- launch, in the copy without that line. Its origin is a local folder, and the five commits that a host builds are made up there ----
+sed '/# P1 CLOSED:/d' scripts/round2_launch.sh > "$R/scripts/round2_launch.sh"
+mkdir -p "$R/src/rt2"; cp Cargo.toml Cargo.lock rust-toolchain.toml "$R/"; URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
+g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
+save() { g add -A; g commit -qm "$1"; g push -q origin HEAD:refs/heads/main; }
+echo 0 > "$R/src/rt2/mod.rs"; save start; first=$(g rev-parse HEAD); k=0
+for c in $(bash scripts/p1_build.sh list | cut -d'|' -f2); do
+  k=$((k+1)); echo $k > "$R/src/rt2/mod.rs"; save "build $k"; sed -i.bak "s/$c/$(g rev-parse HEAD)/" "$R/scripts/p1_build.sh"; rm "$R/scripts/p1_build.sh.bak"; done
+save "the builds of the copy"; good=$(g rev-parse HEAD)
+t "copy: five commits of its own" eval '[ $k = 5 ] && ! grep -qF "$(bash scripts/p1_build.sh list | cut -d"|" -f2)" "$R/scripts/p1_build.sh"'
+
+go() { rm -f "$Q"/ud-*; rc=0; : > "$Q/aws.log"; : > "$Q/ended"; env Q="$Q" PATH="$Q/ec2:$PATH" STATE_DIR="$Q/st" RETRY_S=1 AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b CONFIRM_LAUNCH=yes \
+  ROUND=rt2 RT2_STAGE=p1 "$@" bash "$R/scripts/round2_launch.sh" launch > "$Q/out" 2> "$Q/err" < /dev/null || rc=$?; }
+launch() { rm -rf "$Q/st"; : > "$Q/live"; go "$@"; }   # with nothing before it
+calls() { grep -c "^$1" "$Q/aws.log" || true; }
+no_call() { [ $rc != 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -s "$Q/live" ] && [ ! -e "$Q/st" ] && grep -qF -- "$1" "$Q/err"; }   # refused before any aws call
+no_host() { [ $rc != 0 ] && [ "$(calls 'ec2 run-instances')" = 0 ] && [ "$(calls 'ec2 terminate-instances')" = 0 ] && grep -qF -- "$1" "$Q/err"; }   # refused after it has looked
+gets() { bash -c "$(sed -n 2p "$Q/ud-$1"); echo \"\$HOST_INDEX/\$SEED/\$MAX_RUN_MIN/\$ROUND/\$RT2_STAGE/\$RUNS/\$PHASES/\$WORKLOADS/\$WARMUP_S/\$MEASURE_S/\$MEASURE_S_timer1ms/\$RUST_VERSION/\$RESULTS_BUCKET/\$GIT_SHA\""; }
+# $1 the seed of host 0
+started() { local i; [ $rc = 0 ] && [ "$(calls 'ec2 run-instances')" = 5 ] && [ "$(wc -l < "$Q/live")" -eq 5 ] && [ ! -s "$Q/ended" ] || return 1
+  [ "$(sed -n 's/^ec2 run-instances .*--instance-type \([^ ]*\) .*/\1/p' "$Q/aws.log" | paste -sd' ' -)" = "c7i.2xlarge c7i.2xlarge c7i.2xlarge c6a.2xlarge c8i.2xlarge" ] || return 1
+  for i in 0 1 2 3 4; do [ "$(gets $i)" = "$i/$(($1+i))/1440/rt2/p1/16/2/spawn wake timer1ms echo64/1/10/30/1.88.0/b/$(g rev-parse HEAD)" ] || return 1; done; }
+each() { [ "$(grep -c -- "^ec2 run-instances .*$1" "$Q/aws.log")" = 5 ]; }
+
+launch CONFIRM_LAUNCH=no; t "launch: without the confirmation it is a plan, and no aws call" eval '[ $rc = 0 ] && [ ! -s "$Q/aws.log" ] && [ ! -e "$Q/st" ] && grep -q "^DRY RUN: nothing launched" "$Q/out" && sed -n "/^HOST /p" "$Q/out" | cmp -s - "$Q/want"'
+for v in AWS_REGION INSTANCE_PROFILE RESULTS_BUCKET; do launch $v=; t "launch: without $v no aws call" no_call "$v"; done
+launch
+t "launch: the five hosts, each with its type, its seed, 1,440 minutes and the commit" started 11
+t "launch: says what it will cost first, and names its commit" eval 'grep -qF "est_cost_usd=38.75" "$Q/out" && grep -qF "LIMIT at most \$45.86" "$Q/out" && grep -qx "commit $good" "$Q/out" && ! grep -Eq "DEVIATION|WARNING|REFUSED" "$Q/err"'
+t "launch: looks for hosts that are up, then in the bucket, and only then asks for the image" [ "$(awk '{print $1, $2}' "$Q/aws.log" | head -4 | paste -sd, -)" = "ec2 describe-instances,s3api list-objects-v2,ssm get-parameter,ec2 run-instances" ]
+t "launch: these two ask for every run of P1" eval 'sed -n 1p "$Q/aws.log" | grep -qF "Name=tag:run-id,Values=art2-rp1-* " && sed -n 2p "$Q/aws.log" | grep -qF -- "--bucket b --prefix art2-rp1- --delimiter / --no-paginate "'
+t "launch: every host ends itself by terminating" each '--instance-initiated-shutdown-behavior terminate '
+t "launch: every host has a root disk of 20 GB, gp3, that goes with it" each '--block-device-mappings DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,DeleteOnTermination=true} '
+run_id=$(awk 'NR==1 {print $1}' "$Q/live")
+t "launch: one run id, art2-rp1-, on every host" eval '[[ $run_id =~ ^art2-rp1-[0-9]+-[0-9]+$ ]] && [ "$(cut -d" " -f1 "$Q/live" | sort -u)" = "$run_id" ] && grep -q "^launched 5 host(s) run_id=$run_id;" "$Q/out"'
+t "launch: the state has the summed limit price, the budget and the stage" eval '[ "$(grep -v ^START= "$Q/st/$run_id.state" | paste -sd" " -)" = "RUN_ID=$run_id HOSTS=5 HOURLY_USD='"'1.91100'"' BUDGET_USD='"'46'"' RESULTS_BUCKET=b AWS_REGION=r ROUND=rt2 PHASES=2 RT2_STAGE=p1" ]'
+verb status RUN_ID="$run_id"; t "launch, then status: reads that state, and leaves the hosts alone" eval '[ $rc = 0 ] && [ ! -s "$Q/ended" ] && grep -Eq "^spent_usd=0\.[0-9]+ cap_usd=46 hosts=1\$" "$Q/out"'
+go; t "launch: refused while the hosts of another one are up" eval 'no_host "REFUSED: RT2_STAGE=p1: hosts of another launch are up" && [ "$(wc -l < "$Q/live")" -eq 5 ]'
+verb teardown RUN_ID="$run_id"; t "launch, then teardown: all five are ended" eval '[ $rc = 0 ] && [ ! -s "$Q/live" ] && [ "$(wc -l < "$Q/ended")" -eq 5 ]'
+go; t "launch: refused after another one, by its state file" no_host "REFUSED: RT2_STAGE=p1: $run_id was launched before, and docs/p1-registration.md has no dated line"
+launch RESULTS_BUCKET="$(printf 'b%.0s' {1..63})"
+t "launch: the user data of a host, with the longest bucket name, has 512 bytes left of EC2's 16,384" eval '[ $rc = 0 ] && [ "$(wc -c < "$Q/ud-4")" -le 15872 ]'
+
+# ---- a host that does not start ends all of them ----
+undone() { [ $rc != 0 ] && [ ! -s "$Q/live" ] && [ "$(sort -u "$Q/ended" | paste -sd' ' -)" = "$1" ] && ! ls "$Q"/st/*.state > /dev/null 2>&1 && ! grep -q '^launched' "$Q/out"; }
+launch REFUSED_AT=2; t "launch: the third host does not start, the two before it are ended, and no fourth is asked for" eval 'undone "i-0 i-1" && [ "$(calls "ec2 run-instances")" = 3 ]'
+launch LOST_AT=2; t "launch: the third host starts and its answer is lost: it is found by its tag, and all three are ended" undone "i-0 i-1 i-2"
+launch NONE_AT=4; t "launch: the fifth host starts and has no id: all five are ended" undone "i-0 i-1 i-2 i-3 i-4"
+launch NO_IMAGE=1; t "launch: without the image no host is started" eval '[ $rc != 0 ] && [ "$(calls "ec2 run-instances")" = 0 ] && [ ! -e "$Q/st" ]'
+
+# ---- one launch: another one needs a dated line for each before it, and new seeds ----
+launch NO_LOOKUP=1; t "launch: refused when it cannot tell whether hosts are up" no_host "REFUSED: RT2_STAGE=p1: cannot tell whether hosts of another launch are up"
+launch NO_LISTING=1; t "launch: refused when the bucket cannot be listed" no_host "REFUSED: RT2_STAGE=p1: the bucket cannot be listed"
+for l in '' 'None\tNone' 'null' '1\tNone' '0\tart2-rp1-1-1/' '2\tart2-rp1-1-1/' '-1\tNone' '1000\tart2-rp1-1-1/'; do
+  launch LISTED="$l"; t "launch: refused when the bucket answers '$l'" no_host "REFUSED: RT2_STAGE=p1: the listing of the bucket cannot be read"; done
+launch LISTED='1\tart2-rp1-1-1/'; t "launch: refused after another one, by the bucket alone" no_host "REFUSED: RT2_STAGE=p1: art2-rp1-1-1 was launched before"
+launch LISTED='1\tart2-rp1-old/'; t "launch: refused when the bucket has a folder that is no run id" no_host "left something that is no run id"
+: > "$Q/file"; launch STATE_DIR="$Q/file"; t "launch: refused when the state folder is no folder" no_host "cannot be read"
+# $1 lines for the end of the page; with $2=new the seeds are 21 to 25, in the table and on the page. Committed, because the launch reads the commit
+page() { local s='s/|1\([1-5]\)|1440|/|2\1|1440|/'; [ "${2:-}" = new ] || s=''; sed "$s" configs/rt2/p1.hosts > "$H"; { sed "$s" docs/p1-registration.md; printf '\n%b\n' "$1"; } > "$P"; save "another page"; }
+after() { echo "another launch after $1, which had the seeds 11 12 13 14 15. The first one was stopped."; }
+one='1\tart2-rp1-1-1/' dated="Added on 2026-12-30: "
+page "$dated$(after art2-rp1-1-1)" new
+launch LISTED="$one"; t "launch: a dated line and new seeds allow another one" started 21
+launch LISTED="$one"; rm -f "$Q/live"; go LISTED="$one"; t "launch: that line does not allow a third" no_host "was launched before, and docs/p1-registration.md has no dated line"
+launch LISTED='2\tart2-rp1-1-1/\tart2-rp1-2-2/'; t "launch: refused when one of two runs before it has no line" no_host "REFUSED: RT2_STAGE=p1: art2-rp1-2-2 was launched before"
+launch LISTED='1\tart2-rp1-1-11/'; t "launch: a line for art2-rp1-1-1 is none for art2-rp1-1-11" no_host "REFUSED: RT2_STAGE=p1: art2-rp1-1-11 was launched before"
+page "$dated$(after art2-rp1-1-1)"; launch LISTED="$one"; t "launch: refused with a dated line and the old seeds" no_host "REFUSED: RT2_STAGE=p1: another launch needs new seeds, and art2-rp1-1-1 had 11"
+page "$(after art2-rp1-1-1)" new; launch LISTED="$one"; t "launch: refused with a line that has no date" no_host "has no dated line"
+page "${dated}another launch after art2-rp1-1-1." new; launch LISTED="$one"; t "launch: refused with a line that does not name the seeds before" no_host "has no dated line"
+back; save "the page again"; launch; t "launch: with the page as it was, the five hosts" started 11
+
+# ---- no other number: as for plan, and before any aws call ----
+for v in HOSTS=4 HOSTS=6 RUNS=15 PHASES=1 BUDGET_USD=45 BUDGET_USD=47 WARMUP_S=2 MEASURE_S=11 MEASURE_S_timer1ms=240 RUST_VERSION=1.89.0 "WORKLOADS=spawn wake echo64" SEED=11 SEED=21 \
+  HOURLY_USD=0.357 MAX_RUN_MIN=1440 INSTANCE_TYPE=c6a.2xlarge MEASURE_S_timer100us=150 REPS_wake=24; do launch "$v"; t "launch: $v starts nothing" no_call "REFUSED: RT2_STAGE=p1: "; done
+sed '/^4|/s/|15|/|16|/' configs/rt2/p1.hosts > "$H"; save "another table"; launch; t "launch: a table that is not the page's starts nothing, also when it is committed" no_call "is not the table at the end of"; back; save "the table again"
+
+# ---- every file that the hosts run or that scores them is the one of the commit ----
+for f in docs/p1-registration.md configs/rt2/p1.hosts scripts/{rt2_trials,p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict}.py \
+  scripts/{p1_host,p1_build,built_from,knob_sweep,host_state,cpu_state,round2_host_tune,round2_pick_cpus,round2_user_data,round2_launch,round2_budget_guard}.sh; do
+  echo "# changed and not committed" >> "$R/$f"; launch; t "launch: refused with a $f that is not the one in the commit" no_call "REFUSED: $f is not the one in $(g rev-parse HEAD)"; g checkout -q -- "$f"; done
+echo "# changed" >> "$R/configs/rt2/p1.trials"; launch; t "launch: refused with trials that scripts/rt2_trials.py does not write" no_call "does not pass configs/rt2/p1.trials"; g checkout -q -- configs
+t "the scorer imports no script that this list lacks" [ "$(sed -n 's/^from \([a-z0-9_]*\) import.*/\1/p' scripts/{p1_verdict,latency_tables,one_launch,round2_verdict,rt2_next_verdict}.py |
+  while read -r m; do [ ! -e "scripts/$m.py" ] || echo "$m"; done | sort -u | paste -sd' ' -)" = "latency_tables one_launch round2_verdict rt2_next_verdict" ]
+for f in src/rt2/mod.rs Cargo.toml Cargo.lock rust-toolchain.toml src/rt2/new.rs; do
+  echo "# 2" >> "$R/$f"; launch; t "launch: refused when $f is not the committed one" no_call "src/ or a Cargo or toolchain file is not the one in"; rm "$R/$f"; g checkout -q -- src Cargo.toml Cargo.lock rust-toolchain.toml; done
+launch GIT_SHA="$first"; t "launch: refused with an older commit" no_call "is not the one in $first"
+
+# ---- the commit and the five others are on main ----
+head=$(g rev-parse HEAD)
+echo 9 > "$R/src/rt2/mod.rs"; g commit -qam side; side=$(g rev-parse HEAD); launch; t "launch: refused with a commit that is not pushed" no_call "$side is on no branch of origin"
+g push -q origin HEAD:refs/heads/side; launch; t "launch: refused with a commit that is on another branch and not on main" no_call "REFUSED: $side is not on main of origin"
+g reset -q --hard "$head"
+sed -i.bak "s/^\(rt2-at229|\)[0-9a-f]*/\1$side/" "$R/scripts/p1_build.sh"; rm "$R/scripts/p1_build.sh.bak"; save "a build from the side"; launch; t "launch: refused when one of the five builds is not on main" no_call "REFUSED: $side is not on main of origin"
+sed -i.bak "s/^\(rt2-at229|\)[0-9a-f]*/\1${side:0:12}/" "$R/scripts/p1_build.sh"; rm "$R/scripts/p1_build.sh.bak"; save "a short commit"; launch; t "launch: refused when one of the five is no whole commit" no_call "does not list five commits"
+g checkout -q "$head" -- scripts/p1_build.sh; save "the builds again"; launch; t "launch: with everything as it was, the five hosts" started 11
 exit $bad

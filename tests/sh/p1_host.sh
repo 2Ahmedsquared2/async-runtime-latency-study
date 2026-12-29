@@ -32,12 +32,12 @@ t "builds: no other script or launcher names one of them" eval '! grep -lE "$(cu
 fi
 
 # ---- stubs. Each logs one line to cmds. FAIL is a pattern of calls that fail ----
-STUBS="aws shutdown reboot systemctl dnf curl git cargo rustc date sleep logger tee tar taskset nproc sync journalctl perf timeout getconf"
+STUBS="aws shutdown reboot systemctl dnf curl git cargo rustc date sleep logger tee tar taskset nproc sync journalctl perf timeout getconf df"
 TAR=$(command -v tar); export TAR
 cat > "$q/bin/stub" <<'S'
 #!/bin/bash
 me=${0##*/}; H=$Q/host
-case $me in date|rustc|tee|logger|tar|nproc|getconf) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
+case $me in date|rustc|tee|logger|tar|nproc|getconf|df) ;; *) echo "$me $*" >> "$H/cmds" ;; esac
 [[ -z "${FAIL:-}" || ! "$me $*" =~ $FAIL ]] || { echo "$me: failed" >&2; exit 9; }
 case $me in
   aws) [ "$1 $2" = "s3 cp" ] || exit 9; k=${4#s3://b/r/host-*/}; mkdir -p "$(dirname "$H/s3/$k")"; cp "$3" "$H/s3/$k" ;;
@@ -47,6 +47,7 @@ case $me in
   timeout) while [[ "$1" = -* ]]; do [ "$1" != -k ] || shift; shift; done; shift; exec "$@" ;;
   nproc) echo "${NPROC:-3}" ;;
   getconf) echo "glibc 2.34" ;;
+  df) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 20000000 8500000 11500000 43%% /\n' ;;   # 11,500,000 x 1024 = 11.8 GB
   tee) cat ;;
   tar) exec "$TAR" "$@" ;;
   logger) cat > /dev/null ;;
@@ -118,9 +119,9 @@ cores() { local c; rm -rf "$q/sys"; for c in {0..7}; do mkdir -p "$q/sys/cpu$c/t
 says() { PATH="$q/bin:$PATH" Q=$q SYSFS_CPU=$q/sys bash $H env 2>&1; }
 if [ "$1" = hosts ]; then
 cores apart
-t "env: glibc is named, and CPUs 1, 2 and 3 are free in the quiet pass when siblings are 4 apart" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=1,2,3\ncpus_1_2_3=free' ]
+t "env: glibc and the free disk space are named, and CPUs 1, 2 and 3 are free in the quiet pass when siblings are 4 apart" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=1,2,3\ncpus_1_2_3=free\ndisk_free_gb=11.8' ]
 cores beside
-t "env: it is said when siblings lie beside each other, and nothing is refused" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=2,4,6\ncpus_1_2_3=NOT FREE' ]
+t "env: it is said when siblings lie beside each other, and nothing is refused" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=2,4,6\ncpus_1_2_3=NOT FREE\ndisk_free_gb=11.8' ]
 fi
 cores apart
 
@@ -164,7 +165,8 @@ host
 t "first boot: checks the CPU, builds, runs the ordinary pass and reboots" eval 'ran "^reboot" && [ ! -e "$q/host/s3/DONE" ] && [ "$(wc -l < "$q/host/builds" | tr -d " ")" = 6 ] &&
   [ "$(cat "$q/host/sweeps")" = "aws-unpinned|$T|rt2-p1|spawn wake timer1ms echo64|$common|s=10|t=30|end=$end|grace=15|pin=|$list_at" ]'
 t "first boot: env.txt has glibc, the CPUs of the quiet pass and all eight programs" eval 'from phase1.tgz env.txt | grep -qx glibc=2.34 && from phase1.tgz env.txt | grep -qx cpus_1_2_3=free && [ "$(from phase1.tgz env.txt | grep -c "^target/release")" = 8 ]'
-t "first boot: env.txt names the launch, its commit and the host once" eval '[ "$(from phase1.tgz env.txt | grep -E "^(run_id|sha|host_index)=" | sort | tr "\n" " ")" = "host_index=3 run_id=r sha=$SHA " ]'
+t "first boot: env.txt has the disk space that the builds left" eval 'from phase1.tgz env.txt | grep -qx disk_free_gb=11.8'
+t "first boot: env.txt names the launch,its commit and the host once" eval '[ "$(from phase1.tgz env.txt | grep -E "^(run_id|sha|host_index)=" | sort | tr "\n" " ")" = "host_index=3 run_id=r sha=$SHA " ]'
 : > "$q/host/sweeps"; boot2
 t "second boot: tunes, then the quiet pass, then the order cell in the same state" eval 'done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(cat "$q/host/sweeps")" = "$tuned" ]'
 t "second boot: builds nothing" eval '! ran "^cargo"'
@@ -239,6 +241,9 @@ quiet() { host; boot2 "$@"; }
 without() { done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && grep -q "$1" "$C/notes.txt"; }
 quiet FAIL='^dnf .*perf'; t "no perf: said, and the host is a finished one" eval 'without "perf cannot be installed" && [ ! -s "$q/host/runs" ]'
 quiet PERF_SAYS='<not supported>,,cycles'; t "no counters: said, and the host is a finished one" without "this host gives no counters"
+# the EPYC 7R13 of host 3 gives none (seen on 2026-12-29). perf then writes words where the number stands, and nothing may turn them into a zero
+t "no counters: each file keeps perf's words and has no number" eval '[ "$(cat "$C"/rt2-*.txt | sort -u)" = "<not supported>,,cycles" ] && [ "$(ls "$C"/rt2-*.txt | wc -l)" -eq 10 ]'
+t "no counters: no script reads these files. One that does has to tell <not supported> from 0, and gets its test here" eval '! grep -lE "[^a-z_]counters([/\"]|$)" scripts/*.py && [ "$(grep -lE "p1/counters|OUT/rt2-" scripts/*.sh)" = scripts/p1_host.sh ]'
 quiet FAIL_RUN=1; t "runs that fail under perf: said, and the host is a finished one" without "^0 of 10 runs"
 # all ten and the installation may take 435 s: they start only when that is over 300 s before the deadline
 quiet NOW=$((end-435)); t "counters: start when they just end in time" eval 'without "10 of 10 runs" && [ "$(wc -l < "$q/host/runs" | tr -d " ")" = 10 ]'
