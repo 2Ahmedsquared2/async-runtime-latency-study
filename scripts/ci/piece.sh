@@ -42,6 +42,7 @@ timing  |own |        |the load-sensitive tests of timing-tests.txt, alone; does
 TABLE='
 a       need  src/rt2/mod.rs
 a       need  src/rt2/task.rs
+a       need  src/rt2/wake_tests.rs
 a       need  tests/rt2.rs
 a       need  tests/rt2_owner_restore.rs
 a       need  tests/rt2_panic_hook.rs
@@ -52,6 +53,7 @@ a-miri  need  src/rt2/task.rs
 a-miri  need  src/rt2/timer.rs
 a-miri  need  src/rt2/net/events.rs
 a-miri  need  src/rt2/fair_tests.rs
+a-miri  need  src/rt2/wake_tests.rs
 a-miri  need  tests/rt2.rs
 a-miri  need  tests/rt2_timer.rs
 a-miri  need  tests/rt2_panic_hook.rs
