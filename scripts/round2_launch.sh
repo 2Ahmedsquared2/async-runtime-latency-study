@@ -297,7 +297,7 @@ unbuilt() { local a=release b=release-mimalloc; ! pair_stage || { a=release-befo
   awk -F'|' -v round="$ROUND" -v a="target/$a/async-runtime-latency" -v b="target/$b/async-runtime-latency" '$1=="" || /^#/ {next} round=="order" && $2=="target/release/order_burst" {next}
   round=="wake" {a=b="target/release/remote_wake"} $2!=a && $2!=b {
   print "binary not built on the host, " $1 ": " $2; bad=1} END{exit bad*2}' "$1" >&2; }
-# $1 workloads, $2 trials file or pipe -> "<trials that run in one of them> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only; the rules of a
+# $1 workloads, $2 trials file or pipe -> "<trials, without those that a "# only:" line keeps out of all of them> <seconds per host>". Same cells as knob_sweep.sh (uring-fixed: echo only; the rules of a
 # "# only:" line, and one that is nearly such a line, or a file without a run, is refused with status 2) and the same defaults as it and round2_user_data.sh. Added up at the end, because such a line may stand after its trial.
 estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}" -v t1="${MEASURE_S_timer1ms:-240}" \
   -v t100="${MEASURE_S_timer100us:-150}" -v k=$((PHASES*RUNS)) -v kw=$((PHASES*${REPS_wake:-$RUNS})) 'function no(line, why) {print "REFUSED: " line ": " why > "/dev/stderr"; bad=1}
@@ -306,8 +306,8 @@ estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}"
     for(i=1;i<=l;i++) {if(q[i]=="") return "an empty name between its commas"; if((trial,q[i]) in only) return q[i] " is in it twice"
       if(!(q[i] in known)) return q[i] " is not one of the workloads of this run and no other known one"; if(q[i] ~ /^order-burst-/) burst=1; only[trial,q[i]]=1}
     return ""}
-  function runs(j, test) {if(rt[j]=="uring-fixed" && test!="echo64" && test!="echo4k") return 0
-    return name[j] in scoped ? (name[j],test) in only : !(burst && test ~ /^order-burst-/)}
+  function wanted(j, test) {return name[j] in scoped ? (name[j],test) in only : !(burst && test ~ /^order-burst-/)}
+  function refuses(j, test) {return rt[j]=="uring-fixed" && test!="echo64" && test!="echo4k"}
   BEGIN{c=split(wls,wl," "); l=split(wls " spawn wake timer1ms echo64 order-burst-32x200",q," "); for(i=1;i<=l;i++) known[q[i]]=1}
   tolower($0) ~ /^#+[ \t]*only([^a-z]|$)/ {if($0 ~ /^# only: [^| \t]+[|][^| \t]+$/) scope[++o]=$0; else no($0, "not of the form \"# only: trial|workload,workload\""); next}
   $1=="" || /^#/ {next} {n++; name[n]=$1; rt[n]=$3; here[$1]=1}
@@ -315,10 +315,10 @@ estimate() { awk -F'|' -v wls="$1" -v w="${WARMUP_S:-1}" -v m="${MEASURE_S:-10}"
       if(!(p[1] in here)) no(scope[j], p[1] " is not a trial of this file"); else if(p[1] in scoped) no(scope[j], p[1] " has such a line already")
       else {scoped[p[1]]=1; why=read_list(p[1],p[2]); if(why!="") no(scope[j], why)}}
     if(bad) exit 2
-    for(j=1;j<=n;j++) {in_any=0; for(i=1;i<=c;i++) if(runs(j,wl[i])) {in_any=1
+    for(j=1;j<=n;j++) {in_any=0; for(i=1;i<=c;i++) if(wanted(j,wl[i])) {in_any=1; if(refuses(j,wl[i])) continue; cells++
       s+=(wl[i]=="wake"?kw:k)*(w+(wl[i]=="timer1ms"?t1:wl[i]=="timer100us"?t100:wl[i]=="order-calm"&&m+0?5:m))}   # order-*: as in order_run.sh; with MEASURE_S=0 a run counts as its warm-up
       trials+=in_any}
-    if(!trials) {print "REFUSED: no trial of this file runs in " wls > "/dev/stderr"; exit 2}
+    if(!cells) {print "REFUSED: no trial of this file runs in " wls > "/dev/stderr"; exit 2}
     printf "%d %d\n",trials,s}' "$2"; }
 # ROUND=next: read configs/screening-next/passes (label|trials file|WORKLOADS|settings) into PASSLINES, PASSFILES, N and EST_S, and refuse anything else.
 #   The rule for a line of the passes file is the same one in run_passes of scripts/round2_user_data.sh, which exits 64 before the first pass: blank only when empty, a comment only when

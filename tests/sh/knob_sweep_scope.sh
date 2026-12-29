@@ -41,6 +41,7 @@ sweep "$Q/after" timer1ms; t "sweep of the one workload: all three trials" eval 
 { row u uring-fixed; row plain; } > "$Q/uring"
 sweep "$Q/uring"; t "sweep without a scope: uring-fixed in echo64, the other everywhere" eval '[ $rc = 0 ] && [ "$(wc -l < "$Q/cells")" -eq 10 ]'
 est "$Q/uring"; t "estimate without a scope: (11 + 64) x 30 s" eval '[ "$out" = "2 2250" ]'
+est "$Q/uring" spawn; t "estimate of spawn: uring-fixed has no run and is still counted as a trial, as before" eval '[ "$out" = "2 330" ] || { echo "$out" >&2; false; }'
 { row u uring-fixed; echo '# only: u|echo64'; } > "$Q/both"
 est "$Q/both"; t "estimate: a scope and the rule of uring-fixed together" eval '[ "$out" = "1 330" ]'
 
