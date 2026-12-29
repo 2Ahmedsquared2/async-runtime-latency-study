@@ -2,6 +2,7 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::AtomicUsize;
 
 /// On its own 128 bytes, so that the senders' end and the receiver's end share no cache line, nor two that are
@@ -20,6 +21,18 @@ pub(super) struct Ring<T> {
     one_lap: usize,
     buffer: Box<[Slot<T>]>,
 }
+
+// SAFETY: a value goes in on one thread and comes out on another, which `T: Send` allows, and no two threads touch the
+// cell of a slot at the same time: a sender writes it after it alone has claimed the place and before it stores the
+// stamp that says "filled", and the receiver reads it after it has loaded that stamp and before it stores the next one.
+// Nobody gets a `&T`, so `T: Sync` is not needed.
+unsafe impl<T: Send> Sync for Ring<T> {}
+// SAFETY: the ring owns its values and nothing in it belongs to a thread.
+unsafe impl<T: Send> Send for Ring<T> {}
+
+// No code of a value runs inside `push` or `pop`, so a panic leaves no half-done change behind.
+impl<T> UnwindSafe for Ring<T> {}
+impl<T> RefUnwindSafe for Ring<T> {}
 
 impl<T> Ring<T> {
     pub(super) fn new(_capacity: usize) -> Self {
