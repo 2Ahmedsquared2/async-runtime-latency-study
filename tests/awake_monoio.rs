@@ -4,7 +4,7 @@
 //! (c) A socket, a timer and a wake from another thread each reach their task within a few turns of the loop.
 //! The sleeping monoio fails (a) and (b). The self-waking task fails (c): monoio puts a task that wakes itself while it runs at the
 //! front of its queue, so no other task runs. It also never parks then, and only a park fires timers and takes wakes from other threads.
-//! The turns are those that the task reports itself. What it does between two of them is held by the count of its kernel calls.
+//! The turns are those that the task reports itself. What it does between two of them is held by the count of its `io_uring_enter`.
 #![cfg(target_os = "linux")]
 use async_runtime_latency::awake;
 use std::cell::{Cell, RefCell};
@@ -214,8 +214,8 @@ unsafe extern "C" fn syscall(n: libc::c_long, a: libc::c_long, b: libc::c_long, 
 }
 
 /// While nothing happens a turn is one operation, one run of the task and one `io_uring_enter`. A second operation is a second call.
-/// So is a task that wakes itself three times or more: after three runs with a task still ready monoio enters the kernel in between.
-/// Fewer, and work that neither wakes the task nor enters the kernel, are not seen here.
+/// So is a task that wakes itself three times or more: after three runs with a task still ready monoio makes that call in between.
+/// Fewer are not seen here, and neither is work that does not wake the task, other kernel calls included: only `io_uring_enter` is counted.
 #[test]
 fn op_enters_the_kernel_once_a_turn() {
     for way in AWAKE {
