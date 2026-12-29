@@ -221,15 +221,8 @@ state 60 "s/HOSTS=5/HOSTS=4/"; take; t "collect: refused when the state has four
 for s in "s/RT2_STAGE=p1/RT2_STAGE=main/" "s/ROUND=rt2/ROUND=5/"; do state 60 "$s"; take; t "collect: refused when the state is of another round: $s" none "the state file of $ID is not one of P1"; done
 rm -rf "$R/results" "$Q/bucket"
 
-# ---- launch is closed in this checkout. Whoever opens it takes out the line in the launcher and this part ----
-for c in no yes; do
-  run . launch CONFIRM_LAUNCH=$c AWS_REGION=r INSTANCE_PROFILE=p RESULTS_BUCKET=b
-  t "launch: closed with CONFIRM_LAUNCH=$c, no aws call" said "REFUSED: RT2_STAGE=p1: launch is closed until its tests have been seen to pass"
-done
-t "launch: one line closes it" [ "$(grep -c '# P1 CLOSED:' scripts/round2_launch.sh)" = 1 ]
-
-# ---- launch, in the copy without that line. Its origin is a local folder, and the five commits that a host builds are made up there ----
-sed '/# P1 CLOSED:/d' scripts/round2_launch.sh > "$R/scripts/round2_launch.sh"
+# ---- launch, in the copy. Its origin is a local folder, and the five commits that a host builds are made up there ----
+cp scripts/round2_launch.sh "$R/scripts/round2_launch.sh"
 mkdir -p "$R/src/rt2"; cp Cargo.toml Cargo.lock rust-toolchain.toml "$R/"; URL=https://github.com/2Ahmedsquared2/async-runtime-latency-study
 g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 git init -q --bare "$Q/origin.git"; g init -q; g remote add origin "$URL"; g config "url.$Q/origin.git.insteadOf" "$URL"
