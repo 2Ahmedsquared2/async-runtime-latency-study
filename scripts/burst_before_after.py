@@ -13,7 +13,8 @@ What counts as worse: on one machine, the median of after / before lies outside 
 slow side. A figure got worse if that holds on at least three of four machines. Better is the same the other way round. The range
 of again / before is printed beside it: a loss smaller than that range cannot be seen here.
 `table` leaves out a group that was not measured on this machine, and says so. It warns of a workload with fewer pairs than planned, or
-fewer than 5; the verdicts are given all the same. A figure that is 0 in `before` gets none.
+fewer than 5, and of results beyond the number of repetitions it is set to; the verdicts are given all the same. A figure that is 0 in
+`before` gets none, and where lower is better neither does one that is 0 in `again` or `after`.
 A run that fails or takes over 90 s leaves no result. The others go on, and the exit code is 1 at the end.
 """
 import json, os, random, statistics, subprocess, sys
@@ -163,6 +164,11 @@ def table():
             print(f"\nNOT MEASURED {TAG} {group}")
             continue
         reps = repetitions(group)
+        made = [int(n) for f in OUT.glob(f"{group}.*.json") if (n := f.name.split(".")[-2]).isdecimal()]
+        if beyond := [n for n in made if n > len(reps)]:
+            setting = {"tput": "TPUT_REPS", "turns": "TURN_REPS"}.get(group, "REPS")
+            print(f"\nNOT READ {TAG} {group}: {len(beyond)} results of repetitions above {len(reps)}, the highest is {max(beyond)}. "
+                  f"Set {setting} to what was measured")
         for workload in dict.fromkeys(w for w, *_ in plan):
             got = {s: {i: json.loads(f.read_text()) for i in reps if (f := file(group, workload, s, i)).exists()} for w, s, *_ in plan if w == workload}
             missing += sum(len(reps) - len(v) for v in got.values())
@@ -183,8 +189,10 @@ def table():
                 for kind in ("", "-biased"):
                     if "after" + kind not in got:
                         continue
-                    if zero := [i for i, r in got["before" + kind].items() if r[key] == 0]:
-                        print(f"FIGURE {TAG} {workload}{kind} {name}: no verdict, before is 0 in repetition {', '.join(map(str, zero))}")
+                    # A time of 0 was not measured. Where more is better a 0 can be true, and only `before` is divided by.
+                    zero = {s: [i for i, r in got[s + kind].items() if r[key] == 0] for s in (("before",) if up else RT2)}
+                    if where := "; ".join(f"{s} is 0 in repetition {', '.join(map(str, at))}" for s, at in zero.items() if at):
+                        print(f"FIGURE {TAG} {workload}{kind} {name}: no verdict, {where}")
                         continue
                     noise, change = ratio("again" + kind, "before" + kind), ratio("after" + kind, "before" + kind)
                     if not noise or not change:

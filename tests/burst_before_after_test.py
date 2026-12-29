@@ -56,6 +56,30 @@ def test_an_old_figure_of_0_gets_no_verdict_and_the_other_figures_do(tmp_path):
     assert "FIGURE m7 echo64r closed loop: after/before 1.000 " in out and "MISSING m7 0 runs" in out
 
 
+@pytest.mark.parametrize("setup", SETUPS)
+def test_a_time_of_0_gets_no_verdict_whichever_side_has_it(tmp_path, setup):
+    out = table(tmp_path, {s: (1000, 0 if s == setup else 1000) for s in SETUPS})
+    assert f"FIGURE m7 spawn mean: no verdict, {setup} is 0 in repetition 2\n" in out
+    assert "FIGURE m7 spawn p50: after/before 1.000 " in out
+
+
+def test_a_new_commit_that_reaches_no_rate_is_worse(tmp_path):
+    # More is better here, and 0 is what the search says when no rate passes.
+    for setup in SETUPS:
+        for i in (1, 2):
+            r = {"mst1ms": 0 if setup == "after" else 400_000, "closed_ops_s": 500_000, "mst_capped": False, "gen_limited": False}
+            (tmp_path / f"tput.echo64r.{setup}.{i}.json").write_text(json.dumps(r))
+    assert "FIGURE m7 echo64r most at p99 1 ms: after/before 0.000 (0.000-0.000) again/before 1.000 (1.000-1.000) WORSE\n" in print_table(tmp_path)
+
+
+def test_results_beyond_the_repetitions_asked_for_are_said(tmp_path):
+    flat = {s: (1000,) * 12 for s in SETUPS}
+    assert "NOT READ" not in table(tmp_path, flat, reps=12)
+    out = print_table(tmp_path, reps=8)
+    assert [x for x in out.splitlines() if "NOT READ" in x] == [
+        "NOT READ m7 basics: 48 results of repetitions above 8, the highest is 12. Set REPS to what was measured"]
+
+
 def test_few_pairs_are_said_once_for_each_workload(tmp_path):
     flat = {s: (1000,) * 5 for s in SETUPS}
     assert "FEW PAIRS" not in table(tmp_path, flat, reps=5)
