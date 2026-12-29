@@ -701,6 +701,13 @@ def _status(p):
     return lines, ""
 
 
+def _marked(p):
+    """The line of a marker FAILED that tells of a stop: its first one with exit=6, 7 or 8, or a whole STOPPED line. Else "". The marker has up to 40 lines of the
+    log of the host as well, so nothing else in it counts."""
+    lines = (_bytes(p) or b"").decode(errors="replace").split("\n")
+    return lines[0] if re.match(r"exit=[678]\b", lines[0]) else next((ln for ln in lines if ln.startswith("STOPPED") and _written(ln)), "")
+
+
 def _kept(h, files):
     """What is left of a host, by its files and not by its index: (runs with a record that can be read, runs with one that cannot, runs with a sound row in an
     index.csv, whether there is an index.csv, {(host, label): sound plan}, {label: a file of a pass that has no sound plan}, FAILED lines, STOPPED lines,
@@ -758,6 +765,8 @@ def _thrown_away(at, host):
         said += "; no status.txt of it was in " + plain(", ".join(re.sub(rf".*/((?:partial-|\.staging-)?{host}(?:/|$))", r"\1", d) for d in bare))
     if "is empty" in status.values():
         said += "; its status.txt is empty" if len(set(status.values())) == 1 else "; one status.txt of it is empty"
+    if not done:
+        said += "; no DONE of it was there"
     known = {os.path.realpath(f) for f in mine}
     aside = next((d for d in _aside(host) if any(d in p.split("/") for p in files)), None)
     why = [f"but {p} is there: give it too" for p in sorted(files) if os.path.basename(p) == "index.csv" and not {*_aside(host)} & {*p.split("/")} and os.path.realpath(p) not in known][:1]
@@ -784,6 +793,8 @@ def _thrown_away(at, host):
         why.append(f"but its status.txt has a STOPPED line, and {unknown[0]}, the plan to place it in, is missing or damaged: {anew}")
     elif over := next((ln for ln in stops if left[ln] > 0), None):
         why.append(f"but its status.txt has a STOPPED line that fits no plan of it: {over}")
+    elif mark := next(((p, ln) for p in sorted(files) if os.path.basename(p) == "FAILED" and (ln := _marked(p))), None):
+        why.append(f"but {mark[0]} tells of a stop, so the host ended itself: {mark[1]}")
     return why, said
 
 
