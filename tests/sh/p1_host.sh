@@ -189,7 +189,7 @@ fi
 
 # The table says which passes a host runs. Another plan is another table: the page has both passes on each host.
 if [ "$1" = passes ]; then
-has() { sed -E "s/^(3[|].*[|])[a-z,]*[|]none\$/\1$1|none/"configs/rt2/p1.hosts > "$q/repo/configs/rt2/p1.hosts"; }
+has() { sed -E "s/^(3[|].*[|])[a-z,]*[|]none\$/\1$1|none/" configs/rt2/p1.hosts > "$q/repo/configs/rt2/p1.hosts"; }
 has ordinary; host
 t "ordinary alone: the ordinary pass, then the host is finished, with no reboot" eval 'done_is 0 && ! ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(cut -d"|" -f1 "$q/host/sweeps")" = aws-unpinned ] && [ ! -s "$q/host/runs" ]'
 has quiet; host
@@ -245,9 +245,9 @@ t "early: it only reads: after the ordinary pass every idle state is as it was, 
   [ "$(cat "$q/sysfs/fs/cgroup/bench.slice/cpuset.cpus.partition" "$q/sysfs/devices/virtual/workqueue/cpumask" | paste -sd" " -)" = "member ff" ]'
 
 # the tuning, for a host that got through the first boot and is another one after it
-boot2; t "tune: host 4 turns its states off, and tune.txt has nothing about an exception" eval 'quiet_ran && tune_txt phase2.tgz | grep -qx "idle_states_off=6 of 6 on the pinned CPUs" && ! tune_txt phase2.tgz | grep -q "^idle_states_missing="'
-fresh; states "$all" 0 1 2; host AS=4; states "$all"; boot2; t "tune: host 4 without states has no quiet pass" no_quiet
-fresh; cpu "$xeon"; states "$all" 0 1 2; host AS=0; states "$all"; word 0 "|none" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2; t "tune: nor has a c7i.2xlarge whose line says that it may" no_quiet
+boot2 AS=4; t "tune: host 4 turns its states off, and tune.txt has nothing about an exception" eval 'quiet_ran && tune_txt phase2.tgz | grep -qx "idle_states_off=6 of 6 on the pinned CPUs" && ! tune_txt phase2.tgz | grep -q "^idle_states_missing="'
+fresh; states "$all" 0 1 2; host AS=4; states "$all"; boot2 AS=4; t "tune: host 4 without states has no quiet pass" no_quiet
+fresh; cpu "$xeon"; states "$all" 0 1 2; host AS=0; states "$all"; word 0 "|none" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2 AS=0; t "tune: nor has a c7i.2xlarge whose line says that it may" no_quiet
 cpu "$amd"; states "$all"
 for w in "|off" "|maybe" ""; do fresh; host; word 3 "$w" > "$q/host/opt/b/configs/rt2/p1.hosts"; boot2; t "tune: nor has host 3 with '$w' in its line" no_quiet; done
 fresh; host; states "1 2 3" 0 1 2; for c in 1 2 3; do for s in 1 2; do ln -sf /dev/null "$q/sys/cpu$c/cpuidle/state$s/disable"; done; done; boot2
