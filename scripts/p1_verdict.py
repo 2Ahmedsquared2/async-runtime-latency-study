@@ -14,7 +14,7 @@ Two runs are compared only inside one block, by counting blocks. The one random 
 --records-only is for a rehearsal: it says which planned runs, fields and cells are there and names what is missing, on any CPU and with any number of blocks.
 It compares nothing, so it prints no ratio and no word.
 Exit code: 0 with the words, or when --records-only finds everything; 2 for records that are refused or incomplete, or a wrong call."""
-import array, bisect, collections, concurrent.futures, contextlib, csv, functools, glob, json, lzma, math, os, random, re, struct, sys, tarfile, zlib
+import array, bisect, collections, concurrent.futures, csv, functools, glob, json, math, os, random, re, struct, sys, tarfile
 from statistics import median
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from latency_tables import at_share, histogram
@@ -524,7 +524,9 @@ Index = collections.namedtuple("Index", "rows failed launch faults failures host
 COLUMNS = ("runtime", "settings", "p50_ns", "p99_ns", "p999_ns", "count", "host", "commit", "file", "measure_s", "bin_sha256", "seed")
 FIRST_SEED = 11   # the blocks of host i are shuffled with seed 11 + i
 LABELS_ALL = {**dict(LABELS), ORDER_LABEL: ORDER_LABEL}   # {label in the files: pass}
-TARBALL = re.compile(r"\.(tgz|tbz2?|txz|tar|zip)(\.|$)", re.IGNORECASE)   # also phase2.tgz.old
+TARBALL = re.compile(r"\.(tgz|tbz2?|txz|tar|zip)(\.|$)", re.IGNORECASE)   # for one whose first bytes are damaged
+# the first bytes of gzip, bzip2, xz, lzma, zstd, lz4, lzip, compress, 7z, zip (two) and rar. A plain tar has "ustar" at byte 257
+PACKED = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0", b"]\0\0", b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18", b"LZIP", b"\x1f\x9d", b"7z\xbc\xaf\x27\x1c", b"PK\x03\x04", b"PK\x05\x06", b"Rar!")
 KNOBS = {name: json.loads(m[1]) if (m := re.search(r"ARL_KNOBS=(\{.*?\})", t.settings)) else None for name, t in TRIALS.items()}   # what a record says of its settings
 
 
@@ -573,8 +575,13 @@ def _folders(files):
     return _or_refuse(host_folders, files)
 
 
+def _aside(host):
+    """Where `round2_launch.sh collect` leaves a host that is not whole, and one that it did not finish."""
+    return f"partial-{host}", f".staging-{host}"
+
+
 def _on_disk(at, host):
-    """({path: size} of every plain file under host-<i> and partial-host-<i> of the run, what is there and cannot be searched). It follows no link, so it ends."""
+    """({path: size} of every plain file under host-<i>, partial-host-<i> and .staging-host-<i> of the run, what is there and cannot be searched). It follows no link, so it ends."""
     todo, files, odd = set(), {}, []
     for f, h in at.items():
         p = os.path.dirname(os.path.abspath(f))
@@ -582,7 +589,7 @@ def _on_disk(at, host):
             p = os.path.dirname(p)
         run = os.path.dirname(p)
         run = os.path.dirname(run) if os.path.basename(run) == "unpacked" else run
-        todo |= {os.path.join(d, name) for d in (run, os.path.join(run, "unpacked")) for name in (host, f"partial-{host}")}
+        todo |= {os.path.join(d, name) for d in (run, os.path.join(run, "unpacked")) for name in (host, *_aside(host))}
     todo = [d for d in todo if os.path.lexists(d)]
     while todo:
         d = todo.pop()
@@ -602,14 +609,52 @@ def _on_disk(at, host):
     return files, sorted(odd)
 
 
+def _is_packed(p):
+    """Whether a file is a tarball or another archive, by its first bytes or its name. One that cannot be read is, unless it has the name of a file of the run."""
+    try:
+        with open(p, "rb") as fh:
+            head = fh.read(262)
+    except OSError:
+        return not p.endswith((".json", ".csv", ".txt"))
+    return head.startswith(PACKED) or head[257:] == b"ustar" or bool(TARBALL.search(os.path.basename(p)))
+
+
 def _unpacked(tarball, files):
-    """Whether every file of a tarball lies below one folder of the host, with its path and size. A tarball that cannot be read to its end is not unpacked."""
+    """"" when every file of a tarball lies below one folder of the host, with its path, size and bytes, or else what is wrong."""
     try:
         with tarfile.open(tarball) as t:
             held = [(os.path.normpath(m.name), m.size if m.isreg() else -1) for m in t if not m.isdir()]
-    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, lzma.LZMAError):
-        return False
-    return bool(held) and any(all(files.get(top + name) == size for name, size in held) for top in [p[:-len(held[0][0])] for p in files if p.endswith("/" + held[0][0])])
+            # tarfile ends at a damaged header without an error. Behind the last file there are only zeros, and reading them has the checksum looked at
+            t.fileobj.seek(t.offset)
+            zeros = 0
+            while part := t.fileobj.read(1 << 20):
+                if part.strip(b"\0"):
+                    raise tarfile.ReadError
+                zeros += len(part)
+            if zeros < tarfile.BLOCKSIZE:
+                raise tarfile.ReadError
+        tops = [p[:-len(held[0][0])] for p in files if p.endswith("/" + held[0][0])] if held else []
+        tops = [top for top in tops if all(files.get(top + name) == size for name, size in held)]
+        if not tops:
+            return "its files are not"
+        with tarfile.open(tarball) as t:
+            for m in t:
+                if m.isreg():
+                    name, kept = os.path.normpath(m.name), t.extractfile(m).read()
+                    tops = [top for top in tops if _bytes(top + name) == kept]
+                    if not tops:
+                        return f"holds another {name}"
+    except Exception:      # a damaged archive can raise nearly anything, a RecursionError too, and none of it may pass for unpacked
+        return "cannot be read to its end"
+    return ""
+
+
+def _bytes(p):
+    try:
+        with open(p, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
 
 
 def _run(h, label, name, test, rep):
@@ -620,8 +665,10 @@ def _run(h, label, name, test, rep):
 
 def _kept(h, files):
     """What is left of a host, by its files and not by its index: (runs with a record that can be read, runs with one that cannot, runs with a sound row in an
-    index.csv, whether there is an index.csv, {label: plan}, FAILED lines, STOPPED lines)."""
-    there, broken, rowed, indexes, plans, failures, stops = set(), set(), set(), 0, {}, collections.Counter(), collections.Counter()
+    index.csv, whether there is an index.csv, {(host, label): sound plan}, {label: a file of a pass that has no sound plan}, FAILED lines, STOPPED lines,
+    {status.txt: what is wrong with it, or ""})."""
+    there, broken, rowed, indexes, failures, stops, status = set(), set(), set(), 0, collections.Counter(), collections.Counter(), {}
+    found, sound = {}, collections.defaultdict(list)
     for p in sorted(files):
         at, name = p.split("/")[-4:], os.path.basename(p)
         if (m := re.fullmatch(r"rep(\d+)\.json", name)) and len(at) == 4 and (key := _run(h, *at[:3], m[1])):
@@ -632,13 +679,18 @@ def _kept(h, files):
             rowed |= {_run(h, r.get("label"), r.get("trial"), r.get("workload"), r.get("rep")) for r in _csv(p, [])
                       if all(r.get(c) for c in COLUMNS) and all(_figure(r[c]) for c in ("p50_ns", "p99_ns", "p999_ns", "count", "measure_s"))}
         elif name == "status.txt":
-            with contextlib.suppress(OSError), open(p, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().split("\n")
-                failures |= collections.Counter(m[1] for ln in lines if (m := re.match(r"FAILED (\S+)", ln)))
-                stops |= collections.Counter(ln for ln in lines if ln.startswith("STOPPED"))
-        elif m := re.fullmatch(r"order-(.+)-seed[0-9]{1,9}\.txt", name):
-            plans[h, m[1]] = [ln for ln in _lines(p, []) if ln.strip()]
-    return there, broken - there, rowed, indexes, plans, failures, stops
+            text = _bytes(p)
+            # every line of it is written whole, so a last one without its end is cut off
+            status[p] = "cannot be read" if text is None else "is empty" if not text.strip() else "" if text.endswith(b"\n") else "is cut off inside a line"
+            lines = (text or b"").decode(errors="replace").split("\n")
+            failures |= collections.Counter(m[1] for ln in lines if (m := re.match(r"FAILED (\S+)", ln)))
+            stops |= collections.Counter(ln for ln in lines if ln.startswith("STOPPED"))
+        elif (m := re.fullmatch(r"order-(.+)-seed[0-9]{1,9}\.txt", name)) and m[1] in LABELS_ALL:
+            found[m[1]], plan = p, [ln for ln in _lines(p, []) if ln.strip()]
+            if sorted(plan) == sorted(_registered(LABELS_ALL[m[1]])) and plan not in sound[m[1]]:
+                sound[m[1]].append(plan)
+    plans = {(h, label): copies[0] for label, copies in sound.items() if len(copies) == 1}      # two orders for one pass: nobody knows which one was run
+    return there, broken - there, rowed, indexes, plans, {label: p for label, p in found.items() if (h, label) not in plans}, failures, stops, status
 
 
 def _thrown_away(at, host):
@@ -647,27 +699,39 @@ def _thrown_away(at, host):
     files, odd = _on_disk(at, host)
     if odd:
         return [f"but {odd[0]} is a link, a folder that cannot be read or no plain file, and cannot be searched: put the files themselves there, or move it away and say so in the reason"], ""
-    if packed := [p for p in sorted(files) if TARBALL.search(os.path.basename(p)) and not _unpacked(p, files)]:
-        return [f"but {packed[0]} is there and its files are not: unpack it, or, if it cannot be unpacked, move it away and say so in the reason"], ""
+    if packed := next(((p, why) for p in sorted(files) if _is_packed(p) and (why := _unpacked(p, files))), None):
+        return [f"but {packed[0]} is there and {packed[1]}: unpack it again, into a folder of its own, or, if it cannot be unpacked, move it away and say so in the reason"], ""
     h, mine = int(host[5:]), [f for f, x in at.items() if x == host]
-    there, broken, rowed, indexes, plans, failures, stops = _kept(h, files)
+    there, broken, rowed, indexes, plans, damaged, failures, stops, status = _kept(h, files)
     every = {k for label in LABELS_ALL for name, t in TRIALS.items() for test in t.tests for b in range(1, BLOCKS + 1) if (k := _run(h, label, name, test, str(b)))}
     said = f"{len(there):,} of {len(every):,} records were there" + (f", and {len(broken):,} that cannot be read" if broken else "")
     if there and not indexes:
         said += "; no index.csv of it was there"
     elif there - rowed:
         said += f"; its index.csv is damaged or cut off: it has no sound row for {len(there - rowed):,} of them"
+    if files and not status:
+        said += "; no status.txt of it was there"
+    elif "is empty" in status.values():
+        said += "; its status.txt is empty" if len(set(status.values())) == 1 else "; one status.txt of it is empty"
     known = {os.path.realpath(f) for f in mine}
-    why = [f"but {p} is there: give it too" for p in sorted(files) if os.path.basename(p) == "index.csv" and f"partial-{host}" not in p.split("/") and os.path.realpath(p) not in known][:1]
+    aside = next((d for d in _aside(host) if any(d in p.split("/") for p in files)), None)
+    why = [f"but {p} is there: give it too" for p in sorted(files) if os.path.basename(p) == "index.csv" and not {*_aside(host)} & {*p.split("/")} and os.path.realpath(p) not in known][:1]
     gone = collections.Counter(f"{name}/{test}/rep{b}" for _, _, name, test, b in every - there)
     again = "" if there <= rowed else ". For a sound index.csv, unpack its tarball again"
-    again += f". A folder partial-{host} is read when it is named {host}" if any(f"partial-{host}" in p.split("/") for p in files) else ""
+    again += f". A folder {aside} is read when it is named {host}" if aside else ""
+    _, never, faults = _passes(h, plans, there, failures, stops.copy())      # it takes out the lines that it has used
+    # a pass without a sound plan, unless the sweep had ended the host before it
+    unknown = [damaged.get(label) or f"order-{label}-seed{FIRST_SEED + h}.txt" for label, when in LABELS_ALL.items() if (h, label) not in plans and (label in damaged or when not in {x[1] for x in never})]
     if all(n <= failures[run] for run, n in gone.items()):
         why.append(f"and no run of it is missing: {said}" + ("; status.txt has a FAILED line for each of the others" if gone else "") + again)
     elif mine and not (index := _collect(mine)).faults and set(index.rows) <= there:
         why.append("and it can be read as it is")
-    elif not _passes(h, plans, there, failures, stops)[2]:
+    elif not faults:
         why.append(f"and every run that is missing has its line in status.txt: {said}" + again)
+    elif bad := next(((p, x) for p, x in status.items() if x not in ("", "is empty")), None):
+        why.append(f"but {bad[0]} {bad[1]}: unpack its tarball again, or, if it is like that in there too, move it away and say so in the reason")
+    elif stops and unknown:
+        why.append(f"but its status.txt has a STOPPED line, and {unknown[0]}, the plan to place it in, is missing or damaged: unpack its tarball again")
     return why, said
 
 
@@ -782,13 +846,14 @@ def _collect(files, records_only=False):
 def _passes(h, plans, rows, failures, stops, records_only=False):
     """(runs that failed, [(host, pass, planned runs that were never made)], faults) of the passes of one host. rows: the runs that are there."""
     failed, cut, faults, left, ended, have = [], [], [], failures.copy(), False, {k[1] for k in rows if k[0] == h}
-    for label, when in LABELS_ALL.items():
+    begun = [(h, label) in plans or when in have for label, when in LABELS_ALL.items()]
+    for n, (label, when) in enumerate(LABELS_ALL.items()):
         plan = plans.get((h, label))
-        if plan is None and when not in have:
-            if ended:      # the sweep before it ended the host
-                cut.append((h, when, BLOCKS * sum(_belongs(when, test) for t in TRIALS.values() for test in t.tests)))
+        if not begun[n]:
+            if ended and not any(begun[n:]):      # the sweep before it ended the host
+                cut.append((h, when, len(_registered(when))))
             elif not records_only:
-                faults.append(f"host-{h} {label}: neither a plan nor a record of this pass, and no STOPPED line in status.txt before it")
+                faults.append(f"host-{h} {label}: neither a plan nor a record of this pass, and " + ("a later pass is there" if ended else "no STOPPED line in status.txt before it"))
             continue
         got, never, more = _planned(h, label, when, plan, rows, left, stops, records_only)
         failed += got
@@ -828,10 +893,14 @@ def _builds(rows):
     return faults
 
 
-def _stopped_at(line, label, runs):
-    """The place in a plan at which a STOPPED line of scripts/knob_sweep.sh says that the pass ended, or None when the line is about another pass."""
-    if m := re.match(r"STOPPED after round ([0-9]{1,4}): ", line):
-        return next((i for i, run in enumerate(runs) if run[2] > int(m[1])), len(runs) if int(m[1]) == max(run[2] for run in runs) else None)
+def _stopped_at(line, label, runs, there):
+    """The place in a plan at which a STOPPED line of scripts/knob_sweep.sh says that the pass ended, or None when the line is about another pass.
+    there: for each run of the plan, whether it has a record."""
+    if m := re.match(r"STOPPED after round ([0-9]{1,4}): (?:no good run of (\S+) in it$)?", line):
+        n = int(m[1])
+        # Behind the last round no run of this pass is missing, and the line does not name its pass. It is about this one only if the trial has no good run in that round
+        last = n == max(run[2] for run in runs) and m[2] and not any(x and (run[0], run[2]) == (m[2], n) for run, x in zip(runs, there))
+        return next((i for i, run in enumerate(runs) if run[2] > n), len(runs) if last else None)
     if m := re.match(r"STOPPED before (\S+): ", line):
         run = m[1]
     elif m := re.match(rf"STOPPED: cannot remove \S+ or (?:\S+/)?{re.escape(label)}/(\S+)\.json, ", line):
@@ -839,6 +908,11 @@ def _stopped_at(line, label, runs):
     else:
         return None
     return next((i for i, (name, test, b) in enumerate(runs) if f"{name}/{test}/rep{b}" == run), None)
+
+
+def _registered(when, blocks=BLOCKS):
+    """{line of the plan of a pass: (trial, test, block)}"""
+    return {"|".join((name, t.binary, t.runtime, t.settings, test, str(b))): (name, test, b) for name, t in TRIALS.items() for test in t.tests if _belongs(when, test) for b in range(1, blocks + 1)}
 
 
 def _planned(h, label, when, plan, rows, failures, stops, records_only):
@@ -850,7 +924,7 @@ def _planned(h, label, when, plan, rows, failures, stops, records_only):
     if plan is None:
         return [], None, [f"{at}: no plan (order-*-seed*.txt) beside its records"]
     blocks = max((int(m[1]) for ln in plan if (m := re.search(r"\|([1-9][0-9]{0,3})$", ln))), default=BLOCKS) if records_only else BLOCKS
-    want = {"|".join((name, t.binary, t.runtime, t.settings, test, str(b))): (name, test, b) for name, t in TRIALS.items() for test in t.tests if _belongs(when, test) for b in range(1, blocks + 1)}
+    want = _registered(when, blocks)
     faults = [f"{at}: planned, and not registered: {ln}" for ln in plan if ln not in want]
     if gone := sorted({want[ln][:2] for ln in set(want) - set(plan)}):
         faults.append(f"{at}: registered, and not in the plan: " + ", ".join("/".join(x) for x in gone))
@@ -863,7 +937,7 @@ def _planned(h, label, when, plan, rows, failures, stops, records_only):
     if records_only:
         return [(h, when, *run) for run, x in zip(runs, there) if not x], None, faults
     tail = max((i for i, x in enumerate(there) if x), default=-1) + 1      # no run from here on has a record
-    end, line = next(((i, ln) for ln in stops if stops[ln] > 0 and (i := _stopped_at(ln, label, runs)) is not None and i >= tail), (len(runs), None))
+    end, line = next(((i, ln) for ln in stops if stops[ln] > 0 and (i := _stopped_at(ln, label, runs, there)) is not None and i >= tail), (len(runs), None))
     stops[line] -= 1
     failed, gone = [run for run, x in zip(runs[:end], there) if not x], []
     for run in failed:
