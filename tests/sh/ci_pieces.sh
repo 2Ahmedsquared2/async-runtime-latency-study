@@ -255,6 +255,8 @@ for x in a b c d e f g h i; do
 done
 # the channel relies on fences: under Miri it runs once with its tests counted, then in seven more thread orders, one per seed; the whole file, not a part of it
 [ "$(bash "$p" --show d-miri | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going)? cargo .* --test rt2_program$')" = 2 ] || fail "piece d-miri does not run rt2_program counted and in seven more thread orders: $(bash "$p" --show d-miri)"
+# the channel alone: the same, in 64 thread orders
+[ "$(bash "$p" --show d-chan | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..64 -Zmiri-many-seeds-keep-going)? cargo .* --test rt2_channel$')" = 2 ] || fail "piece d-chan does not run rt2_channel counted and in 63 more thread orders: $(bash "$p" --show d-chan)"
 for x in a-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
 for x in b-asan c-asan; do      # every command, with both options
   out="$(bash "$p" --show "$x" | grep '^+ ')"

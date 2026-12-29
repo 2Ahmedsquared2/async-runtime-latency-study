@@ -20,6 +20,7 @@ c       |test|rt2     |the sockets of rt2 and their fair share of the loop
 c-asan  |asan|rt2     |the sockets of rt2, and ordinary libraries on them, under AddressSanitizer
 d       |test|rt2     |channel, select, timeout and shutdown
 d-miri  |miri|rt2     |channel, select, timeout and shutdown under Miri, in eight thread orders, and host lookup in one
+d-chan  |miri|rt2     |the channel alone under Miri, in 64 thread orders
 e       |test|rt2-dns |host lookup on other threads
 f       |test|rt2-full|the example feed: a recording of the exchange, and servers that fail
 g       |test|rt2     |tick to order, many timers, the turns of a task, an order in a flood of feeds, and every trial of the stage rivals
@@ -64,6 +65,7 @@ b       need  tests/rt2_timer.rs
 b-asan  need  src/rt2/timer.rs
 b-asan  need  tests/rt2_timer.rs
 b-asan  need  tests/rt2_spawn.rs
+b-asan  need  tests/rt2_channel.rs
 b-asan  need  tests/rt2_program.rs
 b-asan  need  tests/rt2_drop_panic.rs
 b-asan  need  tests/rt2_dns.rs
@@ -82,9 +84,11 @@ c-asan  need  tests/rt2_lib_limits.rs
 c-asan  need  tests/rt2_channels.rs
 c-asan  need  tests/rt2_deadline.rs
 d       need  src/rt2/channel/ring.rs
+d       need  tests/rt2_channel.rs
 d       need  tests/rt2_program.rs
 d-miri  need  tests/rt2_program.rs
 d-miri  need  tests/rt2_dns.rs
+d-chan  need  tests/rt2_channel.rs
 e       need  src/rt2/dns.rs
 e       need  tests/rt2_dns.rs
 f       need  tests/rt2_feeds.rs
@@ -412,7 +416,9 @@ case "$how" in
     cargo_piece env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features"
     # A missing fence in the channel shows only in some thread orders, and Miri takes another one per seed; above it was seed 0.
     # The seeds run side by side and write into each other's lines, so nothing is counted here: a seed that fails fails the command.
-    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program ;;
+    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program
+    [ "$piece" != d-chan ] || miriflags="$miriflags -Zmiri-many-seeds=1..64 -Zmiri-many-seeds-keep-going"
+    [ "$piece" != d-chan ] || run env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_channel ;;
   asan)
     nightly
     host="<host>"
