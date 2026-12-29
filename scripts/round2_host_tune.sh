@@ -78,6 +78,8 @@ if [ $n = 0 ] && p1 && SYSFS_CPU=$CPU "$(dirname "$0")/p1_host.sh" no_idle $(cpu
   MISSING="allowed for host $HOST_INDEX by configs/rt2/p1.hosts"; echo "C-states: none found, $MISSING"
 else
 [ "$off" != 0 ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no idle state is off on the CPUs $PIN ($n found)" >&2; exit 1; }
+# In P1 all of them have to be off. The c7i.2xlarge (9 states on three CPUs) and the c8i.2xlarge (12) looked at so far turned all of theirs off.
+! p1 || [ "$off" = "$n" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "only $off of $n idle states are off on the CPUs $PIN" >&2; exit 1; }
 fi
 # busy_poll sysctls intentionally NOT set here: they belong only to a wired nic-busypoll trial (one change per comparison).
 [ "$ONLY" != all ] || run systemctl stop irqbalance || true

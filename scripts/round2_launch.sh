@@ -78,7 +78,7 @@ REST="spawn timer1ms echo64 t2o-steady t2o-burst"   # A27: the tests of the seco
 p1_stage() { [ "${ROUND:-}:${RT2_STAGE:-}" = rt2:p1 ]; }
 p1_no() { echo "REFUSED: RT2_STAGE=p1: $1" >&2; exit 1; }
 case "$VERB:${ROUND:-2}:${RT2_STAGE:-}" in plan:rt2:p1|launch:rt2:p1)
-  [ "${BASH_VERSINFO[0]}" -ge 4 ] || p1_no "bash 4 or newer is needed: with 3.2, the /bin/bash of macOS, status does not notice when the state file lacks a line"
+  [ "${BASH_VERSINFO[0]}" -ge 4 ] || p1_no "bash 4 or newer is needed: P1 is not tested with 3.2, the /bin/bash of macOS"
   for v in SEED HOURLY_USD MAX_RUN_MIN; do [ -z "${!v:-}" ] || p1_no "$v comes from configs/rt2/p1.hosts"; done
   [ "$INSTANCE_TYPE" = $TYPE ] || p1_no "INSTANCE_TYPE comes from configs/rt2/p1.hosts"
   for v in MEASURE_S_timer100us REPS_wake; do [ -z "${!v:-}" ] || p1_no "$v is not used"; done
@@ -153,18 +153,23 @@ check RETRY_S '[1-9][0-9]{0,2}'   # a sleep that fails would run the teardown tr
 # Any other line (a command, a comment) is skipped and the last line of a key wins. A RUN_ID line must be the run asked for.
 # START, HOSTS, HOURLY_USD, BUDGET_USD and RESULTS_BUCKET are cleared first, so a line the file lacks stays empty (whatever the environment or the defaults said) and status counts it against the run. Older state files have no ROUND, PHASES or region: the region is then the environment's.
 load_state() { : "${RUN_ID:?set RUN_ID}"; check RUN_ID '[A-Za-z0-9_-]+'; f="$STATE_DIR/$RUN_ID.state"; [ -f "$f" ] || { echo "no state $f" >&2; exit 1; }
-  local LC_ALL=C _l _k _v; ROUND=2; PHASES=2
-  for _k in START HOSTS HOURLY_USD BUDGET_USD RESULTS_BUCKET; do printf -v "$_k" ''; done   # always: the defaults above (HOSTS=1, BUDGET_USD=15) are for plan and launch, not for a run already started
+  local LC_ALL=C _l _k _v; ROUND=2; PHASES=2; STATE_REGION=""
+  for _k in START HOSTS HOURLY_USD BUDGET_USD RESULTS_BUCKET; do printf -v "$_k" %s ''; done   # always: the defaults above (HOSTS=1, BUDGET_USD=15) are for plan and launch, not for a run already started
   while IFS= read -r _l || [ -n "$_l" ]; do
     _l=${_l%$'\r'}; _l=${_l#"${_l%%[![:space:]]*}"}; _k=${_l%%=*}; _v=${_l#*=}; [ "$_k" != "$_l" ] || continue
     _v=${_v#"${_v%%[![:space:]]*}"}; _v=${_v%"${_v##*[![:space:]]}"}
     if [[ $_v =~ ^\"(.*)\"$ || $_v =~ ^\'(.*)\'$ ]]; then _v=${BASH_REMATCH[1]}; _v=${_v#"${_v%%[![:space:]]*}"}; _v=${_v%"${_v##*[![:space:]]}"}; fi
     case $_k in
       RUN_ID) [ "$_v" = "$RUN_ID" ] || { echo "REFUSED: $f names the run '$_v', not $RUN_ID" >&2; exit 64; } ;;
-      START|HOSTS|HOURLY_USD|BUDGET_USD|RESULTS_BUCKET|AWS_REGION|ROUND|PHASES|RT2_STAGE) printf -v "$_k" '%s' "$_v" ;;
+      START|HOSTS|HOURLY_USD|BUDGET_USD|RESULTS_BUCKET|AWS_REGION|ROUND|PHASES|RT2_STAGE) printf -v "$_k" '%s' "$_v"; [ "$_k" != AWS_REGION ] || STATE_REGION=$_v ;;
     esac
   done < "$f"
   use_region; }
+# A run of P1 is in us-east-1 (p1_ready). $1 is the region that its state file names, and that one wins. Without one it is us-east-1, and another given
+# one is refused, not shown: the answer there would be "nothing running" with five hosts up.
+p1_region() { [[ $RUN_ID == art2-rp1-* ]] && [ -z "$1" ] || return 0
+  [ "${AWS_REGION:-us-east-1}" = us-east-1 ] || { echo "REFUSED: $RUN_ID is a run of P1, which is in us-east-1 only, and AWS_REGION is another region" >&2; exit 64; }
+  export AWS_REGION=us-east-1; }
 # EC2 filter values take * and ?: let through only a run-id written below.
 check_run_id() { check RUN_ID 'art2-(r[1-5]|rcmp|rnext|rrt2|rp1|rtput|rorder|rtimers|rwake)-[0-9]+-[0-9]+'; }   # rnext, rcmp and rtput, not next, cmp and tput: the host role may upload only under art2-r*
 # ROUND -> DIR (results/<DIR>, also the version column), TRIALS, and the round in the run id. round2_user_data.sh has the same table.
@@ -692,7 +697,7 @@ case "$VERB" in
     case "$ROUND:${RT2_STAGE:-}:${TPUT_STAGE:-}" in rt2:rivals:*|rt2:helpers:*|rt2:p1:*|tput:*:options|tput:*:joined|order:*) echo "commit $GIT_SHA" ;; esac
     echo "launched $HOSTS host(s) run_id=$RUN_ID; next: RUN_ID=$RUN_ID $0 status|collect|teardown" ;;
   status)
-    load_state; check_run_id
+    load_state; check_run_id; p1_region "$STATE_REGION"
     # Nothing here may refuse: a refusal would also stop the teardown below. A value that is not what it should be counts toward the teardown, never toward leaving the run up.
     # The rate must look like a number (awk would compare 'abc' as text) and is at least the registered one (0.714 for a tput, order or wake run id, else 0.357); the budget is at most the launcher's ceiling of 50, and 0 if it is no number.
     num='^[0-9]{1,6}([.][0-9]{1,6})?$'; now_s=$(date +%s); unreadable=0
@@ -733,8 +738,9 @@ case "$VERB" in
     fi
     exit $((miss*2)) ;;
   teardown)
-    : "${RUN_ID:?set RUN_ID}"; check_run_id; f="$STATE_DIR/$RUN_ID.state"
+    : "${RUN_ID:?set RUN_ID}"; check_run_id; f="$STATE_DIR/$RUN_ID.state" r=""
     if [ -f "$f" ]; then r=$(sed -n 's/^AWS_REGION=//p' "$f"); AWS_REGION=${r:-${AWS_REGION:-}}; fi   # only this line: teardown must not depend on the rest
+    p1_region "$r"
     [ -n "${AWS_REGION:-}" ] || { echo "set AWS_REGION: no state file names the region of $RUN_ID" >&2; exit 64; }
     use_region; teardown ;;
   *) echo "usage: $0 [plan|launch|status|collect|teardown]" >&2; exit 64 ;;
