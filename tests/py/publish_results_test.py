@@ -846,7 +846,7 @@ class Check(Case):
 
     def test_a_file_of_each_round_needs_the_state_file_of_its_run(self):
         """cmp: the id of the comparison before it was called rcmp."""
-        for r in ("r1", "r2", "r3", "r4", "r5", "rcmp", "cmp", "rnext", "rtput", "rrt2", "rorder", "rtimers", "rwake"):
+        for r in ("r1", "r2", "r3", "r4", "r5", "rcmp", "cmp", "rnext", "rtput", "rrt2", "rp1", "rorder", "rtimers", "rwake"):
             with self.subTest(r):
                 run = f"art2-{r}-1700000000-2"; self.says_no(self.check({"t.md": f"made from {run}\n"}), f"names {run}", "--state")
                 own = os.path.join(self.d, "own.state"); write(own, f"RUN_ID={run}\nRESULTS_BUCKET={BUCKET}-two\n")

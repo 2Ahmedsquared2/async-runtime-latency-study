@@ -557,7 +557,7 @@ def checksums(files: dict[str, bytes]) -> bytes:
 
 
 # As `launch` makes it: the rounds of check_run_id in round2_launch.sh, and cmp, which rcmp was called before. Not a private value.
-RUN_ID = re.compile(r"(?<![A-Za-z0-9])art2-(?:r[1-5]|rcmp|cmp|rnext|rrt2|rtput|rorder|rtimers|rwake)-[0-9]{1,11}-[0-9]{1,11}(?![0-9])")
+RUN_ID = re.compile(r"(?<![A-Za-z0-9])art2-(?:r[1-5]|rcmp|cmp|rnext|rrt2|rp1|rtput|rorder|rtimers|rwake)-[0-9]{1,11}-[0-9]{1,11}(?![0-9])")
 
 
 def bucket_name(state: Path, run_id: str | None = None) -> tuple[str, str]:
