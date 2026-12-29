@@ -148,14 +148,9 @@ state 60; verb teardown RUN_ID=$ID NO_LOOKUP=1; t "teardown: a lookup that fails
 for id in 'art2-rp1-*' art2-rp1- art2-rp1-1 'art2-rp1-1-*' art2-p1-1-1; do state 60; verb teardown RUN_ID="$id" AWS_REGION=r
   t "teardown: $id is no run, and ends nothing" eval '[ $rc = 64 ] && none_ended && [ ! -s "$Q/aws.log" ]'; done
 
-# ---- collect is closed in this checkout. Whoever opens it takes out the line in the launcher and this part ----
-state 60; verb collect RUN_ID=$ID
-t "collect: closed for a run of P1, no aws call" eval '[ $rc = 1 ] && [ ! -s "$Q/aws.log" ] && grep -qF "REFUSED: RT2_STAGE=p1: collect is closed until its tests have been seen to pass" "$Q/err"'
-t "collect: one line closes it" [ "$(grep -c '# P1 COLLECT CLOSED:' scripts/round2_launch.sh)" = 1 ]
-
-# ---- collect, in the copy without that line. A host is finished when DONE begins with exit=0 and it sent a tarball for each pass of its line in the table, or with
+# ---- collect, in the copy, so that nothing lands in this checkout. A host is finished when DONE begins with exit=0 and it sent a tarball for each pass of its line in the table, or with
 # exit=8: then its sweep ended itself in time, and results.tgz has the pass it was in. round2_unpack.py takes phase*.tgz only, so that file gets the name of its pass ----
-sed '/# P1 COLLECT CLOSED:/d' scripts/round2_launch.sh > "$R/scripts/round2_launch.sh"; C=$R/results/rt2-p1/$ID
+state 60; cp scripts/round2_launch.sh "$R/scripts/round2_launch.sh"; C=$R/results/rt2-p1/$ID
 # $1 host, $2 the first line of its DONE (none when empty), the rest the tarballs it sent. Each holds its own name, so that a renamed one is told from another
 sent() { local h=$Q/bucket/host-$1 first=$2 x; shift 2; rm -rf "$h"; mkdir -p "$h" "$Q/pack/results/rt2-p1"
   [ -z "$first" ] || printf '%s\nexit=0 phase=phase1\n' "$first" > "$h/DONE"   # the lines of status.txt follow, and only the first one is the host's
