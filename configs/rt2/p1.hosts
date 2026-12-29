@@ -1,0 +1,9 @@
+# The hosts of the paid latency run P1 (docs/p1-registration.md). scripts/round2_launch.sh and the host itself read them here and nowhere else.
+# index|type|CPU model|USD an hour in the estimate|USD an hour in the limit|seed|minutes until the host ends itself|passes
+# passes: ordinary,quiet (a reboot between them), ordinary, or quiet (built and rebooted as well). The order cell and the counters belong to the quiet pass.
+# The estimate has the prices of us-east-1 of 2026-12-28. The limit counts hosts 3 and 4 at 0.42. A higher price or another CPU is a new decision.
+0|c7i.2xlarge|8488C|0.357|0.357|11|1440|ordinary,quiet
+1|c7i.2xlarge|8488C|0.357|0.357|12|1440|ordinary,quiet
+2|c7i.2xlarge|8488C|0.357|0.357|13|1440|ordinary,quiet
+3|c6a.2xlarge|7R13|0.306|0.42|14|1440|ordinary,quiet
+4|c8i.2xlarge|6975P|0.37484|0.42|15|1440|ordinary,quiet

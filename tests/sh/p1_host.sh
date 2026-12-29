@@ -7,6 +7,14 @@ cd "$(dirname "$0")/../.."
 unset BINARIES TRIALS_FILE END_BY TRIAL_GRACE_S PIN ISOLATE STATUS_FILE TRIAL_HOOK HOST_INDEX ROUND RT2_STAGE RUNS SEED WORKLOADS WARMUP_S MEASURE_S MEASURE_S_timer1ms ARL_PLANT_NS
 q=$(mktemp -d "${TMPDIR:-/tmp}/p1-host.XXXXXX"); trap 'rm -rf "${q:?}"' EXIT
 bad=0
+# The parts need nothing of each other. Without an argument all of them run side by side, each with a mock machine of its own.
+parts="builds hosts boots cpu ends counters passes"
+if [ $# = 0 ]; then
+  for p in $parts; do { rc=0; bash tests/sh/p1_host.sh "$p" > "$q/$p.log" 2>&1 || rc=$?; echo $rc > "$q/$p.rc"; } & done; wait
+  for p in $parts; do cat "$q/$p.log"; [ "$(cat "$q/$p.rc")" = 0 ] || { echo "FAIL part $p"; bad=1; }; done
+  exit $bad
+fi
+[[ " $parts " == *" $1 "* ]] || { echo "usage: $0 [$parts]" >&2; exit 64; }
 t() { local name=$1; shift; if "$@"; then echo "ok   $name"; else echo "FAIL $name"; bad=1; fi; }
 die() { echo "STOP: $*" >&2; exit 1; }
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
@@ -15,10 +23,13 @@ mkdir -p "$q/bin" "$q/repo"; cp -R scripts configs "$q/repo/"
 
 # ---- the commits: whole ones, in one place, the same as on the page and in the scorer ----
 list=$(bash scripts/p1_build.sh list 2>/dev/null || true)
+if [ "$1" = builds ]; then
 t "builds: five names, each with a whole commit" eval '[ "$(grep -cE "^rt2-(pre|at)[0-9]{3}[|][0-9a-f]{40}\$" <<< "$list")" = 5 ] && [ "$(wc -l <<< "$list" | tr -d " ")" = 5 ]'
 t "builds: they are the commits of the page" eval '[ "$(sed -E "s/[|](.{8}).*/ \1/" <<< "$list")" = "$(sed -nE "s/^[|] .(rt2-(pre|at)[0-9]+). [|] .([0-9a-f]{8}). [|].*/\1 \3/p" docs/p1-registration.md)" ]'
 t "builds: they are the commits of the scorer" eval '[ "$(sed -E "s/[|](.{8}).*/ \1/" <<< "$list")" = "$(cd scripts && python3 -c "import p1_verdict as p; print(*(f\"{n} {c}\" for n, c in p.COMMITS.items() if n.startswith(\"rt2-\")), sep=\"\n\")")" ]'
 t "builds: no other script or launcher names one of them" eval '! grep -lE "$(cut -d"|" -f2 <<< "$list" | paste -sd"|" -)" scripts/*.sh scripts/*.py | grep -v "^scripts/p1_build.sh\$"'
+
+fi
 
 # ---- stubs. Each logs one line to cmds. FAIL is a pattern of calls that fail ----
 STUBS="aws shutdown reboot systemctl dnf curl git cargo rustc date sleep logger tee tar taskset nproc sync journalctl perf timeout getconf"
@@ -66,6 +77,7 @@ B=$q/host/opt/b
 build() { rm -rf "$q/host"; mkdir -p "$q/host/opt"; cp -R "$q/repo" "$B"; echo "$SHA" > "$B/head"; : > "$q/host/builds"; rc=0
   (cd "$B"; ${EDIT:-:}; env Q="$q" PATH="$q/bin:$PATH" TRIALS_FILE=configs/rt2/p1.trials BINARIES=results/x/binaries.txt "$@" bash scripts/p1_build.sh) > "$q/log" 2>&1 || rc=$?; }
 binaries() { cat "$B/results/x/binaries.txt" 2>/dev/null; }
+if [ "$1" = builds ]; then
 build
 t "build: six builds, the launch commit first, each once" eval '[ $rc = 0 ] && [ "$(cut -d" " -f3 "$q/host/builds")" = "$SHA"$'\''\n'\''"$(cut -d"|" -f2 <<< "$list")" ]'
 t "build: all in one folder and into one target folder, which is empty each time" eval '[ "$(cut -d" " -f1,2 "$q/host/builds" | sort -u | wc -l | tr -d " ")" = 1 ] && [ ! -e "$(head -1 "$q/host/builds" | cut -d" " -f2)" ]'
@@ -90,4 +102,124 @@ trials() { sed "$1" configs/rt2/p1.trials > configs/rt2/p1.new; mv configs/rt2/p
 other() { trials 's/release-rt2-at225/release-rt2-at999/'; }; EDIT=other build; t "build: a trial with a build that has no commit stops it before any build" early "release-rt2-at999"
 other() { trials 's#release-rt2-at229/order_burst#release-rt2-at229/remote_wake#'; }; EDIT=other build; t "build: a trial with another program stops it before any build" early "remote_wake"
 other() { trials '/^rt2-pre223|/d'; }; EDIT=other build; t "build: a commit without a trial stops it before any build" early "no trial runs .*rt2-pre223"
+fi
+
+# ---- the machines: one table, the CPU models of the scorer, and CPUs 1, 2 and 3 in the quiet pass ----
+H=scripts/p1_host.sh
+table() { bash $H table 2>/dev/null; }
+if [ "$1" = hosts ]; then
+t "hosts: five, of the types of the page" [ "$(table | cut -d'|' -f1,2 | tr '\n' ' ')" = "0|c7i.2xlarge 1|c7i.2xlarge 2|c7i.2xlarge 3|c6a.2xlarge 4|c8i.2xlarge " ]
+t "hosts: their CPU models and seeds are those of the scorer" [ "$(table | cut -d'|' -f1,3,6)" = "$(cd scripts && python3 -c 'import p1_verdict as p; print(*(f"{h}|{m}|{p.FIRST_SEED + h}" for h, m in p.MODELS.items()), sep="\n")')" ]
+t "hosts: each runs both passes and ends itself after 1,440 minutes" [ "$(table | cut -d'|' -f7,8 | sort -u)" = "1440|ordinary,quiet" ]
+fi
+# made-up machines with 8 CPUs on 4 cores: the siblings of a core are 4 apart, or beside each other
+cores() { local c; rm -rf "$q/sys"; for c in {0..7}; do mkdir -p "$q/sys/cpu$c/topology"
+  if [ "$1" = apart ]; then echo "$((c%4)),$((c%4+4))"; else echo "$((c/2*2))-$((c/2*2+1))"; fi > "$q/sys/cpu$c/topology/thread_siblings_list"; done; }
+says() { PATH="$q/bin:$PATH" Q=$q SYSFS_CPU=$q/sys bash $H env 2>&1; }
+if [ "$1" = hosts ]; then
+cores apart
+t "env: glibc is named, and CPUs 1, 2 and 3 are free in the quiet pass when siblings are 4 apart" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=1,2,3\ncpus_1_2_3=free' ]
+cores beside
+t "env: it is said when siblings lie beside each other, and nothing is refused" [ "$(says)" = $'glibc=2.34\nquiet_pass_cpus=2,4,6\ncpus_1_2_3=NOT FREE' ]
+fi
+cores apart
+
+# ---- round2_user_data.sh with the header that the launcher writes. The sweep and the tuning only write down what they were given ----
+cat > "$q/repo/scripts/knob_sweep.sh" <<'S'
+#!/bin/bash
+echo "$LABEL|$TRIALS|$VERSION|$WORKLOADS|reps=$REPS|seed=$SEED|warm=$WARMUP_S|s=$MEASURE_S|t=${MEASURE_S_timer1ms:-}|end=${END_BY:-}|grace=${TRIAL_GRACE_S:-}|pin=${PIN_CPUS:-}|$BINARIES" >> "$Q/host/sweeps"
+for f in $(awk -F'|' '$0!="" && !/^#/ {print $2}' "$TRIALS" | sort -u); do [ -x "$f" ] || exit 2; done
+d=results/$VERSION; [ -f $d/index.csv ] || echo head > $d/index.csv
+echo "$LABEL" >> $d/index.csv; echo plan > "$d/order-$LABEL-seed$SEED.txt"
+[ "${STOP_IN:-}" != "$LABEL" ] || { echo "STOPPED before x/y/rep9: too late" >> "$STATUS_FILE"; exit 8; }
+S
+printf '#!/bin/bash\necho tune >> "$Q/host/sweeps"; echo tuned > "$TUNE_FILE"\n' > "$q/repo/scripts/round2_host_tune.sh"
+{ echo '#!/bin/bash'; echo "export RUN_ID=r RUNS=16 GIT_SHA=$SHA RESULTS_BUCKET=b MAX_RUN_MIN=\${MINUTES:-1440} RUST_VERSION=1.88.0 HOST_INDEX=\${AS:-3} ROUND=rt2 PHASES=2 RT2_STAGE='p1' MEASURE_S='10' MEASURE_S_timer1ms='30' WARMUP_S='1' WORKLOADS='spawn wake timer1ms echo64' SEED=\${SEEDED:-\$((11+\${AS:-3}))}"
+  tail -n +2 scripts/round2_user_data.sh; } > "$q/ud"
+sedargs=(); for p in /tmp/ /opt /var/lib/ /var/log/ /usr/local/bin/ /etc/ /root /dev/console; do sedargs+=(-e "s#(^|[^A-Za-z0-9_./-])$p#\\1@H@$p#g"); done
+sed -E "${sedargs[@]}" "$q/ud" | sed "s#@H@#$q/host#g" > "$q/ud.local"
+left=$(tail -n +2 "$q/ud.local" | sed "s#$q##g" | grep -v '^ *#' | grep -oE '(^|[ "=>])/(tmp|opt|var|usr|etc|root|dev|sbin|bin)[^ ";]*' | grep -vE '/dev/null|/bin/bash' || true)
+[ -z "$left" ] || die "paths not moved to the mock host: $left"
+for c in $STUBS; do [ "$(PATH="$q/bin:$PATH" command -v "$c")" = "$q/bin/$c" ] || die "$c is not the stub"; done
+cpu() { printf 'processor : 0\nmodel name\t: %s\n' "$1" > "$q/cpuinfo"; }
+boot() { local ud=$1; shift
+  (cd "$q/host"; env Q="$q" CPUINFO="$q/cpuinfo" SYSFS_CPU="$q/sys" PATH="$q/bin:$PATH" "$@" bash "$ud" < /dev/null > "$q/host/log" 2>&1) || true; }
+host() { rm -rf "$q/host"; mkdir -p "$q"/host/{tmp,opt,var/lib,var/log,usr/local/bin,etc/systemd/system,root/.cargo,dev,s3}
+  echo : > "$q/host/root/.cargo/env"; : > "$q/host/cmds"; : > "$q/host/runs"; : > "$q/host/sweeps"; : > "$q/host/builds"; boot "$q/ud.local" "$@"; }
+boot2() { : > "$q/host/cmds"; boot "$q/host/opt/round2_user_data.sh" $(cat "$q/host/opt/round2.env") "$@"; }
+ran() { grep -Eq "$1" "$q/host/cmds"; }
+done_is() { [ "$(head -1 "$q/host/s3/DONE" 2>/dev/null)" = "exit=$1" ] && ran '^shutdown -h now$'; }
+from() { tar xzOf "$q/host/s3/$1" "results/rt2-p1/$2" 2>/dev/null; }
+none() { [ ! -s "$q/host/sweeps" ] && [ ! -s "$q/host/builds" ]; }
+amd="AMD EPYC 7R13 Processor"; cpu "$amd"
+common="reps=16|seed=14|warm=1"; end=9999999699   # the deadline of the mock clock is 9999999999
+T=configs/rt2/p1.trials; list_at=results/rt2-p1/binaries.txt; C=$q/host/opt/b/results/rt2-p1/counters
+tuned="tune
+aws-pinned|$T|rt2-p1|spawn wake timer1ms echo64|$common|s=10|t=30|end=$end|grace=15|pin=1,2,3|$list_at
+aws-order|$T|rt2-p1|order-burst-32x200|$common|s=32|t=30|end=$end|grace=15|pin=1,2,3|$list_at"
+ten() { [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = 10 ]; }
+
+if [ "$1" = boots ]; then
+host
+t "first boot: checks the CPU, builds, runs the ordinary pass and reboots" eval 'ran "^reboot" && [ ! -e "$q/host/s3/DONE" ] && [ "$(wc -l < "$q/host/builds" | tr -d " ")" = 6 ] &&
+  [ "$(cat "$q/host/sweeps")" = "aws-unpinned|$T|rt2-p1|spawn wake timer1ms echo64|$common|s=10|t=30|end=$end|grace=15|pin=|$list_at" ]'
+t "first boot: env.txt has glibc, the CPUs of the quiet pass and all eight programs" eval 'from phase1.tgz env.txt | grep -qx glibc=2.34 && from phase1.tgz env.txt | grep -qx cpus_1_2_3=free && [ "$(from phase1.tgz env.txt | grep -c "^target/release")" = 8 ]'
+t "first boot: env.txt names the launch, its commit and the host once" eval '[ "$(from phase1.tgz env.txt | grep -E "^(run_id|sha|host_index)=" | sort | tr "\n" " ")" = "host_index=3 run_id=r sha=$SHA " ]'
+: > "$q/host/sweeps"; boot2
+t "second boot: tunes, then the quiet pass, then the order cell in the same state" eval 'done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(cat "$q/host/sweeps")" = "$tuned" ]'
+t "second boot: builds nothing" eval '! ran "^cargo"'
+five() { local n k; for n in rt2-pre229 rt2-at229; do [ "$(grep -c "target/release-$n/async-runtime-latency rt2 spawn 1 10 .* {\"pin_core\":3}\$" "$q/host/runs")" = 5 ] || return 1
+  for k in 1 2 3 4 5; do [ -s "$C/$n-$k.txt" ] || return 1; done; done; [ "$(wc -l < "$q/host/runs" | tr -d ' ')" = 10 ]; }
+t "counters: five spawn runs of each of the two, with the settings of their trials" five
+t "counters: under perf with the five counters, on the CPUs of the quiet pass" eval '[ "$(grep -c "^perf stat .*-e cycles,instructions,branches,branch-misses,L1-dcache-load-misses " "$q/host/cmds")" = 10 ] && [ "$(grep -c "^taskset -c 1,2,3 perf stat" "$q/host/cmds")" = 10 ]'
+t "counters: neither of the two always goes first" eval '[ "$(sed -n "s#^.*target/release-rt2-\([a-z]*\)229/.*#\1#p" "$q/host/runs" | paste -sd" " -)" = "pre at at pre pre at at pre pre at" ]'
+t "counters: they are in phase2.tgz and not in index.csv, and no file of them looks like a record" eval '[ "$(tar tzf "$q/host/s3/phase2.tgz" | grep -c "/counters/rt2-.*txt\$")" = 10 ] && [ "$(from phase2.tgz index.csv | wc -l | tr -d " ")" = 4 ] && [ -z "$(find "$C" -name "rep*")" ]'
+t "counters: the note says that they are there" grep -qx "10 of 10 runs" "$C/notes.txt"
+fi
+
+# The table says which passes a host runs. Another plan is another table: the page has both passes on each host.
+if [ "$1" = passes ]; then
+has() { sed -E "s/^(3[|].*[|])[a-z,]*\$/\1$1/" configs/rt2/p1.hosts > "$q/repo/configs/rt2/p1.hosts"; }
+has ordinary; host
+t "ordinary alone: the ordinary pass, then the host is finished, with no reboot" eval 'done_is 0 && ! ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ] && [ "$(cut -d"|" -f1 "$q/host/sweeps")" = aws-unpinned ] && [ ! -s "$q/host/runs" ]'
+has quiet; host
+t "quiet alone: builds and reboots, and runs nothing before that" eval 'ran "^reboot" && [ "$(wc -l < "$q/host/builds" | tr -d " ")" = 6 ] && [ ! -s "$q/host/sweeps" ] && [ -s "$q/host/s3/phase1.tgz" ] && [ ! -e "$q/host/s3/DONE" ]'
+boot2; t "quiet alone: after the reboot the tuning, the quiet pass, the order cell and the counters" eval 'done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && [ "$(cat "$q/host/sweeps")" = "$tuned" ] && ten'
+has ordinary,quiet; host; boot2; t "both: the ordinary pass before the others" eval 'done_is 0 && [ "$(cut -d"|" -f1 "$q/host/sweeps" | tr "\n" " ")" = "aws-unpinned tune aws-pinned aws-order " ] && ten'
+has quiet,ordinary; host; t "other words for the passes end the host before any build" eval 'done_is 66 && none'
+fi
+
+if [ "$1" = cpu ]; then
+# a host whose CPU is not the one of the table ends before any build, and says so
+for c in "0|$amd" "2|Intel(R) Xeon(R) Platinum 8375C CPU" "3|Intel(R) Xeon(R) Platinum 8488C" "4|Intel(R) Xeon(R) Platinum 8488C" "3|"; do
+  cpu "${c#*|}"; host AS="${c%%|*}"
+  t "host ${c%%|*} with '${c#*|}': ends before any build, with a clear line" eval 'done_is 66 && none && ! ran "^reboot" && grep -q "host ${c%%|*}: a .* has to have a .* nothing was built or measured" "$q/host/log" && [ -s "$q/host/s3/FAILED" ] && [ ! -e "$q/host/s3/phase1.tgz" ]'
+done
+cpu "$amd"; host AS=5; t "a host that is not in the table ends before any build" eval 'done_is 66 && none'
+for c in "0|Intel(R) Xeon(R) Platinum 8488C" "4|Intel(R) Xeon(R) 6975P-C"; do cpu "${c#*|}"; host AS="${c%%|*}"; t "host ${c%%|*} with '${c#*|}' runs" eval 'ran "^reboot" && [ -s "$q/host/s3/phase1.tgz" ]'; done
+cpu "$amd"
+for w in SEEDED=11 MINUTES=1300; do host $w; t "a host that was started with $w, which is not in the table, ends before any build" eval 'done_is 66 && none'; done
+fi
+
+if [ "$1" = ends ]; then
+host FAIL_BUILD=12ad8bf8; t "a build that fails ends the host before the first run" eval 'done_is 101 && [ ! -s "$q/host/sweeps" ] && [ ! -e "$q/host/s3/phase1.tgz" ]'
+host EQUAL=order_burst; t "two equal programs end the host before the first run" eval 'done_is 65 && [ ! -s "$q/host/sweeps" ]'
+host STOP_IN=aws-unpinned; t "an ordinary pass that ends itself: exit 8, results.tgz and no reboot" eval 'done_is 8 && ! ran "^reboot" && [ -s "$q/host/s3/results.tgz" ] && [ ! -e "$q/host/s3/phase1.tgz" ]'
+for l in aws-pinned aws-order; do host; : > "$q/host/sweeps"; boot2 STOP_IN=$l
+  t "$l ends itself: exit 8, results.tgz with its line, nothing after it" eval 'done_is 8 && [ -s "$q/host/s3/phase1.tgz" ] && [ ! -e "$q/host/s3/phase2.tgz" ] && from results.tgz status.txt | grep -q "^STOPPED " && [ "$(tail -1 "$q/host/sweeps" | cut -d"|" -f1)" = $l ] && [ ! -s "$q/host/runs" ]'
+done
+fi
+
+if [ "$1" = counters ]; then
+# the counters never cost the host its results
+quiet() { host; boot2 "$@"; }
+without() { done_is 0 && [ -s "$q/host/s3/phase2.tgz" ] && grep -q "$1" "$C/notes.txt"; }
+quiet FAIL='^dnf .*perf'; t "no perf: said, and the host is a finished one" eval 'without "perf cannot be installed" && [ ! -s "$q/host/runs" ]'
+quiet PERF_SAYS='<not supported>,,cycles'; t "no counters: said, and the host is a finished one" without "this host gives no counters"
+quiet FAIL_RUN=1; t "runs that fail under perf: said, and the host is a finished one" without "^0 of 10 runs"
+# all ten and the installation may take 435 s: they start only when that is over 300 s before the deadline
+quiet NOW=$((end-435)); t "counters: start when they just end in time" eval 'without "10 of 10 runs" && [ "$(wc -l < "$q/host/runs" | tr -d " ")" = 10 ]'
+quiet NOW=$((end-434)); t "counters: not one second later" eval 'without "no time" && [ ! -s "$q/host/runs" ]'
+fi
+[ $bad = 0 ] || { echo "the last runs: $(tail -3 "$q/host/runs" 2>/dev/null)"; echo "the last log: $(tail -3 "$q/host/log" 2>/dev/null)"; }
 exit $bad
