@@ -1,7 +1,7 @@
 """docs/p1-registration.md: the rule of the paid latency run P1 in code. Every rule is shown to say yes and to say no.
 
 A cell is a list of block ratios per host. rt2 / rival: under 1 is good for rt2. after / before: above 1 is worse."""
-import base64, collections, contextlib, copy, csv, json, math, os, random, re, shutil, signal, struct,subprocess, sys, tarfile
+import base64, collections, contextlib, copy, csv, gzip, json,math, os, random, re, shutil, signal, struct,subprocess, sys, tarfile
 import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -1212,8 +1212,10 @@ def test_a_host_that_is_called_lost_is_out_for_every_line(tmp_path, clean, capsy
 #   refused, nothing is missing:     index whole / empty / its head alone / cut in either pass or inside a row / one row short / one byte changed / not UTF-8 / gone;
 #                                    phase1 given alone; the records split over the phases; all of it in partial-host-<i>, or on the other side of unpacked/;
 #                                    runs missing with a FAILED line each, also when status.txt has a byte that is not UTF-8
-#   refused, all of it is explained: the sweep ended itself with a STOPPED line, index whole or cut
-#   refused, it cannot be counted:   a tarball that is not unpacked, whole or cut, under any name; a link, a pipe, a folder that cannot be read
+#   refused, all of it is explained: the sweep ended itself with a STOPPED line, index whole or cut, one copy of a plan sound and the other not
+#   refused, nobody can tell:        a STOPPED line and no sound plan to place it in; a status.txt that cannot be read or is cut inside a line
+#   refused, it cannot be counted:   a tarball that is not unpacked, whole or damaged, under any name, or whose files on the disk differ from it;
+#                                    a link, a pipe, a folder that cannot be read
 #   lost, with the number:           nothing sent; the first phase alone, its tarball still beside it; broken off in the middle; one record missing or damaged
 
 GONE = ["--lost", "host-3=no capacity", "--lost", "host-4=no capacity", "--lost", "host-1=the machine went away"]
@@ -1233,8 +1235,9 @@ def three_hosts(tmp_path_factory, clean):
 
 
 @pytest.fixture
-def run(three_hosts, tmp_path):
-    """The three hosts again, as links to the same files: a file is replaced and never written to."""
+def run(three_hosts, tmp_path, drawn):
+    """The three hosts again, as links to the same files: a file is replaced and never written to. No pooled test is drawn."""
+    drawn()
     shutil.copytree(three_hosts,tmp_path / "run", copy_function=os.link)
     return tmp_path / "run"
 
@@ -1296,7 +1299,7 @@ def test_a_host_with_all_its_records_is_not_lost_whatever_its_index_says(run, ca
     turned_down(capsys, given(run, f), "host-1: called lost, and no run of it is missing: 4,112 of 4,112 records were there", *said)
 
 
-@pytest.mark.parametrize("where", ["no index", "partial", "partial without an index", "phase1 alone is given", "split over the phases", "beside unpacked"])
+@pytest.mark.parametrize("where", ["no index", "partial", "partial without an index", "phase1 alone is given", "split over the phases", "beside unpacked", "staging"])
 def test_the_records_of_a_lost_host_are_looked_for_wherever_they_lie(run, capsys, where):
     more, said = [], []
     if "without" in where or where == "no index":
@@ -1311,6 +1314,9 @@ def test_the_records_of_a_lost_host_are_looked_for_wherever_they_lie(run, capsys
             rewrite(f, lambda old: old[:5000])
     if "partial" in where:
         os.rename(run / "host-1", run / "partial-host-1")
+    if where == "staging":      # a collect that was broken off
+        os.rename(run / "host-1", run / ".staging-host-1")
+        said = ["A folder .staging-host-1 is read when it is named host-1"]
     root = run
     if where == "beside unpacked":
         root = run / "unpacked"
@@ -1340,6 +1346,81 @@ def test_runs_that_are_missing_for_a_reason_do_not_make_a_host_lost(run, capsys)
         if not f_:
             f.unlink()
         turned_down(capsys, given(run, *f_), "host-1: called lost, and every run that is missing has its line in status.txt")
+
+
+def stopped_after_14(run):
+    """Host 1 ended itself after block 14 of the quiet pass: 3,810 of its records are there, and status.txt has the line."""
+    drop(run, lambda label, b: label == "aws-unpinned" or label == "aws-pinned" and b <= 14)
+    (home(run) / "order-aws-order-seed12.txt").unlink()
+    line = (home(run) / "order-aws-pinned-seed12.txt").read_text().splitlines()[14 * 127]
+    rewrite(home(run) / "status.txt", lambda old: ended(line).encode())
+
+
+EXPLAINED = "and every run that is missing has its line in status.txt: 3,810 of 4,112 records were there"
+STOPPED_HOST = {      # {what happened to its files: (file, change or None when it is deleted, what the refusal of --lost says)}
+    "nothing": (None, None, ["and it can be read as it is"]),
+    "the plan gone": ("order-aws-pinned-seed12.txt", None, ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
+    "the plan empty": ("order-aws-pinned-seed12.txt", lambda old: b"", ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
+    "one byte of the plan": ("order-aws-pinned-seed12.txt", lambda old: old.replace(b"rt2-base", b"rt2-bose", 1), ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
+    "the last line of the plan cut": ("order-aws-pinned-seed12.txt", lambda old: old[:-20], ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
+    "the plan and the index cut": ("order-aws-pinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-pinned-seed12.txt", "unpack its tarball again"]),
+    "the ordinary plan cut": ("order-aws-unpinned-seed12.txt", lambda old: old[:5000], ["STOPPED line", "order-aws-unpinned-seed12.txt", "unpack its tarball again"]),
+    "the ordinary plan empty, its copy in phase1 sound": ("order-aws-unpinned-seed12.txt", lambda old: b"", [EXPLAINED]),
+    "status.txt cut": ("status.txt", lambda old: old[:20], ["status.txt is cut off", "unpack its tarball again"]),
+}
+
+
+@pytest.mark.parametrize("what", STOPPED_HOST)
+def test_a_host_that_ended_itself_is_not_lost_when_a_file_of_it_is_damaged(run, capsys, what):
+    """With all of host 1 the word is cannot tell. Without host 1 it is ahead, so a damaged file must not be a way to call it lost."""
+    stopped_after_14(run)
+    files = [home(run) / "index.csv"]
+    if "phase1" in what:
+        files.append(first_phase(run) / "index.csv")
+    name, change, said = STOPPED_HOST[what]
+    if name:
+        rewrite(home(run) / name, change) if change else (home(run) / name).unlink()
+    if "index" in what:
+        rewrite(files[0], INDEXES["cut in the ordinary pass"])
+    turned_down(capsys, given(run, *files), "host-1: called lost, ", *said)
+    read = [str(home(run, h) / "index.csv") for h in (0, 2)] + [str(f) for f in files]
+    if what != "nothing":
+        return turned_down(capsys, [*read, *GONE[:4]], "host-1")
+    assert v.main([*read, *GONE[:4]]) == 0
+    assert "host-1 quiet: the sweep ended itself, and 254 planned runs were never made" in capsys.readouterr().out
+    for given_, word_ in ((read, "cannot tell"), (read[:2], "ahead")):
+        assert [r.word for r in rows(v.score(v.read(given_)[1]), "Intel", row="rt2-base", test="spawn", metric="p50", runtime="tokio")] == [word_]
+
+
+def test_a_stop_and_a_plan_of_which_not_even_a_record_is_left(run, capsys):
+    """The quiet pass began and its plan and records are gone: the line in status.txt is all that tells of it."""
+    line = (home(run) / "order-aws-pinned-seed12.txt").read_text().splitlines()[14 * 127]
+    drop(run, lambda label, b: label == "aws-unpinned")
+    for label in ("pinned", "order"):
+        (home(run) / f"order-aws-{label}-seed12.txt").unlink()
+    rewrite(home(run) / "status.txt", lambda old: ended(line).encode())
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, but", "STOPPED line", "order-aws-pinned-seed12.txt")
+
+
+def test_a_host_that_ended_itself_and_misses_one_record_more_can_be_lost(run, capsys):
+    stopped_after_14(run)
+    (home(run) / "aws-pinned/rt2-base/wake/rep4.json").unlink()
+    assert v.main(given(run, home(run) / "index.csv")) == 0
+    assert "3,809 of 4,112 records were there" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("what", ["cut", "not readable"])
+def test_a_status_that_cannot_be_read_stops_the_loss(run, capsys, what):
+    """One run failed, and its line is damaged: nobody can tell that from a run that is missing."""
+    p, status = home(run) / "aws-pinned/rt2-base/wake/rep4.json", home(run) / "status.txt"
+    p.unlink()
+    rewrite(status, lambda old: b"FAILED rt2-base/wake/rep4 (stopped after 71s)\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), "host-1: called lost, and no run of it is missing")
+    if what == "cut":
+        rewrite(status, lambda old: old[:20])
+    else:
+        status.chmod(0)
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {status} ", "is cut off" if what == "cut" else "cannot be read", "unpack its tarball again")
 
 
 @pytest.mark.parametrize("what", ["a link to itself", "a link to its records", "the host is a link", "a pipe", "a folder that cannot be read"])
@@ -1390,12 +1471,79 @@ def test_a_tarball_that_is_not_unpacked_stops_the_loss(run, capsys, name, cut):
     turned_down(capsys, given(run), f"host-1: called lost, but {p} is there", "unpack it", "if it cannot be unpacked, move it away and say so in the reason")
 
 
+@pytest.mark.parametrize("name, kind", [("phase2.tgz~", "w:gz"), ("phase2.tgz_old", "w:gz"), ("phase2.tgz-1", "w:gz"), ("phase2", "w:gz"), ("phase2.bak", "w"), ("results.gz", "w:gz"),
+                                        ("phase2.taz", "w:gz"), ("phase2.tb2", "w:bz2"), ("phase2.tlz", "w:xz"), ("phase2.tzst", b"\x28\xb5\x2f\xfd"), ("phase2.7z", b"7z\xbc\xaf\x27\x1c"), ("old", b"PK\x03\x04")])
+def test_a_tarball_is_known_by_its_first_bytes(run, capsys, name, kind):
+    p = run / "host-1" / "kept" / name
+    p.parent.mkdir()
+    shutil.move(home(run) / "aws-order", run.parent / "away")
+    if isinstance(kind, bytes):
+        p.write_bytes(kind + b"x" * 1000)
+    else:
+        with tarfile.open(p, kind) as t:
+            t.add(run.parent / "away", "results/p1/aws-order")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {p} is there", "unpack it")
+
+
+def pack(run):
+    """A tarball of a part of host 1, beside the files that came out of it."""
+    p = run / "host-1" / "phase2.tgz"
+    with tarfile.open(p, "w:gz", format=tarfile.GNU_FORMAT) as t:
+        for name in ("env.txt", "order-aws-pinned-seed12.txt", "aws-order", "aws-pinned/rt2-base"):
+            t.add(home(run) / name, f"results/p1/{name}")
+    return p
+
+
 @pytest.mark.parametrize("what, said", [
-    ("nothing sent", "0 of 4,112 records were there"), ("the first phase alone", "2,032 of 4,112 records were there"),
-    ("broken off in the middle", "3,429 of 4,112 records were there"), ("one record gone", "4,111 of 4,112 records were there"),
-    ("one record damaged", "4,111 of 4,112 records were there, and 1 that cannot be read"),
-    ("broken off, the index cut", "3,429 of 4,112 records were there; its index.csv is damaged or cut off: it has no sound row for 2,032 of them"),
-    ("broken off, no index", "3,429 of 4,112 records were there; no index.csv of it was there")])
+    ("a record deleted", "its files are not"), ("a record cut", "its files are not"), ("a record damaged at its size", "rep4.json"), ("the plan damaged at its size", "order-aws-pinned-seed12.txt")])
+def test_a_tarball_beside_other_files_than_its_own_stops_the_loss(run, capsys, what, said):
+    p, record_ = pack(run), home(run) / "aws-pinned/rt2-base/wake/rep4.json"
+    if what == "a record deleted":
+        record_.unlink()
+    if what == "a record cut":
+        rewrite(record_, lambda old: old[:60])
+    if what == "a record damaged at its size":
+        rewrite(record_, lambda old: b"x" + old[1:])
+    if what == "the plan damaged at its size":
+        (home(run) / "aws-unpinned/rt2-base/wake/rep4.json").unlink()
+        rewrite(home(run) / "order-aws-pinned-seed12.txt", lambda old: old.replace(b"rt2-base", b"rt2-bose", 1))
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {p} is there", said, "unpack it again")
+
+
+def test_a_record_that_is_damaged_in_its_tarball_too_can_be_lost(run, capsys):
+    rewrite(home(run) / "aws-pinned/rt2-base/wake/rep4.json", lambda old: b"x" + old[1:])
+    pack(run)
+    assert v.main(given(run, home(run) / "index.csv")) == 0
+    assert "4,111 of 4,112 records were there, and 1 that cannot be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("what", ["a header damaged", "cut before a header", "5,000 long names"])
+def test_a_tarball_that_ends_too_early_is_not_unpacked(run, capsys, what):
+    """tarfile ends at a damaged header without an error. The files before it are on the disk, and those behind it are not."""
+    p = pack(run)
+    with tarfile.open(p) as t:
+        at = next(m.offset for m in t if m.name.endswith("aws-pinned/rt2-base"))
+    raw = bytearray(gzip.decompress(p.read_bytes()))
+    if what == "a header damaged":
+        raw[at + 3] ^= 1
+    if what == "cut before a header":
+        del raw[at:]
+    if what == "5,000 long names":
+        name = tarfile.TarInfo("././@LongLink")
+        name.type, name.size = tarfile.GNUTYPE_LONGNAME, 5
+        raw = (name.tobuf(tarfile.GNU_FORMAT) + b"abcd".ljust(512, b"\0")) * 5000
+    p.write_bytes(gzip.compress(bytes(raw), 1))
+    shutil.rmtree(home(run) / "aws-pinned/rt2-base")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {p} is there", "cannot be read to its end")
+
+
+@pytest.mark.parametrize("what, said", [
+    ("nothing sent", "0 of 4,112 records were there"), ("the first phase alone", "2,032 of 4,112 records were there; its status.txt is empty"),
+    ("broken off in the middle", "3,429 of 4,112 records were there; its status.txt is empty"), ("one record gone", "4,111 of 4,112 records were there; its status.txt is empty"),
+    ("one record gone, a line in status.txt", "4,111 of 4,112 records were there"), ("one record gone, no status.txt", "4,111 of 4,112 records were there; no status.txt of it was there"),
+    ("one record damaged", "4,111 of 4,112 records were there, and 1 that cannot be read; its status.txt is empty"),
+    ("broken off, the index cut", "3,429 of 4,112 records were there; its index.csv is damaged or cut off: it has no sound row for 2,032 of them; its status.txt is empty"),
+    ("broken off, no index", "3,429 of 4,112 records were there; no index.csv of it was there; its status.txt is empty")])
 def test_an_honest_loss_passes_and_the_report_says_how_much_was_there(run, capsys, drawn, what, said):
     drawn()
     d, given_ = home(run), []
@@ -1423,6 +1571,10 @@ def test_an_honest_loss_passes_and_the_report_says_how_much_was_there(run, capsy
     if what.startswith("one record"):
         given_, p = [d / "index.csv"], d / "aws-pinned/rt2-base/wake/rep4.json"
         rewrite(p, lambda old: old[:60]) if "damaged" in what else p.unlink()
+        if "a line" in what:
+            rewrite(d / "status.txt", lambda old: b"exit=0 phase=phase2\n")
+        if "no status" in what:
+            (d / "status.txt").unlink()
     code = v.main(given(run, *given_))
     out = capsys.readouterr().out
     top = out.split("## Intel")[0].splitlines()
@@ -1434,8 +1586,17 @@ def test_an_honest_loss_passes_and_the_report_says_how_much_was_there(run, capsy
 def test_a_stop_after_the_last_round_of_a_pass_is_a_sound_stop(tmp_path, clean, capsys):
     rows1, plan1 = until(*clean[1], "aws-unpinned", 16)
     line = "STOPPED after round 16: no good run of rt2-base in it\n"
-    got = v.read_index([put(tmp_path / "whole", 1, rows1, plan1, status=line)])
-    assert got.failed == [] and got.cut == [(1, QUIET, 16 * 127), (1, "aws-order", 48)]
+    # the line says that no run of rt2-base in round 16 was good
+    sound = [r for r in rows1 if (r["trial"], r["rep"]) != ("rt2-base", 16)]
+    none_good = "".join(f"FAILED rt2-base/{test}/rep16\n" for test in STWE) + line
+    got = v.read_index([put(tmp_path / "whole", 1, sound, plan1, status=none_good)])
+    assert len(got.failed) == 4 and got.cut == [(1, QUIET, 16 * 127), (1, "aws-order", 48)]
+    # with a good run of it there, the line is about the quiet pass, of which nothing is left
+    refused([put(tmp_path / "quiet", 1, rows1, plan1, status=line)], capsys, "aws-pinned: neither a plan nor a record of this pass")
+    refused([put(tmp_path / "17", 1, sound, plan1, status=none_good.replace("round 16", "round 17"))], capsys, "aws-pinned: neither a plan nor a record of this pass")
+    # the order pass is there, so the host went on, and the quiet pass between them was made
+    order = [r for r in clean[1][0] if r["label"] == "aws-order"]
+    refused([put(tmp_path / "order", 1, sound + order, {**plan1, "aws-order": clean[1][1]["aws-order"]}, status=none_good)], capsys, "aws-pinned: neither a plan nor a record of this pass, and a later pass is there")
     short = [r for r in rows1 if r["rep"] < 16]
     failed = "".join(f"FAILED {r['trial']}/{r['workload']}/rep16\n" for r in rows1 if r["rep"] == 16)
     assert len(v.read_index([put(tmp_path / "failed", 1, short, plan1, status=failed + line)]).failed) == 127
@@ -1756,7 +1917,8 @@ def test_the_page_says_when_a_host_may_be_called_lost():
     text = page()
     for said in ("**The records of a lost host are counted on the disk.**", "Changed on 2026-12-28, before any run of P1", "whatever its `index.csv` says", "N of 4,112 records were there",
                  "One missing record is enough", "a tarball that is not unpacked", "follows no link", "The refusal names the file, or the host, the pass and the run",
-                 "two values of `run_id`, `sha` or `host_index`"):
+                 "two values of `run_id`, `sha` or `host_index`", "whatever its name is", "Added on 2026-12-29, before any run of P1", "no sound plan to place it in",
+                 "`partial.tgz` and `phase1.tgz`", "each into a folder of its own"):
         assert said in text, said
     assert "The refusal names the file." not in text
 
