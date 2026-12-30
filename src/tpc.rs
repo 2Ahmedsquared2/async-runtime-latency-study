@@ -4,9 +4,15 @@
 //! tasks, then fires due timers. I/O (epoll, zero-timeout) is a later PR.
 //!
 //! No lost wakeups: a task's `queued` flag is cleared *before* it is polled,
-//! so a wake that races with the poll re-queues it. A finished task's flag is
-//! left set forever and its slot generation is bumped, so stale wakers do
-//! nothing. Wakes from any thread go through one lock-free queue per core.
+//! so a wake that comes after that re-queues it. A wake that came before finds
+//! the flag set and pushes nothing, so the poll has to see what the waking
+//! thread wrote. That is why the flag is cleared with a swap: it reads what the
+//! wakes left there. A store reads nothing, and the poll could miss it. (Not
+//! covered: `block_on` inside `block_on` of the same runtime. The inner loop
+//! drops wakes of the future or task around it.)
+//! A finished task's flag is left set forever and its slot generation is
+//! bumped, so stale wakers do nothing; no poll follows, so a store is enough
+//! there. Wakes from any thread go through one lock-free queue per core.
 #![forbid(unsafe_code)]
 use crossbeam_queue::SegQueue;
 use std::cell::{Cell, RefCell};
@@ -115,7 +121,7 @@ impl Runtime {
                 let Some((slot, gen)) = l.inbox.pop() else { break };
                 if slot == MAIN {
                     polls += 1;
-                    main.queued.store(false, Ordering::Release);
+                    main.queued.swap(false, Ordering::AcqRel);
                     if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&main_w)) {
                         l.max_polls.set(l.max_polls.get().max(polls));
                         return v;
@@ -129,7 +135,7 @@ impl Runtime {
                     match s.task.take() { Some(t) => (t, s.flag.clone().unwrap()), None => continue }
                 };
                 polls += 1;
-                flag.queued.store(false, Ordering::Release);
+                flag.queued.swap(false, Ordering::AcqRel);
                 let w = Waker::from(flag.clone());
                 let done = task.as_mut().poll(&mut Context::from_waker(&w)).is_ready();
                 let mut s = l.slots.borrow_mut();
@@ -217,7 +223,7 @@ pub fn stats() -> Stats { Stats { max_polls_per_iter: cur().max_polls.get() } }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -289,6 +295,69 @@ mod tests {
             }
         });
     }
+
+    /// On a cache line of its own: on x86 the fault below needs a read that does not wait for the write to `queued`.
+    #[repr(align(128))]
+    struct Sent(AtomicU32);
+
+    /// Another thread writes a number and wakes a future, twice in a row. The second wake may find `queued` still set. Then it leaves
+    /// everything to the poll that the first one asked for, so that poll has to see the second number. A probe task is woken after both:
+    /// the inbox is first in, first out, so once the probe is polled that poll is over. Returns in how many rounds the number was not seen.
+    /// The probe itself cannot be missed: its next wake comes after its answer, and by then the thread sees its flag cleared.
+    fn lost_wakes(rounds: u32, spawned: bool) -> u32 {
+        let sent = Arc::new(Sent(AtomicU32::new(0)));
+        let answered = Arc::new(AtomicU32::new(0));
+        let (to_thread, wakers) = std::sync::mpsc::channel::<(bool, Waker)>();
+        let thread = std::thread::spawn({ let (sent, answered) = (sent.clone(), answered.clone()); move || {
+            let (a, b) = (wakers.recv().unwrap(), wakers.recv().unwrap());
+            let (target, probe) = if a.0 { (a.1, b.1) } else { (b.1, a.1) };
+            for round in 1..=rounds {
+                sent.0.store(2 * round - 1, Ordering::Relaxed);
+                target.wake_by_ref();
+                // Another distance in each round, so that some second wakes meet the owner while it clears the flag. Miri needs none.
+                for step in 0..if cfg!(miri) { 0 } else { round % 1024 } { std::hint::black_box(step); }
+                sent.0.store(2 * round, Ordering::Relaxed);
+                target.wake_by_ref();
+                probe.wake_by_ref();
+                while answered.load(Ordering::Acquire) != round { std::hint::spin_loop(); }
+            }
+        }});
+        let (seen, lost, over) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let end = Rc::new(RefCell::new(None::<Waker>));
+        let mut hello = Some(to_thread.clone());
+        let target = { let (seen, over, end) = (seen.clone(), over.clone(), end.clone()); std::future::poll_fn(move |cx| {
+            seen.set(sent.0.load(Ordering::Relaxed)); // first, right after the flag was cleared
+            if let Some(h) = hello.take() { *end.borrow_mut() = Some(cx.waker().clone()); h.send((true, cx.waker().clone())).unwrap(); }
+            if over.get() { Poll::Ready(()) } else { Poll::Pending }
+        })};
+        let (lost2, mut hello, mut round) = (lost.clone(), Some(to_thread), 0);
+        let probe = std::future::poll_fn(move |cx| {
+            if let Some(h) = hello.take() { h.send((false, cx.waker().clone())).unwrap(); return Poll::Pending; }
+            round += 1;
+            if seen.get() != 2 * round { lost2.set(lost2.get() + 1); }
+            answered.store(round, Ordering::Release);
+            if round < rounds { return Poll::Pending; }
+            over.set(true);
+            end.borrow().as_ref().unwrap().wake_by_ref();
+            Poll::Ready(())
+        });
+        let rt = Runtime::new(Config { capacity: 4, ..Config::default() });
+        rt.block_on(async {
+            drop(spawn_local(probe).unwrap());
+            if spawned { spawn_local(target).unwrap().await } else { target.await }
+        });
+        thread.join().unwrap();
+        println!("LOST {} of {rounds} rounds, {}", lost.get(), if spawned { "a spawned task" } else { "the main future" });
+        lost.get()
+    }
+
+    const WAKE_ROUNDS: u32 = if cfg!(miri) { 200 } else { 200_000 };
+
+    #[test]
+    fn the_main_future_sees_what_a_second_wake_brought() { assert_eq!(lost_wakes(WAKE_ROUNDS, false), 0); }
+
+    #[test]
+    fn a_spawned_task_sees_what_a_second_wake_brought() { assert_eq!(lost_wakes(WAKE_ROUNDS, true), 0); }
 
     #[test]
     fn budget_bounds_tasks_per_iteration() {
