@@ -1520,6 +1520,30 @@ def test_a_marker_of_a_stop_stops_the_loss_also_when_status_has_the_stop_and_a_r
     turned_down(capsys, given(run, home(run) / "index.csv"), "so the host ended itself: exit=8 phase=results host_index=1")
 
 
+@pytest.mark.parametrize("stop", ["in all three", "in the marker alone"])
+def test_a_marker_of_a_stop_stops_the_loss_also_beside_a_sound_done_and_status(run, capsys, stop):
+    """Everything arrived. A sound DONE is no reason to pass over the marker."""
+    stopped_after_14(run)
+    one_record_gone(run)
+    host, status = run / "host-1", (home(run) / "status.txt").read_text() + "exit=8 phase=results\n" if stop == "in all three" else "exit=143 phase=results\n"
+    status_is(run, status)
+    (host / "DONE").write_text(f"exit={8 if stop == 'in all three' else 143}\n{status}")
+    (host / "FAILED").write_text("exit=8 phase=results host_index=1\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {host / 'FAILED'} tells of a stop, so the host ended itself: exit=8 phase=results host_index=1")
+    (host / "FAILED").unlink()
+    assert lost(run, capsys) == "  - when it was called lost, 3,809 of 4,112 records were there"
+
+
+def test_a_marker_in_a_collect_that_was_broken_off_stops_the_loss(run, capsys):
+    one_record_gone(run)
+    marker = run / ".staging-host-1" / "FAILED"
+    marker.parent.mkdir()
+    marker.write_text("exit=7 phase=results host_index=1\n")
+    turned_down(capsys, given(run, home(run) / "index.csv"), f"host-1: called lost, but {marker} tells of a stop, so the host ended itself: exit=7 phase=results host_index=1")
+    marker.unlink()
+    assert "4,111 of 4,112" in lost(run, capsys)
+
+
 @pytest.mark.parametrize("text", [f"exit={n} phase=start host_index=1\n{LOG}" for n in (1, 3, 5, 10, 64, 65, 66, 101, 128, 143)] + [
     "", "\n", "exit=", "exit=66", "exit=80 phase=results\n", "exit=143 phase=results\nexit=8 phase=results\n", "exit=5 phase=results\nSTOPPED before rt2-base/wake/rep15: it\n",
     "exit=5 phase=results\nSTOPPED after round 14: no good run of rt2-bose in it\n", "exit=5 phase=results\nsaid: STOPPED after round 14: no good run of rt2-base in it\n", "\0\xff" * 50])
@@ -1854,6 +1878,136 @@ def test_an_honest_loss_passes_and_the_report_says_how_much_was_there(run, capsy
     at = top.index("- host-1, 8488C: CALLED LOST, nothing of it is used: the machine went away")
     assert code == 0 and top[at + 1] == f"  - when it was called lost, {said}{NO_DONE}"
     assert top[at + 4:at + 7:2] ==[f"  - when it was called lost, 0 of 4,112 records were there{NO_DONE}"] * 2
+
+
+# --- where the notifier of wake ran, and the state of the hosts: printed, and never a reason for a word or a refusal
+
+STATE = "## Where the notifier of wake ran, and the state of the hosts"
+TUNED = "tune_exit=0\nisolated_cpus=1-3,5-7\npinned_cpus=1-3\npartition=root\neffective_cpus=1-3,5-7\nworkqueue_cpumask=00000011\nidle_states_off=9 of 9 on the pinned CPUs\ngovernors=none\n"
+UNTUNED = TUNED.replace("9 of 9 on the pinned CPUs\n", "0 of 0 on the pinned CPUs\nidle_states_missing=allowed for host 3 by configs/rt2/p1.hosts\n")
+TUNE_SAID = "tune_exit 0; idle_states_off 9 of 9 on the pinned CPUs; idle_states_missing not written"
+
+
+def said_of(run, capsys):
+    """(the report up to the new section, the lines of that section) for the hosts 0 to 2."""
+    code = v.main([str(home(run, h) / "index.csv") for h in range(3)] + GONE[:4])
+    said = capsys.readouterr()
+    assert code == 0 and said.err == ""
+    before, after = said.out.split(STATE)
+    return before, after.splitlines()
+
+
+def one_of(lines, start):
+    found = [ln for ln in lines if ln.startswith(start)]
+    assert len(found) == 1, (start, found)
+    return found[0][len(start):]
+
+
+def wakes_are(run, change, name="rt2-base", blocks=range(1, 17)):
+    for b in blocks:
+        rewrite(home(run) / f"aws-pinned/{name}/wake/rep{b}.json", lambda old: json.dumps({**json.loads(old), **change(b)}).encode())
+
+
+def test_the_wakes_of_each_cpu_are_added_up_over_the_runs(run, capsys):
+    # four runs with 1,000,000 wakes from CPU 0 and twelve with 500,000 from CPU 2: 4 of 10 million, and not 4 of 16 runs
+    wakes_are(run, lambda b: {"notifier_wakes_per_cpu": {"0": 1000000} if b <= 4 else {"2": 499900, "10": 100}})
+    before, lines = said_of(run, capsys)
+    assert one_of(lines, "- host-1, quiet pass, rt2-base: ") == "CPU 0 40.0%, CPU 2 60.0%, CPU 10 under 0.1% (16 of 16 runs)"
+    # each host, pass and line of wake has its own; a build from before the count has none, and that is no zero
+    assert one_of(lines, "- host-1, ordinary pass, rt2-base: ") == one_of(lines, "- host-0, quiet pass, rt2-base: ") == "missing"
+    assert one_of(lines, "- host-1, quiet pass, rt2-at229: ") == "not recorded"
+    of_wake = [t for t, x in v.TRIALS.items() if "wake" in x.tests]
+    assert len([ln for ln in lines if re.match(r"- host-\d, \w+ pass, ", ln)]) == 3 * 2 * len(of_wake) == 210
+    # a run that does not count is not in the shares, and one without the field or with a damaged one is named
+    wakes_are(run, lambda b: {"measured_thread_vcsw": 500000}, blocks=[1])
+    wakes_are(run, lambda b: {"notifier_wakes_per_cpu": {"0": 5}}, blocks=[2])
+    p = home(run) / "aws-pinned/rt2-base/wake/rep3.json"
+    rewrite(p, lambda old: json.dumps({k: x for k, x in json.loads(old).items() if k != "notifier_wakes_per_cpu"}).encode())
+    assert one_of(said_of(run, capsys)[1], "- host-1, quiet pass, rt2-base: ") == "CPU 0 14.3%, CPU 2 85.7%, CPU 10 under 0.1% (13 of 15 runs; damaged in block 2; missing in block 3)"
+
+
+def test_a_cpu_that_sent_nearly_every_wake_is_not_said_to_have_sent_all():
+    assert v._shares([{2: 999900, 5: 100}]) == "CPU 2 over 99.9%, CPU 5 under 0.1%" and v._shares([{2: 7}]) == "CPU 2 100.0%"
+
+
+@pytest.mark.parametrize("bad", [None, {}, [], "0", {"0": 0, "2": 500000}, {"0": -1, "2": 500001}, {"0": 500000.0}, {"0": True, "2": 500000}, {"0": "500000"}, {"0": math.nan}, {"0": 10 ** 30},
+                                 {"x\x1b[2J": 500000}, {"02": 500000}, {"-1": 500000}, {"٣": 500000}, {"0": 499999}])
+def test_damaged_counts_of_wakes_are_called_damaged(bad):
+    assert v._wakes({"count": 500000, "notifier_wakes_per_cpu": bad}) == "damaged"
+    # the warm-up is in the counts, so there may be more of them than samples
+    assert v._wakes({"count": 500000, "notifier_wakes_per_cpu": {"0": 1, "7": 500000}}) == {0: 1, 7: 500000} and v._wakes({"count": 500000}) == "missing"
+
+
+def test_a_line_of_which_no_run_counts_has_no_shares(drawn):
+    drawn()
+    data = made(hosts=(3,))
+    for r in data[3, QUIET, "rt2-base", "wake"].values():
+        r["sleeps"] = 1.0
+    assert "- host-3, quiet pass, rt2-base: none of its runs counts" in v.report(v.score(data)).split(STATE)[1].splitlines()
+
+
+def test_the_state_of_a_host_is_printed(run, capsys):
+    env = home(run) / "env.txt"
+    sound = env.read_text()
+    rewrite(env, lambda old: old + b"quiet_pass_cpus=1-3\ncpus_1_2_3=NOT FREE\ndisk_free_gb=61.2\n")
+    (home(run) / "tune.txt").write_text(TUNED)
+    lines = said_of(run, capsys)[1]
+    assert one_of(lines, "- host-1, env.txt: ") == "cpus_1_2_3 NOT FREE" and one_of(lines, "- host-1, tune.txt: ") == TUNE_SAID
+    assert one_of(lines, "- host-0, env.txt: ") == "cpus_1_2_3 missing" and one_of(lines, "- host-0, tune.txt: ") == "missing"
+    # phase1 has the same env.txt, and no tune.txt yet
+    one = first_phase(run)
+    files = [str(home(run) / "index.csv"), str(one / "index.csv")]
+    assert v.host_state(files) == {1: {"env.txt": "cpus_1_2_3 NOT FREE", "tune.txt": TUNE_SAID}}
+    rewrite(one / "env.txt", lambda old: old.replace(b"NOT FREE", b"free"))
+    assert v.host_state(files)[1]["env.txt"] == "cpus_1_2_3 damaged: free / NOT FREE"
+    assert "cpus_1_2_3" not in sound
+
+
+def test_the_host_without_idle_states_says_why(whole):
+    with replaced(whole, "tune.txt", UNTUNED.encode()):
+        assert v.host_state([whole])[3]["tune.txt"] == "tune_exit 0; idle_states_off 0 of 0 on the pinned CPUs; idle_states_missing allowed for host 3 by configs/rt2/p1.hosts"
+
+
+@pytest.mark.parametrize("name, text, said", [
+    ("tune.txt", b"", "tune_exit missing; idle_states_off missing; idle_states_missing missing"),
+    ("tune.txt", TUNED.encode()[:11], "tune_exit damaged ('0'); idle_states_off missing; idle_states_missing missing"),
+    ("tune.txt", TUNED.split("governors")[0].encode(), TUNE_SAID.replace("not written", "missing")),      # its end is gone, and what was in it nobody knows
+    ("tune.txt", TUNED.replace("9 of 9", "10 of 9").encode(), TUNE_SAID.replace("9 of 9 on the pinned CPUs", "damaged ('10 of 9 on the pinned CPUs')")),
+    ("tune.txt", TUNED.encode() + b"tune_exit=0\n", TUNE_SAID.replace("tune_exit 0", "tune_exit damaged (there 2 times)")),
+    ("tune.txt", TUNED.replace("exit=0", "exit=nan").encode(), TUNE_SAID.replace("exit 0", "exit damaged ('nan')")),
+    ("tune.txt", TUNED.replace("exit=0", "exit=\x1b[2J0\r").encode(), TUNE_SAID.replace("exit 0", "exit damaged ('\\x1b[2J0\\r')")),
+    ("tune.txt", UNTUNED.replace("host 3", "host 4").encode(), "tune_exit 0; idle_states_off 0 of 0 on the pinned CPUs; idle_states_missing damaged ('allowed for host 4 by configs/rt2/p1.hosts')"),
+    ("tune.txt", b"\xff\x00" * 50, "tune_exit missing; idle_states_off missing; idle_states_missing missing"),
+    ("env.txt", lambda old: old + b"cpus_1_2_3=\n", "cpus_1_2_3 damaged ('')"),
+    ("env.txt", lambda old: old + b"cpus_1_2_3=free", "cpus_1_2_3 damaged ('free')"),      # cut off, or a line without its end
+    ("env.txt", lambda old: old + b"cpus_1_2_3=free\ncpus_1_2_3=NOT FREE\n", "cpus_1_2_3 damaged (there 2 times)")])
+def test_a_damaged_state_of_a_host_is_called_damaged(whole, name, text, said):
+    with replaced(whole, name, text):
+        assert v.host_state([whole])[3][name] == said
+
+
+def test_a_tune_file_that_cannot_be_read_is_damaged_and_never_waited_for(run):
+    tune, files = home(run) / "tune.txt", [str(home(run) / "index.csv")]
+    tune.mkdir()
+    assert v.host_state(files)[1]["tune.txt"] == "damaged: it cannot be read"
+    tune.rmdir()
+    os.mkfifo(tune)
+    assert v.host_state(files)[1]["tune.txt"] == "damaged: it cannot be read"
+
+
+def test_the_new_lines_change_nothing_before_them(run, capsys):
+    """Missing, sound or damaged: the exit code is 0 and every other line of the report stays."""
+    before = said_of(run, capsys)[0]
+    assert "| behind |" in before or "| ahead |" in before
+    wakes_are(run, lambda b: {"notifier_wakes_per_cpu": {"0": 500000}})
+    (home(run) / "tune.txt").write_text(TUNED)
+    assert said_of(run, capsys)[0] == before
+    wakes_are(run, lambda b: {"notifier_wakes_per_cpu": {"\x1b[2J": -1}})
+    (home(run) / "tune.txt").write_bytes(b"tune_exit=1\ntune_exit=\x1b[2J\n\xff")
+    rewrite(home(run) / "env.txt", lambda old: old + b"cpus_1_2_3=\x1b[2J\n")
+    after, lines = said_of(run, capsys)
+    assert after == before and one_of(lines, "- host-1, quiet pass, rt2-base: ") == "damaged"
+    assert "\x1b" not in "".join(lines)
 
 
 def test_a_stop_after_the_last_round_of_a_pass_is_a_sound_stop(tmp_path, clean, capsys):
