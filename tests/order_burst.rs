@@ -8,8 +8,12 @@
 //! - no trial of the next round holds messages that have arrived back until the next burst, and every buffered rival reads ahead;
 //! - no thread of the program runs on a core of the exchange;
 //! - the record names every thread at the end with the CPUs it may use, and the idle states of the three measured CPUs;
+//! - a run that does not end is stopped after 30 s and named, and the other tests go on;
 //! - a setting that a runtime does not have is refused, and so is a pinned runtime that the exchange could share a core with.
-use std::process::{Command, Output};
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// (workload, its feeds, its control, the feeds of that). In a control the marked feed gets the same bursts, and the other feeds are silent.
 /// It has as many feeds as its flood. Only 32x10 has none of its own: it is not in the repeat, and is held against the one with 8 feeds.
@@ -28,15 +32,42 @@ const READ_THE_OTHERS_FIRST: [&str; 2] = ["smol-biased", "glommio-latency"];
 /// One run at a time: each has two threads that never sleep, and cargo starts the tests of a file side by side.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The longest run has 1.7 s of messages. The exchange gives a program 10 s to connect and 10 s after the last message, so a child that is
+/// still there after 30 s does not end by itself.
+const CHILD_LIMIT: Duration = Duration::from_secs(30);
+
+/// `Command::output` with a limit. Past it the child is stopped, and the panic says which run it was and what it had written.
+/// This thread sleeps until the child has closed its stderr, so that nothing here runs beside the measured threads.
+fn output(command: &mut Command, limit: Duration) -> Output {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut pipe = child.stderr.take().unwrap();
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let read = pipe.read_to_end(&mut said).map(|_| said);
+        let _ = done.send(read);
+    });
+    let Ok(said) = ended.recv_timeout(limit) else {
+        child.kill().unwrap();
+        let said = ended.recv_timeout(Duration::from_secs(5)).expect("a stopped child closes its stderr").unwrap();
+        child.wait().unwrap();
+        let args: Vec<_> = command.get_args().take(4).map(|a| a.to_string_lossy()).collect();
+        let envs: Vec<_> = command.get_envs().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.unwrap_or_default().to_string_lossy())).collect();
+        panic!("{} with {} did not end within {limit:?} and was stopped. It said: {:?}", args.join(" "), envs.join(" "), String::from_utf8_lossy(&said));
+    };
+    Output { status: child.wait().unwrap(), stdout: Vec::new(), stderr: said.unwrap() }
+}
+
 fn run(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> (Output, Option<serde_json::Value>) {
+    run_within(CHILD_LIMIT, rt, wl, measure_s, knobs)
+}
+
+fn run_within(limit: Duration, rt: &str, wl: &str, measure_s: &str, knobs: &str) -> (Output, Option<serde_json::Value>) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
     let out = std::env::temp_dir().join(format!("order-{rt}-{wl}-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_file(&out);
-    let o = Command::new(env!("CARGO_BIN_EXE_order_burst"))
-        .args([rt, wl, "0.1", measure_s, out.to_str().unwrap()])
-        .envs([("ARL_KNOBS", knobs)])
-        .output()
-        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_order_burst"));
+    let o = output(child.args([rt, wl, "0.1", measure_s, out.to_str().unwrap()]).envs([("ARL_KNOBS", knobs)]), limit);
     let j = std::fs::read_to_string(&out).ok().map(|t| serde_json::from_str(&t).unwrap());
     let _ = std::fs::remove_file(&out);
     (o, j)
@@ -51,6 +82,19 @@ fn good(rt: &str, wl: &str, measure_s: &str, knobs: &str) -> Option<serde_json::
     }
     assert!(o.status.success(), "{rt} {knobs} {wl}: {err}");
     j
+}
+
+/// Messages for 40 s, and a limit of 2 s. With no limit the child ends well after 40 s, and then this test fails.
+#[test]
+fn a_child_that_does_not_end_is_stopped_and_named_and_the_next_one_runs() {
+    let knobs = r#"{"buffered":true}"#;
+    let failed = std::panic::catch_unwind(|| run_within(Duration::from_secs(2), "tokio", "order-burst-8x10", "40", knobs));
+    let failed = failed.expect_err("the child ran for its 40 s");
+    let says = failed.downcast_ref::<String>().expect("a message");
+    for part in ["tokio order-burst-8x10 0.1 40 with ", knobs, "did not end within 2s"] {
+        assert!(says.contains(part), "no {part:?} in: {says}");
+    }
+    good("plain", "order-calm", "0.1", "{}").expect("the turn is free again");
 }
 
 /// (name, runtime, settings) of the trials file, without the CPU numbers of the measured host.
@@ -163,7 +207,9 @@ fn every_trial_sends_every_order_and_reads_every_feed() {
 /// How many other feeds had unread messages when a marked message was taken. Without such a queue nothing can hold an order back, and a
 /// flood in which no delay shows would say nothing. Every trial is looked at before the test fails, so that its message names all of them.
 #[test]
+#[allow(clippy::explicit_write)] // eprintln! would be captured, and the log of a green run is to show the queues too
 fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
+    use std::io::Write;
     let (mut one_thread, mut wrong) = (0, Vec::new());
     for (name, rt, knobs) in trials() {
         // (feeds that wait at half of the marks, p50 from the hand-over)
@@ -172,7 +218,13 @@ fn in_a_flood_other_feeds_are_waiting_when_the_marked_message_is_taken() {
             let orders: Vec<u64> = serde_json::from_value(j["order_waiting_feeds"].clone()).unwrap_or_else(|e| panic!("{name} {wl}: no record of the queue: {e}"));
             assert_eq!((orders.len() as u64, orders.iter().sum::<u64>()), (feeds, j["count"].as_u64().unwrap()), "{name} {wl}: one entry per order");
             let (half, delay) = (j["order_waiting_feeds_p50"].as_u64().unwrap(), j["order_from_sent_p50_ns"].as_u64().unwrap());
-            eprintln!("QUEUE {name} {wl}: half of the marks found {half} or more of {} other feeds waiting, {} found none, p50 {delay} ns", feeds - 1, orders[0]);
+            writeln!(
+                std::io::stderr(),
+                "QUEUE {name} {wl}: half of the marks found {half} or more of {} other feeds waiting, {} found none, p50 {delay} ns",
+                feeds - 1,
+                orders[0]
+            )
+            .unwrap();
             assert!(!wl.starts_with("order-alone") || orders[0] == orders.iter().sum::<u64>(), "{name} {wl}: the other feeds are silent");
             Some((half, delay))
         };
@@ -306,11 +358,9 @@ fn the_record_lists_the_threads_and_the_idle_states_of_the_measured_cpus() {
         let out = std::env::temp_dir().join(format!("order-threads-{rt}-{}.json", std::process::id()));
         let o = {
             let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
-            Command::new(env!("CARGO_BIN_EXE_order_burst"))
-                .args([rt, "order-calm", "0.1", "0.5", out.to_str().unwrap()])
-                .envs([("ARL_ORDER_CPUS", format!("{a},{b}")), ("ARL_KNOBS", format!(r#"{{"pin_core":{pin}}}"#))])
-                .output()
-                .unwrap()
+            let mut child = Command::new(env!("CARGO_BIN_EXE_order_burst"));
+            child.args([rt, "order-calm", "0.1", "0.5", out.to_str().unwrap()]);
+            output(child.envs([("ARL_ORDER_CPUS", format!("{a},{b}")), ("ARL_KNOBS", format!(r#"{{"pin_core":{pin}}}"#))]), CHILD_LIMIT)
         };
         if o.status.code() == Some(3) {
             eprintln!("NOT RUN here: {rt}");
@@ -391,11 +441,9 @@ fn placed(knobs: &str, exchange: &str) -> (Option<Vec<usize>>, String) {
     let _turn = TURN.lock().unwrap_or_else(|failed| failed.into_inner());
     let out = std::env::temp_dir().join(format!("order-cpus-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&out);
-    let o = Command::new(env!("CARGO_BIN_EXE_order_burst"))
-        .args(["tokio", "order-calm", "0.1", "0.1", out.to_str().unwrap()])
-        .envs([("ARL_KNOBS", knobs), ("ARL_ORDER_CPUS", exchange)])
-        .output()
-        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_order_burst"));
+    child.args(["tokio", "order-calm", "0.1", "0.1", out.to_str().unwrap()]);
+    let o = output(child.envs([("ARL_KNOBS", knobs), ("ARL_ORDER_CPUS", exchange)]), CHILD_LIMIT);
     let j = std::fs::read_to_string(&out).ok().map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap());
     let _ = std::fs::remove_file(&out);
     (j.map(|j| serde_json::from_value(j["order_program_cpus"].clone()).expect("the record names the CPUs")), String::from_utf8_lossy(&o.stderr).into_owned())

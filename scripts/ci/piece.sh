@@ -26,6 +26,7 @@ g       |test|rt2     |tick to order, many timers, the turns of a task, an order
 h       |test|rt2     |rt2 in the throughput harness, and where the measured thread and the notifier of the latency harness run
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 wake    |own |rt2     |a wake from one core to another: its test program, and the locked instructions that rt2 runs for one
+tpc-miri|own |        |a second wake of a future in src/tpc.rs, the main one and a spawned one, under Miri in three thread orders
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
 lint    |own |        |clippy with every set of features
 harness |own |        |the Rust suite without rt2: the five runtimes, needs io_uring
@@ -112,6 +113,7 @@ i       need  docs/rt2-guide.md
 wake    need  src/bin/remote_wake/tests.rs
 wake    need  tests/remote_wake.rs
 wake    need  scripts/remote_wake_locked.py
+tpc-miri need src/tpc.rs
 live    need  tests/rt2_live.rs
 live    need  tests/rt2_feeds_live.rs
 lint    need  feature:rt2
@@ -190,8 +192,8 @@ echo "piece $piece: $(field "$piece" 4)"
 # In several units a waker of monoio and its clone do not compare as the same, and remote_wake refuses to run it.
 [ "$piece" != wake ] || CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
-case "$how" in
-  asan | miri) echo "profile: dev, debug assertions on" ;;
+case "$how $piece" in
+  asan* | miri* | *-miri) echo "profile: dev, debug assertions on" ;;
   *) echo "profile: release, lto=$CARGO_PROFILE_RELEASE_LTO, codegen-units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" ;;
 esac
 
@@ -285,6 +287,17 @@ piece_wake() {
   run cargo build --release --locked --features "$features" --bin remote_wake
   run python3 scripts/remote_wake_locked.py target/release/remote_wake
   tests 23 env CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true "${test[@]}"
+}
+
+# These two tests are in the piece harness too, but on x86-64 a store in place of a swap can stay green there. Under Miri it
+# lost a wake with each of 64 seeds, in either place. The other tests of src/tpc.rs are left out: one starts 20,000 threads.
+piece_tpc_miri() {
+  local flags=-Zmiri-disable-isolation test
+  nightly
+  test=(cargo "+$toolchain" miri test --locked --lib -- --exact
+    tpc::tests::the_main_future_sees_what_a_second_wake_brought tpc::tests::a_spawned_task_sees_what_a_second_wake_brought)
+  tests 2 env MIRIFLAGS="$flags" "${test[@]}" # seed 0
+  run env MIRIFLAGS="$flags -Zmiri-many-seeds=1..3 -Zmiri-many-seeds-keep-going" "${test[@]}"
 }
 
 piece_live() {

@@ -6,6 +6,7 @@
 //! Local, made-up data. No exchange, account or key is involved.
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -28,6 +29,8 @@ const QUIET_PERIOD_NS: u64 = 4_000_000;
 /// How long before a marked message is released the exchange looks at the count of the other feeds' messages: not at the release itself,
 /// where the look would be a part of every order's time.
 const LOOK_AHEAD: Duration = Duration::from_micros(1);
+/// How long the program has for all its connections together.
+const CONNECT: Duration = Duration::from_secs(10);
 /// How long after the last message the program may still read and send.
 const DRAIN: Duration = Duration::from_secs(10);
 /// How long the exchange listens for a surplus order.
@@ -352,6 +355,46 @@ fn prepared(s: TcpStream) -> io::Result<TcpStream> {
     Ok(s)
 }
 
+/// The next connection, or None if none comes before `until`. The listener does not block, so only poll(2) waits.
+fn accept(l: &TcpListener, until: Instant) -> io::Result<Option<TcpStream>> {
+    loop {
+        match l.accept() {
+            Ok((s, _)) => return prepared(s).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let mut p = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `p` is one pollfd, and `l` keeps its descriptor open during the call.
+        if unsafe { libc::poll(&mut p, 1, ms) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Every feed connection and the order connection. All of this is before the start of the run is set, so no order's time holds any of it.
+fn connections(n: usize, feeds: &TcpListener, orders: &TcpListener) -> Result<(Vec<TcpStream>, TcpStream), String> {
+    let until = Instant::now() + CONNECT;
+    let next = |l: &TcpListener| accept(l, until).map_err(|e| e.to_string());
+    for l in [feeds, orders] {
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+    }
+    let mut streams = Vec::with_capacity(n);
+    while streams.len() < n {
+        let Some(s) = next(feeds)? else { return Err(format!("the program connected to {} of {n} feeds within {CONNECT:?}", streams.len())) };
+        streams.push(s);
+    }
+    let order = next(orders)?.ok_or_else(|| format!("the program connected to {n} of {n} feeds and not to the order port within {CONNECT:?}"))?;
+    Ok((streams, order))
+}
+
 impl Exchange {
     /// Listen. The run starts when the program has connected to `feeds` once per feed, in the order of the feeds, and then to `orders`.
     /// `cpus`: for the feed thread and for the order thread.
@@ -378,9 +421,8 @@ impl Exchange {
         let s = shared.clone();
         let feeder = spawn_notifier(move || {
             pin(cpus.map(|c| c.0))?;
-            let accept = |l: &TcpListener| l.accept().and_then(|(s, _)| prepared(s)).map_err(|e| e.to_string());
-            let streams = (0..n).map(|_| accept(&feeds_l)).collect::<Result<Vec<_>, _>>()?;
-            let orders = accept(&orders_l)?;
+            // Said here too: a program that sleeps for good never comes to `finish`.
+            let (streams, orders) = connections(n, &feeds_l, &orders_l).inspect_err(|e| eprintln!("order-burst: {e}"))?;
             let start = Instant::now() + Duration::from_millis(20);
             s.start.set(start).expect("set once");
             let s2 = s.clone();
@@ -783,6 +825,41 @@ mod tests {
         drop(done);
         let ended = ended.recv_timeout(Duration::from_secs(20));
         assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "a feed is still waiting for a burst");
+    }
+
+    /// A program that falls asleep before it has connected does not wake up to say so. Four at once, because each takes the whole limit: no
+    /// connection, some feeds, every feed but no order connection, and a new feed every 3 s, which must not start the limit again.
+    #[test]
+    fn a_program_that_does_not_connect_to_everything_fails_the_run() {
+        let runs: Vec<_> = [Some(0), Some(3), Some(8), None].into_iter().map(|connected| {
+            let (x, _feeds) = start("order-calm");
+            let at = x.feeds;
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _open: Vec<_> = (0..connected.unwrap_or(0)).map(|_| TcpStream::connect(at).unwrap()).collect();
+                if connected.is_none() {
+                    std::thread::spawn(move || {
+                        let mut open = Vec::new();
+                        while let Ok(s) = TcpStream::connect(at) {
+                            open.push(s);
+                            std::thread::sleep(3_000 * MS);
+                        }
+                    });
+                }
+                let _ = done.send(x.finish().map(|_| ()));
+            });
+            (connected, ended)
+        }).collect();
+        for (connected, ended) in runs {
+            let r = ended.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("feeds connected: {connected:?}, and the exchange still waits"));
+            let says = match connected {
+                Some(8) => "connected to 8 of 8 feeds and not to the order port within 10s".into(),
+                Some(n) => format!("connected to {n} of 8 feeds within 10s"),
+                None => " of 8 feeds within 10s".into(),
+            };
+            let e = r.unwrap_err();
+            assert!(e.contains(&says), "feeds connected: {connected:?}: {e}");
+        }
     }
 
     /// Where the mark stands decides whether a share of calls is used up before it, so it must be anywhere in the group.
