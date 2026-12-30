@@ -149,14 +149,18 @@ def time(work, reps, machine):
 
 
 def judge(by_machine, more_is_better=False):
-    """{machine: {setup: {repetition: figure}}} -> the medians of both ratios for each machine, the margin and the word."""
-    def ratio(m, setup):
-        base, other = m.get("base", {}), m.get(setup, {})
-        pairs = [base[r] / other[r] if more_is_better else other[r] / base[r] for r in base if r in other]
+    """{machine: {setup: {repetition: figure}}} -> the medians of both ratios for each machine, the margin and the word.
+    A figure of 0 was not measured: its machine gets no ratios, and the word says where it is."""
+    zero = {k: [s for s, runs in m.items() if 0 in runs.values()] for k, m in by_machine.items()}
+
+    def ratio(k, setup):
+        base, other = by_machine[k].get("base", {}), by_machine[k].get(setup, {})
+        pairs = [] if zero[k] else [base[r] / other[r] if more_is_better else other[r] / base[r] for r in base if r in other]
         return statistics.median(pairs) if pairs else None
 
-    noise = {k: ratio(m, "again") for k, m in by_machine.items()}
-    change = {k: ratio(m, "head") for k, m in by_machine.items()}
+    noise, change = {k: ratio(k, "again") for k in by_machine}, {k: ratio(k, "head") for k in by_machine}
+    if where := [f"{k} {s}" for k, setups in zero.items() for s in setups]:
+        return {"word": f"NO VERDICT, 0 in {', '.join(where)}", "margin": None, "noise": noise, "change": change}
     if not by_machine or None in (*noise.values(), *change.values()):
         return {"word": "NO PAIRS", "margin": None, "noise": noise, "change": change}
     margin, need = max(abs(n - 1) for n in noise.values()), 0.75 * len(change)
@@ -188,9 +192,15 @@ def gaps(lines, results, machines):
     cells = [f"look {n}" for n in LOOKS] + [f"echo {mode} {load}" for mode in ("spin", "park") for load in LOADS]
     out += [f"MISSING {name} {cell} {setup}: {n} of {made} repetitions" for name, m in sorted(got.items()) for cell in cells for setup in SETUPS
             if (n := len(m.get((cell, setup), ()))) < made]
+    out += [f"MISSING {name}: no run at all, planned 0" for name in sorted(got) if not made]
     unsaid = [f"NOT CHECKED: whether {', '.join(silent)} made every planned repetition; there is no line PLAN, and the highest seen is {seen}"
               ] if (silent := sorted(got.keys() - plan.keys())) else []
     return out, unsaid
+
+
+def shown(line):
+    """A line for the terminal. It can hold anything that was in a log."""
+    return "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in line)
 
 
 def table(results, machines=None):
@@ -227,7 +237,7 @@ def main(a):
         lines, machines = [line for f in rest[1:] for line in Path(f).read_text().splitlines()], int(rest[0])
         results = timed(lines)
         lacking, unsaid = gaps(lines, results, machines)
-        print("\n".join(table(results, machines) + lacking + unsaid))
+        print("\n".join(map(shown, table(results, machines) + lacking + unsaid)))
         return 1 if lacking else 0
     print(__doc__, file=sys.stderr)
     return 64

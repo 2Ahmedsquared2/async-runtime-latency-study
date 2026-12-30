@@ -1,6 +1,8 @@
 """scripts/one_launch.py: whether the env.txt files of the hosts name one launch, one commit and a host each."""
 import os
 import sys
+import time
+import tracemalloc
 
 import pytest
 
@@ -95,6 +97,33 @@ def test_an_odd_line_break_on_both_sides_hides_nothing(tmp_path, before, behind)
 
 def test_the_value_goes_on_to_the_end_of_the_line():
     assert one_launch.values("x\rsha=a\r\v-dirty\rhost_index=0\nsha=b\n", "sha") == ["a\r\v-dirty\rhost_index=0", "a", "b"]
+
+
+def test_a_line_is_read_until_it_has_two_different_values():
+    """More of them would say nothing new, and each is as long as the rest of the line."""
+    assert one_launch.values("sha=\rsha=a\rsha=b\rsha=c\nsha=d\n", "sha") == ["\rsha=a\rsha=b\rsha=c", "", "a\rsha=b\rsha=c", "a", "d"]
+
+
+def test_the_key_and_its_equals_sign_can_be_on_two_sides_of_an_odd_break():
+    assert one_launch.values("x\rsha\r \r=a\rb\n", "sha") == ["a\rb"]
+    assert one_launch.values("sha\rx\r=a\n", "sha") == []
+
+
+def test_a_long_line_takes_little_memory():
+    text = "sha=x\r" * 10_000   # 60 KB
+    tracemalloc.start()
+    try:
+        assert len(one_launch.values(text, "sha")) == 2
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("piece", ["x=1\r", "\r", "sha\r"])
+def test_the_time_does_not_grow_with_the_square_of_the_breaks(piece):
+    text, start = piece * 400_000 + "=", time.process_time()
+    one_launch.values(text, "sha")
+    assert time.process_time() - start < 5
 
 
 def test_windows_line_ends_are_no_second_value(tmp_path):

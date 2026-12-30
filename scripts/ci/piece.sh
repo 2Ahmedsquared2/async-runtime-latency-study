@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 #   asan: AddressSanitizer. miri: Miri. own: the function piece_<name> below.
 PIECES='
 a       |test|rt2     |the task core of rt2 and the spawn shortcut
-a-miri  |miri|rt2     |the task core, the timers and the event buffer of rt2 under Miri
+a-miri  |miri|rt2     |the task core, the timers and the event buffer of rt2 under Miri, and its ready flag in sixteen thread orders
 b       |test|rt2     |the timers of rt2
 b-asan  |asan|rt2     |the timers of rt2, the spawn shortcut, panics while a runtime is dropped, channel, select, shutdown and host lookup, under AddressSanitizer
 c       |test|rt2     |the sockets of rt2 and their fair share of the loop
@@ -411,7 +411,9 @@ case "$how" in
     cargo_piece env MIRIFLAGS="$miriflags" cargo "+$toolchain" miri test --locked --no-fail-fast --features "$features"
     # A missing fence in the channel shows only in some thread orders, and Miri takes another one per seed; above it was seed 0.
     # The seeds run side by side and write into each other's lines, so nothing is counted here: a seed that fails fails the command.
-    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program ;;
+    [ "$piece" != d-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --test rt2_program
+    # wake_tests found a wrong `take` with 23 of 64 seeds. Seed 0 above and these fifteen all miss it with chance (41/64)^16, below 0.1%.
+    [ "$piece" != a-miri ] || run env MIRIFLAGS="$miriflags -Zmiri-many-seeds=1..16 -Zmiri-many-seeds-keep-going" cargo "+$toolchain" miri test --locked --features "$features" --lib -- rt2::wake_tests ;;
   asan)
     nightly
     host="<host>"

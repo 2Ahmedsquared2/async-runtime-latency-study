@@ -53,7 +53,7 @@ impl WakeCpus {
     pub fn count(&mut self) {
         // SAFETY: takes nothing and returns a number, -1 when it fails.
         let cpu = unsafe { libc::sched_getcpu() };
-        match self.0.get_mut(cpu as usize) { Some(n) => *n += 1, None => refuse("sched_getcpu") }
+        match self.0.get_mut(cpu as usize) { Some(n) => *n += 1, None => refuse_cpu(cpu) }
     }
 
     /// Keep the counts for the record, when the last wake was sent.
@@ -75,6 +75,14 @@ pub fn start_off_cpu(cpu: usize, start: impl FnOnce() + Send + 'static) -> Resul
 /// A wrong placement would be measured as if it were the right one, so a failed call ends the run.
 fn refuse(call: &str) -> ! {
     eprintln!("notifier placement: {call}: {}", std::io::Error::last_os_error());
+    std::process::exit(2)
+}
+
+/// -1 is a failed call. Any other number is a CPU without a place in the counts, and then no call failed that could say why.
+#[cold]
+fn refuse_cpu(cpu: libc::c_int) -> ! {
+    if cpu < 0 { refuse("sched_getcpu"); }
+    eprintln!("notifier placement: a wake was sent from CPU {cpu}, and only CPUs below {} can be counted", libc::CPU_SETSIZE);
     std::process::exit(2)
 }
 
