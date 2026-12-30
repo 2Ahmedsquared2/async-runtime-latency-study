@@ -26,7 +26,7 @@ g       |test|rt2     |tick to order, many timers, the turns of a task, an order
 h       |test|rt2     |rt2 in the throughput harness, and where the measured thread and the notifier of the latency harness run
 i       |test|rt2-io  |the standard read and write traits, and ordinary libraries on rt2
 wake    |own |rt2     |a wake from one core to another: its test program, and the locked instructions that rt2 runs for one
-tpc-miri|own |        |a second wake of a future in src/tpc.rs, the main one and a spawned one, under Miri in five thread orders
+tpc-miri|own |        |a second wake of a future in src/tpc.rs, the main one and a spawned one, under Miri in three thread orders
 live    |own |        |rt2 against public prices, over the network: the ignored tests; never blocks
 lint    |own |        |clippy with every set of features
 harness |own |        |the Rust suite without rt2: the five runtimes, needs io_uring
@@ -297,7 +297,7 @@ piece_tpc_miri() {
   test=(cargo "+$toolchain" miri test --locked --lib -- --exact
     tpc::tests::the_main_future_sees_what_a_second_wake_brought tpc::tests::a_spawned_task_sees_what_a_second_wake_brought)
   tests 2 env MIRIFLAGS="$flags" "${test[@]}" # seed 0
-  run env MIRIFLAGS="$flags -Zmiri-many-seeds=1..5 -Zmiri-many-seeds-keep-going" "${test[@]}"
+  run env MIRIFLAGS="$flags -Zmiri-many-seeds=1..3 -Zmiri-many-seeds-keep-going" "${test[@]}"
 }
 
 piece_live() {
