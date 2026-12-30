@@ -1032,6 +1032,17 @@ def too_many(test, count, seconds):
     return test == "timer1ms" and count > 2000 * seconds
 
 
+def _wakes(d):
+    """{CPU: wakes that the notifier sent from it} of a record of wake, or "missing" or "damaged". No fault of the record: these counts are only printed."""
+    if "notifier_wakes_per_cpu" not in d:
+        return "missing"
+    got = d["notifier_wakes_per_cpu"]
+    if type(got) is not dict or not all(re.fullmatch("0|[1-9][0-9]{0,3}", cpu) and type(n) is int and 0 < n < 2 ** 63 for cpu, n in got.items()):
+        return "damaged"
+    # each sample is one wake, and the warm-up is counted too
+    return {int(cpu): n for cpu, n in got.items()} if got and sum(got.values()) >= d["count"] else "damaged"
+
+
 def checked(f, r):
     """(the run of a row, or the feeds' p50 of the order cell; what is wrong with its record, or None)"""
     d, test = record(f, r), r["workload"]
@@ -1062,7 +1073,54 @@ def checked(f, r):
             return None, "its histogram cannot be read"
         if sum(n for _, n in run["hist"]) != d["count"] or [min(at_share(run["hist"], q), d["max"]) for q in (.5, .99, .999)] != [d["p50"], d["p99"], d["p999"]]:
             return None, odd
+    if test == "wake":
+        run["wakes"] = _wakes(d)
     return run, None
+
+
+def _value(text, key, form):
+    """What a file says of a key, in one whole line of the form that the host writes, or "missing" or "damaged"."""
+    found = re.findall(rf"^{key}=([^\n]*)(\n?)", text, re.MULTILINE)
+    if len(found) != 1:
+        return f"damaged (there {len(found)} times)" if found else "missing"
+    value, end = found[0]
+    parts = re.fullmatch("([0-9]+) of ([0-9]+) .*", value)
+    sound = end and re.fullmatch(form, value) and not (parts and int(parts[1]) > int(parts[2]))
+    return value if sound else f"damaged ('{plain(value[:100])}')"
+
+
+def _state_file(p, h, name):
+    """What env.txt or tune.txt of host h says, as {key: value}. None when it is not there, {} when it cannot be read."""
+    if not os.path.lexists(p):
+        return None
+    if not os.path.isfile(p) or (raw_ := _bytes(p)) is None:      # opening a pipe would wait for ever
+        return {}
+    text = raw_.decode(errors="replace")
+    if name == "env.txt":
+        return {"cpus_1_2_3": _value(text, "cpus_1_2_3", "free|NOT FREE")}
+    said = {"tune_exit": _value(text, "tune_exit", "[0-9]{1,3}"), "idle_states_off": _value(text, "idle_states_off", "[0-9]{1,4} of [0-9]{1,4} on the pinned CPUs"),
+            "idle_states_missing": _value(text, "idle_states_missing", rf"allowed for host {h} by configs/rt2/p1\.hosts")}
+    # scripts/round2_host_tune.sh writes this line only for a host without idle states, and the governors behind it
+    if said["idle_states_missing"] == "missing" and re.search(r"^governors=[^\n]*\n", text, re.MULTILINE):
+        said["idle_states_missing"] = "not written"
+    return said
+
+
+def host_state(files):
+    """{host: {"env.txt" or "tune.txt": what it says}}, from the folders of the index.csv files. It is only printed, and nothing in these files refuses a host here."""
+    out, at = {}, _folders(files)
+    for h in sorted({int(folder[5:]) for folder in at.values()}):
+        out[h] = {}
+        for name in ("env.txt", "tune.txt"):
+            said = [s for f, folder in at.items() if folder == f"host-{h}" and (s := _state_file(os.path.join(os.path.dirname(f), name), h, name)) is not None]
+            if not said:
+                out[h][name] = "missing"
+            elif {} in said:
+                out[h][name] = "damaged: it cannot be read"
+            else:      # each phase has a copy
+                values_ = {key: sorted({s[key] for s in said}, key=str.lower) for key in said[0]}
+                out[h][name] = "; ".join(f"{key} {xs[0] if len(xs) == 1 else 'damaged: ' + ' / '.join(xs)}" for key, xs in values_.items())
+    return out
 
 
 def read(files, records_only=False):
@@ -1272,7 +1330,41 @@ def _printed(got, feeds):
     return L + [""]
 
 
-def report(got, feeds=None, failed=(), lost=None, cut=(), thrown=None):
+def _shares(counts):
+    """The share of each CPU in the wakes of several runs, all added up."""
+    wakes = collections.Counter()
+    for x in counts:
+        wakes.update(x)
+    every = sum(wakes.values())
+    show = lambda n: "under 0.1%" if n < 0.0005 * every else "over 99.9%" if 0.9995 * every < n < every else f"{100 * n / every:.1f}%"
+    return ", ".join(f"CPU {cpu} {show(n)}" for cpu, n in sorted(wakes.items()))
+
+
+def _wake_cpus(name, runs):
+    """What the runs of one line of wake that count, {block: run}, say of the CPUs of the notifier."""
+    if not runs:
+        return "none of its runs counts"
+    none = "not recorded" if name in COMMITS else "missing"      # the five builds of an earlier commit are from before the count
+    said = {b: none if (x := r.get("wakes", "missing")) == "missing" else x for b, r in sorted(runs.items())}
+    counts = [x for x in said.values() if isinstance(x, dict)]
+    if not counts and len(set(said.values())) == 1:
+        return next(iter(said.values()))
+    odd = "".join(f"; {word_} in block {', '.join(map(str, bs))}" for word_ in ("damaged", none) if (bs := [b for b, x in said.items() if x == word_]))
+    return (_shares(counts) or "no shares") + f" ({len(counts)} of {len(runs)} runs{odd})"
+
+
+def _state(got, state):
+    """Facts to read beside the figures. No word is made from them."""
+    L = ["## Where the notifier of wake ran, and the state of the hosts", "",
+         "The share of the wakes sent from each CPU, over the runs that count, warm-up included. A build from before the count has none: not recorded.", ""]
+    L += [f"- host-{h}, {when} pass, {name}: {_wake_cpus(name, got.runs[h, when, name, 'wake'])}" for h in sorted(got.seen) for when in PASSES for name in TRIALS if (h, when, name, "wake") in got.runs]
+    if state:
+        L += ["", "CPUs 1, 2 and 3 in the quiet pass, and what its tuning left. idle_states_missing is written only for a host that shows no idle states.", ""]
+        L += [f"- host-{h}, {name}: {said}" for h, files in state.items() for name, said in files.items()]
+    return L + [""]
+
+
+def report(got, feeds=None, failed=(), lost=None, cut=(), thrown=None, state=None):
     L = ["# P1: rt2 against five runtimes, and three changes before and after", "",
          "One build of rt2 was measured. A change to the harness alone moved rt2 by up to 4.6% in one run on shared machines and not in a later one, so a word that rests on a gap of about that size is about this build.", ""]
     for h, model in MODELS.items():
@@ -1295,7 +1387,7 @@ def report(got, feeds=None, failed=(), lost=None, cut=(), thrown=None):
             f"Not dropped: no cell that has a result is worse on the Intel hosts, and {none} of {all_} have none." if none else "Not dropped: no cell is worse on the Intel hosts.")
     L += ["## What #229 does", "", said + f" Its 16 cells there: {', '.join(f'{n} {w}' for w, n in sorted(ours.items()))}.", ""]
     L += ["## The second seed", ""] + ([f"- {c.row} / {c.other}, timer1ms p99.9, {c.when} pass, host-{h}: {a}, and {b} with seed {SEEDS[1]}. The first stands." for c, h, a, b in got.unstable] or ["No word of the pooled p99.9 differs."]) + [""]
-    return "\n".join(L + _printed(got, feeds or {}))
+    return "\n".join(L + _printed(got, feeds or {}) + _state(got, state))
 
 
 def main(args):
@@ -1317,7 +1409,7 @@ def main(args):
         refuse([f"--lost {h}: called lost twice" for h, n in collections.Counter(m[1] for m in said).items() if n > 1])
     judged, thrown = whole_launch(files, lost)
     index, data, feeds = read(judged)
-    print(report(score(data), feeds, index.failed, lost, index.cut, thrown))
+    print(report(score(data), feeds, index.failed, lost, index.cut, thrown, host_state(judged)))
     return 0
 
 
