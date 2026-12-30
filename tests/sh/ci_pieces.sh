@@ -257,7 +257,17 @@ done
 [ "$(bash "$p" --show d-miri | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..8 -Zmiri-many-seeds-keep-going)? cargo .* --test rt2_program$')" = 2 ] || fail "piece d-miri does not run rt2_program counted and in seven more thread orders: $(bash "$p" --show d-miri)"
 # one thread order finds a wrong take of the ready flag about one time in three: counted once, then in fifteen more
 [ "$(bash "$p" --show a-miri | tr -d "\\\\'" | grep -cE '^\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..16 -Zmiri-many-seeds-keep-going)? cargo .* --lib -- rt2::wake_tests$')" = 2 ] || fail "piece a-miri does not run wake_tests counted and in fifteen more thread orders: $(bash "$p" --show a-miri)"
-for x in a-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
+# a store in place of a swap in src/tpc.rs shows under Miri and may stay green on x86-64: both tests by name, counted once, then in four more thread orders
+seconds='tpc::tests::the_main_future_sees_what_a_second_wake_brought tpc::tests::a_spawned_task_sees_what_a_second_wake_brought'
+[ "$(bash "$p" --show tpc-miri | tr -d "\\\\'" | grep -cE "^\\+ env MIRIFLAGS=-Zmiri-disable-isolation( -Zmiri-many-seeds=1..5 -Zmiri-many-seeds-keep-going)? cargo \\+nightly-[0-9-]+ miri test --locked --lib -- --exact $seconds\$")" = 2 ] || fail "piece tpc-miri does not run its two tests counted and in four more thread orders: $(bash "$p" --show tpc-miri)"
+cp src/tpc.rs "$t/r/src/"; printf '#!/bin/sh\necho miri\n' > "$t/bin/rustup"; chmod +x "$t/bin/rustup"      # Miri is installed, says the stand-in
+fake 2 0 tpc-miri || fail "piece tpc-miri fails though its two tests pass: $(cat "$t/out")"
+[ "$(wc -l < "$t/calls")" -eq 2 ] || fail "piece tpc-miri does not call cargo twice: $(cat "$t/calls")"
+must_fail 1 0 tpc-miri "one of its tests has another name now"
+must_fail 1/1 0 tpc-miri "one of its tests was ignored"
+must_fail 2 "101 0" tpc-miri "the counted run fails"; names "env MIRIFLAGS=-Zmiri-disable-isolation cargo"
+must_fail 2 "0 101" tpc-miri "one of the other thread orders fails"; names "env MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-many-seeds=1..5"
+for x in a-miri tpc-miri b-asan; do grep -qx 'profile: dev, debug assertions on' <<<"$(bash "$p" --show "$x")" || fail "piece $x does not say that assertions are on"; done
 for x in b-asan c-asan; do      # every command, with both options
   out="$(bash "$p" --show "$x" | grep '^+ ')"
   if grep -qv ' ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 ' <<<"$out"; then fail "piece $x does not set both options of AddressSanitizer: $out"; fi
